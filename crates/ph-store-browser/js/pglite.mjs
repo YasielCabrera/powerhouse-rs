@@ -4,11 +4,13 @@ import { PGlite } from "@electric-sql/pglite";
 import { live } from "@electric-sql/pglite/live";
 import { memoryBytes, openBytes, removeBytes } from "./bytes.mjs";
 import {
+  cleanupBytes,
   dropLostRows,
   ProfileFiles,
-  reclaim,
   removeDatabase,
   shareFlushes,
+  shortenLog,
+  shrink,
   vacuum,
 } from "./files.mjs";
 const active = new Map();
@@ -34,8 +36,9 @@ const schema = `
  );
 `;
 const version = 1;
-// The size of the record bodies that a session replaces before it cleans up.
-const cleanupBytes = 16 * 1024 * 1024;
+// Every commit replaces the record of a document. An event goes only with its
+// document.
+const cleaned = "ph_records,ph_events";
 const pageBytes = 16 * 1024 * 1024;
 const pages = {
   records: {
@@ -167,7 +170,9 @@ export async function openJournal({
         : await openBytes(namespace);
     const session = await attachJournal(db, fail, files);
     await dropLostRows(db);
-    await reclaim(db);
+    await shortenLog(db);
+    await shrink(db, "ph_records");
+    await vacuum(db, cleaned);
     disk?.start();
     await db.syncToFs();
     await session.pairFiles();
@@ -315,7 +320,7 @@ export async function attachJournal(
         await tx.exec("DROP TABLE ph_binary");
         earlier = false;
       });
-      await vacuum(db);
+      await vacuum(db, cleaned);
       await db.syncToFs();
     },
     // The owner fully verifies bytes before insertion. Reads (including
@@ -435,7 +440,7 @@ export async function attachJournal(
         for (const [, , body] of delta.records) replaced += body.length;
         if (replaced > cleanupBytes) {
           replaced = 0;
-          await vacuum(db);
+          await vacuum(db, cleaned);
         }
         return position;
       } catch (error) {

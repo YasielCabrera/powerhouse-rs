@@ -341,23 +341,37 @@ export function shareFlushes(db) {
   };
 }
 
-// PGlite has no autovacuum. Every commit replaces the record of a document,
-// so without this the old copies stay in the file until it reaches the limit.
-const cleaned = "ph_records,ph_events";
-export async function reclaim(db) {
+// PGlite has no autovacuum, so the old copy of each row that a change replaces
+// stays in the file. An owner cleans its database when it opens it, and after
+// each change of about this size.
+export const cleanupBytes = 16 * MIB;
+// VACUUM makes the space available again but keeps the file. Only a copy of the
+// live rows makes a large file small. Without a name, this looks at each table.
+export async function shrink(db, table = null) {
   const { rows } = await db.query(
-    `SELECT greatest(pg_relation_size(oid),
-       coalesce(pg_relation_size(nullif(reltoastrelid,0)),0))::float8 AS size,
-       (SELECT coalesce(sum(pg_column_size(body)),0) FROM ph_records)::float8 AS live
-     FROM pg_class WHERE oid='ph_records'::regclass`,
+    `SELECT item.oid::regclass::text AS name,
+       (SELECT string_agg(format('coalesce(pg_column_size(%I),0)',attname),'+')
+        FROM pg_attribute WHERE attrelid=item.oid AND attnum>0 AND NOT attisdropped) AS columns,
+       size.bytes::float8 AS size
+     FROM pg_class item, LATERAL (SELECT greatest(pg_relation_size(item.oid),
+       coalesce(pg_relation_size(nullif(item.reltoastrelid,0)),0)) AS bytes) size
+     WHERE item.relkind='r' AND item.relnamespace::regnamespace::text !~ '^(pg_|information_schema$)'
+       AND ($1::text IS NULL OR item.oid=to_regclass($1)) AND size.bytes>$2`,
+    [table, 32 * MIB],
   );
-  const [{ size, live }] = rows;
-  await shortenLog(db);
-  // VACUUM makes the space available again but keeps the file. Only a copy
-  // of the live rows makes a large file small.
-  if (size > 32 * MIB && size > 2 * live)
-    await db.exec("VACUUM FULL ph_records");
-  await vacuum(db);
+  for (const { name, columns, size } of rows) {
+    // Each row has a header of 28 bytes.
+    const live = await db.query(
+      `SELECT coalesce(sum(28+${columns ?? 0}),0)::float8 AS bytes FROM ${name}`,
+    );
+    if (size > 2 * live.rows[0].bytes) await db.exec(`VACUUM FULL ${name}`);
+  }
+}
+export async function vacuum(db, tables = "") {
+  await db.exec("VACUUM " + tables);
+  // The write-ahead log has a copy of everything that was written. PGlite keeps
+  // it in memory and in the browser, and never makes a checkpoint by itself.
+  await db.exec("CHECKPOINT");
 }
 // PostgreSQL keeps old files of its log for later writes. Here they would fill
 // the memory: as much as the largest change since the last checkpoint. PGlite
@@ -366,6 +380,13 @@ export async function reclaim(db) {
 // can keep as much as that worker had in its log, until later writes use it.
 export async function shortenLog(db) {
   await db.exec("SET wal_recycle=off");
+}
+// The size of everything that was ever written to the log.
+export async function logBytes(db) {
+  const { rows } = await db.query(
+    "SELECT (pg_current_wal_insert_lsn()-'0/0')::float8 AS bytes",
+  );
+  return rows[0].bytes;
 }
 // Earlier releases did not store that a table became shorter. The rows that were
 // at its end came back, but no index names them.
@@ -406,13 +427,6 @@ export async function dropLostRows(db) {
       );
   });
 }
-export async function vacuum(db) {
-  await db.exec("VACUUM " + cleaned);
-  // The write-ahead log has a copy of everything that was written. PGlite keeps
-  // it in memory and in the browser, and never makes a checkpoint by itself.
-  await db.exec("CHECKPOINT");
-}
-
 function answer(request) {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
