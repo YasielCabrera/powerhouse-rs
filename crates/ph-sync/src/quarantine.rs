@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use ph_store::{Commit, Entry, Space};
-use ph_wire::{Fault, parse_millis, timestamp};
+use ph_wire::{Fault, Refusal, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -17,7 +17,13 @@ const UNREQUESTED: &str = "OUTSIDE_FILTER";
 /// The type of a dead letter for a row that was dropped, because its signature
 /// does not verify. It stays until the row arrives with a valid one.
 pub(crate) const SIGNATURE: &str = "SIGNATURE_INVALID";
-pub(crate) const UNSUPPORTED: &str = "PEER_PROTOCOL_UNSUPPORTED";
+/// A peer wrote a document of a protocol that it does not announce.
+pub(crate) const PEER_UNSUPPORTED: &str = "PEER_PROTOCOL_UNSUPPORTED";
+/// This side cannot run the protocol of the document.
+pub(crate) const UNSUPPORTED: &str = "UNSUPPORTED_PROTOCOL";
+/// Letters of an earlier version have `SYNC_OPERATION_FAILED` here. Nothing
+/// decides with either of the two.
+pub(crate) const UNCLASSIFIED: &str = "UNCLASSIFIED";
 /// The most dead letters of a channel, as in TypeScript. More documents can
 /// wait. A reset of the channel reports the next ones.
 const MAX_LETTERS: usize = 100;
@@ -110,34 +116,44 @@ fn is_signature(message: &str) -> bool {
 }
 
 /// The type of a dead letter. A TypeScript peer reads it to decide whether to
-/// stop the document as well.
+/// stop the document as well. The names of errors are the ones of
+/// `classifyJobFailure` in TypeScript, besides the first two and `Forbidden`.
 pub(crate) fn classify(message: &str) -> &'static str {
+    const TYPES: [(&str, &str); 18] = [
+        ("ModelUnavailable", "MODEL_UNAVAILABLE"),
+        ("missing genesis", "MISSING_OPERATIONS"),
+        ("AuthTimestampNotMonotonic", "AUTH_TIMESTAMP_NOT_MONOTONIC"),
+        ("DocumentNotFound", "MISSING_OPERATIONS"),
+        ("UnsupportedProtocolVersionError", UNSUPPORTED),
+        (PEER_UNSUPPORTED, PEER_UNSUPPORTED),
+        ("InvalidOperationTimestampError", "INVALID_TIMESTAMP"),
+        ("InvalidSignatureError", SIGNATURE),
+        ("ExcessiveReshuffleError", "EXCESSIVE_SHUFFLE"),
+        ("HashMismatchError", HASH_MISMATCH),
+        ("DocumentPurgedError", "DOCUMENT_PURGED"),
+        ("DocumentNotDeletedError", "PURGE_PRECONDITION"),
+        ("GroupInUseError", "PURGE_PRECONDITION"),
+        ("PurgeTooLargeError", "PURGE_PRECONDITION"),
+        ("ReservedActionError", "RESERVED_ACTION"),
+        ("SubmittedUndoRefusedError", "RESERVED_ACTION"),
+        ("UndoOperationRefusedError", "RESERVED_ACTION"),
+        ("Forbidden", "FORBIDDEN"),
+    ];
     if is_signature(message) {
-        SIGNATURE
-    } else if message.contains("ModelUnavailable") {
-        "MODEL_UNAVAILABLE"
-    } else if message.contains("AuthTimestampNotMonotonic") {
-        "AUTH_TIMESTAMP_NOT_MONOTONIC"
-    } else if message.contains("missing genesis") || message.contains("DocumentNotFound") {
-        "MISSING_OPERATIONS"
-    } else if message.contains(UNSUPPORTED) {
-        UNSUPPORTED
-    } else if message.contains("InvalidSignatureError") {
-        SIGNATURE
-    } else if message.contains("ExcessiveReshuffleError") {
-        "EXCESSIVE_SHUFFLE"
-    } else if message.contains("Forbidden") {
-        "FORBIDDEN"
-    } else {
-        "SYNC_OPERATION_FAILED"
+        return SIGNATURE;
     }
+    // The text after the first name can come from a peer.
+    let found = TYPES
+        .iter()
+        .filter_map(|(name, kind)| Some((message.find(name)?, *kind)));
+    found.min().map_or(UNCLASSIFIED, |(_, kind)| kind)
 }
 /// As in TypeScript, the traffic that a full stop would hold back can repair
 /// these failures.
 fn repairable(kind: &str) -> bool {
     matches!(
         kind,
-        "AUTH_TIMESTAMP_NOT_MONOTONIC" | "MISSING_OPERATIONS" | UNSUPPORTED
+        "AUTH_TIMESTAMP_NOT_MONOTONIC" | "MISSING_OPERATIONS" | UNSUPPORTED | PEER_UNSUPPORTED
     )
 }
 /// The background work can also open a closed group at any time.
@@ -154,10 +170,7 @@ fn cause(letter: &DeadLetter) -> Option<Cause> {
     }
     match letter.error_type.as_str() {
         "DOCUMENT_PURGED" | "PURGE_PRECONDITION" | "MARKER_REFUSED" => None,
-        "AUTH_TIMESTAMP_NOT_MONOTONIC"
-        | "UNSUPPORTED_PROTOCOL"
-        | "PEER_PROTOCOL_UNSUPPORTED"
-        | "MISSING_OPERATIONS" => Some(Cause::Repairable),
+        kind if repairable(kind) => Some(Cause::Repairable),
         _ => Some(Cause::Refused),
     }
 }
@@ -302,8 +315,9 @@ impl SyncManager {
             full: Fault::STORE_FULL.caused(&failure.error),
         };
         batch.put(QUARANTINE, ch.quarantine_key(&id, 0), pack(&failure.rows)?);
-        ch.quarantined.insert(id, entry);
         ch.report(letter);
+        ch.ask_for_a_hold(&id);
+        ch.quarantined.insert(id, entry);
         Ok(())
     }
     /// Newer rows of a waiting document follow the older ones. When they can
@@ -333,6 +347,7 @@ impl SyncManager {
             }
         }
         if rows.is_empty() {
+            ch.ask_for_a_hold(id);
             return Ok(());
         }
         let retry = ch.quarantined.get(id).is_some_and(|entry| entry.retry);
@@ -345,6 +360,7 @@ impl SyncManager {
                 Some(failure) => rows = failure.rows,
             }
         }
+        ch.ask_for_a_hold(id);
         let mut key = None;
         if let Some((name, mut known)) = last
             && Some(&name) != first.as_ref()
@@ -431,6 +447,8 @@ impl SyncManager {
             None => {
                 ch.forget_letters(id);
                 ch.quarantined.remove(id);
+                ch.refusals
+                    .retain(|r| r.document_id != id || r.kind.is_some());
             }
         }
         self.save(ch, Commit::default()).await?;
@@ -664,6 +682,20 @@ impl Channel {
             Remedy::Report
         }
     }
+    /// The server holds a document that this side cannot run. It sends the
+    /// document again to a new channel and after each new manifest, so the
+    /// request is repeated then.
+    fn ask_for_a_hold(&mut self, id: &str) {
+        let letter = |d: &&DeadLetter| d.document_id == id && d.error_type == UNSUPPORTED;
+        if let Some(letter) = self.dead_letters.iter().find(letter) {
+            let branch = letter.branch.clone();
+            self.refuse(Refusal {
+                document_id: id.into(),
+                branch,
+                kind: None,
+            });
+        }
+    }
     pub(crate) fn is_rejected(&self, id: &str) -> bool {
         self.rejected.get(id).is_some_and(Rejection::stops)
     }
@@ -685,5 +717,59 @@ impl Channel {
             job_id: row.operation.id.clone(),
             operation_count: 1,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// The names of the errors as TypeScript reads them in `classifyJobFailure`.
+    #[test]
+    fn a_dead_letter_has_the_type_of_typescript() {
+        for (message, kind) in [
+            ("ModelUnavailable: lab/sprint", "MODEL_UNAVAILABLE"),
+            ("Forbidden: no permission", "FORBIDDEN"),
+            ("InvalidSignatureError: a: Forbidden", "SIGNATURE_INVALID"),
+            ("HashMismatchError: a", "HASH_MISMATCH"),
+            ("ExcessiveReshuffleError: a", "EXCESSIVE_SHUFFLE"),
+            (
+                "AuthTimestampNotMonotonic: a",
+                "AUTH_TIMESTAMP_NOT_MONOTONIC",
+            ),
+            (
+                "InvalidOperationTimestampError: \"AuthTimestampNotMonotonic\"",
+                "INVALID_TIMESTAMP",
+            ),
+            (
+                "apply: UnsupportedProtocolVersionError: a",
+                "UNSUPPORTED_PROTOCOL",
+            ),
+            ("PEER_PROTOCOL_UNSUPPORTED", "PEER_PROTOCOL_UNSUPPORTED"),
+            ("DocumentPurgedError: a", "DOCUMENT_PURGED"),
+            ("missing genesis", "MISSING_OPERATIONS"),
+            ("DocumentNotFoundError: a", "MISSING_OPERATIONS"),
+            ("DocumentNotDeletedError: a", "PURGE_PRECONDITION"),
+            ("GroupInUseError: a", "PURGE_PRECONDITION"),
+            ("PurgeTooLargeError: a", "PURGE_PRECONDITION"),
+            ("ReservedActionError: a", "RESERVED_ACTION"),
+            ("SubmittedUndoRefusedError: a", "RESERVED_ACTION"),
+            ("UndoOperationRefusedError: a", "RESERVED_ACTION"),
+            ("something else", "UNCLASSIFIED"),
+        ] {
+            assert_eq!(classify(message), kind, "{message}");
+        }
+    }
+    #[test]
+    fn a_stored_letter_of_an_earlier_version_still_waits_for_a_person() {
+        for kind in ["SYNC_OPERATION_FAILED", UNCLASSIFIED] {
+            let letter: DeadLetter = serde_json::from_value(serde_json::json!({
+                "documentId": "a", "branch": "main", "scopes": ["global"],
+                "error": "ChannelError[inbox]: a", "errorType": kind,
+                "jobId": "b", "operationCount": 1,
+            }))
+            .unwrap();
+            assert!(!retries(&letter));
+            assert!(cause(&letter) == Some(Cause::Refused));
+        }
     }
 }

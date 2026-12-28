@@ -247,18 +247,20 @@ try {
   const current = (await hub.create("lab/sprint")).header.id;
   const args = [hub.url, hub.driveId, "--channel", "move"];
   const { heldByServer } = await ph("peer", "sync", ...args);
+  // The server also holds the one that this side refused.
   assert.deepEqual(
-    heldByServer.map(({ documentId }) => documentId),
-    [held],
+    heldByServer.map(({ documentId }) => documentId).sort(),
+    [held, sent].sort(),
   );
-  assert.match(heldByServer[0].reason, /base-reducer 2[^]*supports \[3\]/);
-  assert.match(heldByServer[0].reason, nextStep);
+  const { reason } = heldByServer.find((d) => d.documentId === held);
+  assert.match(reason, /base-reducer 2[^]*supports \[3\]/);
+  assert.match(reason, nextStep);
   const [channel] = await ph("peer", "channels");
   // One letter for the document, not one for each signature.
   const letters = channel.deadLetters.filter((l) => l.documentId === sent);
   assert.equal(letters.length, 1);
   const [letter] = letters;
-  assert.equal(letter.errorType, "PEER_PROTOCOL_UNSUPPORTED");
+  assert.equal(letter.errorType, "UNSUPPORTED_PROTOCOL");
   assert.match(letter.error, /base-reducer 3 and legacy signatures/);
   assert.match(letter.error, supported);
   assert.match(letter.error, nextStep);

@@ -230,11 +230,11 @@ impl History {
             seen.insert(id, a.clone());
             ensure!(
                 !matches!(a.kind.as_str(), "UNDO" | "REDO"),
-                "submit a signed RETRACT for v3"
+                Fault::SUBMITTED_UNDO_REFUSED.because("submit a signed RETRACT for v3")
             );
             ensure!(
                 a.kind != "RETRACT" || !matches!(a.scope.as_str(), DOCUMENT | AUTH),
-                "cannot retract document or auth history"
+                Fault::RESERVED_ACTION.because("cannot retract document or auth history")
             );
             if a.kind == "RETRACT" {
                 ensure!(

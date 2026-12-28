@@ -342,7 +342,7 @@ async fn only_an_equal_state_clears_a_reported_difference() -> Result<()> {
     // An unreadable page stops its channel and is not lost.
     staged(json!("damaged")).await?;
     assert_eq!(bare.recover().await?, 0);
-    let stopped = [both[0], both[1], "SYNC_OPERATION_FAILED"];
+    let stopped = [both[0], both[1], "UNCLASSIFIED"];
     assert_eq!(types(&letters(&bare, "bob").await?), stopped);
     let kept = store.get("sync.inbox", &slot).await?.value;
     assert_eq!(kept, Some(json!("damaged")));

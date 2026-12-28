@@ -204,22 +204,25 @@ impl SyncManager {
             operation_count: 1,
             scopes: vec![DOCUMENT.into()],
         });
-        if ch.role == Role::Request
-            && ch.peer.as_ref().is_some_and(|m| {
-                m.features
-                    .get("marker-refusal")
-                    .is_some_and(|s| s.contains(&1))
-            })
-            && !ch
-                .refusals
-                .iter()
-                .any(|r| r.document_id == id && r.kind.as_deref() == Some("marker"))
-        {
-            ch.refusals.push(Refusal {
+        if ch.peer.as_ref().is_some_and(|m| {
+            m.features
+                .get("marker-refusal")
+                .is_some_and(|s| s.contains(&1))
+        }) {
+            ch.refuse(Refusal {
                 document_id: id.into(),
                 branch: "main".into(),
                 kind: Some("marker".into()),
             });
+        }
+    }
+}
+
+impl Channel {
+    /// Tell the server at the next poll what this side does not take.
+    pub(crate) fn refuse(&mut self, refusal: Refusal) {
+        if self.role == Role::Request && !self.refusals.contains(&refusal) {
+            self.refusals.push(refusal);
         }
     }
 }

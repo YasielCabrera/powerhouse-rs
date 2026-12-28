@@ -1,6 +1,6 @@
 use crate::{
     Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager,
-    quarantine::{Failure, UNSUPPORTED, temporary},
+    quarantine::{Failure, PEER_UNSUPPORTED, UNCLASSIFIED, UNSUPPORTED, temporary},
     received::{pack, unpack},
 };
 use anyhow::{Result, ensure};
@@ -302,7 +302,7 @@ impl Admission {
             high: state.progress.processed,
             positions: BTreeMap::new(),
             foreign: letters
-                .filter(|letter| letter.error_type == UNSUPPORTED)
+                .filter(|letter| [UNSUPPORTED, PEER_UNSUPPORTED].contains(&&*letter.error_type))
                 .map(|letter| DocumentKey::new(&letter.document_id, &letter.branch))
                 .collect(),
             checked: 0,
@@ -613,7 +613,7 @@ impl SyncManager {
             document_id: state.drive.clone(),
             branch: state.filter.branch.clone(),
             scopes: vec![],
-            error_type: "SYNC_OPERATION_FAILED".into(),
+            error_type: UNCLASSIFIED.into(),
             error: format!("{error:#}"),
             job_id: UNREADABLE.into(),
             operation_count: 0,
