@@ -223,6 +223,7 @@ This table has the differences that you can notice first. [Workflows that differ
 | The whole server has a limit for the runs that did not start yet, `maxQueued`. TypeScript has only the limit for each workflow | A webhook answers 503 at the limit | [Raise the limit](operations.md#deliveries-that-start-a-workflow) |
 | A repeated delivery starts a run again when `retentionDays` removed the first one | A very late repetition runs twice | [Keep runs longer](operations.md#deliveries-that-start-a-workflow) than the sender repeats |
 | Runs of a removed workflow stay until somebody cancels them | They do not go on, and stay in the lists | [Cancel them](operations.md#change-a-workflow-that-has-unfinished-runs) |
+| The warnings about edges that a run never takes name at most 20 edges, with long names cut. TypeScript has no limit. Rust also gives none for an edge on `next` of a step that is turned off, because the run takes it | A run can have fewer warnings than in TypeScript | [See the ports](operations.md#conditions-dates-and-loops) |
 | The fields of an object in a text are in alphabetical order | The text of `{{trigger.payload}}` can differ | Select single fields |
 
 ## Packages
