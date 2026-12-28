@@ -103,9 +103,9 @@ async fn an_erasure_names_the_files_that_no_other_document_uses() -> Result<()> 
     assert_eq!(service.erased_files().await?, [""; 0]);
     erase(&documents[0]).await?;
     // The next worker finds it too, until the bytes are gone.
-    assert_eq!(service.erased_files().await?, [own.clone()]);
+    assert_eq!(service.erased_files().await?, std::slice::from_ref(&own));
     let service = Service::new(client.clone());
-    assert_eq!(service.erased_files().await?, [own.clone()]);
+    assert_eq!(service.erased_files().await?, std::slice::from_ref(&own));
 
     // Somebody attaches the file again.
     let options = json!(Options::new("film.raw", "video/raw").hash_first(&own, 3));
@@ -114,7 +114,7 @@ async fn an_erasure_names_the_files_that_no_other_document_uses() -> Result<()> 
     assert_eq!(service.erased_files().await?, [""; 0]);
 
     erase(&documents[1]).await?;
-    assert_eq!(service.erased_files().await?, [shared.clone()]);
+    assert_eq!(service.erased_files().await?, std::slice::from_ref(&shared));
     service.forget_erased(&[shared]).await?;
     assert_eq!(service.erased_files().await?, [""; 0]);
     Ok(())
