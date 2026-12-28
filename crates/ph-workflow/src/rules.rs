@@ -33,7 +33,7 @@ fn run(action: &str, config: &Value, payload: &Value) -> Result<Outcome, Failure
         "pieceVersion":"1","actionName":action,"config":config}))
     .unwrap();
     let scope = json!({"trigger":{"payload":payload},"steps":{},"variables":{}});
-    let input = step_input(&scope, &step)?;
+    let input = step_input(&scope, &step, usize::MAX)?;
     match action {
         "branch" => conditions::branch(&input),
         "router" => conditions::router(&input),
@@ -268,7 +268,9 @@ fn the_errors_of_expressions_have_the_names_of_typescript() {
         let step: Step = serde_json::from_value(json!({"id":"s","key":"s","pieceName":crate::CORE,
             "pieceVersion":"1","actionName":"assert","config":{"text":case[0]}}))
         .unwrap();
-        let name = step_input(&scope, &step).err().map(|failure| failure.name);
+        let name = step_input(&scope, &step, usize::MAX)
+            .err()
+            .map(|failure| failure.name);
         assert_eq!(json!(name), case[1], "{}", case[0]);
     }
 }

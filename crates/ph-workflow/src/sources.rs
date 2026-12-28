@@ -343,8 +343,12 @@ impl Engine {
             handed: Default::default(),
         };
         let variables: Value = variables.into_iter().map(|v| (v.key, v.value)).collect();
-        let mut props = crate::resolve(&json!({"variables":variables}), &t.config)
-            .map_err(|e| config(e.to_string()))?;
+        let mut props = crate::resolve(
+            &json!({"variables":variables}),
+            &t.config,
+            self.limits.resolved(),
+        )
+        .map_err(|e| config(e.to_string()))?;
         if let Some(map) = props.as_object_mut() {
             map.remove("pollEverySeconds");
         }

@@ -2293,7 +2293,7 @@ A step whose expression has no value fails with an error name of TypeScript. It 
 - `UnresolvedReferenceError`: the value does not exist. With `?` after the path it is `null` instead.
 - `UnavailableValueError`: the value existed, but the history did not keep it, for example because it is a secret or too large.
 
-`ExpressionError` remains for the limits that only Rust has, such as an input above 1 MiB. Before, Rust also used it for the first and the last name. Change a program that looks for it. Older runs keep the old name.
+`ExpressionError` remains for the limits that only Rust has, such as an input that is larger than both `inputBytes` and `outputBytes`. Before, Rust also used it for the first and the last name. Change a program that looks for it. Older runs keep the old name.
 
 A loop runs its steps once for each item. Each item starts without the outputs of the item before. After the loop, `{{steps.loop.output.iterations}}` has the outputs of the items, and the steps after the loop can also read the steps of the last item. The list ends at 240 KiB, and then `iterationsTruncated` is `true`. The history of the run has every step.
 
@@ -2371,6 +2371,8 @@ The samples of tests with data of the document go too. A step that is at work fi
 | None | `maxSteps` | 100,000 step records of one run. Its loops stop there |
 | None | `journalBytes` | 128 MiB of step records of one run. Its loops stop there, and the steps outside loops can use as much again |
 | `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `retentionDays` | 30. To keep every run use `0`, or `null` in `workflowLimits` |
+
+If a step returns more than `outputBytes`, 1 MiB by default, it fails with the error name `OutputLimit` and the size. The action did its work, so the server does not repeat it by itself, and only its output is lost. To go on, raise `workflowLimits.outputBytes` and start a rerun, which calls the action again. The next step can read an output of any size that this limit allows.
 
 `maxParallel` is a limit for the whole store. Only [one server](#one-writer-for-each-store) can write to a store and execute its runs, so more servers for the same store do not execute more runs at the same time. Set a higher `maxParallel`, or give another server its own store. To limit the runs of one workflow, set `maxParallelRuns` in its policy.
 

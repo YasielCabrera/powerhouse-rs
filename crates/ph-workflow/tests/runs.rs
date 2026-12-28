@@ -636,6 +636,84 @@ async fn an_output_that_the_store_cannot_keep_fails_its_step() -> Result<()> {
     Ok(())
 }
 
+/// Sends as many bytes as its input says, or fails with them, and counts the
+/// calls.
+#[derive(Clone, Default)]
+struct Sized(Arc<AtomicUsize>);
+#[async_trait]
+impl Action for Sized {
+    fn effect(&self) -> Effect {
+        Effect::External
+    }
+    async fn execute(&self, c: Call<'_>) -> std::result::Result<Outcome, Failure> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let bytes = c.input["bytes"].as_u64().unwrap_or(0) as usize;
+        let text = "x".repeat(bytes);
+        match c.input["fails"].is_null() {
+            true => Ok(Outcome::next(json!(text))),
+            false => Err(Failure::new("Busy", text)),
+        }
+    }
+}
+#[tokio::test]
+async fn the_limit_of_an_output_also_counts_for_the_step_that_reads_it() -> Result<()> {
+    const MIB: usize = 1024 * 1024;
+    let calls = Sized::default();
+    let limits = Limits {
+        output_bytes: 4 * MIB,
+        ..Limits::default()
+    };
+    let send = json!({"bytes":"{{trigger.payload.bytes}}","fails":"{{trigger.payload.fails?}}"});
+    let mut first = step("send", "external", send);
+    first["retry"] = json!({"maxAttempts":3,"initialDelaySeconds":0,"maxDelaySeconds":0});
+    let workflow = flow(
+        vec![
+            first,
+            step("reads", "work", json!({"value":"{{steps.send.output}}"})),
+            step("text", "work", json!({"value":"= {{steps.send.output}}"})),
+        ],
+        vec![edge("send", "reads", "next"), edge("reads", "text", "next")],
+        json!({}),
+    );
+    let engine = Builder::new(memory())
+        .limits(limits)
+        .action("example", "1", "external", calls.clone())?
+        .action("example", "1", "work", Probe::default())?
+        .workflow(workflow)?
+        .build()?;
+    let run = engine.run("flow", "fits", json!({"bytes":3 * MIB})).await?;
+    assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    for (key, extra) in [("reads", 0), ("text", 2)] {
+        let output = &run.step(key).context("step")?.output["value"];
+        assert_eq!(output.as_str().map(str::len), Some(3 * MIB + extra));
+    }
+
+    // The action returned, so its step is over. It is not called again by itself.
+    let run = engine
+        .run("flow", "too large", json!({"bytes":5 * MIB}))
+        .await?;
+    let sent = run.step("send").context("step")?;
+    assert_eq!(
+        (run.status, sent.status),
+        (Status::Failed, StepStatus::Failed)
+    );
+    assert_eq!(sent.error_name.as_deref(), Some("OutputLimit"));
+    let error = sent.error.as_deref().unwrap_or_default();
+    assert!(error.contains("workflowLimits.outputBytes"), "{error}");
+    assert_eq!(calls.0.load(Ordering::SeqCst), 2);
+    engine.rerun(&run.id, "again").await?;
+
+    // A long error is no output. It keeps its name and its retries.
+    calls.0.store(0, Ordering::SeqCst);
+    let long = json!({"bytes":5 * MIB,"fails":true});
+    let run = engine.run("flow", "long error", long).await?;
+    let sent = run.step("send").context("step")?;
+    assert_eq!(sent.error_name.as_deref(), Some("Busy"));
+    assert!(sent.error.as_ref().is_some_and(|text| text.ends_with('…')));
+    assert_eq!(calls.0.load(Ordering::SeqCst), 3);
+    Ok(())
+}
+
 const DEFINITIONS: &str = "workflow.definitions";
 async fn definitions(store: &Arc<dyn Store>) -> Result<Vec<String>> {
     let rows = store.scan(DEFINITIONS, "", None, 100).await?;
