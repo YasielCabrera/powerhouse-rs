@@ -1,6 +1,7 @@
 use crate::{CancellationToken, Change, Client, Document, DocumentKey, Event, View};
 use anyhow::Result;
 use futures::Stream;
+use ph_reactor::unless_closed;
 use std::pin::Pin;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -50,9 +51,9 @@ pub fn subscribe(view: View, key: Option<DocumentKey>, cancel: CancellationToken
                 Err(RecvError::Closed)=>break,
                 Err(RecvError::Lagged(_))|Ok(Event::Missed)=>{seen.clear();yield Update::Resync;},
                 Ok(Event::Document{key:k,change,related}) if key.as_ref().is_none_or(|wanted|wanted==&k)=>{
-                    if let Some(doc)=view.get(&k).await? {
+                    if let Some(doc)=unless_closed(view.get(&k).await)?.flatten() {
                         let related=match related {
-                            Some(id) if view.get(&DocumentKey::new(&id,&k.branch)).await?.is_some()=>Some(id),
+                            Some(id) if unless_closed(view.get(&DocumentKey::new(&id,&k.branch)).await)?.flatten().is_some()=>Some(id),
                             _=>None,
                         };
                         seen.insert(k);

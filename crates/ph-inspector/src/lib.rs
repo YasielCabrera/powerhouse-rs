@@ -2,7 +2,7 @@
 //! stay with the host. Pass documents obtained through the caller's read gate.
 use anyhow::{Context, Result, ensure};
 use ph_drive::document_drive;
-use ph_sdk::{Document, DocumentKey, DriveLayout, Filter, Registry};
+use ph_sdk::{Document, DocumentKey, DriveLayout, Filter, Registry, reactor::unless_closed};
 pub use ph_sync::connection;
 use ph_sync::{Channel, Health, Role};
 use ph_wire::Fault;
@@ -162,12 +162,16 @@ where
     let mut missing = Vec::new();
     let mut unsupported = Vec::new();
     for &(id, declared) in &files {
-        let found = read(DocumentKey::new(id, &drive.header.branch)).await?;
+        // One that names a closed group is there, but nobody can read it now.
+        let found = read(DocumentKey::new(id, &drive.header.branch)).await;
+        let found = unless_closed(found)?;
+        let is_missing = matches!(found, Some(None));
         let ty = found
             .as_ref()
+            .and_then(Option::as_ref)
             .map_or(declared, |d| d.header.document_type.as_str());
         let item = json!({"id":id,"documentType":ty});
-        if found.is_none() {
+        if is_missing {
             missing.push(item.clone())
         }
         if !ty.is_empty() && registry.latest(ty).is_none() {

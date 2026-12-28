@@ -2805,7 +2805,7 @@ A line that starts with `Warning:` is not a failure. The saved hash differs, but
 
 After an upgrade, the server can have a group that it cannot replay, because the store does not answer or a row is damaged. Nobody knows the members of such a group, so it is closed:
 
-- A direct read or an edit of a document that names the group fails with `GroupClosedError`. Lists leave the document out, and so does the sync with other servers. All other documents work.
+- A direct read or an edit of a document that names the group fails with `GroupClosedError`. Lists and subscriptions leave the document out, and so does the sync with other servers. All other documents work. A peer that has the document learns about its deletion after the group opens, and an erasure waits for that peer until its time limit.
 - A read of the group itself still shows the members of the earlier version, without a sign. They have no rights. The log and `ph-rs doctor` name the group.
 - Received operations of a document that names the group wait in a [dead letter](#repair-one-document-of-a-channel).
 

@@ -8,7 +8,10 @@ use ph_api::RequestContext;
 use ph_processors::{Projection, ProjectionRecord};
 #[cfg(feature = "graph")]
 use ph_sdk::Fault;
-use ph_sdk::{DOCUMENT, DocumentKey, GLOBAL, Reactor, reactor::Header};
+use ph_sdk::{
+    DOCUMENT, DocumentKey, GLOBAL, Reactor,
+    reactor::{Header, unless_closed},
+};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use tokio::sync::broadcast;
@@ -42,7 +45,8 @@ impl Access<'_> {
     }
     /// Whether the caller can read the document in the state of this entry.
     async fn shows(self, entry: &ProjectionRecord) -> Result<bool> {
-        Ok(self.get(&entry.key).await?.is_some_and(|doc| {
+        let doc = unless_closed(self.get(&entry.key).await)?.flatten();
+        Ok(doc.is_some_and(|doc| {
             doc.key() == entry.key
                 && doc.state.get(GLOBAL).is_some()
                 && [GLOBAL, DOCUMENT]

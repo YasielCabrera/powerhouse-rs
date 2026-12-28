@@ -1,4 +1,5 @@
 //! One document that a peer cannot accept never stops the other documents.
+use crate::closed::close;
 use anyhow::Result;
 use ph_sdk::{Action, Client, Document, DocumentKey, GLOBAL, Reactor, Subject};
 use ph_sync::{Access, LocalPeer, Remedy, Remote, Repair, Role, SyncManager, SyncStatus};
@@ -820,76 +821,136 @@ async fn a_page_that_waited_for_a_refused_operation_continues() -> Result<()> {
     Ok(())
 }
 
-/// Leave the group as an upgrade does that cannot replay it.
-async fn close(client: &Client, group: &DocumentKey) -> Result<()> {
-    client.reactor().refresh_groups().await?;
-    let store = client.reactor().store();
-    let space = "reactor.group-members";
-    let known = store.get(space, &group.document_id).await?;
-    let mut roster = known.value.expect("the group has members");
-    roster.as_object_mut().unwrap().remove("ruled");
-    let name = group.storage_key();
-    let head = store.get("reactor.head", &name).await?;
-    let mut value = head.value.expect("the group is there");
-    value.as_object_mut().unwrap().remove("checkpoint");
-    let mut batch = ph_store::Commit::default();
-    batch
-        .guard(space, &group.document_id, known.revision)
-        .put(space, &group.document_id, roster)
-        .guard("reactor.head", &name, head.revision)
-        .put("reactor.head", &name, value);
-    store.commit(batch).await?;
-    assert!(client.reactor().is_closed_group(&group.document_id).await?);
-    Ok(())
+/// A drive with a document that names a group, and a member of the group that
+/// follows the drive.
+struct Team {
+    host: Client,
+    server: SyncManager,
+    client: Client,
+    sync: SyncManager,
+    remote: Remote,
+    member: Subject,
+    free: DocumentKey,
+    guarded: DocumentKey,
+    group: DocumentKey,
+}
+impl Team {
+    async fn new() -> Result<Self> {
+        let app = || {
+            let mut registry = ph_examples::registry()?;
+            registry.register(ph_sdk::system_models::group()?)?;
+            let reactor = Reactor::memory(registry)?;
+            anyhow::Ok((Client::new(reactor.clone()), SyncManager::new(reactor)))
+        };
+        let ((host, server), (client, sync)) = (app()?, app()?);
+        let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+        let guarded = add(&host, &hub, ph_examples::SPRINT, "Guarded").await?;
+        let free = add(&host, &hub, ph_examples::SPRINT, "Free").await?;
+        let group = host.create_named(ph_sdk::system_models::GROUP, "Team");
+        let group = group.await?.key();
+        let member = Action::new("ADD_MEMBER", json!({"address":"0xmember"}));
+        host.apply(&group, member).await?;
+        let grant = |id: &str, principal: serde_json::Value, can: &str| {
+            json!({"id":id,"effect":"allow","description":"","principal":principal,
+                "capability":{"can":can}})
+        };
+        let grants = [
+            grant("team", json!({"group":group.document_id}), "read"),
+            grant("read", json!({"anyone":true}), "read"),
+            grant("write", json!({"anyone":true}), "execute"),
+        ];
+        let init = json!({"version":1,"grants":grants});
+        host.apply(
+            &guarded,
+            Action::scoped(ph_sdk::AUTH, "INITIALIZE_AUTH", init),
+        )
+        .await?;
+        host.reactor().refresh_groups().await?;
+        Ok(Self {
+            remote: Remote::drive(NAME, &hub.document_id),
+            member: Subject {
+                address: Some("0xmember".into()),
+                key: None,
+            },
+            host,
+            server,
+            client,
+            sync,
+            free,
+            guarded,
+            group,
+        })
+    }
+    async fn close(&self) -> Result<()> {
+        let (reactor, group) = (self.host.reactor(), &self.group);
+        let store = reactor.store().as_ref();
+        close(store, &group.document_id, &group.storage_key()).await?;
+        assert!(reactor.is_closed_group(&group.document_id).await?);
+        Ok(())
+    }
+    async fn open(&self) -> Result<()> {
+        let reactor = self.host.reactor();
+        let mut batch = ph_store::Commit::default();
+        batch.put("reactor.group-dirty", &self.group.document_id, json!({}));
+        reactor.store().commit(batch).await?;
+        reactor.refresh_groups().await?;
+        assert!(!reactor.is_closed_group(&self.group.document_id).await?);
+        Ok(())
+    }
+    async fn exchange(&self) -> Result<()> {
+        let peer = self.server.peer(self.member.clone());
+        self.sync.sync(&self.remote, &peer, TIME).await?;
+        assert_eq!(errors(&self.sync, Role::Request).await?, [""; 0]);
+        Ok(())
+    }
 }
 
 #[tokio::test]
 async fn a_closed_group_holds_back_only_the_documents_that_name_it() -> Result<()> {
-    let app = || {
-        let mut registry = ph_examples::registry()?;
-        registry.register(ph_sdk::system_models::group()?)?;
-        let reactor = Reactor::memory(registry)?;
-        anyhow::Ok((Client::new(reactor.clone()), SyncManager::new(reactor)))
-    };
-    let (host, server) = app()?;
-    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
-    let guarded = add(&host, &hub, ph_examples::SPRINT, "Guarded").await?;
-    let free = add(&host, &hub, ph_examples::SPRINT, "Free").await?;
-    let group = host
-        .create_named(ph_sdk::system_models::GROUP, "Team")
-        .await?;
-    let member = |address: &str| Action::new("ADD_MEMBER", json!({ "address": address }));
-    host.apply(&group.key(), member("0xmember")).await?;
-    let grant = json!({"version":1,"grants":[{"id":"team","effect":"allow","description":"",
-        "principal":{"group":group.header.id},"capability":{"can":"read"}}]});
-    let grant = Action::scoped(ph_sdk::AUTH, "INITIALIZE_AUTH", grant);
-    let job = host.reactor().execute(&guarded, vec![grant]).await?;
-    job.ensure_applied()?;
-
-    let peer = server.peer(Subject {
-        address: Some("0xmember".into()),
-        key: None,
-    });
-    let (client, sync) = app()?;
-    let remote = Remote::drive(NAME, &hub.document_id);
-    close(&host, &group.key()).await?;
-    host.apply(&free, task("one")).await?;
-    sync.sync(&remote, &peer, TIME).await?;
-    // Only the group can read the other document, also here.
-    let read = client.reactor().local().unrestricted();
-    assert_eq!(tasks(&read.require(&free).await?), ["one"]);
-    assert!(read.get(&guarded).await?.is_none());
-    host.apply(&free, task("two")).await?;
-    sync.sync(&remote, &peer, TIME).await?;
-    assert_eq!(tasks(&read.require(&free).await?), ["one", "two"]);
+    let team = Team::new().await?;
+    team.close().await?;
+    team.host.apply(&team.free, task("one")).await?;
+    team.exchange().await?;
+    let read = team.client.read();
+    assert_eq!(tasks(&read.require(&team.free).await?), ["one"]);
+    assert!(read.get(&team.guarded).await?.is_none());
+    team.host.apply(&team.free, task("two")).await?;
+    team.exchange().await?;
+    assert_eq!(tasks(&read.require(&team.free).await?), ["one", "two"]);
 
     // Everything of the other document arrives after the group opens again.
-    let mut batch = ph_store::Commit::default();
-    batch.put("reactor.group-dirty", &group.header.id, json!({}));
-    host.reactor().store().commit(batch).await?;
-    host.reactor().refresh_groups().await?;
-    sync.sync(&remote, &peer, TIME).await?;
-    assert_eq!(read.require(&guarded).await?.header.name, "Guarded");
-    assert_eq!(errors(&sync, Role::Request).await?, [""; 0]);
+    team.open().await?;
+    team.exchange().await?;
+    assert_eq!(named(&team.client, &team.guarded).await?, "Guarded");
+    Ok(())
+}
+
+/// Nothing leads to a deleted document any more, except that the peer had it.
+#[tokio::test]
+async fn a_closed_group_does_not_lose_a_deletion() -> Result<()> {
+    for restarts in [false, true] {
+        let mut team = Team::new().await?;
+        team.exchange().await?;
+        assert_eq!(named(&team.client, &team.guarded).await?, "Guarded");
+        let id = team.guarded.document_id.clone();
+        team.host
+            .delete(&team.guarded, ph_sdk::Propagation::Orphan)
+            .await?;
+        team.close().await?;
+        for _ in 0..2 {
+            team.exchange().await?;
+            assert!(team.client.read().get(&team.guarded).await?.is_some());
+            // An erasure waits for this peer.
+            assert_eq!(team.server.delete_pending(&id).await?.len(), 1);
+            if restarts {
+                team.server = SyncManager::new(team.host.reactor().clone());
+            }
+        }
+        team.open().await?;
+        team.exchange().await?;
+        assert!(team.client.read().get(&team.guarded).await?.is_none());
+        team.exchange().await?;
+        assert!(team.server.delete_pending(&id).await?.is_empty());
+    }
     Ok(())
 }

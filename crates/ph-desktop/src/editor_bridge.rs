@@ -4,7 +4,9 @@ use crate::{catalog::Catalog, workspace::Preferences};
 use anyhow::{Result, ensure};
 use ph_drive::{Kind, Node};
 use ph_runtime::Runtime;
-use ph_sdk::{Action, ActionCandidate, Client, Document, DocumentKey, OperationFilter};
+use ph_sdk::{
+    Action, ActionCandidate, Client, Document, DocumentKey, OperationFilter, reactor::unless_closed,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,14 +84,14 @@ pub(crate) async fn snapshot(
         && nodes.iter().filter(file).any(|n| n.id == doc.header.id)
         && let view = rt.client.read()
         // Only such an editor gets the links of the drive.
-        && let Some(drive) = view.get(&drive.key()).await?
+        && let Some(drive) = unless_closed(view.get(&drive.key()).await)?.flatten()
     {
         let mut allowed = BTreeSet::new();
         let mut siblings = vec![];
         types.insert(drive.header.document_type.clone());
         for node in nodes.iter().filter(file) {
             let key = DocumentKey::new(&node.id, &drive.header.branch);
-            let Some(found) = view.get(&key).await? else {
+            let Some(found) = unless_closed(view.get(&key).await)?.flatten() else {
                 continue;
             };
             types.insert(found.header.document_type.clone());

@@ -264,6 +264,8 @@ impl SyncManager {
                 || ch.holds.contains_key(id)
                 || ch.rejected.contains_key(id)
                 || ch.catch_up.contains_key(id)
+                // It waits until a group opens again.
+                || last > 0 && ch.visible.get(id).is_some_and(BTreeSet::is_empty)
                 || ch.unconfirmed.holds(id)
             {
                 pending.push(self.unconfirmed(&ch, id));

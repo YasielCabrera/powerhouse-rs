@@ -489,7 +489,8 @@ impl Workspace {
             }
         }
         let selected = if let Some(key) = &prefs.selected {
-            view.get(key).await?
+            // The window must open although the document names a closed group.
+            ph_sdk::reactor::unless_closed(view.get(key).await)?.flatten()
         } else {
             None
         };

@@ -3,6 +3,7 @@
 use crate::{Change, Client, Document, DocumentKey, Event, View};
 use anyhow::Result;
 use futures::Stream;
+use ph_reactor::unless_closed;
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -167,6 +168,15 @@ pub async fn project_change(
     if key.branch != search.branch.as_deref().unwrap_or("main") {
         return Ok(None);
     }
+    // A closed group hides the documents that name it, and never ends the feed.
+    let get = async |key: &DocumentKey, scopes: Option<&[String]>| {
+        let doc = view.get_scopes(key, scopes, true).await;
+        anyhow::Ok(unless_closed(doc)?.flatten())
+    };
+    let is_there = async |key: &DocumentKey| {
+        let doc = view.outline(key, false).await;
+        anyhow::Ok(unless_closed(doc)?.flatten().is_some())
+    };
     if let Some(child_id) = related {
         // The Reactor emits both perspectives of an edge. The read client
         // delivers one parent event and applies the search to the child.
@@ -176,16 +186,13 @@ pub async fn project_change(
                 .as_ref()
                 .is_some_and(|id| id != &key.document_id)
             || !search.matches_id(&child_id)
-            || view.get_scopes(&key, None, true).await?.is_none()
+            || get(&key, None).await?.is_none()
         {
             return Ok(None);
         }
         let child = DocumentKey::new(&child_id, &key.branch);
-        if !view
-            .get_scopes(&child, None, true)
-            .await?
-            .is_some_and(|doc| search.matches(&doc))
-        {
+        let child = get(&child, None).await?;
+        if !child.is_some_and(|doc| search.matches(&doc)) {
             return Ok(None);
         }
         return Ok(Some(DocumentChange {
@@ -201,10 +208,7 @@ pub async fn project_change(
     if !search.matches_id(&key.document_id) {
         return Ok(None);
     }
-    let Some(mut doc) = view
-        .get_scopes(&key, search.scopes.as_deref(), true)
-        .await?
-    else {
+    let Some(mut doc) = get(&key, search.scopes.as_deref()).await? else {
         return Ok(None);
     };
     if !search.matches(&doc) {
@@ -216,9 +220,7 @@ pub async fn project_change(
         let mut parents = sources
             .iter()
             .filter(|r| ph_reactor::is_child(&r.relationship_type));
-        if !parents.any(|r| r.source_id == parent.document_id)
-            || view.outline(&parent, false).await?.is_none()
-        {
+        if !parents.any(|r| r.source_id == parent.document_id) || !is_there(&parent).await? {
             return Ok(None);
         }
     }
@@ -230,7 +232,7 @@ pub async fn project_change(
     }
     for edge in std::mem::take(&mut doc.relationships) {
         let target = DocumentKey::new(&edge.target_id, &key.branch);
-        if view.outline(&target, false).await?.is_some() {
+        if is_there(&target).await? {
             doc.relationships.push(edge);
         }
     }

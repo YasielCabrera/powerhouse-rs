@@ -110,7 +110,8 @@ impl EarlierDrive {
                     drive.put_folder(&node.id, &node.name, parent).await?;
                 } else {
                     let key = DocumentKey::main(&node.id);
-                    match client.read().get_bare(&key).await? {
+                    let document = client.read().get_bare(&key).await;
+                    match ph_reactor::unless_closed(document)?.flatten() {
                         Some(document) if !document.deleted() => {
                             drive.put(&document, parent).await?;
                         }
