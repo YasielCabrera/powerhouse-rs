@@ -348,6 +348,17 @@ pub(crate) fn rebuilt_through(value: Option<&Value>) -> u64 {
     }
 }
 
+/// Another one follows when somebody writes to the log or to the document.
+#[derive(PartialEq)]
+struct Moment {
+    /// No job has still to publish its result.
+    quiet: bool,
+    /// The end of the log.
+    end: u64,
+    /// The revisions of its head and its view.
+    document: [u64; 2],
+}
+
 impl Reactor {
     /// Compare all branches and scopes with a replay, including deleted and
     /// protected documents. The report has no content of a document.
@@ -364,7 +375,8 @@ impl Reactor {
     /// Gives how many records it looked at.
     ///
     /// Others can write meanwhile. So a problem counts only if it is there
-    /// while nobody writes, or again and again.
+    /// while nobody writes, or again and again while nobody changes this
+    /// document.
     pub async fn check_part(
         &self,
         place: &mut Checking,
@@ -434,7 +446,7 @@ impl Reactor {
     async fn check_alone(&self, name: &str, place: &mut Checking, check: &mut Check) -> Result<()> {
         let mut last = None;
         for n in 0..LOOKS {
-            let before = self.quiet_at(name).await?;
+            let before = self.moved_at(name).await?;
             let mut found = Check::default();
             let mut entries = BTreeSet::new();
             let Some(read) = self.check_whole(name, &mut found, &mut entries).await? else {
@@ -442,8 +454,12 @@ impl Reactor {
                 return Ok(());
             };
             let clean = found.is_clean() && entries.is_empty();
-            let still = before.is_some() && before == self.quiet_at(name).await?;
-            let same = last.as_ref() == Some(&(found.clone(), entries.clone()));
+            let after = self.moved_at(name).await?;
+            let still = before.quiet && before == after;
+            // Others can write all the time. But if this document changed, its
+            // records are from different moments, and so they always differ.
+            let same = before.document == after.document
+                && last.as_ref() == Some(&(found.clone(), entries.clone()));
             if clean || still || (same && n + 1 == LOOKS) {
                 check.documents += 1;
                 check.append(found);
@@ -467,16 +483,18 @@ impl Reactor {
         });
         Ok(())
     }
-    /// Moves when somebody writes to the log or to this document. `None` while a
-    /// job has not published yet.
-    async fn quiet_at(&self, name: &str) -> Result<Option<[u64; 3]>> {
+    async fn moved_at(&self, name: &str) -> Result<Moment> {
         let store = self.store();
-        let waiting = store.scan(PROJECT, "", None, 1).await?;
+        let quiet = store.scan(PROJECT, "", None, 1).await?.is_empty();
         let end = store.head().await?;
         // The change of a group calculates a document again without an operation.
         let head = store.get(HEAD, name).await?.revision;
         let view = store.get(VIEW, name).await?.revision;
-        Ok(waiting.is_empty().then_some([end, head, view]))
+        Ok(Moment {
+            quiet,
+            end,
+            document: [head, view],
+        })
     }
     /// Whether the document can be replayed. `None` if it does not exist.
     async fn check_whole(
