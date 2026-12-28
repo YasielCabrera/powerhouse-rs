@@ -558,3 +558,29 @@ async fn a_right_from_a_distant_ancestor_takes_effect_on_the_next_poll() -> Resu
     }
     Ok(())
 }
+
+/// Workflows and open sockets look at this number.
+#[tokio::test]
+async fn the_version_of_the_permissions_moves_with_each_change() -> Result<()> {
+    let policy = AuthorizationPolicy::DocumentPermissions;
+    let peers = Peers::open(Arc::new(MemoryStore::default()), policy).await?;
+    let file = peers.file("File").await?;
+    let above = peers.server.create_named(SPRINT, "Team").await?.key();
+    let mut last = None;
+    let mut moved = |step: &str| {
+        let now = peers.host.permission_version();
+        assert!(now.is_some() && now > last, "{step}: {last:?}, {now:?}");
+        assert_eq!(peers.host.access_version().1, now.unwrap());
+        last = now;
+    };
+    moved("a server");
+    peers.grant(&file).await?;
+    moved("a grant");
+    peers.revoke(&file).await?;
+    moved("a revoked grant");
+    let link = Relationship::new(&above, &file.document_id, "child");
+    let link = link.action("ADD_RELATIONSHIP");
+    peers.server.apply(&above, link).await?;
+    moved("a parent");
+    Ok(())
+}
