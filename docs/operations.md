@@ -1488,7 +1488,7 @@ A background task that fails starts again after a delay of up to 26 seconds. Thi
 
 - **The log** has a line `restarting worker` with the name of the task, which is the ID of the peer, and `error`.
 - **`/operations`** has at most 100 channels, those with the most rejected and held operations first, and the numbers of all channels in `channelTotals`. It also has `lastFailure` and `lastFailureAt` for each task under `workers`. The admin console shows them too. They stay after the task recovers.
-- **The inspector** has the state of each connection. It needs `server.inspectionAdmin`, as in the next section.
+- **The inspector** has the state of each connection. It needs [an account in `authorization.admins`](#who-can-use-the-inspector).
 
 ```graphql
 query { inspection { remotes { remoteName connection { stalenessMs snapshot } } } }
@@ -1519,6 +1519,16 @@ query { inspection { failedTransfers { results { remoteName documentId hash file
 - **The file has its hash, and its name if this server knows it.** The name of a file arrives with its content, so a failed download has only the hash. The answer never has the content, an address or a token.
 
 TypeScript has no such list.
+
+### Who can use the inspector
+
+| Part of `inspection` | Who |
+| --- | --- |
+| `info`, `documentModels`, `loadsModelsOnDemand`, `drives` | Everybody. `drives` has only the ones that the caller can read |
+| `validateDocument`, `driveIntegrity` | Everybody who can read the document, at most `server.inspectionCallsPerMinute` times in a minute. The answer leaves out the problems of scopes that the caller cannot read. A Worker does one check at a time, and has [a limit for the size](worker.md#memory) |
+| The rest, such as `queueState` and `remotes` | Accounts in `authorization.admins`, also on an `OPEN` server. They have no limit |
+
+A mutation of `inspection-admin` always needs an administrator and a policy other than `OPEN`.
 
 ### View a server in Reactor Monitor
 

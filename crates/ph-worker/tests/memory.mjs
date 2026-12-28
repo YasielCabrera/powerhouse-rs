@@ -276,6 +276,25 @@ const read = check("The largest document", OPEN, async (host) => {
   return notes.join(", ");
 });
 
+const checked = check("The check of a document", OPEN, async (host) => {
+  const id = await host.create();
+  for (const letter of "abc") await host.edit(id, text(letter, 2));
+  const asked = `{ inspection { validateDocument(documentId: "${id}") { isConsistent } } }`;
+  const memory = await measured(host, async () => {
+    const all = Array.from({ length: 3 }, () => data(host, asked));
+    for (const { inspection } of await Promise.all(all))
+      assert.equal(inspection.validateDocument.isConsistent, true);
+  });
+  // The state stays small, and the history does not.
+  for (const letter of "defg") await host.edit(id, text(letter, 2));
+  const refused = await measured(host, async () => {
+    const { codes, errors } = await query(host, asked);
+    assert.deepEqual(codes, ["HISTORY_TOO_LARGE"]);
+    assert.match(errors[0].message, /8388608 bytes.*ph-rs doctor/);
+  });
+  return `${memory}, refused: ${refused}`;
+});
+
 /** A new sync client of a drive. The result asks for its next operations. */
 async function peer(host, drive) {
   const touch = async (input) => {
@@ -446,5 +465,15 @@ const renewed = check("The object gives memory back", OPEN, renew, {
   PH_METRICS_TOKEN: TOKEN,
 });
 
-await Promise.all([largest, many, answers, fields, read, rows, lists, renewed]);
+await Promise.all([
+  largest,
+  many,
+  answers,
+  fields,
+  read,
+  checked,
+  rows,
+  lists,
+  renewed,
+]);
 finish();

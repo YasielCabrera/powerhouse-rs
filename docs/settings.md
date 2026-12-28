@@ -154,7 +154,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_CONNECT_CONFIG_JSON` | `server.connect.settings` | [Settings of the site](connect.md#change-the-settings-of-one-deployment) as JSON |
 | `PH_CONNECT_CONTENT_SECURITY_POLICY` | `server.connect.contentSecurityPolicy` | [The policy of the pages](connect.md#limit-what-the-pages-can-load) |
 | `DOCUMENT_MODEL_SUBGRAPHS_ENABLED` | `server.modelGraphs` | A GraphQL schema for each model |
-| `INSPECTION_ENABLED` | `server.inspection` | The integrity and progress graph |
+| `INSPECTION_ENABLED` | `server.inspection` | The integrity and progress graph. [Who can read what](operations.md#who-can-use-the-inspector) |
 | `INSPECTION_ADMIN_ENABLED` | `server.inspectionAdmin` | The inspection calls that change something |
 | `PH_INSPECTION_CALLS_PER_MINUTE` | `server.inspectionCallsPerMinute` | Integrity checks of one caller |
 | `PH_ANALYTICS_ENABLED` | `analytics` | [Analytics](operations.md#analytics) |

@@ -1447,6 +1447,18 @@ impl RequestContext {
         let user = self.subject.address.as_deref();
         self.host.read_settings(|auth| auth.is_supreme_admin(user))
     }
+    /// Whether the settings name this verified account as an administrator,
+    /// also on an `OPEN` server. That is enough to read what the server does.
+    /// To change something, see [`RequestContext::is_operator`].
+    pub fn is_listed_admin(&self) -> Result<bool> {
+        self.valid()?;
+        let permissions = self.host.permissions.0.read();
+        let permissions = permissions.map_err(caller::unavailable)?;
+        let address = self.subject.address.as_deref();
+        let address = address.map(str::to_ascii_lowercase);
+        Ok(self.user().is_some()
+            && address.is_some_and(|address| permissions.admins().contains(&address)))
+    }
     /// Server management endpoints require a verified administrator even
     /// when ordinary document operations are open to everyone.
     pub fn is_operator(&self) -> Result<bool> {

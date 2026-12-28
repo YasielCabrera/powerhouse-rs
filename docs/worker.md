@@ -256,6 +256,7 @@ The platform ends an object that needs more memory than it has. The clients then
 | One answer | 20 MiB as a weight | 200 with the error `ANSWER_TOO_LARGE` at the fields that have no place, 100 times at most. A route without GraphQL has status 500 |
 | All answers that the object prepares or sends | A quarter of their weight, in the 5 MiB of the requests | 503 with `SERVER_BUSY` and `Retry-After`. A subscription ends after an event with one of the two errors |
 | One page of documents, operations or a sync client | 4 MiB as a weight | None. The page ends early, and its cursor names the next one |
+| The check of a document in the [inspector](operations.md#who-can-use-the-inspector) | 8 MiB as a weight for its history, and one check at a time | `HISTORY_TOO_LARGE` |
 | The actions of one job | 4 MiB as JSON, and 2,048 actions | The error of the edit names the setting |
 | The state of one document | 4 MiB as a weight | `WriteRefusedError` |
 | The state of a document and an edit of it | 6 MiB as a weight, together | `WriteRefusedError` |
