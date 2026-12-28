@@ -11,7 +11,7 @@
 - **Not yet available**: the command fails with exit code 2 and names the closest one.
 - **Not applicable**: a Rust project does not have what the command manages. It fails in the same way.
 
-An option that Rust does not have is an error.
+An option that Rust does not have is an error. A test compares the options too, and [its list](../crates/ph-cli/src/names.rs) has a reason for each one that is missing.
 
 | Command | Status | In Rust |
 | --- | --- | --- |

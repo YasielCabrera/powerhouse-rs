@@ -229,10 +229,11 @@ mod tests {
     use super::*;
     use crate::Options;
     use clap::CommandFactory;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
 
-    /// The names in `COMMANDS.json` of both TypeScript CLIs.
+    /// The commands in `COMMANDS.json` of both TypeScript CLIs, with their other
+    /// names and their options.
     const NAMES: &str = include_str!("../tests/fixtures/typescript-commands.json");
     const MAP: &str = include_str!("../../../docs/commands.md");
 
@@ -241,8 +242,8 @@ mod tests {
         let names: Value = serde_json::from_str(NAMES).unwrap();
         let mut all = BTreeMap::<_, BTreeSet<_>>::new();
         for cli in ["ph-cli", "ph-cmd"] {
-            for (path, aliases) in names[cli].as_object().unwrap() {
-                let aliases = aliases.as_array().unwrap().iter();
+            for (path, command) in names[cli].as_object().unwrap() {
+                let aliases = command["aliases"].as_array().unwrap().iter();
                 let aliases = aliases.map(|alias| alias.as_str().unwrap().to_owned());
                 all.entry(path.clone()).or_default().extend(aliases);
             }
@@ -323,6 +324,290 @@ mod tests {
         assert_eq!(table, absent);
     }
 
+    /// Commands, their options that Rust leaves out, and the reason. Without a
+    /// command, it holds for each one that lacks the option.
+    const LEFT_OUT: &[(&[&str], &[&str], &str)] = &[
+        (
+            &[],
+            &["--debug"],
+            "An error always has its cause, and LOG_LEVEL is for a server",
+        ),
+        (
+            &["init", "install", "uninstall"],
+            &["--package-manager", "--npm", "--pnpm", "--yarn", "--bun"],
+            "Cargo builds a project, and ph-rs gets the packages itself",
+        ),
+        (
+            &["init", "use"],
+            &["--tag", "--version"],
+            "Nothing is published. ph-rs use names a revision of the repository",
+        ),
+        (
+            &["init"],
+            &["--dev", "--staging", "--rc", "--next"],
+            "Nothing is published. --sdk selects a checkout",
+        ),
+        (
+            &["init"],
+            &["--clone", "--remote-drive", "--uniform-runners"],
+            "Cargo has a store of its own, node.drives has the drives, and the last one is deprecated",
+        ),
+        (
+            &[
+                "generate document-model",
+                "generate editor",
+                "generate app",
+                "generate processor",
+                "generate subgraph",
+                "generate piece",
+            ],
+            &["--document", "--dir", "--all", "--extract"],
+            "The source is the specification, so nothing is generated again from a file",
+        ),
+        (
+            &["generate document-model", "generate subgraph"],
+            &["--id", "--extension", "--force"],
+            "--type has the ID, and a name that is in use is always refused",
+        ),
+        (
+            &["generate editor", "generate app", "generate processor"],
+            &[
+                "--document-type",
+                "--document-types",
+                "--type",
+                "--apps",
+                "--disable-drag-and-drop",
+            ],
+            "The code of the module says this, and an app has no settings",
+        ),
+        (
+            &[
+                "generate piece",
+                "generate piece-action",
+                "generate piece-trigger",
+            ],
+            &[
+                "--auth",
+                "--require-reactor",
+                "--default-timeout-seconds",
+                "--default-max-attempts",
+            ],
+            "The code of the piece says this",
+        ),
+        (
+            &[
+                "generate processor",
+                "generate subgraph",
+                "generate piece",
+                "generate piece-action",
+                "generate piece-trigger",
+            ],
+            &["--skip-install"],
+            "Nothing is installed",
+        ),
+        (
+            &["connect build"],
+            &[
+                "--json",
+                "--renown-url",
+                "--renown-network-id",
+                "--renown-chain-id",
+                "--renown-namespace",
+                "--renown-switchboard-url",
+                "--allow-add-drive",
+                "--workflows",
+                "--remote-drives-enabled",
+                "--remote-drives-allow-add",
+                "--remote-drives-allow-delete",
+                "--local-drives-enabled",
+                "--local-drives-allow-add",
+                "--local-drives-allow-delete",
+                "--app-name",
+                "--home-background",
+                "--sentry-dsn",
+                "--sentry-env",
+                "--sentry-tracing-enabled",
+                "--favicon",
+                "--base",
+                "--log-level",
+                "--packages",
+                "--local-package",
+                "--default-drives-url",
+                "--drive-preserve-strategy",
+            ],
+            "powerhouse.config.json, or the file of --settings, has the settings",
+        ),
+        (
+            &["connect build"],
+            &[
+                "--external-packages",
+                "--packages-registry",
+                "--dynamic-base",
+            ],
+            "The build fixes the packages and the path of a site",
+        ),
+        (
+            &["connect build"],
+            &[
+                "--outDir",
+                "--force",
+                "--ignore-local",
+                "--ignore-type-errors",
+            ],
+            "--output names one new archive, and a build is always complete",
+        ),
+        (
+            &["build"],
+            &["--no-shared-deps", "--ignore-type-errors", "--release"],
+            "The package has WebAssembly, and ph-rs model check has the checks of a release",
+        ),
+        (
+            &["publish"],
+            &["--require-approval"],
+            "It always checks the files that it publishes, and ph-rs model check the models",
+        ),
+        (
+            &["mcp"],
+            &["--project-dir", "--start-timeout"],
+            "It starts no server. --url names a running one",
+        ),
+        (
+            &["model check", "model inspect"],
+            &["--release", "--prepack", "--json"],
+            "It is always the check of a release, and always prints JSON",
+        ),
+        (
+            &["switchboard"],
+            &["--https", "--https-key-file", "--https-cert-file"],
+            "A proxy serves HTTPS",
+        ),
+        (
+            &["switchboard"],
+            &[
+                "--base-path",
+                "--mcp",
+                "--remote-drives",
+                "--packages",
+                "--db-path",
+            ],
+            "The settings of the server have this, or --package and --data-dir",
+        ),
+        (
+            &["switchboard"],
+            &[
+                "--dev",
+                "--ignore-local",
+                "--vetra-drive-id",
+                "--use-vetra-drive",
+            ],
+            "ph-rs run switchboard serves the models of a project, and there is no Vetra",
+        ),
+        (
+            &["switchboard"],
+            &["--use-identity", "--require-identity", "--keypair-path"],
+            "A server makes a key if it has none. PH_RENOWN_PRIVATE_KEY sets another one",
+        ),
+        (
+            &["switchboard"],
+            &["--migrate", "--migrate-status", "--reset", "--yes"],
+            "A start migrates the store, doctor shows its version, and no command empties it",
+        ),
+        (
+            &["install"],
+            &["--local", "--allow-build"],
+            "ph-packages has each package, and no script of a package runs",
+        ),
+        (
+            &["run"],
+            &["--explain", "--stop"],
+            "ph-rs host inspect prints the settings, and ph-rs stop stops a host",
+        ),
+        (&["use-local"], &["--path"], "The path is an argument"),
+    ];
+    /// Defaults that differ on purpose.
+    const OTHER_DEFAULT: [(&str, &str, &str); 1] = [(
+        "build",
+        "--out-dir",
+        "dist has the installers of ph-rs bundle, so the package is in dist/package",
+    )];
+
+    #[test]
+    fn each_option_of_typescript_exists_or_has_a_reason() {
+        let commands: Value = serde_json::from_str(NAMES).unwrap();
+        // This also gives each command the options of its group.
+        let mut root = Options::command();
+        root.build();
+        let mut wrong = vec![];
+        let (mut used, mut checked) = (BTreeSet::new(), 0);
+        let all = ["ph-cli", "ph-cmd"].map(|cli| commands[cli].as_object().unwrap());
+        for (path, command) in all.into_iter().flatten() {
+            if TYPESCRIPT.iter().any(|m| m.0 == path) {
+                continue; // The whole command has a reason.
+            }
+            let mut own = &root;
+            for name in path.split(' ') {
+                own = own.find_subcommand(name).unwrap();
+            }
+            for (option, expected) in command["options"].as_object().unwrap() {
+                if option == "--help" {
+                    continue;
+                }
+                checked += 1;
+                let place = format!("{path} {option}");
+                let name = option.trim_start_matches("--");
+                let found = own.get_arguments().find(|arg| {
+                    let others = arg.get_all_aliases().unwrap_or_default();
+                    arg.get_long() == Some(name) || others.contains(&name)
+                });
+                let reason = LEFT_OUT.iter().position(|(paths, options, _)| {
+                    (paths.is_empty() || paths.contains(&&**path)) && options.contains(&&**option)
+                });
+                let Some(arg) = found else {
+                    match reason {
+                        Some(row) => {
+                            used.insert((row, option.clone()));
+                        }
+                        None => wrong.push(format!("{place}: missing without a reason")),
+                    }
+                    continue;
+                };
+                if reason.is_some_and(|row| !LEFT_OUT[row].0.is_empty()) {
+                    wrong.push(format!("{place}: exists, so it needs no reason"));
+                }
+                if let Some(short) = expected["short"].as_str() {
+                    let short = short.trim_start_matches('-').chars().next();
+                    if arg.get_short() != short {
+                        wrong.push(format!("{place}: not {:?} but {short:?}", arg.get_short()));
+                    }
+                }
+                let defaults = expected["defaults"].as_array().unwrap().iter();
+                let default = defaults.filter_map(|text| text.as_str()?.strip_prefix("default: "));
+                for default in default.filter(|text| !["", "false"].contains(text)) {
+                    // A default that depends on a setting is only in the text.
+                    let help = arg.get_help().map(ToString::to_string).unwrap_or_default();
+                    let mut words = help.split_whitespace();
+                    let same = arg.get_default_values().iter().any(|own| own == default)
+                        || words.any(|word| word.trim_end_matches([',', '.']) == default);
+                    let known = OTHER_DEFAULT
+                        .iter()
+                        .any(|d| (d.0, d.1) == (&**path, &**option));
+                    if same == known {
+                        wrong.push(format!("{place}: the default of TypeScript is {default}"));
+                    }
+                }
+            }
+        }
+        assert!(checked > 150, "{checked}");
+        for (row, (paths, options, reason)) in LEFT_OUT.iter().enumerate() {
+            for option in *options {
+                if !used.contains(&(row, (*option).to_owned())) {
+                    wrong.push(format!("{paths:?} {option}: not in TypeScript ({reason})"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn the_map_has_every_command_of_rust() {
         let mut mapped: BTreeSet<_> = typescript().into_keys().collect();
@@ -378,7 +663,18 @@ mod tests {
             let source: Value = serde_json::from_str(&text).unwrap();
             let commands = source["commands"].as_array().unwrap().iter();
             let names: serde_json::Map<_, _> = commands
-                .map(|c| (c["path"].as_str().unwrap().into(), c["aliases"].clone()))
+                .map(|c| {
+                    let parts = [&c["options"], &c["flags"]];
+                    let options = parts.into_iter().filter_map(Value::as_array).flatten();
+                    let options: serde_json::Map<_, _> = options
+                        .map(|o| {
+                            let own = json!({"short": o["short"], "defaults": o["defaults"]});
+                            (o["name"].as_str().unwrap().into(), own)
+                        })
+                        .collect();
+                    let command = json!({"aliases": c["aliases"], "options": options});
+                    (c["path"].as_str().unwrap().into(), command)
+                })
                 .collect();
             assert_eq!(copy[cli], Value::Object(names), "{cli}");
         }

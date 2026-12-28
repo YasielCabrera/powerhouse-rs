@@ -251,6 +251,7 @@ enum Command {
     /// Start Switchboard over the selected runtime.
     #[command(visible_alias = "reactor", args = uses(shared::SERVER))]
     Switchboard {
+        /// The port to listen on. The default is 4001, or the one in the settings
         #[arg(long)]
         port: Option<u16>,
         #[arg(long)]
