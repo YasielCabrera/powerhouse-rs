@@ -2,7 +2,7 @@
 //! and store-free clients use the same document ID and seed validation.
 use crate::{Created, Creation};
 use anyhow::{Context, Result, ensure};
-use ph_wire::{Action, DOCUMENT, DocumentKey};
+use ph_wire::{Action, DOCUMENT, DocumentKey, Fault};
 use serde_json::{Value, json};
 
 impl Creation {
@@ -70,6 +70,12 @@ impl Created {
     /// for the final, user-edited header and state. Registration, permission
     /// and reducer validation remain the responsibility of the host.
     pub fn from_draft(draft: &Value) -> Result<Self> {
+        Self::read_draft(draft).map_err(|error| match Fault::of(&error) {
+            Some(_) => error,
+            None => Fault::BAD_USER_INPUT.because(format!("{error:#}")).into(),
+        })
+    }
+    fn read_draft(draft: &Value) -> Result<Self> {
         let h = &draft["header"];
         let ty = h["documentType"]
             .as_str()
@@ -178,9 +184,12 @@ fn validate_draft_operations(
                     "draft identity mismatch"
                 );
             } else {
+                // `newDocument()` of TypeScript writes 0 for a model without a
+                // version. The stored action has the version of the state.
+                let to = &action.input["toVersion"];
                 ensure!(
-                    action.input["fromVersion"] == 0 && action.input["toVersion"] == version,
-                    "draft version mismatch"
+                    action.input["fromVersion"] == 0 && (*to == 0 || *to == version),
+                    "draft version mismatch: the second operation has toVersion {to}, and the state has version {version}. Use the version of the state in both"
                 );
             }
         }

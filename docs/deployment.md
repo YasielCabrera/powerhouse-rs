@@ -215,7 +215,7 @@ One server holds a drive with all its documents. A Worker does this by itself wi
 1. Give each server its own database and data directory. Two servers of one store do not share the work by default: [the second one only waits](operations.md#one-writer-for-each-store).
 2. List the servers in `conf/upstreams.conf` of the balancer, with `max_fails=0`. The balancer sends the name `switchboards` in the `Host` header. A Rust server accepts it, because it has no dot. Set `server.allowedHosts` if you use another name with a dot.
 3. Set `PH_SWITCHBOARD_PUBLIC_URL` of each server to the address of the balancer, or to an address of its own [if you use webhooks, attachments or drive links](#what-the-balancer-sends-where).
-4. Send `Drive-Id` with every GraphQL request about a drive. To create a drive, choose its ID first and send `createDocument` with that ID in the document and in the header. The balancer then selects the server that keeps the drive. `newDocument()` of the TypeScript client makes the document. For `powerhouse/reactor-drive` it writes `toVersion: 0` in the second operation, and a Rust server refuses that: set it to the version in the state, 1.
+4. Send `Drive-Id` with every GraphQL request about a drive. To create a drive, choose its ID first and send `createDocument` with that ID in the document and in the header. The balancer then selects the server that keeps the drive. `newDocument()` of the TypeScript client makes the document.
 
 ### What the balancer sends where
 

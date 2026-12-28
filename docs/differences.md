@@ -284,7 +284,6 @@ This table has the differences that you can notice first. [Workflows that differ
 | Reactor Monitor can view a server, but not start or configure it. The inspector lists both types of drives | The host builder and the routing panel do not work | [See what works](operations.md#view-a-server-in-reactor-monitor) |
 | The router for several servers refuses a document that no backend has. TypeScript selects a backend. A few calls are missing | An error where TypeScript sends the request on | [See the differences](../crates/ph-router/README.md#differences-from-typescript) |
 | There is no gateway for GraphQL federation | A gateway cannot resolve entities | [Use one server](packages.md#graphql-federation) |
-| `newDocument()` of the TypeScript client writes `toVersion: 0` for a `powerhouse/reactor-drive`, and Rust refuses it | `createDocument` with that document fails | [Set it to 1](deployment.md#spread-drives-over-several-servers) |
 | The tools of MCP that write are off on a network address. TypeScript always offers them | A call gets `FORBIDDEN` with the setting | [Set `mcp.allowWrites`](operations.md#mcp-tools) |
 | `erasureRequest` has the field `recoverableUntil`. TypeScript does not have it | It is `null`, except in a [Worker](worker.md#analytics-privacy-and-the-ai-gateway) | Name this time to the person who asked |
 | Some answers of MCP differ, and `getCodegenStatus` does not exist | An assistant can see another code | [See the list](qualification.md#mcp-tools-that-differ) |

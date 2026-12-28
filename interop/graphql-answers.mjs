@@ -337,6 +337,30 @@ try {
   assert.equal(screen(), "<p>error</p>");
   assert(changes > 0);
   console.log("PASS  a deleted document leaves the TypeScript browser client");
+
+  const { GraphQLReactorClient } =
+    await import("@powerhousedao/reactor-browser/graphql-client");
+  // The module of this drive has no version, so the client writes `toVersion: 0`
+  // in the draft and 1 in its state.
+  const clients = servers.map(
+    (peer) =>
+      new GraphQLReactorClient({
+        url: new URL("r", peer.url).href,
+        documentModels: [reactorDriveDocumentModelModule],
+      }),
+  );
+  const draft = await clients[1].newDocument("powerhouse/reactor-drive");
+  assert.equal(draft.operations.document[1].action.input.toVersion, 0);
+  await both(async (_, i) => {
+    const made = await clients[i].write.create(structuredClone(draft));
+    await made.readable;
+  });
+  const { id: made } = draft.header;
+  const [, upgrade] = await stored([made, made], "document", 2);
+  assert.equal(upgrade.type, "UPGRADE_DOCUMENT");
+  assert.equal(upgrade.input.fromVersion, 0);
+  assert.equal(upgrade.input.toVersion, 1);
+  console.log("PASS  both servers store the same draft of the client");
 } finally {
   for (const peer of active) await peer.close();
 }
