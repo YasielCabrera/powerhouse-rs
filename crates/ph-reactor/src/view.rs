@@ -6,7 +6,7 @@ use crate::{
     MAX_TRIES, Reactor, Row, Subject, Targets, VIEW, Window, event_row, over_limit,
 };
 use anyhow::{Context, Result, ensure};
-use ph_history::grouped_targets;
+use ph_history::{Projection, grouped_targets, recent_targets};
 use ph_policy::{Groups, ReadGate, reads_on_state, referenced_group_ids};
 use ph_rt::time::Instant;
 use ph_wire::Fault;
@@ -203,6 +203,72 @@ fn retain_scopes(doc: &mut Document, allowed: &BTreeSet<String>) {
     }
     doc.revisions.retain(|scope, _| allowed.contains(scope));
     doc.hashes.retain(|scope, _| allowed.contains(scope));
+}
+
+/// The actions with a retraction for each step of an undo or a redo. `None` if
+/// these operations have too few steps.
+fn expand(
+    key: &DocumentKey,
+    permitted: &BTreeSet<String>,
+    mut projection: Projection,
+    whole: bool,
+    actions: Vec<crate::Action>,
+) -> Result<Option<Vec<Vec<crate::Action>>>> {
+    let mut result = vec![];
+    let mut total = 0;
+    for action in actions {
+        let scope = &action.scope;
+        ensure!(permitted.contains(scope), Fault::DOCUMENT_NOT_FOUND);
+        let mut group = vec![];
+        if matches!(action.kind.as_str(), "UNDO" | "REDO") {
+            ensure!(
+                action.signer_key().is_none() && matches!(scope.as_str(), GLOBAL | LOCAL),
+                "invalid retraction"
+            );
+            let count = match action.input.get("count") {
+                None | Some(Value::Null) => 1,
+                Some(n) => n.as_u64().context("invalid count")?,
+            };
+            ensure!(
+                (1..=256).contains(&count) && total + count <= 256,
+                "invalid count"
+            );
+            total += count;
+            for _ in 0..count {
+                let rows = projection
+                    .rows
+                    .iter()
+                    .filter(|o| o.action.scope == *scope)
+                    .collect::<Vec<_>>();
+                let targets = ph_history::targets(&rows, &projection.applied);
+                // Nothing before an edit that is still there can be done again.
+                let decided = action.kind == "REDO" && targets.undo_target.is_some();
+                let target = if action.kind == "UNDO" {
+                    targets.undo_target
+                } else {
+                    targets.redo_target
+                };
+                let Some(target) = target else {
+                    ensure!(!whole && !decided, "no applicable undo or redo target");
+                    return Ok(None);
+                };
+                let retract =
+                    crate::Action::scoped(scope, "RETRACT", serde_json::json!({"target":target}));
+                projection
+                    .rows
+                    .push(crate::Operation::new(key, retract.clone()));
+                group.push(retract);
+            }
+        } else {
+            projection.applied.insert(action.id.clone());
+            projection
+                .rows
+                .push(crate::Operation::new(key, action.clone()));
+            group.push(action);
+        }
+        result.push(group);
+    }
+    Ok(Some(result))
 }
 
 impl View {
@@ -1018,13 +1084,22 @@ impl View {
             self.access(&key).await?.contains(scope),
             Fault::DOCUMENT_NOT_FOUND
         );
-        let p = self.reactor.replay(&key).await?;
-        let rows = p
-            .rows
-            .iter()
-            .filter(|o| o.action.scope == scope)
-            .collect::<Vec<_>>();
-        Ok(grouped_targets(&rows, &p.applied, redo))
+        let undo = (!redo).then_some((scope, 1));
+        let mut recent = self.reactor.recent(&key, &[], undo).await?;
+        loop {
+            let (p, whole) = recent.more().await?;
+            let rows = p
+                .rows
+                .iter()
+                .filter(|o| o.action.scope == scope)
+                .collect::<Vec<_>>();
+            if whole {
+                return Ok(grouped_targets(&rows, &p.applied, redo));
+            }
+            if let Some(targets) = recent_targets(&rows, &p.applied, redo) {
+                return Ok(targets);
+            }
+        }
     }
 
     /// Prepare unsigned client actions for base reducer 3. Counted UNDO and
@@ -1037,60 +1112,20 @@ impl View {
     ) -> Result<Vec<Vec<crate::Action>>> {
         let key = self.require(key).await?.key();
         let permitted = self.access(&key).await?;
-        let mut projection = self.reactor.replay(&key).await?;
-        let mut result = vec![];
-        let mut total = 0;
-        for action in actions {
-            let scope = &action.scope;
-            ensure!(permitted.contains(scope), Fault::DOCUMENT_NOT_FOUND);
-            let mut group = vec![];
-            if matches!(action.kind.as_str(), "UNDO" | "REDO") {
-                ensure!(
-                    action.signer_key().is_none() && matches!(scope.as_str(), GLOBAL | LOCAL),
-                    "invalid retraction"
-                );
-                let count = match action.input.get("count") {
-                    None | Some(Value::Null) => 1,
-                    Some(n) => n.as_u64().context("invalid count")?,
-                };
-                ensure!(
-                    (1..=256).contains(&count) && total + count <= 256,
-                    "invalid count"
-                );
-                total += count;
-                for _ in 0..count {
-                    let rows = projection
-                        .rows
-                        .iter()
-                        .filter(|o| o.action.scope == *scope)
-                        .collect::<Vec<_>>();
-                    let targets = ph_history::targets(&rows, &projection.applied);
-                    let target = if action.kind == "UNDO" {
-                        targets.undo_target
-                    } else {
-                        targets.redo_target
-                    }
-                    .context("no applicable undo or redo target")?;
-                    let retract = crate::Action::scoped(
-                        scope,
-                        "RETRACT",
-                        serde_json::json!({"target":target}),
-                    );
-                    projection
-                        .rows
-                        .push(crate::Operation::new(&key, retract.clone()));
-                    group.push(retract);
-                }
-            } else {
-                projection.applied.insert(action.id.clone());
-                projection
-                    .rows
-                    .push(crate::Operation::new(&key, action.clone()));
-                group.push(action);
+        let undo = actions.first().filter(|action| action.kind == "UNDO");
+        let undo = undo.map(|action| {
+            let count = action.input["count"].as_u64();
+            let count = count.filter(|count| *count <= 256).unwrap_or(1);
+            (action.scope.as_str(), count as usize)
+        });
+        let mut recent = self.reactor.recent(&key, &actions, undo).await?;
+        loop {
+            let (projection, whole) = recent.more().await?;
+            let expanded = expand(&key, &permitted, projection, whole, actions.clone())?;
+            if let Some(expanded) = expanded {
+                return Ok(expanded);
             }
-            result.push(group);
         }
-        Ok(result)
     }
     /// The account that submitted the job always gets its status, but only the
     /// operations that it may read.

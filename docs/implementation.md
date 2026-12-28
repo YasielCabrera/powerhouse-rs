@@ -70,7 +70,15 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.keyframe` | State without the same parts, undo targets and checkpoint at one position. A read ignores a damaged one | Yes. The next writes add new ones |
 | `reactor.job`, `reactor.batch` | Receipts. Nothing reads them to decide a write, except that a waiting job reads the ones it depends on | No. [Deleted after a time](operations.md#storage-growth-and-cleanup) |
 
-An edit in the `global` or `local` scope continues from the checkpoint in the head, also after a model upgrade, in a group and in a document that names a group. A late action, an undo and a change in another scope need a replay of the complete log.
+An edit in the `global` or `local` scope continues from the checkpoint in the head, also after a model upgrade, in a group and in a document that names a group. A change in another scope needs a replay of the complete log.
+
+**A late action and an undo start at a keyframe.** A late action starts at the last keyframe before its place. An undo, a redo and the search for their target start at the last keyframe before the oldest operation that they change. If an operation after this keyframe is a `RETRACT` too, the keyframe is also before its target. The result is the one of [a complete replay](../crates/ph-history/src/late.rs). In these cases, an undo still replays the complete log:
+
+- The document was upgraded to another model version, or it got relationships.
+- The reducer can read the other scopes, and the document has permissions or operations in both the `global` and the `local` scope. This applies to every model in JavaScript, and to a model of `Model::new` without [`without_context`](../crates/ph-model/src/lib.rs).
+- The document is a group, whose members have a history of their own.
+- One of these changed after the keyframe: the permissions of the document, its slug or preferred editor through the `header` scope, or the files and folders of a `powerhouse/document-drive`.
+- No keyframe is left before this operation.
 
 **A replay of an upgraded document has two steps.** The first one goes through the operations in the order of time and decides which ones are refused. The second one sorts them around the accepted upgrades and [selects the model version](../crates/ph-history/src/upgrades.rs) for each one. Without an upgrade both are one step. An upgraded document has no checkpoint, so each edit replays its history, in these cases:
 

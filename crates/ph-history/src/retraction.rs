@@ -1,6 +1,6 @@
-use ph_wire::{AUTH, DOCUMENT, Operation};
+use ph_wire::{AUTH, Action, DOCUMENT, Operation};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 pub fn is_header(kind: &str) -> bool {
     matches!(
@@ -16,12 +16,31 @@ pub fn is_content(row: &Operation) -> bool {
         && !matches!(row.action.kind.as_str(), "RETRACT" | "NOOP")
 }
 
-fn target(row: &Operation) -> Option<&str> {
-    if row.action.kind == "RETRACT" {
-        row.action.input["target"].as_str()
+/// The ID that a retraction names.
+pub(crate) fn retracts(action: &Action) -> Option<&str> {
+    if action.kind == "RETRACT" {
+        action.input["target"].as_str()
     } else {
         None
     }
+}
+fn target(row: &Operation) -> Option<&str> {
+    retracts(&row.action)
+}
+
+/// The scope and the ID of each target that is not one of these actions.
+pub fn unmet<'a>(
+    actions: impl Iterator<Item = &'a Action> + Clone,
+) -> BTreeSet<(&'a str, &'a str)> {
+    let targets = actions.clone();
+    let targets = targets.filter_map(|a| Some((a.scope.as_str(), retracts(a)?)));
+    let mut targets: BTreeSet<_> = targets.collect();
+    if !targets.is_empty() {
+        for a in actions {
+            targets.remove(&(a.scope.as_str(), a.id.as_str()));
+        }
+    }
+    targets
 }
 
 #[derive(Default, Debug)]
@@ -116,6 +135,15 @@ pub fn targets(rows: &[&Operation], applied: &HashSet<String>) -> Targets {
     result
 }
 
+/// How many edits in these rows of one scope an undo can reach at most. This
+/// needs no replay, but only a replay tells which of them changed something.
+pub fn undoable(rows: &[&Operation]) -> usize {
+    let live = Retractions::resolve(rows);
+    let reached =
+        |row: &&&Operation| is_content(row) && !live.suppressed.contains(row.action.id.as_str());
+    rows.iter().filter(reached).count()
+}
+
 fn group(id: &str) -> Option<&str> {
     id.split_once("~ug:")
         .map(|(_, g)| g)
@@ -125,14 +153,30 @@ fn group(id: &str) -> Option<&str> {
 /// A grouped undo emits one signed RETRACT per member, newest first.
 /// Redo reverses those retractions in the opposite order.
 pub fn grouped_targets(rows: &[&Operation], applied: &HashSet<String>, redo: bool) -> Vec<String> {
+    select(rows, applied, redo).0
+}
+/// The same from only the last rows of a scope, which have every target of
+/// their retractions. `None` if the rows before them can be a part of it.
+pub fn recent_targets(
+    rows: &[&Operation],
+    applied: &HashSet<String>,
+    redo: bool,
+) -> Option<Vec<String>> {
+    let (targets, complete) = select(rows, applied, redo);
+    complete.then_some(targets)
+}
+/// Also whether a row before the first one could not change the result.
+fn select(rows: &[&Operation], applied: &HashSet<String>, redo: bool) -> (Vec<String>, bool) {
     let selection = targets(rows, applied);
+    // Nothing before an edit that is still there can be done again.
+    let decided = redo && selection.undo_target.is_some();
     let selected = if redo {
         selection.redo_target
     } else {
         selection.undo_target
     };
     let Some(id) = selected else {
-        return Vec::new();
+        return (Vec::new(), decided);
     };
     let original = |row: &Operation| -> Option<String> {
         if redo {
@@ -146,7 +190,7 @@ pub fn grouped_targets(rows: &[&Operation], applied: &HashSet<String>, redo: boo
         .find(|op| op.action.id == id)
         .and_then(|op| original(op));
     let Some(group) = group_id.as_deref().and_then(group) else {
-        return vec![id];
+        return (vec![id], true);
     };
     let live = Retractions::resolve(rows);
     let mut result = Vec::new();
@@ -161,12 +205,12 @@ pub fn grouped_targets(rows: &[&Operation], applied: &HashSet<String>, redo: boo
             continue;
         }
         let Some(original) = original(row) else {
-            break;
+            return (result, true);
         };
         if self::group(&original) != Some(group) {
-            break;
+            return (result, true);
         }
         result.push(row.action.id.clone());
     }
-    result
+    (result, false)
 }

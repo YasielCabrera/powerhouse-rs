@@ -5,13 +5,16 @@
 use crate::{
     Action, Document, DocumentKey, HEAD, Operation, Reactor, Targets,
     admission::Input,
-    event_row,
+    conflict, event_row,
     execution::{Evaluated, Head, account, lacks_account, moved_accounts},
     links::Linked,
     states::Kept,
 };
 use anyhow::{Context, Result, ensure};
-use ph_history::{Checkpoint, Evidence, Late, LateEdit, Replay, SubjectBindings};
+use ph_history::{
+    Checkpoint, Evidence, Late, LateEdit, Projection, Replay, SubjectBindings, is_header,
+    positional, undoable, unmet,
+};
 use ph_store::{Commit, Entry, Stream};
 use ph_wire::{Fault, GLOBAL, LOCAL, parse_millis, state_hash};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -180,10 +183,81 @@ fn put_frame(
 /// All rows after a keyframe, and the accounts of their signers.
 type Tail = (Vec<Operation>, SubjectBindings);
 
+/// The way back through the keyframes, first one by one and then with twice the
+/// distance each time.
+#[derive(Default)]
+struct Back {
+    steps: u32,
+    newest: Option<u64>,
+    /// The place of the last keyframe.
+    last: Option<u64>,
+}
+
+/// The last operations of a document as a replay gives them.
+pub(crate) struct Recent<'a> {
+    reactor: &'a Reactor,
+    key: &'a DocumentKey,
+    /// What the caller wants to add to them.
+    actions: &'a [Action],
+    /// A scope, and how many of its edits the caller wants to undo first.
+    undo: Option<(&'a str, usize)>,
+    /// Only with a checkpoint, as for an edit.
+    head: Option<Head>,
+    back: Back,
+}
+impl Recent<'_> {
+    /// More operations than the last time, and whether these are all of them.
+    /// They have every target that the log has for their retractions and for the
+    /// ones of the caller.
+    pub async fn more(&mut self) -> Result<(Projection, bool)> {
+        while let Some(head) = &self.head {
+            let found = self.reactor.step_back(self.key, head, &mut self.back);
+            let Some((at, from)) = found.await? else {
+                break;
+            };
+            let awaited = from.checkpoint.iter().any(|checkpoint| {
+                let mut actions = self.actions.iter();
+                actions.any(|action| checkpoint.awaits(action))
+            });
+            if awaited || !self.reactor.precedes(&from, &[]) {
+                continue;
+            }
+            let start = self
+                .reactor
+                .start_at(self.key, head, self.actions, at, from);
+            let start = match start.await {
+                // A writer was faster.
+                Err(error) if conflict(&error) => break,
+                start => start?,
+            };
+            let Some((from, tail)) = start else {
+                continue;
+            };
+            if let Some((scope, count)) = self.undo {
+                let rows = tail.0.iter().filter(|row| row.action.scope == scope);
+                let rows: Vec<_> = rows.cloned().collect();
+                if undoable(&positional(&rows)) < count {
+                    continue;
+                }
+            }
+            let mut unused = Commit::default();
+            let late = self
+                .reactor
+                .replay_tail(from, tail, &[], false, &mut unused);
+            match Box::pin(late).await? {
+                Some((late, _)) => return Ok((late.suffix.projection, false)),
+                None => break,
+            }
+        }
+        Ok((self.reactor.replay(self.key).await?, true))
+    }
+}
+
 impl Reactor {
-    /// Add edits that are older than the newest operation without a replay of
-    /// the whole history. It starts at the last keyframe before them. `None` if
-    /// only the whole history gives the result.
+    /// Add edits that are older than the newest operation, or an undo, without a
+    /// replay of the whole history. It starts at the last keyframe before them
+    /// and before the edits that they undo. `None` if only the whole history
+    /// gives the result.
     pub(crate) async fn insert_late(
         &self,
         input: &Input,
@@ -191,7 +265,7 @@ impl Reactor {
         actions: &[Action],
         batch: &mut Commit,
     ) -> Result<Option<Evaluated>> {
-        let (key, options) = (&input.key, self.config().replay);
+        let key = &input.key;
         let kind = &head.document.header.document_type;
         let content = |action: &Action| matches!(action.scope.as_str(), GLOBAL | LOCAL);
         // The members of a group are stored as the changes in their order.
@@ -201,65 +275,27 @@ impl Reactor {
         {
             return Ok(None);
         }
-        let mut start = None;
-        if let Some((at, from)) = self.stored_before(key, head, actions).await? {
-            let tail = self.tail(key, head, at, &from).await?;
-            start = tail.map(|tail| (from, tail, false));
+        let undoes = actions.iter().any(|action| action.kind == "RETRACT");
+        if undoes && !self.resumes_undo(head, actions) {
+            return Ok(None);
         }
+        let mut start = self.stored_before(key, head, actions).await?;
         // The nodes of a drive change with almost every operation, and new places
-        // for their entries need the whole history.
-        if start.is_none()
-            && !head.document.is_apart()
-            && let Some((at, from)) = self.derive_before(key, head, actions).await?
-        {
-            let tail = self.tail(key, head, at, &from).await?;
-            start = tail.map(|tail| (from, tail, true));
+        // for their entries need the whole history. An undo without a keyframe
+        // needs it too, because only the log tells the place of its target.
+        let derived = start.is_none() && !undoes && !head.document.is_apart();
+        if derived {
+            start = self.derive_before(key, head, actions).await?;
         }
-        let Some((mut from, (tail, mut accounts), derived)) = start else {
+        let Some((from, (tail, mut accounts))) = start else {
             return Ok(None);
         };
-        if !Box::pin(self.fill(&mut from.document, from.links)).await? {
-            return Ok(None);
-        }
         accounts.extend(input.bindings.clone());
-        let every = tail.iter().map(|row| &row.action).chain(actions);
-        let every: Vec<_> = every.cloned().collect();
-        let Some(checkpoint) = from.checkpoint else {
-            return Ok(None);
-        };
-        let mut guards = Commit::default();
-        let state = &from.document.state;
-        let groups = self.memberships_after(&checkpoint, state, &every, &mut guards);
-        let Some(groups) = groups.await? else {
-            return Ok(None);
-        };
-        let evidence = Evidence {
-            bindings: accounts,
-            groups,
-        };
-        let (registry, actions) = (self.registry(), actions.to_vec());
-        let max_rewind = self.config().max_rewind;
         let interval = self.config().keyframes.rule(kind).interval;
         let middle = derived || tail.len() >= interval as usize;
-        let late = self.compute(move || {
-            let replay = Replay {
-                registry: &registry,
-                options,
-            };
-            let edit = LateEdit {
-                actions: &actions,
-                tail: &tail,
-                max_rewind,
-                middle,
-            };
-            let (doc, targets) = (&from.document, &from.targets);
-            let late = replay.insert_late(&checkpoint, doc, targets, edit, &evidence)?;
-            Ok(late.map(|late| {
-                let moved = moved_accounts(&late.suffix.delta, &evidence.bindings);
-                (late, moved)
-            }))
-        });
-        let Some((Late { suffix, middle }, moved)) = late.await? else {
+        let mut guards = Commit::default();
+        let late = self.replay_tail(from, (tail, accounts), actions, middle, &mut guards);
+        let Some((Late { suffix, middle }, moved)) = Box::pin(late).await? else {
             return Ok(None);
         };
         if !suffix.projection.links.is_empty() {
@@ -293,6 +329,95 @@ impl Reactor {
             moved,
             appended: true,
         }))
+    }
+
+    fn resumes_undo(&self, head: &Head, actions: &[Action]) -> bool {
+        let registry = self.registry();
+        let replay = Replay {
+            registry: &registry,
+            options: self.config().replay,
+        };
+        let mut revisions = head.document.revisions.clone();
+        for action in actions {
+            *revisions.entry(action.scope.clone()).or_default() += 1;
+        }
+        replay.resumes_undo(&head.document, &revisions)
+    }
+
+    /// Replay the rows after a keyframe together with new edits. The result
+    /// also has the accounts of the rows that it moves.
+    async fn replay_tail(
+        &self,
+        mut from: Kept,
+        (tail, accounts): Tail,
+        actions: &[Action],
+        middle: bool,
+        guards: &mut Commit,
+    ) -> Result<Option<(Late, SubjectBindings)>> {
+        if !Box::pin(self.fill(&mut from.document, from.links)).await? {
+            return Ok(None);
+        }
+        let every = tail.iter().map(|row| &row.action).chain(actions);
+        let every: Vec<_> = every.cloned().collect();
+        let Some(checkpoint) = from.checkpoint else {
+            return Ok(None);
+        };
+        let state = &from.document.state;
+        let groups = self.memberships_after(&checkpoint, state, &every, guards);
+        let Some(groups) = groups.await? else {
+            return Ok(None);
+        };
+        let evidence = Evidence {
+            bindings: accounts,
+            groups,
+        };
+        let (registry, actions) = (self.registry(), actions.to_vec());
+        let options = self.config().replay;
+        let max_rewind = self.config().max_rewind;
+        let late = self.compute(move || {
+            let replay = Replay {
+                registry: &registry,
+                options,
+            };
+            let edit = LateEdit {
+                actions: &actions,
+                tail: &tail,
+                max_rewind,
+                middle,
+            };
+            let (doc, targets) = (&from.document, &from.targets);
+            let late = replay.insert_late(&checkpoint, doc, targets, edit, &evidence)?;
+            Ok(late.map(|late| {
+                let moved = moved_accounts(&late.suffix.delta, &evidence.bindings);
+                (late, moved)
+            }))
+        });
+        late.await
+    }
+
+    /// The last operations of a document. A search for what the user did last
+    /// rarely needs the whole history.
+    pub(crate) async fn recent<'a>(
+        &'a self,
+        key: &'a DocumentKey,
+        actions: &'a [Action],
+        undo: Option<(&'a str, usize)>,
+    ) -> Result<Recent<'a>> {
+        let (id, branch) = (&key.document_id, &key.branch);
+        let added = actions.iter().filter(|a| !is_header(&a.kind));
+        let added = added.map(|a| a.operation_id(key));
+        let added: Vec<_> = added.collect();
+        // An earlier retraction can name an action that is there already.
+        let again = !added.is_empty() && self.store().has_operations(id, branch, &added).await?;
+        let head = self.head(key).await?.1;
+        Ok(Recent {
+            reactor: self,
+            key,
+            actions,
+            undo,
+            head: head.filter(|head| head.checkpoint.is_some() && !again),
+            back: Back::default(),
+        })
     }
 
     /// The rows after a keyframe of this head. `None` if only the events before
@@ -345,39 +470,83 @@ impl Reactor {
         Ok(Some((tail, accounts)))
     }
 
-    /// The last keyframe that these actions can follow, and its place.
+    /// The next keyframe on the way back, and its place.
+    async fn step_back(
+        &self,
+        key: &DocumentKey,
+        head: &Head,
+        back: &mut Back,
+    ) -> Result<Option<(u64, Kept)>> {
+        /// Beyond this many keyframes the whole history costs no more.
+        const FRAMES: u32 = 16;
+        let place = match (back.last, back.newest) {
+            (Some(last), Some(newest)) => {
+                let distance = if back.steps <= 4 { 0 } else { newest - last };
+                last.checked_sub(distance.saturating_add(1))
+            }
+            _ => Some(u64::MAX),
+        };
+        let Some(place) = place.filter(|_| back.steps < FRAMES) else {
+            return Ok(None);
+        };
+        let Some((at, kept, links)) = self.keyframe_before(key, head, place).await? else {
+            return Ok(None);
+        };
+        // A link between them would also need a new position.
+        if links != Some(head.links) {
+            return Ok(None);
+        }
+        back.steps += 1;
+        back.newest = back.newest.or(Some(at));
+        back.last = Some(at);
+        Ok(Some((at, kept)))
+    }
+    /// The last keyframe that these actions can follow, and the rows after it.
     async fn stored_before(
         &self,
         key: &DocumentKey,
         head: &Head,
         actions: &[Action],
-    ) -> Result<Option<(u64, Kept)>> {
-        /// Beyond this many keyframes the whole history costs no more.
-        const FRAMES: u32 = 16;
-        let options = self.config().replay;
-        let mut place = u64::MAX;
-        let mut newest = None;
-        for steps in 0..FRAMES {
-            let Some((at, kept, links)) = self.keyframe_before(key, head, place).await? else {
-                return Ok(None);
-            };
-            // A link between them would also need a new position.
-            if links != Some(head.links) {
-                return Ok(None);
+    ) -> Result<Option<(Kept, Tail)>> {
+        let mut back = Back::default();
+        while let Some((at, kept)) = self.step_back(key, head, &mut back).await? {
+            if self.precedes(&kept, actions)
+                && let Some(start) = self.start_at(key, head, actions, at, kept).await?
+            {
+                return Ok(Some(start));
             }
-            let before = kept.checkpoint.as_ref();
-            if before.is_some_and(|checkpoint| checkpoint.can_append(options, actions)) {
-                return Ok(Some((at, kept)));
-            }
-            // First one by one, and then with twice the distance each time.
-            let newest = *newest.get_or_insert(at);
-            let distance = if steps < 4 { 0 } else { newest - at };
-            let Some(next) = at.checked_sub(distance.saturating_add(1)) else {
-                return Ok(None);
-            };
-            place = next;
         }
         Ok(None)
+    }
+    /// Whether all of these actions sort after this state.
+    fn precedes(&self, from: &Kept, actions: &[Action]) -> bool {
+        let options = self.config().replay;
+        let checkpoint = from.checkpoint.as_ref();
+        checkpoint.is_some_and(|checkpoint| checkpoint.precedes(options, actions))
+    }
+    /// A state and the rows after it, if these actions and the rows need nothing
+    /// from before it. A retraction needs its target.
+    async fn start_at(
+        &self,
+        key: &DocumentKey,
+        head: &Head,
+        actions: &[Action],
+        at: u64,
+        from: Kept,
+    ) -> Result<Option<(Kept, Tail)>> {
+        let Some(tail) = self.tail(key, head, at, &from).await? else {
+            return Ok(None);
+        };
+        let rows = tail.0.iter().map(|row| &row.action).chain(actions);
+        // A target that is nowhere in the log can still arrive.
+        let missing = unmet(rows).into_iter().map(|(scope, target)| {
+            ph_wire::operation_id(&key.document_id, scope, &key.branch, target)
+        });
+        let missing: Vec<_> = missing.collect();
+        let (id, branch) = (&key.document_id, &key.branch);
+        let earlier =
+            !missing.is_empty() && self.store().has_operations(id, branch, &missing).await?;
+        Ok((!earlier).then_some((from, tail)))
     }
 
     /// The same without a keyframe, for example if one of the first operations
@@ -388,7 +557,7 @@ impl Reactor {
         key: &DocumentKey,
         head: &Head,
         actions: &[Action],
-    ) -> Result<Option<(u64, Kept)>> {
+    ) -> Result<Option<(Kept, Tail)>> {
         let kind = &head.document.header.document_type;
         let interval = self.config().keyframes.rule(kind).interval as usize;
         let times = actions.iter().map(|a| parse_millis(&a.timestamp_utc_ms));
@@ -423,10 +592,11 @@ impl Reactor {
         };
         let log = self.log_through(key, Some(head), at).await?;
         let (_, before) = Box::pin(self.derive(key, log, &mut Commit::default())).await?;
-        let options = self.config().replay;
-        let checkpoint = before.checkpoint.as_ref();
-        let follows = checkpoint.is_some_and(|cp| cp.can_append(options, actions));
-        Ok(follows.then(|| (at, Kept::new(before))))
+        let before = Kept::new(before);
+        if !self.precedes(&before, actions) {
+            return Ok(None);
+        }
+        self.start_at(key, head, actions, at, before).await
     }
 
     /// One for each scope that reached a multiple of the interval since

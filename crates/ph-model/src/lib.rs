@@ -166,6 +166,7 @@ pub struct Model {
     contract: Arc<contract::Contract>,
     reducer: Arc<Reducer>,
     batch: Option<Arc<Batch>>,
+    ignores_context: bool,
     validates_input: bool,
     raw_dispatch: bool,
     input_validator: Option<Arc<InputValidator>>,
@@ -198,6 +199,7 @@ impl Model {
             contract: Arc::new(contract),
             reducer: Arc::new(reduce),
             batch: None,
+            ignores_context: false,
             validates_input: false,
             raw_dispatch: false,
             input_validator: None,
@@ -218,6 +220,19 @@ impl Model {
     pub fn with_host_input_validation(mut self) -> Self {
         self.validates_input = true;
         self
+    }
+
+    /// The reducer never reads the context of [`Model::reduce`]. The state of a
+    /// scope then depends only on the operations of that scope, so an undo can
+    /// start at a later state than the first one.
+    pub fn without_context(mut self) -> Self {
+        self.ignores_context = true;
+        self
+    }
+
+    /// Whether a reduction can depend on the state of another scope.
+    pub fn reads_other_scopes(&self) -> bool {
+        !self.ignores_context || self.batch.is_some()
     }
 
     /// Replay any state that the reducers and upgrades return. TypeScript

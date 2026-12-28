@@ -1,4 +1,6 @@
-use ph_history::{History, Retractions, grouped_targets, positional, targets};
+use ph_history::{
+    History, Retractions, grouped_targets, positional, recent_targets, targets, undoable,
+};
 use ph_wire::{Action, DocumentKey, Operation};
 use serde_json::json;
 
@@ -77,6 +79,28 @@ fn group_retracts_content_without_replaying_undo_commands() {
     insert(&mut h, make("d", Some("c~ug:X"))).unwrap();
     insert(&mut h, make("e", Some("b~ug:X"))).unwrap();
     assert_eq!(grouped_targets(&h.effective(), &applied, true), ["e", "d"]);
+}
+#[test]
+fn the_last_rows_tell_when_an_undo_needs_earlier_ones() {
+    let mut h = History::default();
+    let ids = ["a", "b~ug:X", "c~ug:X", "d"];
+    for id in ids {
+        insert(&mut h, make(id, None)).unwrap();
+    }
+    insert(&mut h, make("e", Some("d"))).unwrap();
+    let applied = ids.map(str::to_owned).into_iter().collect();
+    let rows = h.effective();
+    let group = ["c~ug:X", "b~ug:X"].map(str::to_owned).to_vec();
+    assert_eq!(grouped_targets(&rows, &applied, false), group);
+    // An earlier row could belong to the group, or be the edit to undo.
+    for (first, undo) in [(0, Some(group)), (1, None), (2, None), (3, None)] {
+        assert_eq!(recent_targets(&rows[first..], &applied, false), undo);
+        let redo = recent_targets(&rows[first..], &applied, true);
+        assert_eq!(redo, Some(vec!["e".to_owned()]));
+    }
+    // An edit after the last undo leaves nothing to do again.
+    assert_eq!(recent_targets(&rows[2..4], &applied, true), Some(vec![]));
+    assert_eq!((undoable(&rows), undoable(&rows[3..])), (3, 0));
 }
 #[test]
 fn denied_and_duplicated_retractions_do_not_suppress_content() {

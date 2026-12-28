@@ -176,7 +176,7 @@ pub(crate) struct Decisions {
 
 /// What the reduction of an edit needs beside the document.
 struct Edits<'a> {
-    /// The document after its first upgrade.
+    /// The document after its first upgrade, or before a suffix.
     seed: Option<Document>,
     /// Retraction targets, also those that did not arrive yet.
     named: HashSet<(String, String)>,
@@ -359,8 +359,9 @@ impl<'a> Replay<'a> {
     }
 
     /// Both cold replay and the guarded append path execute this same loop.
-    /// A suffix can contain no retractions. Targets from the prefix survive
-    /// until an accepted content edit supplies a new undo target.
+    /// Targets from the prefix survive until an accepted content edit supplies
+    /// a new undo target. A retraction in a suffix reduces the suffix again, so
+    /// its target must not be in the prefix.
     pub(crate) fn reduce_ordered(
         &self,
         document: Document,
@@ -378,6 +379,9 @@ impl<'a> Replay<'a> {
         };
         let mut p = Projection::new(document, previous, rows.len());
         let mut edits = Edits::new(decided);
+        if p.document.ready() && rows.iter().any(|row| row.action.kind == "RETRACT") {
+            edits.seed = Some(p.document.clone());
+        }
         for (n, row) in rows.iter().enumerate() {
             let mut op = fresh(row);
             let a = &op.action;
@@ -512,8 +516,12 @@ impl<'a> Replay<'a> {
         for scope in [GLOBAL, LOCAL] {
             let rows: Vec<_> = p.rows.iter().filter(|r| r.action.scope == scope).collect();
             let next = targets(&rows, &p.applied);
-            if next.undo_target.is_some() || !p.targets.contains_key(scope) {
-                p.targets.insert(scope.into(), next);
+            let present = p.targets.entry(scope.into()).or_default();
+            // Without an edit to undo here, the search goes on in the prefix.
+            if next.undo_target.is_some() {
+                *present = next;
+            } else if next.redo_target.is_some() {
+                present.redo_target = next.redo_target;
             }
             if p.document.ready() {
                 p.hash(scope)?;
@@ -658,7 +666,10 @@ impl<'a> Replay<'a> {
             .collect();
         let resolved = Retractions::resolve(&rows);
         let mut last_error = None;
-        let mut reduction = Reduction::upgraded(&document);
+        let mut reduction = match p.rows.first() {
+            Some(first) if genesis_rank(first) < 2 => Reduction::upgraded(&document),
+            _ => Reduction::default(),
+        };
         let stays = |row: &Operation| {
             row.action.kind != "RETRACT"
                 && row.denied_reason.is_none()

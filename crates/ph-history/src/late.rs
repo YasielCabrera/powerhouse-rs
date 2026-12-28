@@ -1,12 +1,14 @@
 //! An operation that sorts before the last ones needs no replay from the
 //! beginning. A checkpoint before it and the rows since then are sufficient.
+//! The same is true for a retraction with a checkpoint before its target.
 use crate::{
-    Checkpoint, Delta, Document, Evidence, Projection, Replay, Suffix, Targets,
+    Checkpoint, Delta, Document, Evidence, Projection, Replay, Suffix, Targets, model_at,
+    retraction::retracts,
     stream::{merged_order, positional},
 };
 use anyhow::{Context, Result};
-use ph_wire::{Action, GLOBAL, LOCAL, Operation};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use ph_wire::{AUTH, Action, DOCUMENT, GLOBAL, LOCAL, Operation};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A document as a physical prefix of its log gives it.
 pub struct Prefix {
@@ -16,9 +18,10 @@ pub struct Prefix {
     /// The last row of the prefix. It is one of the new rows.
     pub anchor: Operation,
 }
-/// Edits of the content that sort after a checkpoint, but before some of the
-/// rows that follow it.
+/// Edits of the content that sort after a checkpoint, but not all of them after
+/// the rows that follow it, or with a retraction.
 pub struct LateEdit<'a> {
+    /// Without any, the result is the one of the rows since the checkpoint.
     pub actions: &'a [Action],
     /// All physical rows since the checkpoint.
     pub tail: &'a [Operation],
@@ -68,12 +71,44 @@ fn same_hashes(tail: &[Operation], rows: &[Operation], delta: &Delta) -> bool {
     true
 }
 
+/// Whether no retraction among the first rows names one of the others.
+fn independent(rows: &[&Operation], others: &[&Operation]) -> bool {
+    let named = rows.iter().filter_map(|row| {
+        let target = retracts(&row.action)?;
+        Some((row.action.scope.as_str(), target))
+    });
+    let named: HashSet<_> = named.collect();
+    let is_named =
+        |row: &&Operation| named.contains(&(row.action.scope.as_str(), row.action.id.as_str()));
+    named.is_empty() || !others.iter().any(is_named)
+}
+
 impl Replay<'_> {
+    /// Whether an undo in this document can start at a later state than the
+    /// first one. `revisions` are the ones after the undo.
+    ///
+    /// A complete replay reduces the scope of a retraction again from the first
+    /// state, with every other scope as it was then. A reducer that looks at
+    /// another scope finds the same there only if nothing changed it. A
+    /// migration gets the whole document, so an upgraded document always needs
+    /// the complete replay. Without an upgrade and without relationships, only
+    /// the two operations that create a document are in its own scope.
+    pub fn resumes_undo(&self, doc: &Document, revisions: &BTreeMap<String, u32>) -> bool {
+        let count = |scope: &str| revisions.get(scope).copied().unwrap_or_default();
+        let unchanged = |scope: &str| count(scope) == 0;
+        let alone = || unchanged(AUTH) && (unchanged(GLOBAL) || unchanged(LOCAL));
+        count(DOCUMENT) == 2
+            && model_at(self.registry, &doc.header.document_type, doc.version())
+                .is_ok_and(|model| !model.reads_other_scopes() || alone())
+    }
+
     /// The same result as a complete replay with these edits. `None` if only
     /// that replay can tell, for example after a change of the permissions or
     /// of the reducer.
     ///
-    /// The caller has the same duties as for `append_new`.
+    /// The caller has the same duties as for `append_new`. It also verifies
+    /// that the prefix has no target of a retraction in the tail or in the
+    /// actions, see [`unmet`](crate::unmet).
     pub fn insert_late(
         &self,
         checkpoint: &Checkpoint,
@@ -86,10 +121,10 @@ impl Replay<'_> {
         self.options.check()?;
         let follows = |action: &Action| {
             matches!(action.scope.as_str(), GLOBAL | LOCAL)
-                && checkpoint.can_append(self.options, std::slice::from_ref(action))
+                && (action.kind != "RETRACT" || retracts(action).is_some_and(|id| !id.is_empty()))
+                && checkpoint.precedes(self.options, std::slice::from_ref(action))
         };
-        if actions.is_empty()
-            || !actions.iter().all(follows)
+        if !actions.iter().all(follows)
             || !tail.iter().all(|row| follows(&row.action))
             || !checkpoint.valid(doc, targets)
             || !doc.fits(self.registry)
@@ -130,14 +165,21 @@ impl Replay<'_> {
                 revisions.insert(scope.into(), next);
             }
         }
+        let mut every = tail.iter().map(|row| &row.action).chain(actions);
+        if every.any(|action| action.kind == "RETRACT") && !self.resumes_undo(doc, &revisions) {
+            return Ok(None);
+        }
         delta.rows.sort_by(merged_order);
         let mut rows: Vec<_> = kept.iter().chain(&delta.rows).collect();
         rows.sort_by(|a, b| merged_order(a, b));
         let last = rows
             .iter()
             .rposition(|row| delta.incoming.contains(&row.id));
-        let later = rows.split_off(last.context("missing late action")? + 1);
-        let anchor = rows.last().copied().context("missing late action")?.clone();
+        let mut later = rows.split_off(last.map_or(rows.len(), |last| last + 1));
+        if !independent(&rows, &later) || !independent(&later, &rows) {
+            rows.append(&mut later);
+        }
+        let anchor = rows.last().copied().cloned();
 
         // The log has exactly these rows at some time if it already moved the
         // later ones. Each scope moves with the first new action in it.
@@ -160,8 +202,8 @@ impl Replay<'_> {
             return Ok(None);
         }
         let mut next = cover(checkpoint, &first.rows)?;
-        let middle = match edit.middle && is_prefix && !later.is_empty() {
-            true => {
+        let middle = match anchor {
+            Some(anchor) if edit.middle && is_prefix && !later.is_empty() => {
                 let mut checkpoint = next.clone();
                 checkpoint.seal_for(&first.document, &first.targets)?;
                 Some(Prefix {
@@ -171,7 +213,7 @@ impl Replay<'_> {
                     anchor,
                 })
             }
-            false => None,
+            _ => None,
         };
         let projection = match later.is_empty() {
             true => first,

@@ -71,7 +71,8 @@ pub fn drive() -> Result<Model> {
         .local::<Availability>("sharing", "setAvailableOffline", |_, _, _| Ok(()))
         .build()?;
     let definition = declared.definition().clone();
-    Ok(Model::new(definition, 1, reduce_drive)?.with_raw_dispatch())
+    let model = Model::new(definition, 1, reduce_drive)?;
+    Ok(model.with_raw_dispatch().without_context())
 }
 /// TypeScript's reducer checks no input and refuses no action. `ph-drive`
 /// applies the actions that place files and folders.
