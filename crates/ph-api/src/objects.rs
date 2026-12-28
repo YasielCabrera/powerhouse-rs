@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock},
     time::Duration,
 };
@@ -67,18 +68,42 @@ enum Question {
     /// Which of these things does the object have? The answer is for the route
     /// of a request, and never for a caller.
     Holds(Names),
-    /// A part of a search for the caller with this credential.
+    /// A part of a search for the caller with this credential, or for `work`.
     Find {
         authorization: Option<String>,
+        #[serde(default)]
+        work: Option<Work>,
         filter: Filter,
         after: Option<String>,
         limit: usize,
+    },
+    /// Which of these documents does the object have for the caller with this
+    /// credential, or for `work`? The names are IDs or slugs.
+    Named {
+        authorization: Option<String>,
+        #[serde(default)]
+        work: Option<Work>,
+        filter: Filter,
+        names: Vec<String>,
+        by_slug: bool,
     },
     /// What changed since the object asked the home last.
     Shared {
         groups: BTreeMap<String, GroupPlace>,
         credentials: Option<u64>,
     },
+}
+/// Work of the server itself, for which no caller sent a credential. The
+/// objects are one server, so the other one takes its word.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Work {
+    /// It has the access of everybody.
+    Anyone,
+    /// A workflow acts for this person.
+    Person(Subject),
+    /// A processor sees every document.
+    Processor,
 }
 /// The names in a request that belong to one object.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -123,6 +148,13 @@ impl Names {
 struct Found {
     documents: Vec<Document>,
     next: Option<String>,
+}
+/// The documents that a list of names finds.
+#[derive(Default, Serialize, Deserialize)]
+struct Named {
+    documents: BTreeMap<String, Document>,
+    /// The names of those that did not fit into the answer.
+    left: BTreeSet<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Shared {
@@ -417,13 +449,12 @@ impl Host {
             Question::Holds(names) => serde_json::to_string(&self.holds(&names).await?)?,
             Question::Find {
                 authorization,
+                work,
                 filter,
                 after,
                 limit,
             } => {
-                let identity = self.authenticate_request(authorization.as_deref()).await?;
-                self.admit(&identity).await?;
-                let ctx = self.request(identity);
+                let ctx = self.asker(authorization, work).await?;
                 let after = after.as_deref();
                 let (mut documents, mut next) = ctx.find_here(&filter, after, limit).await?;
                 // The place of the last one comes from the list, because the
@@ -433,10 +464,50 @@ impl Host {
                 }
                 serde_json::to_string(&Found { documents, next })?
             }
+            Question::Named {
+                authorization,
+                work,
+                filter,
+                names,
+                by_slug,
+            } => {
+                let ctx = self.asker(authorization, work).await?;
+                let mut found = ctx.named_here(&filter, &names, by_slug).await?;
+                let order = names
+                    .iter()
+                    .filter(|name| found.documents.contains_key(*name));
+                let order: Vec<_> = order.cloned().collect();
+                let documents: Vec<_> = order.iter().map(|name| &found.documents[name]).collect();
+                if let Some(limit) = fitting(documents)? {
+                    for name in order.into_iter().skip(limit) {
+                        found.documents.remove(&name);
+                        found.left.insert(name);
+                    }
+                }
+                serde_json::to_string(&found)?
+            }
             Question::Shared {
                 groups,
                 credentials,
             } => serde_json::to_string(&self.share(groups, credentials).await?)?,
+        })
+    }
+    /// The access for a search that another object asks for.
+    async fn asker(
+        &self,
+        authorization: Option<String>,
+        work: Option<Work>,
+    ) -> Result<crate::RequestContext> {
+        let Some(work) = work else {
+            let identity = self.authenticate_request(authorization.as_deref()).await?;
+            self.admit(&identity).await?;
+            return Ok(self.request(identity));
+        };
+        self.renew().await?;
+        Ok(match work {
+            Work::Anyone => self.request(Default::default()),
+            Work::Person(person) => self.acting_for(person),
+            Work::Processor => self.processor_context(),
         })
     }
     async fn share(
@@ -678,11 +749,18 @@ pub(crate) fn addressed(headers: &HeaderMap) -> bool {
     let mut named = headers.get_all("drive-id").iter();
     named.any(|id| !id.is_empty())
 }
+fn weigh<'a>(documents: impl IntoIterator<Item = &'a Document>) -> Result<usize> {
+    let mut bytes = 0;
+    for document in documents {
+        bytes += Weight::measure(document)?.bytes();
+    }
+    Ok(bytes)
+}
 /// How many of these documents one answer can have, at least one. `None` if it
 /// can have all.
-fn fitting(documents: &[Document]) -> Result<Option<usize>> {
+fn fitting<'a>(documents: impl IntoIterator<Item = &'a Document>) -> Result<Option<usize>> {
     let mut bytes = 0;
-    for (n, document) in documents.iter().enumerate() {
+    for (n, document) in documents.into_iter().enumerate() {
         bytes += Weight::measure(document)?.bytes();
         if n > 0 && bytes > PAGE_BYTES {
             return Ok(Some(n));
@@ -724,6 +802,117 @@ impl crate::RequestContext {
             && filter.document_type.is_some()
             && self.identity.asks_everywhere()
     }
+    /// The same for a search of package code. It also runs in the background,
+    /// and in every object.
+    pub fn package_searches_objects(&self, filter: &Filter) -> bool {
+        self.host.objects.is_some()
+            && self.identity.names_no_drive()
+            && filter.parent_id.is_none()
+            && filter.document_type.is_some()
+    }
+    /// How another object finds out who asks.
+    fn asks_as(&self) -> (Option<String>, Option<Work>) {
+        if let Some(bearer) = &self.identity.bearer {
+            return (Some(bearer.to_string()), None);
+        }
+        let work = self.identity.is_work().then(|| {
+            if self.server {
+                Work::Processor
+            } else if self.acting {
+                Work::Person(self.subject.clone())
+            } else {
+                Work::Anyone
+            }
+        });
+        (None, work)
+    }
+    async fn named_here(&self, filter: &Filter, names: &[String], by_slug: bool) -> Result<Named> {
+        self.valid()?;
+        let work = async {
+            let readable = self.reader();
+            let mut found = self.view.named(names, by_slug, filter, &readable).await?;
+            let ids: Vec<_> = found.iter().map(|(_, id)| id.clone()).collect();
+            let branch = filter.branch.as_deref().unwrap_or("main");
+            let scopes = filter.scopes.as_deref();
+            let (documents, read) = self.view.documents(&ids, branch, scopes).await?;
+            let left = found.split_off(read).into_iter().map(|(name, _)| name);
+            let names: BTreeMap<_, _> = found.into_iter().map(|(name, id)| (id, name)).collect();
+            let documents = documents.into_iter().filter_map(|document| {
+                let name = names.get(&document.header.id)?.clone();
+                Some((name, document))
+            });
+            anyhow::Ok(Named {
+                documents: documents.collect(),
+                left: left.collect(),
+            })
+        };
+        let found = self.host.reactor.in_turn(work).await?;
+        self.valid()?;
+        Ok(found)
+    }
+    /// The documents with these IDs or slugs for package code, in the order of
+    /// the list and from this place in it. The second value is the place of the
+    /// next page. A document that the caller cannot read leaves no gap.
+    pub async fn find_named(
+        &self,
+        filter: &Filter,
+        names: &[String],
+        by_slug: bool,
+        range: Range<usize>,
+    ) -> Result<(Vec<Document>, Option<usize>)> {
+        let objects = self.host.objects.as_ref();
+        let objects = objects.filter(|_| self.identity.names_no_drive());
+        let (mut place, mut page) = (range.start.min(names.len()), vec![]);
+        let (mut bytes, mut alone) = (0, false);
+        while place < names.len() && page.len() < range.len() && bytes < PAGE_BYTES {
+            let most = if alone { 1 } else { range.len() - page.len() };
+            let end = names.len().min(place + most);
+            let part = &names[place..end];
+            let mut found = self.named_here(filter, part, by_slug).await?;
+            bytes += weigh(found.documents.values())?;
+            for object in objects.into_iter().flat_map(|objects| objects.others()) {
+                let known = |name: &&String| {
+                    found.documents.contains_key(*name) || found.left.contains(*name)
+                };
+                let names: Vec<_> = part.iter().filter(|name| !known(name)).cloned().collect();
+                if names.is_empty() {
+                    break;
+                }
+                if bytes >= PAGE_BYTES {
+                    found.left.extend(names);
+                    break;
+                }
+                let (authorization, work) = self.asks_as();
+                let question = Question::Named {
+                    authorization,
+                    work,
+                    filter: filter.clone(),
+                    names,
+                    by_slug,
+                };
+                let objects = self.host.objects.as_ref().context("this is one object")?;
+                let more: Named = objects.ask(object, &question).await?;
+                bytes += weigh(more.documents.values())?;
+                found.documents.extend(more.documents);
+                found.left.extend(more.left);
+            }
+            alone = page.is_empty() && found.left.contains(&part[0]);
+            if alone {
+                // The others had no room for it.
+                bytes = 0;
+                continue;
+            }
+            for name in part {
+                if found.left.contains(name) {
+                    return Ok((page, Some(place)));
+                }
+                page.extend(found.documents.remove(name));
+                place += 1;
+            }
+        }
+        self.valid()?;
+        Ok((page, (place < names.len()).then_some(place)))
+    }
     /// The documents of a type in all objects, one object after the other. The
     /// cursor has the number of an object and a place in its list, so a new
     /// document does not move the others from one page to the next.
@@ -745,18 +934,19 @@ impl crate::RequestContext {
             }
             None => return Err(invalid().into()),
         };
-        let mut documents = vec![];
+        let (mut documents, mut bytes) = (vec![], 0);
         while object < objects.count {
             let left = limit - documents.len();
-            if left == 0 {
+            if left == 0 || bytes >= PAGE_BYTES {
                 return Ok((documents, Some(format!("{object}."))));
             }
             let (found, next) = if object == objects.own {
                 self.find_here(filter, after.as_deref(), left).await?
             } else {
-                let bearer = self.identity.bearer.as_ref();
+                let (authorization, work) = self.asks_as();
                 let question = Question::Find {
-                    authorization: bearer.map(|bearer| bearer.to_string()),
+                    authorization,
+                    work,
                     filter: filter.clone(),
                     after,
                     limit: left,
@@ -764,6 +954,7 @@ impl crate::RequestContext {
                 let found: Found = objects.ask(object, &question).await?;
                 (found.documents, found.next)
             };
+            bytes += weigh(&found)?;
             documents.extend(found);
             if let Some(place) = next {
                 return Ok((documents, Some(format!("{object}.{place}"))));

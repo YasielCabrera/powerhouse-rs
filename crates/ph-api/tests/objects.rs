@@ -11,7 +11,9 @@ use axum::{
 };
 use ph_api::{Api, ApiBuilder, HOME, Host, ModelGraph, Peers, async_trait};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{Action, Admission, Client, Creation, DocumentKey, GLOBAL, Grant, Principal, Reactor};
+use ph_sdk::{
+    Action, Admission, Client, Creation, DocumentKey, Filter, GLOBAL, Grant, Principal, Reactor,
+};
 use ph_store::MemoryStore;
 use ph_system_models::DRIVE;
 use ph_wire::Fault;
@@ -73,6 +75,9 @@ impl Pair {
         Self::with(2).await
     }
     async fn with(count: usize) -> Result<Self> {
+        Self::made(count, false).await
+    }
+    async fn made(count: usize, require_authenticated: bool) -> Result<Self> {
         let wire = Arc::new(Wire::default());
         let mut apis = vec![];
         // All of them have the key of the server.
@@ -94,6 +99,7 @@ impl Pair {
             let auth = Authorization::new(AuthorizationPolicy::Open, [], false);
             let credentials = Credentials::in_store(store).await?;
             let mut host = Host::new(reactor.clone(), auth, credentials);
+            host.require_authenticated = require_authenticated;
             if count > 1 {
                 host.join_objects(own, count, wire.clone()).await?;
             }
@@ -510,6 +516,136 @@ async fn a_search_over_all_objects_has_each_document_once() -> Result<()> {
         answer["errors"][0]["extensions"]["code"],
         "TRUST_UNAVAILABLE"
     );
+    Ok(())
+}
+
+/// The code of a package can also search in the background.
+#[tokio::test]
+async fn package_code_finds_documents_by_name_in_all_objects() -> Result<()> {
+    let pair = Pair::open().await?;
+    let (mut ids, mut slugs) = (vec![], vec![]);
+    for n in 0..6 {
+        let slug = format!("sprint-{n}");
+        let options = Creation {
+            slug: slug.clone(),
+            ..Default::default()
+        };
+        let client = pair.client(n % 2);
+        let doc = client.create(ph_examples::SPRINT, options).await?;
+        ids.push(doc.document().await?.header.id);
+        slugs.push(slug);
+    }
+    slugs.insert(2, "missing".into());
+    let filter = Filter {
+        document_type: Some(ph_examples::SPRINT.into()),
+        ..Default::default()
+    };
+    for object in [0, 1] {
+        let host = pair.host(object);
+        let ctx = host.request(host.authenticate_request(None).await?);
+        for (names, by_slug) in [(&ids, false), (&slugs, true)] {
+            let (mut found, mut place) = (vec![], Some(0));
+            while let Some(from) = place {
+                let range = from..from + 4;
+                let page = ctx.find_named(&filter, names, by_slug, range).await?;
+                assert_eq!(page.0.len(), if from == 0 { 4 } else { 2 });
+                found.extend(page.0.into_iter().map(|doc| doc.header.id));
+                place = page.1;
+            }
+            assert_eq!(found, ids);
+        }
+        assert!(ctx.package_searches_objects(&filter));
+        let page = ctx.find_in_objects(&filter, "", 10).await?;
+        assert_eq!((page.0.len(), page.1), (6, None));
+    }
+    // It never says that a document of a silent object is missing.
+    pair.down(1, true);
+    let host = pair.host(HOME);
+    let ctx = host.request(host.authenticate_request(None).await?);
+    assert!(ctx.find_named(&filter, &ids, false, 0..4).await.is_err());
+    assert_eq!(
+        ctx.find_named(&filter, &ids[..1], false, 0..4)
+            .await?
+            .0
+            .len(),
+        1
+    );
+    // A request that names a drive is only for the object of the drive.
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("drive-id", "drive".parse()?);
+    let identity = host.authenticate_request(None).await?;
+    let ctx = host.request(identity.for_request(&headers));
+    assert!(!ctx.package_searches_objects(&filter));
+    assert_eq!(ctx.find_named(&filter, &ids, false, 0..6).await?.0.len(), 3);
+    Ok(())
+}
+
+/// No caller sent a credential for it, and this server asks each one for it.
+#[tokio::test]
+async fn work_of_the_server_finds_documents_in_all_objects() -> Result<()> {
+    let pair = Pair::made(2, true).await?;
+    let group = pair.group().await?;
+    let guarded = pair.guarded(1, &group).await?.document_id;
+    let filter = Filter {
+        document_type: Some(ph_examples::SPRINT.into()),
+        ..Default::default()
+    };
+    let host = pair.host(HOME);
+    let member = ph_sdk::Subject {
+        address: Some(MEMBER.into()),
+        ..Default::default()
+    };
+    for (ctx, sees) in [
+        (host.request(Default::default()), false),
+        (host.acting_for(member), true),
+        (host.processor_context(), true),
+    ] {
+        let expected: &[&String] = if sees { &[&guarded] } else { &[] };
+        let names = std::slice::from_ref(&guarded);
+        let named = ctx.find_named(&filter, names, false, 0..9).await?.0;
+        let listed = ctx.find_in_objects(&filter, "", 9).await?.0;
+        for found in [named, listed] {
+            let ids: Vec<_> = found.iter().map(|doc| &doc.header.id).collect();
+            assert_eq!(ids, expected);
+        }
+    }
+    Ok(())
+}
+
+/// All of them together can need more memory than an object has.
+#[tokio::test]
+async fn a_page_from_several_objects_has_a_limit_for_its_size() -> Result<()> {
+    let pair = Pair::open().await?;
+    let mut ids = vec![];
+    for n in 0..6 {
+        let client = pair.client(1 - n % 2);
+        let doc = client.create_named(ph_examples::SPRINT, "Large").await?;
+        let goal = json!({"goal":"x".repeat(1_500_000)});
+        let goal = Action::new("SET_GOAL", goal);
+        client.apply(&doc.key(), goal).await?;
+        ids.push(doc.header.id);
+    }
+    let filter = Filter {
+        document_type: Some(ph_examples::SPRINT.into()),
+        ..Default::default()
+    };
+    let ctx = pair.host(HOME).request(Default::default());
+    let (mut found, mut place) = (vec![], Some(0));
+    while let Some(from) = place {
+        let page = ctx.find_named(&filter, &ids, false, from..from + 9).await?;
+        assert!((1..6).contains(&page.0.len()), "{}", page.0.len());
+        found.extend(page.0.into_iter().map(|doc| doc.header.id));
+        place = page.1;
+    }
+    assert_eq!(found, ids);
+    let (mut listed, mut cursor) = (BTreeSet::new(), Some(String::new()));
+    while let Some(from) = cursor {
+        let page = ctx.find_in_objects(&filter, &from, 9).await?;
+        assert!((1..6).contains(&page.0.len()), "{}", page.0.len());
+        listed.extend(page.0.into_iter().map(|doc| doc.header.id));
+        cursor = page.1;
+    }
+    assert_eq!(listed, ids.into_iter().collect());
     Ok(())
 }
 

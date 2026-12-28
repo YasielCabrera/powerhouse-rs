@@ -77,8 +77,18 @@ pub struct Identity {
     /// What the caller showed, for the other objects of this server. Each of
     /// them checks it again.
     pub(crate) bearer: Option<Arc<Zeroizing<String>>>,
-    /// The caller asks the whole server, and not one object of it.
-    everywhere: bool,
+    asks: Asks,
+}
+/// Which objects of the server a search asks.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Asks {
+    /// Nobody made a request. Only the code of a package asks all of them.
+    #[default]
+    Work,
+    /// A request that names no drive asks all of them.
+    Everywhere,
+    /// A request that names a drive is only for the object of the drive.
+    OneObject,
 }
 impl Identity {
     pub fn subject(&self) -> Subject {
@@ -91,12 +101,24 @@ impl Identity {
         self.claims.as_ref()
     }
     pub(crate) fn asks_everywhere(&self) -> bool {
-        self.everywhere
+        self.asks == Asks::Everywhere
+    }
+    /// No request came with it.
+    pub(crate) fn is_work(&self) -> bool {
+        self.asks == Asks::Work
+    }
+    /// The same as `asks_everywhere` for the code of a package, which can also
+    /// work in the background.
+    pub(crate) fn names_no_drive(&self) -> bool {
+        self.asks != Asks::OneObject
     }
     /// Let the lists of this caller go through all objects of the server,
     /// unless its request names a drive.
     pub fn for_request(mut self, headers: &axum::http::HeaderMap) -> Self {
-        self.everywhere = !crate::objects::addressed(headers);
+        self.asks = match crate::objects::addressed(headers) {
+            true => Asks::OneObject,
+            false => Asks::Everywhere,
+        };
         self
     }
 }
@@ -562,7 +584,7 @@ impl Host {
                 .authenticate_optional(header, seconds(), &self.tokens)?,
             remote: None,
             bearer: None,
-            everywhere: false,
+            asks: Asks::Work,
         })
     }
     pub fn websocket_identity(&self, params: &serde_json::Value) -> Result<Identity> {
@@ -583,7 +605,7 @@ impl Host {
                 claims: Some(claims),
                 remote: Some(remote),
                 bearer: None,
-                everywhere: false,
+                asks: Asks::Work,
             })
         } else {
             if header.is_some() {
@@ -604,7 +626,7 @@ impl Host {
             claims,
             remote,
             bearer: None,
-            everywhere: false,
+            asks: Asks::Work,
         })
     }
     /// Moves when a credential or the permissions change here. Another server
@@ -1231,9 +1253,9 @@ pub struct RequestContext {
     pub subject: Subject,
     pub(crate) view: View,
     /// Reads as the server. Only `Host::processor_context` sets it.
-    server: bool,
+    pub(crate) server: bool,
     /// The server writes for the subject. Only `Host::acting_for` sets it.
-    acting: bool,
+    pub(crate) acting: bool,
 }
 
 fn window<'a>(

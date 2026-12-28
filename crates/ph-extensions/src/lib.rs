@@ -26,6 +26,9 @@ mod node;
 mod plugin;
 pub use plugin::{NodePlugin, PluginServices, Replay};
 mod subgraph;
+#[cfg(test)]
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
 pub use calls::{Listeners, Services};
 #[cfg(feature = "native")]
 pub use database::{Database, Modules, Storage};

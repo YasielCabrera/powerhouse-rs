@@ -5,6 +5,8 @@ use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle};
 use ph_wire::Fault;
 use std::{collections::BTreeSet, ops::Range};
 mod drives;
+#[cfg(test)]
+mod finding;
 mod writes;
 
 fn key(args: &Value) -> Result<DocumentKey> {
@@ -56,10 +58,6 @@ fn page(values: Vec<Value>, paging: &Value) -> Result<Value> {
     let next = (range.end < values.len()).then(|| range.end.to_string());
     let values = values.into_iter().skip(range.start).take(range.len());
     answer(values.collect(), paging, next)
-}
-fn contains(list: &Value, id: &str) -> bool {
-    list.as_array()
-        .is_none_or(|v| v.iter().any(|item| item == id))
 }
 fn required<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
     args[name]
@@ -310,30 +308,48 @@ pub(crate) async fn service(
         "getJobStatus" => Ok(ph_sdk::job_info(&ctx.job(required(args, "id")?).await?)),
         "find" => {
             let search = &args["search"];
+            // TypeScript also takes an empty text for none.
+            let text = |value: &Value| {
+                let text = value.as_str().filter(|text| !text.is_empty());
+                text.map(str::to_owned)
+            };
             let filter = Filter {
-                branch: view["branch"].as_str().map(str::to_owned),
-                document_type: search["type"].as_str().map(str::to_owned),
-                parent_id: search["parentId"].as_str().map(str::to_owned),
+                branch: text(&view["branch"]),
+                document_type: text(&search["type"]),
+                parent_id: text(&search["parentId"]),
                 ..Default::default()
             };
-            let listed = search["ids"].is_array() || search["slugs"].is_array();
-            if !listed && (filter.document_type.is_some() || filter.parent_id.is_some()) {
-                let range = range(paging)?;
-                let (docs, next) = ctx.find_page(&filter, range).await?;
-                let docs = docs.into_iter().map(|doc| select(doc, view));
-                return answer(docs.collect(), paging, next.map(|next| next.to_string()));
-            }
-            let values = ctx
-                .find(&filter)
-                .await?
-                .into_iter()
-                .filter(|d| {
-                    contains(&search["ids"], &d.header.id)
-                        && contains(&search["slugs"], &d.header.slug)
-                })
-                .map(|d| select(d, view))
-                .collect();
-            page(values, paging)
+            let names = |key: &str| {
+                let names = serde_json::from_value::<Option<Vec<String>>>(search[key].clone());
+                names.with_context(|| format!("{key} of a search is a list of texts"))
+            };
+            let mut paging = paging.clone();
+            let (docs, next) = if let Some((names, by_slug)) =
+                match (names("ids")?, names("slugs")?) {
+                    (Some(_), Some(slugs)) if !slugs.is_empty() => {
+                        bail!("Cannot use both ids and slugs in the same search")
+                    }
+                    (Some(ids), _) => Some((ids, false)),
+                    (None, slugs) => slugs.map(|slugs| (slugs, true)),
+                } {
+                if paging["limit"].is_null() {
+                    // As in TypeScript, the page then has all of them.
+                    paging = json!({"cursor":paging["cursor"],"limit":names.len().max(1)});
+                }
+                let page = ctx.find_named(&filter, &names, by_slug, range(&paging)?);
+                let (docs, next) = page.await?;
+                (docs, next.map(|next| next.to_string()))
+            } else if ctx.package_searches_objects(&filter) {
+                let cursor = paging["cursor"].as_str().filter(|cursor| *cursor != "0");
+                let limit = page_size(&paging)?;
+                let page = ctx.find_in_objects(&filter, cursor.unwrap_or_default(), limit);
+                page.await?
+            } else {
+                let (docs, next) = ctx.find_page(&filter, range(&paging)?).await?;
+                (docs, next.map(|next| next.to_string()))
+            };
+            let docs = docs.into_iter().map(|doc| select(doc, view));
+            answer(docs.collect(), &paging, next)
         }
         "isServed" => {
             let scopes: Option<Vec<String>> = serde_json::from_value(view["scopes"].clone())?;

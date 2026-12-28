@@ -310,6 +310,7 @@ Usually nothing. All objects have one address, and the server finds the object o
 | --- | --- |
 | Queries and mutations of documents, also over MCP | The first object finds the documents and gives the request to their object |
 | `findDocuments` for a type, and `getDrives` | The first object asks all of them. The pages have the documents of one object after the other |
+| `find` in the code of a package, for a type, for `ids` or for `slugs` | The object of the code asks all of them, with the same access as in its own object |
 | Links to a drive, and sync peers of it | They work. The answer of `/d/<drive>` has a GraphQL address with the drive |
 | Subscriptions | Status 400 with the code `DRIVE_NEEDED`. Open one for each drive |
 | Upload of a file | Needs the drive or `documentId` in its JSON. **The attachment client of TypeScript sends neither**, and gets status 400 with `DRIVE_NEEDED` |
