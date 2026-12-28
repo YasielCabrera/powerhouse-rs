@@ -67,8 +67,10 @@ fn a_new_drive_needs_a_name_and_opens() -> Result<()> {
     window.write("Garden");
     assert!(!words(&mut window).contains("Drive name is required"));
     window.press(Key::Enter);
-    window.until("the drive", |shell| shell.page() == Page::Drive)?;
-    assert!(window.shell.dialog.is_none());
+    // The drive can appear before the answer that closes the dialog.
+    window.until("the drive without the dialog", |shell| {
+        shell.page() == Page::Drive && shell.dialog.is_none()
+    })?;
     assert_eq!(window.shell.data.drives.last().unwrap().title, "Garden");
     wait_for(&mut window, "New drive successfully added")?;
     // A click outside and Escape leave the dialog without a drive.
