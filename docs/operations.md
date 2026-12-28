@@ -2681,6 +2681,8 @@ A change of a group can also decide again about earlier edits. For example, a pe
 
 Stop the server and run `ph-rs doctor` with its settings, or [use `--url`](#maintain-a-running-server) while it runs. The command reads every operation, replays every document and compares the result with the stored records. It repairs nothing, and it does not create a store that is missing. A sound store gives a JSON report and exit code 0.
 
+A line that starts with `Warning:` is not a problem of the store. It names a document with a time such as `2026-01-02T03:04:05+02:00`, which earlier versions accepted. This server reads and syncs the document, and a TypeScript server refuses it.
+
 The report has the version of the tables in `schemaVersion`. A store of an earlier version of `ph-rs` can need migrations. The command does not run them. It prints their names, checks no document and exits with code 1:
 
 ```json

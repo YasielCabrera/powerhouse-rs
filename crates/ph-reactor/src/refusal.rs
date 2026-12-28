@@ -1,9 +1,9 @@
 //! What a store cannot keep. New writes are checked at admission. A job that
 //! the store refuses later fails, because it would be refused each time.
 use crate::{Action, DocumentKey, Operation, Reactor};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use ph_store::{MAX_JSON_DEPTH, Space, StoreError};
-use ph_wire::{AUTH, DOCUMENT, Fault, validate_name};
+use ph_wire::{AUTH, DOCUMENT, Fault, is_operation_time, validate_name};
 use serde_json::Value;
 
 /// The job, its result, the list of operations, the operation and the action
@@ -112,6 +112,19 @@ pub(crate) fn check_new(action: &Action) -> Result<()> {
                 return refuse(&format!("input.{name}"), "must be a text of 1 to 512 bytes");
             }
         }
+    }
+    let mut times = vec![action.timestamp_utc_ms.as_str()];
+    if action.scope == DOCUMENT && kind == "CREATE_DOCUMENT" {
+        times.extend(action.input["signing"]["createdAtUtcIso"].as_str());
+    }
+    for time in times {
+        ensure!(
+            is_operation_time(time),
+            Fault::INVALID_OPERATION_TIMESTAMP.because(format!(
+                "\"{}\" is not a time for a new operation. Use UTC with a Z at the end, such as 2026-01-02T03:04:05.678Z",
+                time.chars().take(LONGEST).collect::<String>()
+            ))
+        );
     }
     // The errors below name the type, which has a limit from here on.
     action.validate()?;

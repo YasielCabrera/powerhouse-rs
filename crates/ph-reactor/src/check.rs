@@ -14,7 +14,7 @@ use ph_drive::document_drive;
 use ph_history::{Document, Link, Projection};
 use ph_rt::time::Duration;
 use ph_store::{Commit, Entry, Event, StoreError, Stream};
-use ph_wire::{DOCUMENT, Operation};
+use ph_wire::{DOCUMENT, Operation, is_operation_time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -107,6 +107,8 @@ pub struct Check {
     /// Documents that a server would still check after a change of a group.
     /// Their stored results are not compared.
     pub waiting: Vec<Problem>,
+    /// Documents with a time that this server reads, and TypeScript refuses.
+    pub times: Vec<Problem>,
     /// How many more there are, if the report is a short one.
     pub more: usize,
 }
@@ -122,6 +124,7 @@ impl Check {
             &mut self.hashes,
             &mut self.uncertain,
             &mut self.waiting,
+            &mut self.times,
         ] {
             self.more += list.len().saturating_sub(most);
             list.truncate(most);
@@ -138,6 +141,7 @@ impl Check {
         self.problems.extend(other.problems);
         self.hashes.extend(other.hashes);
         self.uncertain.extend(other.uncertain);
+        self.times.extend(other.times);
         self.waiting.extend(other.waiting);
     }
     fn add(&mut self, document: &DocumentKey, reason: impl Into<String>) {
@@ -663,6 +667,19 @@ impl Reactor {
                 return Ok(None);
             }
         };
+        let operations = log.history.streams.values().flatten();
+        let mut foreign = operations.filter(|op| !is_operation_time(&op.action.timestamp_utc_ms));
+        if let Some(first) = foreign.next() {
+            check.times.push(Problem {
+                document: key.clone(),
+                position: Some((first.action.scope.clone(), first.index.into())),
+                reason: format!(
+                    "its time \"{}\" is not UTC with a Z at the end, as in {} more operations. A TypeScript server refuses the document",
+                    first.action.timestamp_utc_ms,
+                    foreign.count()
+                ),
+            });
+        }
         let saved = SavedRows::read(&log);
         let derived = self.derive(key, log, &mut Commit::default()).await;
         let (replayed, next) = match self.readable(derived).await? {

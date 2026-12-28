@@ -3,7 +3,7 @@ use crate::watched;
 use anyhow::{Context, Result};
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_reactor::{
-    Action, Check, Config, Creation, DocumentKey, MemoryStore, Problem, Reactor, Store,
+    Action, Admission, Check, Config, Creation, DocumentKey, MemoryStore, Problem, Reactor, Store,
 };
 use ph_store::Snapshot;
 use ph_system_models::document_drive;
@@ -451,5 +451,53 @@ async fn a_drive_of_an_earlier_version_is_uncertain() -> Result<()> {
     assert_eq!(places(&check.hashes), [at(&key, GLOBAL, 3)]);
     let reason = &check.hashes.first().context("no problem")?.reason;
     assert!(reason.contains("ADD_FOLDER"), "{reason}");
+    Ok(())
+}
+
+/// Earlier versions accepted a time with an offset from a client.
+#[tokio::test]
+async fn a_time_with_an_offset_stays_readable_and_is_named() -> Result<()> {
+    let r = open_with(MemoryStore::default(), 2)?;
+    let mut keys = vec![];
+    for _ in 0..2 {
+        let job = r.create(KIND, Creation::default()).await?;
+        keys.push(job.document().await?.key());
+    }
+    let fold = |time: &str| {
+        let mut action = Action::new("FOLD", json!({"by":1}));
+        action.timestamp_utc_ms = time.into();
+        action
+    };
+    let times = ["2100-01-02T03:04:05+02:00", "2100-01-02T03:04:05.678+00:00"];
+    for time in times {
+        let refused = r.execute(&keys[0], vec![fold(time)]).await.unwrap_err();
+        let fault = ph_wire::Fault::INVALID_OPERATION_TIMESTAMP;
+        assert!(fault.caused(&refused), "{refused:#}");
+    }
+    let mut actions = times.map(fold).to_vec();
+    for action in &mut actions {
+        r.identity().sign(&keys[0].document_id, action, "")?;
+    }
+    let peer = Admission::Peer {
+        channel: "earlier".into(),
+        document_type: KIND.into(),
+    };
+    let job = r.submit_as(&keys[0], actions, peer).await?;
+    job.readable().await?.ensure_applied()?;
+
+    let check = r.check().await?;
+    check.passed()?;
+    let [found] = check.times.as_slice() else {
+        anyhow::bail!("{:?}", check.times);
+    };
+    assert_eq!(found.document, keys[0]);
+    let text = found.to_string();
+    assert!(text.contains(times[0]) && text.contains("1 more"), "{text}");
+    r.execute(&keys[0], vec![Action::new("FOLD", json!({"by":1}))])
+        .await?
+        .ensure_applied()?;
+    r.rebuild_all().await?;
+    // The present version multiplies by 4 and adds 1, three times.
+    assert_eq!(r.local().require(&keys[0]).await?.state[GLOBAL]["n"], 21);
     Ok(())
 }
