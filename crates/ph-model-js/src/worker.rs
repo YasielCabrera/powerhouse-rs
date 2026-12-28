@@ -1,8 +1,9 @@
 use crate::{
     NodeOptions,
+    batch::Chain,
     host::{Engine, Fault, decode_reply},
 };
-use ph_model::{ModelError, Result, Value, limit};
+use ph_model::{ModelError, Result, Value, json, limit};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, ExitStatus, Stdio},
@@ -10,18 +11,34 @@ use std::{
     time::Duration,
 };
 
-const SCRIPT: &str = concat!(
+/// Runs the models of one package, and reduces [chains](Chain).
+pub(crate) const SCRIPT: &str = concat!(
     include_str!("../runtime.mjs"),
     "\n",
     include_str!("../loader.mjs"),
     "\n",
     include_str!("../lines.mjs"),
     "\n",
+    include_str!("../chain.mjs"),
+    "\n",
     include_str!("../host.mjs"),
     "\n",
     include_str!("../serve.mjs")
 );
-type Packet = (Vec<u8>, Sender<std::result::Result<Vec<u8>, Fault>>);
+type Lines = Sender<std::result::Result<Vec<u8>, Fault>>;
+struct Packet {
+    request: Vec<u8>,
+    /// Whether the answer has several lines. `END` ends the last one.
+    chain: bool,
+    reply: Lines,
+}
+/// No other line of `chain.mjs` ends with it, because each of them has an
+/// object, a list or a text at its end.
+const END: &[u8] = b"\"end\":true}\n";
+/// A chain ends after this time, and the next message has the rest.
+const CHAIN_TIME: Duration = Duration::from_secs(1);
+/// The same for the characters of the answers, which stay in memory.
+const CHAIN_ANSWERS: usize = 4 * 1024 * 1024;
 
 fn text(error: impl std::fmt::Display) -> String {
     format!("Node RPC: {error}")
@@ -34,6 +51,13 @@ fn exited(error: impl std::fmt::Display) -> Fault {
 }
 fn broken(error: impl std::fmt::Display) -> Fault {
     Fault::Broken(text(error))
+}
+
+type Answer = mpsc::Receiver<std::result::Result<Vec<u8>, Fault>>;
+
+fn too_large(max_frame: usize) -> String {
+    let what = "the answer of the model is too large";
+    text(limit(what, "maxMessageBytes", max_frame))
 }
 
 /// One synchronous request at a time. The writer also lives on the I/O thread
@@ -135,13 +159,16 @@ impl Worker {
                 // The pipe breaks when the process ended before it read the
                 // whole request.
                 let closed = |error| exited(format!("worker exited before reading: {error}"));
-                for (request, reply) in receiver {
-                    let answer = (|| {
+                for packet in receiver {
+                    let mut request = Some(packet.request);
+                    let mut line = || {
                         if let Some(module) = source.take() {
                             input.write_all(module).map_err(closed)?;
                         }
-                        input.write_all(&request).map_err(closed)?;
-                        input.flush().map_err(closed)?;
+                        if let Some(request) = request.take() {
+                            input.write_all(&request).map_err(closed)?;
+                            input.flush().map_err(closed)?;
+                        }
                         let mut response = Vec::new();
                         let n = output
                             .by_ref()
@@ -152,18 +179,23 @@ impl Worker {
                             return Err(exited("worker exited before responding"));
                         }
                         if n > max_frame {
-                            let what = "the answer of the model is too large";
-                            let cause = limit(what, "maxMessageBytes", max_frame);
-                            return Err(Fault::Overflow(text(cause)));
+                            return Err(Fault::Overflow(too_large(max_frame)));
                         }
                         if response.last() != Some(&b'\n') {
                             return Err(exited("worker exited before the end of its answer"));
                         }
                         Ok(response)
-                    })();
-                    let stop = answer.is_err();
-                    if reply.send(answer).is_err() || stop {
-                        break;
+                    };
+                    loop {
+                        let answer = line();
+                        let stop = answer.is_err();
+                        let last = answer.as_ref().is_ok_and(|line| line.ends_with(END));
+                        if packet.reply.send(answer).is_err() || stop {
+                            return;
+                        }
+                        if last || !packet.chain {
+                            break;
+                        }
                     }
                 }
             })
@@ -187,17 +219,38 @@ impl Worker {
     ) -> std::result::Result<Value, Fault> {
         let id = self.next_id;
         request["id"] = Value::from(id);
-        let mut bytes = request.to_string().into_bytes();
-        bytes.push(b'\n');
-        if bytes.len() > self.max_frame {
-            let what = format!("a call of {} bytes is too large", bytes.len());
+        let answer = self.send(request.to_string(), false)?;
+        self.receive(&answer, id, timeout, late)
+    }
+
+    fn send(&mut self, request: String, chain: bool) -> std::result::Result<Answer, Fault> {
+        let mut request = request.into_bytes();
+        request.push(b'\n');
+        if request.len() > self.max_frame {
+            let what = format!("a call of {} bytes is too large", request.len());
             let cause = limit(what, "maxMessageBytes", self.max_frame);
             return Err(Fault::Refused(text(cause)));
         }
         self.next_id += 1;
-        let (reply, result) = mpsc::channel();
-        self.sender.send((bytes, reply)).map_err(exited)?;
-        let frame = result
+        let (reply, answer) = mpsc::channel();
+        let packet = Packet {
+            request,
+            chain,
+            reply,
+        };
+        self.sender.send(packet).map_err(exited)?;
+        Ok(answer)
+    }
+
+    /// The next line of the answer.
+    fn receive(
+        &mut self,
+        answer: &Answer,
+        id: u64,
+        timeout: Duration,
+        late: String,
+    ) -> std::result::Result<Value, Fault> {
+        let frame = answer
             .recv_timeout(timeout)
             .unwrap_or_else(|error| {
                 Err(match error {
@@ -238,10 +291,41 @@ impl Worker {
     }
 }
 
-impl Engine for Worker {
-    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
+impl Worker {
+    fn late(&self) -> String {
         let seconds = format!("{} seconds", self.timeout.as_secs_f64());
-        let late = limit("worker timed out", "callSeconds", seconds);
-        self.request(request, self.timeout, late)
+        limit("worker timed out", "callSeconds", seconds)
+    }
+}
+
+impl Engine for Worker {
+    const CHAINS: bool = true;
+
+    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
+        self.request(request, self.timeout, self.late())
+    }
+
+    fn chain(&mut self, chain: &Chain, answers: &mut Vec<Value>) -> std::result::Result<(), Fault> {
+        let id = self.next_id;
+        let time = CHAIN_TIME.min(self.timeout);
+        let options = json!({
+            "id": id, "milliseconds": time.as_millis() as u64, "total": CHAIN_ANSWERS,
+            "limit": self.max_frame, "large": too_large(self.max_frame)
+        });
+        let options = options.to_string();
+        let request = format!("{},{}", &options[..options.len() - 1], &chain.text[1..]);
+        let answer = self.send(request, true)?;
+        // Some systems pass the lines on only after the last step.
+        let timeout = self.timeout + time;
+        loop {
+            let line = self.receive(&answer, id, timeout, self.late())?;
+            if line["end"] == true {
+                return Ok(());
+            }
+            if line["n"] != answers.len() || answers.len() == chain.steps {
+                return Err(broken("an answer belongs to another step"));
+            }
+            answers.push(line);
+        }
     }
 }

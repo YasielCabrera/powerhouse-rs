@@ -75,6 +75,115 @@ fn node_stores_the_rows_of_typescript() {
     matches_typescript(&model, true);
 }
 
+/// Reduce all actions in batches. Returns the number of messages, and the state
+/// and the error after each action.
+fn in_batches(
+    model: &Model,
+    state: &Value,
+    actions: &[Value],
+) -> (usize, Vec<(Value, Option<ModelError>)>) {
+    let mut states = json!({"auth":{},"document":{},"global":state,"local":{}});
+    let (mut calls, mut results) = (0, vec![]);
+    while results.len() < actions.len() {
+        let rest = &actions[results.len()..];
+        let answers = model.reduce_batch(&states, rest);
+        assert!((1..=rest.len()).contains(&answers.len()));
+        calls += 1;
+        for (action, answer) in rest.iter().zip(answers) {
+            let state = &mut states["global"];
+            let error = model.apply(state, &mut false, action, answer).err();
+            results.push((state.clone(), error));
+        }
+    }
+    (calls, results)
+}
+fn action(kind: &str, input: Value) -> Value {
+    json!({"id":"op","scope":"global","type":kind,"input":input})
+}
+
+#[test]
+fn a_batch_stores_the_rows_of_typescript() {
+    let model = ph_model_js::load(FIXTURE, "Reducers").unwrap().remove(0);
+    let cases = include_str!("../../../interop/reducer-cases.json");
+    let cases: Value = serde_json::from_str(cases).unwrap();
+    let rows = cases["rows"].as_array().unwrap();
+    let make = |row: &Value| action(row["type"].as_str().unwrap(), row["input"].clone());
+    let actions: Vec<_> = rows.iter().map(make).collect();
+    let (_, results) = in_batches(&model, model.initial("global"), &actions);
+    for (row, (state, error)) in rows.iter().zip(results) {
+        let name = &row["name"];
+        let error = error.map(|error| match error {
+            ModelError::Domain(e) => e.message,
+            ModelError::Invalid(message) => message,
+            error => panic!("{name}: {error}"),
+        });
+        let error = error.filter(|text| !text.is_empty());
+        assert_eq!(json!(error), row["expect"]["error"], "{name}");
+        assert_eq!(state, row["expect"]["state"], "{name}");
+        let hash = ph_wire::state_hash(&state).unwrap();
+        assert_eq!(hash, row["expect"]["hash"], "{name}");
+    }
+}
+
+#[test]
+fn a_thousand_actions_need_a_few_messages() {
+    let model = ph_model_js::load(FIXTURE, "Reducers").unwrap().remove(0);
+    let actions = vec![action("BUMP", json!({})); 1000];
+    let (calls, results) = in_batches(&model, model.initial("global"), &actions);
+    assert!(calls < 50, "{calls} messages");
+    assert_eq!(results[999].0["count"], 1000);
+    assert!(results.iter().all(|(_, error)| error.is_none()));
+}
+
+/// JavaScript writes some numbers in another way, and a single call changes all
+/// of them in the state.
+#[test]
+fn a_batch_writes_numbers_as_single_calls_do() {
+    let model = ph_model_js::load(FIXTURE, "Reducers").unwrap().remove(0);
+    for text in [
+        r#"{"count":1,"items":[],"site":null,"title":1.0}"#,
+        r#"{"count":1.0,"items":[-0.0,9007199254740993],"site":null,"title":null}"#,
+    ] {
+        let state: Value = serde_json::from_str(text).unwrap();
+        let (_, batch) = in_batches(&model, &state, &vec![action("BUMP", json!({})); 3]);
+        let mut single = state;
+        for (state, _) in batch {
+            single = send(&model, &single, "BUMP", json!({})).unwrap();
+            assert_eq!(state.to_string(), single.to_string());
+        }
+    }
+}
+
+/// The answers before the end of the process count. The action that ended it
+/// has the error, and the ones after it work.
+#[test]
+fn a_batch_that_ends_the_process_keeps_its_answers() {
+    let model = ph_model_js::load(FIXTURE, "Reducers").unwrap().remove(0);
+    let actions = ["BUMP", "EXIT", "BUMP"].map(|kind| action(kind, json!({})));
+    let (_, results) = in_batches(&model, model.initial("global"), &actions);
+    let counts: Vec<_> = results.iter().map(|(state, _)| &state["count"]).collect();
+    assert_eq!(counts, [1, 1, 2]);
+    let errors: Vec<_> = results.into_iter().map(|(_, error)| error).collect();
+    assert!(
+        matches!(&errors[..], [None, Some(ModelError::Stopped(_)), None]),
+        "{errors:?}"
+    );
+}
+
+/// An operator can allow only small messages. Then each action goes alone.
+#[test]
+fn a_batch_that_is_too_large_has_no_answer() {
+    let options = NodeOptions {
+        max_frame_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let model = options.load(FIXTURE, "Reducers").unwrap().remove(0);
+    let states = json!({"global":model.initial("global"),"local":{}});
+    let actions = vec![action("BUMP", json!({"text":"x".repeat(1000)})); 100];
+    assert!(model.reduce_batch(&states, &actions).is_empty());
+    assert_eq!(model.reduce_batch(&states, &actions[..10]).len(), 10);
+}
+
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 impl Write for Log {

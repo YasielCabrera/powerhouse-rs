@@ -10,13 +10,14 @@
 //! state. So each call is compared with the one that was answered, and an answer
 //! to another call is thrown away and asked for again.
 use crate::{
-    Calls, bind_calls, change::Change, decode_reply, other_scopes, valid_input, valid_scalars,
+    Calls, SCRIPT,
+    batch::{Reply, invalid, is_odd},
+    bind_calls, other_scopes, valid_input, valid_scalars,
 };
 use ph_model::{
     Model, ModelError, Result, Transition, Value, json,
     run::{Answers, Run, Script},
 };
-use serde::Deserialize;
 use serde_json::Map;
 use std::{
     collections::HashMap,
@@ -28,21 +29,8 @@ use std::{
     },
 };
 
-/// The program for the other side. It runs like the one of a native server,
-/// and also reduces a chain.
-pub const REMOTE_HOST: &str = concat!(
-    include_str!("../runtime.mjs"),
-    "\n",
-    include_str!("../loader.mjs"),
-    "\n",
-    include_str!("../lines.mjs"),
-    "\n",
-    include_str!("../chain.mjs"),
-    "\n",
-    include_str!("../host.mjs"),
-    "\n",
-    include_str!("../chain-serve.mjs")
-);
+/// The program for the other side. It is the one of a native server.
+pub const REMOTE_HOST: &str = SCRIPT;
 
 /// The calls for one message.
 pub struct RemoteChain {
@@ -110,9 +98,6 @@ impl Distant {
 /// The work of a run that asks has no result, so nobody sees this there.
 fn no_answer() -> ModelError {
     ModelError::Host("the caller of the model does not wait for its companion".into())
-}
-fn invalid(what: impl std::fmt::Display) -> ModelError {
-    ModelError::Host(format!("invalid answer of the companion: {what}"))
 }
 
 /// The most bytes of the answers for one piece of work.
@@ -315,31 +300,6 @@ impl Script for Chain {
     }
 }
 
-/// A line of `chain.mjs`.
-#[derive(Deserialize)]
-struct Reply {
-    #[serde(default)]
-    value: Option<Value>,
-    #[serde(default)]
-    change: Option<Change>,
-    #[serde(default)]
-    dispatches: Vec<Value>,
-    #[serde(default)]
-    error: Option<Value>,
-}
-impl Reply {
-    fn failure(&mut self) -> Result<()> {
-        match self.error.take() {
-            Some(error) => decode_reply(json!({ "error": error })).map(drop),
-            None => Ok(()),
-        }
-    }
-    fn value(mut self) -> Result<Value> {
-        self.failure()?;
-        self.value.ok_or_else(|| invalid("it has no value"))
-    }
-}
-
 impl Open {
     /// How a step names a state: a value of the message, or the state after an
     /// earlier step of it.
@@ -517,23 +477,12 @@ fn feed(value: &Value, hasher: &mut DefaultHasher, odd: &mut bool) {
         Value::Null => hasher.write_u8(0),
         Value::Bool(value) => hasher.write_u8(1 + u8::from(*value)),
         Value::Number(number) => {
-            const EXACT: u64 = 1 << 53;
             hasher.write_u8(3);
+            *odd |= is_odd(number);
             let (kind, bits) = match (number.as_u64(), number.as_i64(), number.as_f64()) {
-                (Some(n), ..) => {
-                    *odd |= n > EXACT;
-                    (0, n)
-                }
-                (_, Some(n), _) => {
-                    *odd |= n.unsigned_abs() > EXACT;
-                    (1, n as u64)
-                }
-                (.., n) => {
-                    let n = n.unwrap_or_default();
-                    // JavaScript writes it without a point.
-                    *odd |= n.fract() == 0.0 && n.abs() < 2f64.powi(64);
-                    (2, n.to_bits())
-                }
+                (Some(n), ..) => (0, n),
+                (_, Some(n), _) => (1, n as u64),
+                (.., n) => (2, n.unwrap_or_default().to_bits()),
             };
             hasher.write_u8(kind);
             hasher.write_u64(bits);
@@ -563,6 +512,7 @@ fn feed(value: &Value, hasher: &mut DefaultHasher, odd: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ph_model::Change;
     use std::{
         io::Write,
         process::{Command, Stdio},

@@ -5,6 +5,7 @@ mod author;
 #[cfg(feature = "binding")]
 mod binding;
 pub mod cases;
+mod change;
 mod compat;
 mod contract;
 mod equals;
@@ -22,6 +23,7 @@ pub mod wasm;
 pub use binding::{ModelPin, ModelVersion, valid_digest};
 
 pub use author::{Empty, Example, ModelBuilder, OperationInfo, ReducerContext, Signal};
+pub use change::Change;
 pub use contract::definition_id;
 pub use naming::pascal as pascal_case;
 pub use ph_model_derive::ModelType;
@@ -140,9 +142,19 @@ impl Transition {
     }
 }
 
+/// The answer of a [batch](Model::with_batch) to one action.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Edit {
+    /// What the action changed in the state of its scope, if anything.
+    pub change: Option<Change>,
+    /// More actions that the reducer asks for.
+    pub dispatches: Vec<Value>,
+}
+
 type InputValidator = dyn Fn(&Value, &Value) -> Result<()> + Send + Sync;
 type StateValidator = dyn Fn(&str, &Value) -> Result<()> + Send + Sync;
 type Reducer = dyn Fn(&Value, &Value, &Value) -> Result<Transition> + Send + Sync;
+type Batch = dyn Fn(&Value, &[Value]) -> Vec<Result<Edit>> + Send + Sync;
 type Health = dyn Fn() -> Option<String> + Send + Sync;
 pub(crate) type Migration = dyn Fn(&Value, &Value) -> Result<Value> + Send + Sync;
 
@@ -153,6 +165,7 @@ pub struct Model {
     index: usize,
     contract: Arc<contract::Contract>,
     reducer: Arc<Reducer>,
+    batch: Option<Arc<Batch>>,
     validates_input: bool,
     raw_dispatch: bool,
     input_validator: Option<Arc<InputValidator>>,
@@ -184,6 +197,7 @@ impl Model {
             index,
             contract: Arc::new(contract),
             reducer: Arc::new(reduce),
+            batch: None,
             validates_input: false,
             raw_dispatch: false,
             input_validator: None,
@@ -218,6 +232,56 @@ impl Model {
     /// Whether both are copies of one model, with the same reducer.
     pub fn runs_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.reducer, &other.reducer)
+    }
+
+    /// Add a way to reduce several actions of one document at once, for a host
+    /// where each call is expensive. It gets the states of all scopes and the
+    /// actions in their order, and each action reduces the states that the ones
+    /// before it left. It can answer only the first ones. An error changes no
+    /// state, and the next actions go on. No answer means that the caller has
+    /// to reduce the actions one by one.
+    pub fn with_batch(
+        mut self,
+        reduce: impl Fn(&Value, &[Value]) -> Vec<Result<Edit>> + Send + Sync + 'static,
+    ) -> Self {
+        self.batch = Some(Arc::new(reduce));
+        self
+    }
+
+    /// Whether [`Model::reduce_batch`] can have an answer for this action.
+    pub fn takes_batch(&self, scope: &str, action_type: &str) -> bool {
+        self.batch.is_some() && self.scoped_operation(scope, action_type).is_ok()
+    }
+
+    /// Ask for the answers to these actions, see [`Model::with_batch`]. Give
+    /// each one to [`Model::apply`].
+    pub fn reduce_batch(&self, states: &Value, actions: &[Value]) -> Vec<Result<Edit>> {
+        let Some(batch) = &self.batch else {
+            return vec![];
+        };
+        let answers = std::panic::AssertUnwindSafe(|| batch(states, actions));
+        // Then the reducer reports it.
+        std::panic::catch_unwind(answers).unwrap_or_default()
+    }
+
+    /// As [`Model::reduce_checked`], with the answer of a batch. It changes the
+    /// state in its place and returns the dispatches. After a `Host` error, the
+    /// state can have a part of the change.
+    pub fn apply(
+        &self,
+        state: &mut Value,
+        checked: &mut bool,
+        action: &Value,
+        answer: Result<Edit>,
+    ) -> Result<Vec<Value>> {
+        let scope = self.accept(state, checked, action)?;
+        let edit = answer?;
+        if let Some(change) = edit.change {
+            let other = || ModelError::Host("the change belongs to another state".into());
+            change.apply(state).ok_or_else(other)?;
+        }
+        self.check_result(scope, state)?;
+        Ok(edit.dispatches)
     }
 
     /// Report why the model's host cannot run it now, or `None` when it can.
@@ -424,10 +488,18 @@ impl Model {
         action: &Value,
         context: &Value,
     ) -> Result<Transition> {
+        let scope = self.accept(state, checked, action)?;
+        let result = catch_host(|| (self.reducer)(state, action, context))?;
+        self.check_result(scope, &result.state)?;
+        Ok(result)
+    }
+
+    /// Check an action and the state before it. Returns the scope.
+    fn accept<'a>(&self, state: &Value, checked: &mut bool, action: &'a Value) -> Result<&'a str> {
         let scope = contract::field(action, "scope")?;
         let kind = contract::field(action, "type")?;
         if self.raw_dispatch {
-            return catch_host(|| (self.reducer)(state, action, context));
+            return Ok(scope);
         }
         let op = self.scoped_operation(scope, kind)?;
         if !self.validates_input {
@@ -436,22 +508,26 @@ impl Model {
         }
         // The typed reducer decodes the input and draft below. Explicit
         // preflight validators would decode them a second time on every row.
-        let check = |state: &Value| {
-            if self.checks_replay {
-                self.contract
-                    .validate_scope(self.specification(), scope, state)
-            } else {
-                object(scope, state)
-            }
-        };
         if !*checked {
-            check(state)?;
+            self.check_state(scope, state)?;
             *checked = true;
         }
-        let result = catch_host(|| (self.reducer)(state, action, context))?;
-        check(&result.state)
-            .map_err(|err| ModelError::Host(format!("invalid {scope} reducer output: {err}")))?;
-        Ok(result)
+        Ok(scope)
+    }
+    fn check_state(&self, scope: &str, state: &Value) -> Result<()> {
+        if self.checks_replay {
+            return self
+                .contract
+                .validate_scope(self.specification(), scope, state);
+        }
+        object(scope, state)
+    }
+    fn check_result(&self, scope: &str, state: &Value) -> Result<()> {
+        if self.raw_dispatch {
+            return Ok(());
+        }
+        self.check_state(scope, state)
+            .map_err(|err| ModelError::Host(format!("invalid {scope} reducer output: {err}")))
     }
 }
 

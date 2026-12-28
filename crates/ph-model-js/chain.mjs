@@ -1,6 +1,6 @@
-// Reduces the actions of a job one after the other, for a server far away. One
-// message has the first state and all actions, and each answer has only what
-// its action changed. The result is the same as with one message for each
+// Reduces many actions one after the other, for a replay or for a server far
+// away. One message has the first state and all actions, and each answer has
+// only what its action changed. The result is the same as with one message for each
 // action: every reducer gets values that came out of JSON, with the keys in the
 // order of the server.
 
@@ -199,13 +199,17 @@ function requestOf(step, actions, find) {
   return { method, index, action, state: find(state), context };
 }
 
-/** Answer each step through `send`, until the time of the chain is over. */
+/** Answer each step through `send`, until the time of the chain is over, or its
+ * answers have more than `total` characters. */
 export function chain(
-  { id, values, actions, steps, milliseconds, limit, large },
+  { id, values, actions, steps, milliseconds, limit, large, total },
   call,
   send,
 ) {
   const results = [];
+  // The steps whose result still has the numbers of the server.
+  const foreign = new Set();
+  let sent = 0;
   // Zero and more is a value of the message, and less is the state after a step.
   const find = (place) => (place < 0 ? results[-1 - place] : values[place]);
   const until = performance.now() + milliseconds;
@@ -217,21 +221,26 @@ export function chain(
     } catch (error) {
       line = encodeError(error, { id, n });
     }
+    sent += line.length;
     send(line);
   };
   for (const [n, step] of steps.entries()) {
-    if (n && performance.now() > until) break;
+    if (n && (performance.now() > until || sent > total)) break;
+    const whole =
+      step.whole && (step.state >= 0 || foreign.has(-1 - step.state));
     if (step.method === "reduce") results[n] = find(step.state);
+    if (whole) foreign.add(n);
     answer(n, () => {
       const request = requestOf(step, actions, find);
       const value = call(request);
       if (step.method !== "reduce") return { value };
       const { state, dispatches } = value;
       const some = dispatches.length ? dispatches : undefined;
-      if (step.whole || missing(state)) {
-        const whole = missing(state) ? null : plain(state);
-        results[n] = whole;
-        return { change: { "=": whole }, dispatches: some };
+      foreign.delete(n);
+      if (whole || missing(state)) {
+        const value = missing(state) ? null : plain(state);
+        results[n] = value;
+        return { change: { "=": value }, dispatches: some };
       }
       const part = compare(state, request.state);
       results[n] = part.value;

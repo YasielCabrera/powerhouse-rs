@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const KIND: &str = "lab/steps";
-const ALICE: &str = "0x00000000000000000000000000000000000000aa";
-const BOB: &str = "0x00000000000000000000000000000000000000bb";
+pub const ALICE: &str = "0x00000000000000000000000000000000000000aa";
+pub const BOB: &str = "0x00000000000000000000000000000000000000bb";
 
 #[derive(Default, Serialize, Deserialize, ModelType)]
 struct Steps {
@@ -47,16 +47,16 @@ fn steps(version: u32) -> Result<Model> {
     })
 }
 
-struct Lab {
-    registry: Registry,
+pub struct Lab {
+    pub registry: Registry,
     creator: Identity,
-    key: DocumentKey,
+    pub key: DocumentKey,
     start: i64,
-    history: History,
-    evidence: Evidence,
+    pub history: History,
+    pub evidence: Evidence,
 }
 impl Lab {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let mut registry = Registry::new();
         registry.register_all([steps(1)?, steps(2)?, steps(3)?])?;
         let creator = Identity::ephemeral();
@@ -74,7 +74,7 @@ impl Lab {
         }
         Ok(lab)
     }
-    fn push(&mut self, who: &str, action: Action) -> Result<()> {
+    pub fn push(&mut self, who: &str, action: Action) -> Result<()> {
         let id = action.operation_id(&self.key);
         self.evidence.bindings.insert(id, who.into());
         for row in self.history.plan(&self.key, vec![action], 128)?.rows {
@@ -82,11 +82,11 @@ impl Lab {
         }
         Ok(())
     }
-    fn at(&self, time: i64, mut action: Action) -> Result<Action> {
+    pub fn at(&self, time: i64, mut action: Action) -> Result<Action> {
         action.timestamp_utc_ms = millis_iso(self.start + time)?;
         Ok(action)
     }
-    fn note(&mut self, who: &str, time: i64, text: &str) -> Result<()> {
+    pub fn note(&mut self, who: &str, time: i64, text: &str) -> Result<()> {
         let action = self.at(time, Action::new("NOTE", json!({"text":text})))?;
         self.push(who, action)
     }
@@ -101,7 +101,7 @@ impl Lab {
         self.push(ALICE, action)
     }
     /// Alice can do everything, and Bob can edit as far as `where` allows it.
-    fn share(&mut self, time: i64, condition: Option<Value>) -> Result<()> {
+    pub fn share(&mut self, time: i64, condition: Option<Value>) -> Result<()> {
         let mut bob = grant("b", BOB, json!({"can":"execute","scope":GLOBAL}));
         if let Some(condition) = condition {
             bob["where"] = condition;
@@ -125,8 +125,8 @@ impl Lab {
         let action = self.upgrading(time, to, revision)?;
         self.push(who, action)
     }
-    fn derive(&self) -> Result<Projection> {
-        Replay::new(&self.registry).derive(&self.key, &self.history, &self.evidence)
+    pub fn derive(&self) -> Result<Projection> {
+        crate::batch::compare(&self.registry, &self.key, &self.history, &self.evidence)
     }
     fn checkpoint(&self, p: &Projection) -> Result<Option<Checkpoint>> {
         Checkpoint::from_projection(p, Default::default(), self.evidence.marks())
@@ -136,7 +136,7 @@ fn grant(id: &str, who: &str, capability: Value) -> Value {
     json!({"id":id,"effect":"allow","description":"","principal":{"address":who},
         "capability":capability})
 }
-fn entries(p: &Projection) -> String {
+pub fn entries(p: &Projection) -> String {
     let entries = p.document.state[GLOBAL]["entries"].as_array().unwrap();
     let entries: Vec<_> = entries.iter().filter_map(Value::as_str).collect();
     format!(
@@ -146,7 +146,7 @@ fn entries(p: &Projection) -> String {
         p.document.state[GLOBAL]["seen"]
     )
 }
-fn denied(p: &Projection) -> Vec<&str> {
+pub fn denied(p: &Projection) -> Vec<&str> {
     let rows = p.rows.iter().filter(|row| row.denied_reason.is_some());
     rows.map(|row| {
         row.action.input["text"]

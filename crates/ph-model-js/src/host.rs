@@ -1,6 +1,7 @@
 //! The rules that every JavaScript host shares: which failures belong to a
 //! reducer, and when a host needs a new engine.
-use ph_model::{DomainError, ModelError, Result, Value};
+use crate::batch::{Chain, edit};
+use ph_model::{DomainError, Edit, ModelError, Result, Value};
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak},
     time::Duration,
@@ -56,6 +57,12 @@ impl Fault {
             | Self::Broken(cause) => cause,
         }
     }
+    /// Whether a new engine can answer the same request. An engine that ended
+    /// while it was idle did not see it. Earlier requests can have filled the
+    /// memory of an engine that is not new.
+    fn is_of_engine(&self) -> bool {
+        matches!(self, Self::Exited(_) | Self::OutOfMemory(_))
+    }
 }
 /// The same input always reaches a size limit, and a new engine without enough
 /// memory. The other failures can go away.
@@ -74,6 +81,13 @@ impl From<Fault> for ModelError {
 pub(crate) trait Engine: Send + Sized {
     /// Return the reply to one request, whether or not it holds an error.
     fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault>;
+    /// Whether it can reduce a chain.
+    const CHAINS: bool = false;
+    /// Add the answers to the first steps of a chain, at least to one. After a
+    /// fault, the ones that arrived are right, and the next step is the cause.
+    fn chain(&mut self, _: &Chain, _: &mut Vec<Value>) -> std::result::Result<(), Fault> {
+        Err(Fault::Refused("this engine takes no chain".into()))
+    }
 }
 
 /// Start an engine and list its models.
@@ -183,6 +197,42 @@ impl<E: Engine + 'static> Host<E> {
     }
 
     pub fn call(&self, mut request: Value) -> Result<Value> {
+        let (reply, _) = self.run(|engine| Ok((engine.exchange(&mut request)?, None)))?;
+        decode_reply(reply)
+    }
+
+    /// The answers to the first steps of a chain, or the error of the host for
+    /// the next step. None if the message is too large. A single call can be
+    /// smaller, or says so.
+    pub fn chain(&self, chain: &Chain) -> Vec<Result<Edit>> {
+        let mut refused = false;
+        let answers = self.run(|engine| {
+            let mut answers = vec![];
+            let fault = engine.chain(chain, &mut answers).err();
+            refused = matches!(fault, Some(Fault::Refused(_)));
+            match fault {
+                Some(fault) if answers.is_empty() => Err(fault),
+                fault => Ok((answers, fault)),
+            }
+        });
+        let (answers, fault) = match answers {
+            Ok(answers) => answers,
+            Err(_) if refused => return vec![],
+            Err(error) => return vec![Err(error)],
+        };
+        let mut edits: Vec<_> = answers.into_iter().map(edit).collect();
+        // Another engine can do this step, and the next chain begins with it.
+        if let Some(fault) = fault.filter(|fault| !fault.is_of_engine()) {
+            edits.push(Err(fault.into()));
+        }
+        edits
+    }
+
+    /// Work with an engine. A fault beside a result ends the engine too.
+    fn run<T>(
+        &self,
+        mut work: impl FnMut(&mut E) -> std::result::Result<(T, Option<Fault>), Fault>,
+    ) -> Result<(T, Option<Fault>)> {
         // A panic cannot leave a wrong answer behind: the next reply would
         // carry another id, which is a fault.
         let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
@@ -190,12 +240,13 @@ impl<E: Engine + 'static> Host<E> {
         loop {
             let fresh = slot.engine.is_none();
             let engine = self.engine(&mut slot)?;
-            let fault = match engine.exchange(&mut request) {
-                Ok(reply) => {
+            let (result, fault) = match work(engine) {
+                Ok((result, None)) => {
                     slot.used = Instant::now();
-                    return decode_reply(reply);
+                    return Ok((result, None));
                 }
-                Err(fault) => fault,
+                Ok((result, Some(fault))) => (Some(result), fault),
+                Err(fault) => (None, fault),
             };
             if matches!(fault, Fault::Refused(_)) {
                 return Err(fault.into());
@@ -207,11 +258,11 @@ impl<E: Engine + 'static> Host<E> {
                 report();
                 reported = true;
             }
-            // An engine that ended while it was idle did not see this request.
-            // One that ends right after its start ended because of it. Earlier
-            // requests can have filled the memory of an engine that is not new.
-            let again = matches!(fault, Fault::Exited(_) | Fault::OutOfMemory(_));
-            if fresh || !again {
+            if let Some(result) = result {
+                return Ok((result, Some(fault)));
+            }
+            // One that ends right after its start ended because of the request.
+            if fresh || !fault.is_of_engine() {
                 return Err(fault.into());
             }
         }
@@ -374,6 +425,42 @@ mod tests {
         for expected in 1..=2 {
             assert!(matches!(host.call(json!({})), Err(ModelError::Stopped(_))));
             assert_eq!(crashes.load(Ordering::Relaxed), expected);
+        }
+    }
+
+    /// Answers one step of each chain, and then has a fault.
+    struct Partly(fn(String) -> Fault);
+    impl Engine for Partly {
+        fn exchange(&mut self, _: &mut Value) -> std::result::Result<Value, Fault> {
+            Err(self.0("stopped".into()))
+        }
+        fn chain(&mut self, _: &Chain, to: &mut Vec<Value>) -> std::result::Result<(), Fault> {
+            to.push(json!({}));
+            Err(self.0("stopped".into()))
+        }
+    }
+
+    #[test]
+    fn a_fault_in_a_chain_belongs_to_the_next_step() {
+        let chain = Chain {
+            text: "{}".into(),
+            steps: 2,
+        };
+        for (fault, answers) in [
+            (Fault::TimedOut as fn(String) -> Fault, 2),
+            (Fault::Broken, 2),
+            // The next chain begins with the step, on another engine.
+            (Fault::Exited, 1),
+            (Fault::OutOfMemory, 1),
+        ] {
+            let host = Host::new((Partly(fault), json!([])), move || {
+                Ok((Partly(fault), json!([])))
+            });
+            let edits = host.chain(&chain);
+            assert_eq!(edits.len(), answers);
+            assert_eq!(edits[0], Ok(Edit::default()));
+            assert!(edits[1..].iter().all(Result::is_err));
+            assert!(host.slot.lock().unwrap().engine.is_none());
         }
     }
 

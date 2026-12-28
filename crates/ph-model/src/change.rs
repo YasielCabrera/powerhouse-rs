@@ -1,10 +1,11 @@
-//! What a reducer changed in a state. `chain.mjs` writes it.
-use ph_model::Value;
+use crate::Value;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Deserialize)]
-pub(crate) enum Change {
+/// What a reducer changed in a state. The host of the JavaScript models writes
+/// it as JSON.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub enum Change {
     /// Another value.
     #[serde(rename = "=")]
     Set(Value),
@@ -24,7 +25,8 @@ pub(crate) enum Change {
 }
 
 impl Change {
-    /// `None` if this belongs to another value.
+    /// Change this value. `None` if this belongs to another one, which can have
+    /// a part of the change then.
     pub fn apply(self, value: &mut Value) -> Option<()> {
         match (self, value) {
             (Self::Set(next), value) => *value = next,
@@ -63,7 +65,7 @@ impl Change {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ph_model::json;
+    use crate::json;
 
     #[test]
     fn a_change_belongs_to_one_state() {
