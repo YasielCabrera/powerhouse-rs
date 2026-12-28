@@ -2400,7 +2400,7 @@ A workflow webhook needs a signature or token scheme. For a sender that supports
 
 ### Workflows with a schedule
 
-A `schedule` trigger needs a `mode`. Everything that TypeScript refuses is refused with the same text.
+A `schedule` trigger needs a `mode`. Everything that TypeScript refuses is refused with the same text, with one exception: a `cron` without a `mode` still runs, as in earlier versions, and the log has a warning.
 
 | `mode` | Settings | Example |
 | --- | --- | --- |
@@ -2408,7 +2408,7 @@ A `schedule` trigger needs a `mode`. Everything that TypeScript refuses is refus
 | `cron` | `cron` with five fields, and `timezone` | `{ "mode": "cron", "cron": "0 9 1-7 * 1", "timezone": "Europe/Madrid" }` |
 
 - **A day of the month and a day of the week must both match.** The example runs on the first Monday of each month. Many other cron programs, and earlier versions of this port, run on each day that matches one of them.
-- An empty `timezone` is UTC.
+- `timezone` is an IANA name or an offset such as `+02:00`. An empty one is UTC.
 - When the clocks go back, a time that comes twice runs once, at the first one. When they go forward, a time that does not exist runs as much later as the clocks moved.
 
 ### Deliveries that start a workflow

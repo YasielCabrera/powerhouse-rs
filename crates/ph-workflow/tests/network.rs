@@ -1,10 +1,13 @@
-use anyhow::Result;
+use crate::support::Log;
+use anyhow::{Context, Result};
+use chrono::Datelike;
 use ph_api::{ApiBuilder, Host, Identity};
 use ph_extensions::NodeOptions;
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_sdk::Reactor;
 use ph_store::{Commit, MemoryStore, Store};
 use ph_workflow::*;
+use sha2::{Digest, Sha256};
 use std::{
     process::Command,
     sync::Arc,
@@ -184,6 +187,60 @@ async fn scheduled_slot_recovery_and_timezone_math() -> Result<()> {
     set(cursor).await?; // restore the pre-acknowledgement state
     build()?.tick().await?;
     assert_eq!(engine.list(None, 10).await?.len(), 1);
+    Ok(())
+}
+
+fn scheduled(config: Value) -> Result<Workflow> {
+    make(
+        json!({"id":"start","triggerName":"schedule","pieceName":CORE,"pieceVersion":"1","config":config}),
+    )
+}
+
+/// Earlier versions took it, so an update must not stop the server.
+#[tokio::test]
+async fn a_cron_without_a_mode_still_starts_its_workflow() -> Result<()> {
+    let log = Log::of(tracing::Level::WARN);
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let store = Arc::new(MemoryStore::default());
+    let engine = Builder::new(store.clone())
+        .workflow(scheduled(json!({"cron":"0 9 * * *"}))?)?
+        .build()?;
+    let text = log.text();
+    assert!(text.contains("example") && text.contains("mode"), "{text}");
+    engine.tick().await?;
+    let slot = store.get("workflow.schedules", "example").await?.value;
+    let next = slot.unwrap()["next"].as_u64().unwrap();
+    assert_eq!(next % 86_400_000, 9 * 3_600_000);
+    Ok(())
+}
+
+/// Earlier versions ran on each day that matched one of the two fields.
+#[tokio::test]
+async fn a_stored_day_counts_only_if_both_fields_match() -> Result<()> {
+    const DAY: u64 = 86_400_000;
+    let store = Arc::new(MemoryStore::default());
+    let flow = scheduled(json!({"mode":"cron","cron":"0 9 1-7 * 1"}))?;
+    let engine = Builder::new(store.clone())
+        .workflow(flow.clone())?
+        .build()?;
+    let trigger = serde_json_canonicalizer::to_vec(&flow.definition.trigger)?;
+    let version = hex::encode(Sha256::digest(trigger));
+    // The first Monday of June 2026, and the Tuesday after it.
+    let monday = chrono::DateTime::parse_from_rfc3339("2026-06-01T09:00:00Z")?;
+    let monday = u64::try_from(monday.timestamp_millis())?;
+    for (stored, runs) in [(monday + DAY, 0), (monday, 1)] {
+        let mut batch = Commit::default();
+        let slot = json!({"version":version,"next":stored,"started":null});
+        batch.put("workflow.schedules", "example", slot);
+        store.commit(batch).await?;
+        engine.tick().await?;
+        assert_eq!(engine.list(None, 10).await?.len(), runs);
+        let slot = store.get("workflow.schedules", "example").await?.value;
+        let next = slot.context("slot")?["next"].as_i64().context("next")?;
+        let next = chrono::DateTime::from_timestamp_millis(next).context("time")?;
+        assert_eq!(next.weekday(), chrono::Weekday::Mon, "{next}");
+        assert!(next.day() <= 7 && next > chrono::Utc::now(), "{next}");
+    }
     Ok(())
 }
 
