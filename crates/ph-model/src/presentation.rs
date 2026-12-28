@@ -53,7 +53,7 @@ fn literal(v: &Value, ty: &Value, types: &Index<'_>) -> String {
         _ => crate::values::stringify(v).unwrap_or_else(|_| v.to_string()),
     }
 }
-fn directives(field: &Value, types: &Index<'_>) -> String {
+pub(crate) fn directives(field: &Value, types: &Index<'_>) -> String {
     list(&field["directives"])
         .map(|d| {
             let args = list(&d["arguments"])

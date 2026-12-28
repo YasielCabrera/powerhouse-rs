@@ -1,4 +1,4 @@
-use crate::{ModelError, Result, Value, contract, json};
+use crate::{ModelError, Result, Value, contract, json, presentation::directives};
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -481,11 +481,12 @@ pub(crate) fn segment(types: &[Value], role: &str, global: &Value, local: &Value
         } else {
             for f in ty["fields"].as_array().into_iter().flatten() {
                 lines.push(format!(
-                    "{}  {}: {}{}",
+                    "{}  {}: {}{}{}",
                     description(f, "  "),
                     f["name"].as_str().unwrap_or_default(),
                     reference(&f["type"]),
-                    deprecated(f)
+                    deprecated(f),
+                    directives(f, &BTreeMap::new())
                 ));
             }
             if ty["kind"] == "interface" {

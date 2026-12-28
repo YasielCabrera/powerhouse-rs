@@ -4,6 +4,7 @@ use ph_model::{DomainError, Model, ModelBuilder, ModelType, Result};
 use serde::{Deserialize, Serialize};
 
 pub mod board;
+pub mod options;
 
 ph_model::export_model!(model);
 

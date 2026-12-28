@@ -130,6 +130,8 @@ struct Declaration {
     local: State,
     operations: Vec<Operation>,
     errors: Vec<(String, String, String, Option<String>)>,
+    /// By the name of the error.
+    templates: BTreeMap<String, String>,
     operation_info: BTreeMap<String, OperationInfo>,
     module_descriptions: BTreeMap<String, String>,
     state_examples: BTreeMap<String, Vec<Example>>,
@@ -209,6 +211,7 @@ impl<G: Record + Serialize + DeserializeOwned> ModelBuilder<G> {
                 },
                 operations: vec![],
                 errors: vec![],
+                templates: BTreeMap::new(),
                 operation_info: BTreeMap::new(),
                 module_descriptions: BTreeMap::new(),
                 state_examples: BTreeMap::new(),
@@ -375,6 +378,13 @@ impl<G, L> ModelBuilder<G, L> {
             .push((operation_key.into(), name.into(), code.into(), None));
         self
     }
+    /// Give a declared error a template for its message. Generators and editors
+    /// read it. As in TypeScript, it is the same for each operation with this
+    /// error.
+    pub fn error_template(mut self, name: &str, template: impl Into<String>) -> Self {
+        self.inner.templates.insert(name.into(), template.into());
+        self
+    }
     /// Check the declaration and make the model.
     pub fn build(self) -> Result<Model> {
         self.inner.build()
@@ -440,6 +450,7 @@ impl Declaration {
             local,
             operations,
             errors,
+            templates,
             mut operation_info,
             mut module_descriptions,
             state_examples,
@@ -495,9 +506,10 @@ impl Declaration {
             let mut errors = vec![];
             for (error, code, description) in codes.remove(&key).unwrap_or_default() {
                 let identity = definition_id(&id, "error", &[&module, &key, &error])?;
+                let template = templates.get(&error);
                 errors.push(json!({
                     "id":identity, "key":error, "code":code, "name":error,
-                    "description":description, "template":null
+                    "description":description, "template":template
                 }));
             }
             let info = operation_info.remove(&key).unwrap_or_default();
@@ -528,6 +540,11 @@ impl Declaration {
         if let Some(key) = codes.keys().next() {
             return Err(ModelError::Invalid(format!(
                 "errors reference unknown operation {key}"
+            )));
+        }
+        if let Some(name) = templates.keys().find(|n| !declarations.contains_key(*n)) {
+            return Err(ModelError::Invalid(format!(
+                "a template references unknown error {name}"
             )));
         }
         if let Some(key) = operation_info
@@ -602,7 +619,7 @@ impl Declaration {
         Arc::make_mut(&mut model.contract).predicates = package;
         model
             .contract
-            .validate_authored_defaults(model.specification())?;
+            .validate_authored_fields(model.specification())?;
         model.upgrade = upgrade;
         let contract = model.contract.clone();
         model

@@ -254,6 +254,8 @@ pub async fn compare_models(
                 Some(_) => Some(vec![
                     "an earlier release recorded this version without details".into(),
                 ]),
+                // Only the form of the record is new.
+                None if old["digest"] == digest => None,
                 None => Some(model.replay_changes(&old["contract"])),
             };
             if let Some(effects) = effects {

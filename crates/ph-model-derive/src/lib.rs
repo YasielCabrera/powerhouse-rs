@@ -184,11 +184,18 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 let options = attrs(&field.attrs, "ph")?;
                 check_options(
                     &options,
-                    &["scalar", "description", "deprecated", "default"],
+                    &["scalar", "description", "deprecated", "default", "equals"],
                 )?;
                 let field_description = optional_text(&options, "description")?;
                 let deprecated = optional_text(&options, "deprecated")?;
                 let scalar = attr(&options, "scalar")?;
+                let equals = attr(&options, "equals")?.map(|pattern| {
+                    quote! {
+                        item["directives"]=::ph_model::json!([
+                            {"name":"equals","arguments":[{"name":"value","value":#pattern}]}
+                        ]);
+                    }
+                });
                 let field_default = default_value(&options)?.map(|value| {
                     apply_defaults.push(quote! {
                         ::ph_model::fill_default::<#ty>(object,#key,||::ph_model::json!(#value));
@@ -216,6 +223,7 @@ fn expand(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                     item["description"]=::ph_model::json!(#field_description);
                     item["deprecated"]=::ph_model::json!(#deprecated);
                     #field_default
+                    #equals
                     item
                 }});
             }

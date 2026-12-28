@@ -120,3 +120,24 @@ fn edits_that_can_change_stored_results_are_named() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn another_equals_can_change_stored_results() -> Result<()> {
+    let with = |pattern: Option<&str>| {
+        edited(|definition| {
+            let operation = &mut definition["specifications"][0]["modules"][0]["operations"][0];
+            if let Some(pattern) = pattern {
+                operation["input"]["fields"][0]["directives"] =
+                    json!([{"name":"equals","arguments":[{"name":"value","value":pattern}]}]);
+            }
+        })
+    };
+    let models = [with(None)?, with(Some("a"))?, with(Some("b"))?];
+    for (i, old) in models.iter().enumerate() {
+        for (j, new) in models.iter().enumerate() {
+            let changes = new.replay_changes(&old.replay_contract());
+            assert_eq!(changes.is_empty(), i == j, "{changes:?}");
+        }
+    }
+    Ok(())
+}

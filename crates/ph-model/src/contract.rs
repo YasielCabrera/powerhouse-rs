@@ -1,4 +1,4 @@
-use crate::{ModelError, Result, Value, catch_host, json, types::runs};
+use crate::{ModelError, Result, Value, catch_host, equals, json, types::runs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use unicode_normalization::is_nfc;
@@ -164,6 +164,8 @@ pub(crate) struct Contract {
     scalars: BTreeMap<String, String>,
     pub(crate) predicates: BTreeMap<String, crate::Scalar>,
     pub(crate) external: Option<Arc<PackageValidator>>,
+    /// Whether this checks the initial state of a model.
+    first_state: bool,
 }
 
 impl Contract {
@@ -275,6 +277,7 @@ impl Contract {
             scalars,
             predicates: BTreeMap::new(),
             external: None,
+            first_state: false,
         };
         for ty in contract.types.values() {
             match field(ty, "kind")? {
@@ -535,9 +538,52 @@ impl Contract {
             _ => Err(invalid(format!("unresolved type {ty}"))),
         }
     }
-    /// The rules of TypeScript for the defaults of a model. Imported
+    /// The rules for the `equals` of a field in a model of this crate.
+    fn check_equals(&self, item: &Value) -> Result<()> {
+        let Some(pattern) = equals::pattern(item) else {
+            return Ok(());
+        };
+        let key = field(item, "key")?;
+        let scalar = item["type"]["name"].as_str().unwrap_or_default();
+        let text = match scalar {
+            "String" | "ID" | "PHID" | "OID" | "OLabel" | "Currency" | "Date" | "DateTime"
+            | "EthereumAddress" | "EmailAddress" | "URL" => true,
+            name => self.scalars.get(name).is_some_and(|kind| kind == "string"),
+        };
+        if item["type"]["kind"] != "scalar" || !text {
+            return Err(invalid(format!(
+                "invalid equals for {key}: only a field with one text can have it, and not a list, a number or a record"
+            )));
+        }
+        if equals::only_text(pattern).is_none() {
+            return Err(invalid(format!(
+                "invalid equals for {key}: {pattern:?} is not one plain text. Write a \\ before each character that has a meaning in a regular expression, such as r\"1\\.0\""
+            )));
+        }
+        Ok(())
+    }
+    /// The rules of TypeScript for the options of the fields. Imported
     /// declarations are checked by their own compiler.
-    pub(crate) fn validate_authored_defaults(&self, spec: &Value) -> Result<()> {
+    pub(crate) fn validate_authored_fields(&self, spec: &Value) -> Result<()> {
+        let records = self.types.values().filter(|ty| ty["fields"].is_array());
+        let inputs = self.operations.values();
+        let inputs = inputs.map(|(m, o)| &spec["modules"][*m]["operations"][*o]["input"]);
+        for record in records.chain(inputs) {
+            for item in list(record, "fields")? {
+                self.check_equals(item)?;
+            }
+        }
+        let strict = Self {
+            first_state: true,
+            ..self.clone()
+        };
+        for scope in ["global", "local"] {
+            let state = &spec["state"][scope]["initialValue"];
+            strict.validate_scope(spec, scope, state)?;
+        }
+        self.check_defaults(spec)
+    }
+    fn check_defaults(&self, spec: &Value) -> Result<()> {
         let nested = self.types.values().filter(|ty| ty["kind"] == "input");
         let roots = self
             .operations
@@ -549,7 +595,7 @@ impl Contract {
                     continue;
                 };
                 let key = field(item, "key")?;
-                self.check_default(&item["type"], value)
+                self.check_field_default(item, value)
                     .map_err(|error| match error {
                         ModelError::Invalid(why) => {
                             invalid(format!("invalid defaultValue for {key}: {why}"))
@@ -565,6 +611,13 @@ impl Contract {
             }
         }
         Ok(())
+    }
+    fn check_field_default(&self, item: &Value, value: &Value) -> Result<()> {
+        self.check_default(&item["type"], value)?;
+        match equals::refused(item, value) {
+            Some(pattern) => Err(invalid(format!("{value} must match pattern /^{pattern}$/"))),
+            None => Ok(()),
+        }
     }
     fn check_default(&self, ty: &Value, value: &Value) -> Result<()> {
         if value.is_null() {
@@ -610,7 +663,7 @@ impl Contract {
         for f in fields {
             let key = field(f, "key")?;
             match object.get(key) {
-                Some(value) => self.check_default(&f["type"], value)?,
+                Some(value) => self.check_field_default(f, value)?,
                 None if f["type"]["required"] == true && f.get("defaultValue").is_none() => {
                     return Err(invalid(format!("{target} needs the field {key}")));
                 }
@@ -748,6 +801,14 @@ impl Contract {
                 depth + 1,
                 checks,
             )?;
+            // As in TypeScript, a reducer can write another text into a state.
+            if (ty["kind"] == "input" || self.first_state)
+                && let Some(pattern) = equals::refused(f, data)
+            {
+                return Err(invalid(format!(
+                    "{path}.{key}: must match pattern /^{pattern}$/"
+                )));
+            }
         }
         Ok(())
     }

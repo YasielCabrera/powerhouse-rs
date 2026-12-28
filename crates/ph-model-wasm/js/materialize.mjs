@@ -123,6 +123,10 @@ export function materializeHostModels(
       named.set(name, declared);
       return declared;
     }
+    function equals({ directives = [] }) {
+      const directive = directives.find(({ name }) => name === "equals");
+      return directive ? { equals: directive.arguments[0].value } : {};
+    }
     function field(type, metadata = {}) {
       const options = {
         required: type.required,
@@ -133,6 +137,7 @@ export function materializeHostModels(
         ...(Object.hasOwn(metadata, "defaultValue")
           ? { defaultValue: metadata.defaultValue }
           : {}),
+        ...equals(metadata),
       };
       if (type.kind === "list") return ph.list(field(type.item), options);
       if (type.kind === "named")
@@ -179,12 +184,13 @@ export function materializeHostModels(
     // A model version declares an error once. Operation-specific descriptions
     // can differ but must reference the same declaration in TypeScript.
     const sharedErrors = new Map();
-    function domainError(name, code) {
+    function domainError({ name, code, template }) {
       const entry = sharedErrors.get(name);
       if (entry && entry.code !== code)
         throw new TypeError("Conflicting codes for " + name);
       if (entry) return entry.ctor;
-      const ctor = ph.error(name, { code });
+      const options = template == null ? { code } : { code, template };
+      const ctor = ph.error(name, options);
       sharedErrors.set(name, { code, ctor });
       return ctor;
     }
@@ -195,9 +201,9 @@ export function materializeHostModels(
           Object.fromEntries(
             module.operations.map((operation) => {
               const errors = new Map(
-                operation.errors.map(({ name, code }) => [
-                  code,
-                  domainError(name, code),
+                operation.errors.map((error) => [
+                  error.code,
+                  domainError(error),
                 ]),
               );
               const declaration = scopes[operation.scope]({

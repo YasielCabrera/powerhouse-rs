@@ -3,3 +3,4 @@
 mod authoring;
 mod compat;
 mod defaults;
+mod equals;
