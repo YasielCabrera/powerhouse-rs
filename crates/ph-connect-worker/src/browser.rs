@@ -3,12 +3,11 @@
 use super::*;
 use js_sys::Function;
 use p256::{ecdsa::SigningKey, pkcs8::DecodePrivateKey};
-use ph_identity::{AppKey, Claims, IssuedCredentials, verify_credential};
+use ph_identity::{AppKey, Claims, IssuedCredentials, device_address, verify_credential};
 use ph_model::ModelError;
 use ph_sdk::{CancellationToken, Event, Reactor, Registry};
 use ph_signing::{Identity, User};
 use ph_store_browser::{BrowserStore, PGlite};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -124,12 +123,6 @@ impl Session {
     }
 }
 
-/// The address of a key without an account.
-fn guest_address(did: &str) -> String {
-    let digest = Sha256::digest(did.as_bytes());
-    format!("0x{}", hex::encode(&digest[..20]))
-}
-
 #[wasm_bindgen]
 pub struct WorkerReactor {
     service: Service,
@@ -160,7 +153,7 @@ impl WorkerReactor {
     ) -> Result<Self> {
         let key = decode_key(der)?;
         let user = serde_json::from_str::<Option<User>>(user)?.unwrap_or_else(|| User {
-            address: guest_address(key.did()),
+            address: device_address(key.did()),
             network_id: "eip155".into(),
             chain_id: 1,
         });

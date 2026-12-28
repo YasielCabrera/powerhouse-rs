@@ -1,6 +1,6 @@
 //! Host configuration for live and historical Renown checks.
 use anyhow::Result;
-use ph_identity::{Authority, IdentityError, IssuedCredentials, RenownClient};
+use ph_identity::{Authority, Claims, IdentityError, IssuedCredentials, RenownClient};
 use ph_sdk::{Action, reactor::SignerTrust};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -52,6 +52,9 @@ impl Renown {
     }
 }
 pub(super) struct Trust {
+    /// This server. Its own key needs no proof, also when its edits come back
+    /// from a peer.
+    pub own: Claims,
     pub local: Option<ph_identity::Credentials>,
     pub historical: IssuedCredentials,
     pub remote: Option<Authority>,
@@ -63,9 +66,18 @@ pub(super) struct Trust {
 impl SignerTrust for Trust {
     async fn authorize(&self, action: &Action) -> Result<Option<String>> {
         let action = serde_json::to_value(action)?;
+        let signer = Claims::ordinary(&action);
+        if let Ok(signer) = &signer
+            && signer.same_binding(&self.own)
+        {
+            return Ok(Some(self.own.address.clone()));
+        }
         let claims = match self.historical.authorize_action(&action) {
             Ok(c) => Ok(c),
             Err(_) if let Some(directory) = &self.local => directory.issued_action(&action),
+            Err(_) if signer.as_ref().is_ok_and(Claims::is_device) => {
+                Err(IdentityError::NotAdmitted)
+            }
             Err(e) => match &self.remote {
                 Some(remote) => remote.issued(&action).await,
                 None => Err(e),
@@ -146,8 +158,17 @@ mod tests {
         let key = AppKey::generate();
         let answer = Answer::default();
         let service = serve(answer.clone())?;
+        let server = AppKey::generate();
+        let own = Claims {
+            address: "0x00000000000000000000000000000000000000aa".into(),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            app_key: server.did().into(),
+            expires_at: None,
+        };
         let trust = |strict, enforced| {
             anyhow::Ok(Trust {
+                own: own.clone(),
                 local: None,
                 historical: Default::default(),
                 remote: Some(service.authority()?),
@@ -173,6 +194,20 @@ mod tests {
         // An edit that names no account has nothing to wait for.
         assert_eq!(open.authorize(&unnamed).await?, None);
         assert!(strict.authorize(&unnamed).await.is_err());
+
+        // Nor has a key that signs without an account.
+        let device = edit(&key, &ph_identity::device_address(key.did()))?;
+        assert_eq!(open.authorize(&device).await?, None);
+        let error = strict.authorize(&device).await.unwrap_err();
+        let error = error.downcast_ref();
+        assert!(matches!(error, Some(IdentityError::NotAdmitted)));
+        // The server knows itself, but not another account of its key.
+        let mine = edit(&server, &own.address)?;
+        for trust in [&open, &strict, &off] {
+            assert_eq!(trust.authorize(&mine).await?.as_ref(), Some(&own.address));
+        }
+        let other = edit(&server, &wallet.address())?;
+        assert!(open.authorize(&other).await.is_err());
 
         // The service knows no credential of the key.
         *answer.lock().unwrap() = Some(Value::Null);

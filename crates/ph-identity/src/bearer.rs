@@ -4,6 +4,7 @@ use chrono::DateTime;
 use jwt_compact::{AlgorithmExt, Claims as JwtClaims, Header, UntrustedToken, alg::Es256};
 use ph_policy::Subject;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 
 const VC_CONTEXT: &str = "https://www.w3.org/2018/credentials/v1";
 const VC_TYPE: &str = "VerifiableCredential";
@@ -43,7 +44,20 @@ pub struct Claims {
     pub expires_at: Option<i64>,
 }
 
+/// The address of an application key without an account. It follows from the
+/// key, so it changes with the key, and no wallet can have it.
+pub fn device_address(app_key: &str) -> String {
+    let digest = Sha256::digest(app_key.as_bytes());
+    format!("0x{}", hex::encode(&digest[..20]))
+}
+
 impl Claims {
+    /// Whether the key signs without an account. Nobody can have a credential
+    /// for such an address, so there is nothing to ask.
+    pub fn is_device(&self) -> bool {
+        let own = device_address(&self.app_key);
+        self.address.eq_ignore_ascii_case(&own)
+    }
     pub fn subject(&self) -> Subject {
         Subject {
             address: Some(self.address.clone()),

@@ -45,8 +45,6 @@ wasm-bindgen-futures = "0.4"
 js-sys="0.3"
 gloo-timers = { version = "0.3", features = ["futures"] }
 p256.workspace=true
-sha2.workspace=true
-hex.workspace=true
 
 [dev-dependencies]
 ph-store = { path = "../ph-store" }

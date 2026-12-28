@@ -76,7 +76,6 @@ pub use registry::{Aside, Catalog, Packages, load_packages};
 #[cfg(feature = "native")]
 pub use rotation::{Rotation, StoppedStore};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -379,11 +378,6 @@ impl Config {
         let shared = self.postgres_env.is_some() || self.hypercore.is_some();
         (!shared && !self.memory).then_some(self.data_dir.as_path())
     }
-}
-/// The account label of a key without a wallet. It changes with the key.
-fn device_address(key: &AppKey) -> String {
-    let digest = Sha256::digest(key.did().as_bytes());
-    format!("0x{}", hex::encode(&digest[..20]))
 }
 pub struct Runtime {
     pub client: Client,
