@@ -325,10 +325,7 @@ impl Provision {
     pub fn check_tables(&self, package: &VerifiedPackage) -> Result<()> {
         let mut parts = package.extensions.iter();
         let uses = |kind: &str| matches!(kind, "subgraph" | "processor");
-        if !self.hosted()
-            || !parts.any(|part| uses(&part.kind))
-            || package.bytes(TABLES_LIBRARY).is_err()
-        {
+        if !self.hosted() || !parts.any(|part| uses(&part.kind)) || !package.has(TABLES_LIBRARY) {
             return Ok(());
         }
         let refuse =

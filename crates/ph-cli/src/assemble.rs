@@ -524,7 +524,7 @@ impl Options {
             // Copy the bytes whose digest was checked, never a newly resolved path.
             let place = self.output.join(&name);
             fs::create_dir_all(place.parent().context("no folder")?)?;
-            super::backup::write(&place, approved.bytes(&name)?)?;
+            super::backup::write(&place, &approved.bytes(&name)?)?;
         }
         if self.standalone {
             let (from, to) = (&dir, &self.output);

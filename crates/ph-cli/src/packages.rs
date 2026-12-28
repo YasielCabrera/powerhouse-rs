@@ -398,9 +398,9 @@ impl Archive {
         // The folder can be a temporary one, so go on as the server will.
         let manifest = package.manifest().canonical()?;
         let package =
-            ph_packages::verify_files(&manifest, |path| package.bytes(path).map(<[u8]>::to_vec))?;
+            ph_packages::verify_files(&manifest, |path| Ok(package.bytes(path)?.into_owned()))?;
         let about = package.bytes("package.json").ok();
-        let about = about.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+        let about = about.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
         let version = about.and_then(|about| Some(about["version"].as_str()?.to_owned()));
         Ok(Self {
             package,
@@ -412,10 +412,10 @@ impl Archive {
     fn unpack(&self, folder: &Path) -> Result<ph_packages::VerifiedPackage> {
         let manifest = folder.join("powerhouse.json");
         std::fs::write(&manifest, self.package.manifest().canonical()?)?;
-        for (path, bytes) in self.package.files() {
+        for path in self.package.paths() {
             let file = folder.join(path);
             std::fs::create_dir_all(file.parent().context("no folder")?)?;
-            std::fs::write(file, bytes)?;
+            std::fs::write(file, self.package.bytes(path)?)?;
         }
         Ok(ph_packages::verify(&manifest)?)
     }

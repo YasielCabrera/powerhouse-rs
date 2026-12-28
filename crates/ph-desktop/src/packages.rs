@@ -125,7 +125,7 @@ impl List {
 impl Entry {
     fn new(record: Installed, package: Option<&Arc<VerifiedPackage>>) -> Self {
         let about = package.and_then(|package| package.bytes("package.json").ok());
-        let about = about.and_then(|bytes| serde_json::from_slice(bytes).ok());
+        let about = about.and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let about: serde_json::Value = about.unwrap_or_default();
         let text = |value: &serde_json::Value| {
             let text = value.as_str().map(str::trim);

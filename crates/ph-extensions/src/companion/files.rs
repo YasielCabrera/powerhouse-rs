@@ -131,9 +131,9 @@ fn write(folder: &Path, manifest: &[u8], package: &VerifiedPackage) -> Result<Ve
     };
     let own = folder.join("powerhouse.json");
     put(own.clone(), manifest)?;
-    for (path, bytes) in package.files() {
+    for path in package.paths() {
         ensure!(path != "powerhouse.json", "the manifest names itself");
-        put(folder.join(path), bytes)?;
+        put(folder.join(path), &package.bytes(path)?)?;
     }
     Ok(ph_packages::verify(&own)?)
 }

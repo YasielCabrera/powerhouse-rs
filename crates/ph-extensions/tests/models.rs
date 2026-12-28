@@ -256,9 +256,12 @@ async fn many_calls_do_not_wake_a_companion_that_is_away() -> Result<()> {
 
     // It is no failure of a package that this server does not know.
     let mut files: BTreeMap<_, _> = package
-        .files()
-        .map(|(path, bytes)| (path.to_owned(), String::from_utf8_lossy(bytes).into_owned()))
-        .collect();
+        .paths()
+        .map(|path| {
+            let text = package.bytes(path)?.into_owned();
+            Ok::<_, anyhow::Error>((path.to_owned(), String::from_utf8(text)?))
+        })
+        .collect::<Result<_>>()?;
     files.insert("new.txt".into(), "new".into());
     let new = self::package(files)?;
     tokio::time::sleep(Duration::from_secs(2)).await;

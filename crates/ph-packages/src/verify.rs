@@ -1,8 +1,10 @@
 use crate::{
-    Binding, ModelPin, PackageManifest, Starting, checks::Checks, manifest::valid_digest, sha256,
+    Artifact, Binding, ModelPin, PackageManifest, Starting, checks::Checks, manifest::valid_digest,
+    sha256,
 };
 use ph_model::{ModelError, Result, Value};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Read,
@@ -23,14 +25,16 @@ pub struct Extension {
     pub options: Value,
 }
 
-/// A snapshot of an approved package. No model or extension code has run.
-/// Executable paths are resolved beneath the deployment directory.
+/// An approved package. No model or extension code has run. Executable paths
+/// are resolved beneath the deployment directory. The files of a folder stay
+/// there: this has their digests, and compares a file again when it reads it.
 #[derive(Debug)]
 pub struct VerifiedPackage {
     pub name: String,
     pub extensions: Vec<Extension>,
     pub(crate) root: PathBuf,
     pub(crate) manifest: PackageManifest,
+    /// The files of a package without a folder.
     bytes: BTreeMap<String, Vec<u8>>,
     pub(crate) checks: Arc<Checks>,
 }
@@ -53,8 +57,7 @@ impl VerifiedPackage {
         self.checks.in_memory
     }
     pub fn approved_paths(&self) -> Vec<PathBuf> {
-        self.bytes
-            .keys()
+        self.paths()
             .map(|p| self.root.join(p))
             .chain(self.node_tree().map(|_| self.root.join("node_modules")))
             .collect()
@@ -62,14 +65,17 @@ impl VerifiedPackage {
     /// Whether the code of the package itself contains this word. Its npm
     /// dependencies do not count.
     pub fn mentions(&self, word: &str) -> bool {
-        let code = self.bytes.iter().filter(|(path, _)| {
+        let mut code = self.paths().filter(|path| {
             let kinds = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx"];
             // Declarations only describe the code.
             !path.ends_with(".d.ts") && kinds.iter().any(|kind| path.ends_with(kind))
         });
         let word = word.as_bytes();
-        code.into_iter()
-            .any(|(_, bytes)| bytes.windows(word.len()).any(|part| part == word))
+        code.any(|path| {
+            // Nobody runs a file that changed.
+            let bytes = self.bytes(path).unwrap_or_default();
+            bytes.windows(word.len()).any(|part| part == word)
+        })
     }
     pub fn node_tree(&self) -> Option<&crate::NodeTree> {
         self.manifest.node_tree.as_ref()
@@ -91,17 +97,32 @@ impl VerifiedPackage {
         &self.manifest.requires
     }
 
-    pub fn bytes(&self, path: &str) -> Result<&[u8]> {
-        self.bytes
-            .get(path)
-            .map(Vec::as_slice)
-            .ok_or_else(|| ModelError::Invalid(format!("unapproved artifact {path}")))
+    /// The approved file with this path. This reads a file of a folder, and
+    /// fails if it changed since the approval.
+    pub fn bytes(&self, path: &str) -> Result<Cow<'_, [u8]>> {
+        if let Some(bytes) = self.bytes.get(path) {
+            return Ok(bytes.into());
+        }
+        let mut artifacts = self.manifest.artifacts.iter();
+        match artifacts.find(|artifact| artifact.path == path) {
+            Some(artifact) => Ok(approved(&self.root, artifact)?.into()),
+            None => Err(ModelError::Invalid(format!("unapproved artifact {path}"))),
+        }
     }
-
-    /// The path and the bytes of each approved file, without the tree of npm.
-    pub fn files(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        let files = self.bytes.iter();
-        files.map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+    /// Whether this is an approved file.
+    pub fn has(&self, path: &str) -> bool {
+        self.manifest.artifacts.iter().any(|a| a.path == path)
+    }
+    /// The approved files in the order of their paths, without the tree of npm.
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        let artifacts = self.manifest.artifacts.iter();
+        let mut paths: Vec<_> = artifacts.map(|artifact| artifact.path.as_str()).collect();
+        paths.sort_unstable();
+        paths.into_iter()
+    }
+    /// The bytes of files that this holds in memory.
+    pub fn memory(&self) -> usize {
+        self.bytes.values().map(Vec::len).sum()
     }
 
     /// Check the files again before a host starts that resolves its own
@@ -126,15 +147,21 @@ pub(crate) fn unchanged(approved: &Checks) -> Result<()> {
         tree.verify(&approved.root)?;
     }
     for artifact in &approved.artifacts {
-        let path = resolve(&approved.root, &artifact.path)?;
-        if sha256(&read(&path, MAX_ARTIFACT)?) != artifact.sha256 {
-            return Err(ModelError::Invalid(format!(
-                "artifact changed: {}",
-                artifact.path
-            )));
-        }
+        self::approved(&approved.root, artifact)?;
     }
     Ok(())
+}
+
+/// The bytes of a file in a folder, if they are still the approved ones.
+fn approved(root: &Path, artifact: &Artifact) -> Result<Vec<u8>> {
+    let bytes = read(&resolve(root, &artifact.path)?, MAX_ARTIFACT)?;
+    if sha256(&bytes) != artifact.sha256 {
+        return Err(ModelError::Invalid(format!(
+            "artifact changed: {}",
+            artifact.path
+        )));
+    }
+    Ok(bytes)
 }
 
 fn inaccessible(path: &Path, error: std::io::Error) -> ModelError {
@@ -397,10 +424,13 @@ fn approve(
             )));
         }
         remaining -= content.len() as u64;
-        bytes.insert(artifact.path.clone(), content);
+        if root.is_none() {
+            bytes.insert(artifact.path.clone(), content);
+        }
     }
     if let Some(tree) = &manifest.node_tree {
-        if !bytes.contains_key("package.json") || !bytes.contains_key("package-lock.json") {
+        let has = |name: &str| manifest.artifacts.iter().any(|a| a.path == name);
+        if !has("package.json") || !has("package-lock.json") {
             return Err(ModelError::Invalid(
                 "standalone package needs pinned npm project and lockfile".into(),
             ));

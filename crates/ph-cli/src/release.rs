@@ -170,7 +170,7 @@ impl Checked {
         let meta = package
             .bytes("package.json")
             .context("the manifest does not pin package.json. Build the package again")?;
-        let meta: Value = serde_json::from_slice(meta)?;
+        let meta: Value = serde_json::from_slice(&meta)?;
         ensure!(
             meta["name"] == package.name && meta["private"] != true,
             "package.json is private or names another package than powerhouse.json"

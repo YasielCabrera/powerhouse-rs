@@ -30,7 +30,12 @@ fn verify_both(dir: &Path, manifest: &PackageManifest) -> Result<VerifiedPackage
     let stored = block_on(verify_stored(&text, &storage));
     let package = verify(&save(dir, manifest));
     match (&package, stored) {
-        (Ok(one), Ok(other)) => assert!(one.files().eq(other.files())),
+        (Ok(one), Ok(other)) => {
+            assert!(one.paths().eq(other.paths()));
+            for path in one.paths() {
+                assert_eq!(one.bytes(path).unwrap(), other.bytes(path).unwrap());
+            }
+        }
         (Err(one), Err(other)) => {
             let other = other.downcast_ref::<ModelError>().unwrap();
             let kinds = [one, other].map(std::mem::discriminant);
@@ -103,6 +108,27 @@ fn verifies_extensions_and_installs_a_real_ts_model_on_cold_restart() {
     fs::write(dir.path().join("graphs.mjs"), "changed").unwrap();
     assert!(package.recheck().is_err());
     assert!(verify(&path).is_err());
+}
+
+/// An operator can approve many packages, and a server installs few of them.
+#[test]
+fn an_approved_folder_stays_on_the_disk() {
+    let dir = tempfile::tempdir_in(".").unwrap();
+    let path = save(dir.path(), &approved_node(dir.path()));
+    let package = verify(&path).unwrap();
+    assert_eq!(package.memory(), 0);
+    assert_eq!(package.bytes("sprint.ts").unwrap(), SPRINT);
+    assert!(package.has("sprint.ts") && !package.has("package.ph.json"));
+    assert!(package.bytes("package.ph.json").is_err());
+
+    let file = dir.path().join("sprint.ts");
+    fs::write(&file, "changed").unwrap();
+    let error = package.bytes("sprint.ts").unwrap_err();
+    assert!(error.to_string().contains("artifact changed: sprint.ts"));
+    fs::remove_file(&file).unwrap();
+    assert!(package.bytes("sprint.ts").is_err());
+    fs::write(&file, SPRINT).unwrap();
+    assert_eq!(package.bytes("sprint.ts").unwrap(), SPRINT);
 }
 
 #[test]

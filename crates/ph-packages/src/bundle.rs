@@ -122,7 +122,7 @@ pub fn write(package: &VerifiedPackage, mut out: impl Write) -> anyhow::Result<S
     for artifact in &manifest.artifacts {
         let bytes = package.bytes(&artifact.path)?;
         count(&mut total, &artifact.path, bytes.len() as u64)?;
-        file(&artifact.path, bytes)?;
+        file(&artifact.path, &bytes)?;
     }
     out.write_all(&[0; END])?;
     out.flush()?;
