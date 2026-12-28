@@ -1,6 +1,7 @@
 // The behavior that a Switchboard has on each host, as one list of tests with
 // only HTTP and WebSocket. The files of the folder `switchboards` have them.
-//   node interop/switchboards.mjs --kind native|worker|fleet [part of a name]
+//   node interop/switchboards.mjs --kind native|worker|serve|fleet [part of a name]
+//     `serve` is the Worker in `ph-rs cloud serve`
 //     [--pooler pgbouncer|stand-in]   between a fleet and its PostgreSQL
 //     [--image NAME]   the fleet of a new project for Vercel, with Docker
 //     [--objects NUMBER]   the Durable Objects of a Worker
@@ -10,6 +11,7 @@
 // - `own`: it needs a server of its own or a second account.
 // - `only` and `because`: the one host that it is for, and the difference.
 // - `not` and `because`: the one host that it is not for, and the difference.
+// - `internet`: it plays services with other names on this computer.
 // - `one`: why a Worker with several objects cannot pass it.
 import assert from "node:assert/strict";
 import { globSync } from "node:fs";
@@ -18,7 +20,7 @@ import { parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
 import { SECRETS, settings } from "./switchboards/settings.mjs";
 import { allowed } from "./switchboards/differences.mjs";
-import { start } from "./target.mjs";
+import { host, start } from "./target.mjs";
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -73,14 +75,14 @@ const server = await start({
   kind,
   url,
   token: process.env.PH_TOKEN,
-  settings: settings(kind),
+  settings: settings(host(kind)),
   secrets,
 });
-const run = async (name, { only, not, because, own, one }, test) => {
+const run = async (name, { only, not, because, own, one, internet }, test) => {
   // This counts for all hosts, so a wrong reason is never seen on only one.
-  for (const host of [only, not].filter(Boolean)) {
+  for (const name of [only, not].filter(Boolean)) {
     const hosts = ["native", "worker", "fleet"];
-    assert(hosts.includes(host), `no host is ${host}`);
+    assert(hosts.includes(name), `no host is ${name}`);
     allowed(because);
   }
   if (one) allowed(one);
@@ -88,8 +90,9 @@ const run = async (name, { only, not, because, own, one }, test) => {
     return;
   if (values.without?.some((part) => name.includes(part))) return;
   const unable =
-    kind === "url" && own && "it needs more than this server and a token";
-  if (unable || (only && only !== kind) || not === kind) {
+    (kind === "url" && own && "it needs more than this server and a token") ||
+    (kind === "serve" && internet && "its server asks the real internet");
+  if (unable || (only && only !== host(kind)) || not === host(kind)) {
     skipped++;
     return console.log(`skip ${name}: ${unable || because}`);
   }
@@ -99,7 +102,7 @@ const run = async (name, { only, not, because, own, one }, test) => {
   }
   const others = [];
   const context = {
-    kind,
+    kind: host(kind),
     server,
     /** Another server of this kind, until the end of the test. */
     async start(settings, options) {

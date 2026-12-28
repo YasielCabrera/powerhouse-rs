@@ -2,8 +2,9 @@
 // program, several of them with one store (fleet.mjs), the Worker in workerd, or
 // a server that runs already. A test sees
 // only its address, a token and how to end it, so it runs against all of them.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:net";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -259,32 +260,40 @@ export async function program(folder, settings, variables) {
 
 /** Waits for the first line of this server, which has its address. `kill`,
  * `stop` and `end` are for a process that is only the client of the server.
- * `end` is for the end of this program, which waits for nothing. */
+ * `end` is for the end of this program, which waits for nothing. With `url`, a
+ * server that says that it is not ready has started too. */
 export async function first(
   child,
   {
     kill = () => child.kill("SIGKILL"),
     stop = () => child.kill(),
     end = kill,
+    url: known,
   } = {},
 ) {
   let log = "";
-  child.stderr.on("data", (data) => (log += data));
+  const waits = new Promise((done) => {
+    child.stderr.on("data", (data) => {
+      log += data;
+      if (known && log.includes("The server is not ready")) done([`{}`]);
+    });
+  });
   process.once("exit", end);
   const exit = once(child, "close").finally(() => process.off("exit", end));
   const late = setTimeout(end, 60_000);
   const line = await Promise.race([
     once(createInterface({ input: child.stdout }), "line"),
+    waits,
     exit.then(() => {
-      throw Error(`the native server ended: ${log.slice(-3000)}`);
+      throw Error(`the server ended: ${log.slice(-3000)}`);
     }),
   ]).finally(() => clearTimeout(late));
-  const { url, status } = JSON.parse(line[0]);
+  const { url = known, status } = JSON.parse(line[0]);
   const leave = (how) => async () => {
     await how();
     await exit;
   };
-  const graphs = status.subgraphs;
+  const graphs = status?.subgraphs;
   return { url, graphs, log: () => log, kill: leave(kill), stop: leave(stop) };
 }
 
@@ -397,6 +406,96 @@ export class Worker extends Target {
   }
 }
 
+/** The same Worker as a person runs it on a private server: a project with the
+ * packed server, which `ph-rs cloud serve` starts. */
+export class Served extends Worker {
+  /** More arguments of the command. */
+  args = [];
+  /** Whether it reaches this computer, where the tests play other servers. */
+  local = true;
+  /** Ends only workerd, and tells whether it ran. On Windows, it ends with the
+   * command. */
+  crash(child = this.server.child) {
+    if (process.platform === "win32") return true;
+    const found = ["-KILL", "-P", child.pid, "workerd"];
+    return spawnSync("pkill", found).status === 0;
+  }
+  async launch() {
+    const { key } = await import("../crates/ph-worker/js/local.mjs");
+    const { default: runtime } = await import("workerd");
+    const { unpacked } = await import("../crates/ph-worker/js/pack.mjs");
+    this.secrets = { PH_RENOWN_PRIVATE_KEY: key(), ...this.secrets };
+    const project = join(this.disk, "project");
+    const scope = join(project, "node_modules/@powerhousedao");
+    mkdirSync(scope, { recursive: true });
+    mkdirSync(join(project, "src"), { recursive: true });
+    const name = "@powerhousedao/ph-worker";
+    unpacked(join(scope, "ph-worker"), true);
+    writeFileSync(
+      join(project, "src/worker.js"),
+      `export { Switchboard, default } from "${name}";\n`,
+    );
+    const objects = [{ name: "SWITCHBOARD", class_name: "Switchboard" }];
+    const config = {
+      name: "test",
+      main: "src/worker.js",
+      compatibility_date: "2026-12-01",
+      vars: { PH_CONFIG: this.settings },
+      durable_objects: { bindings: objects },
+      migrations: [{ tag: "v1", new_sqlite_classes: ["Switchboard"] }],
+      r2_buckets: [{ binding: "PH_ATTACHMENTS", bucket_name: "files" }],
+      worker_loaders: [{ binding: "LOADER" }],
+      build: { command: `node node_modules/${name}/assets.mjs` },
+      assets: {
+        directory: "./.wrangler/assets",
+        binding: "ASSETS",
+        run_worker_first: ["/__ph/*"],
+      },
+    };
+    writeFileSync(join(project, "wrangler.jsonc"), JSON.stringify(config));
+    const lines = Object.entries(this.secrets).map(
+      ([name, value]) => `${name}='${value}'\n`,
+    );
+    writeFileSync(join(project, ".prod.vars"), lines.join(""));
+    const { address, token } = this.companion ?? {};
+    if (!this.port) {
+      const socket = createServer().listen(0, "127.0.0.1");
+      await once(socket, "listening");
+      this.port = socket.address().port;
+      socket.close();
+      await once(socket, "close");
+    }
+    const child = spawn(
+      join(root, "target/debug/ph-rs"),
+      [
+        ...["cloud", "serve", project, "--data-dir", join(this.disk, "data")],
+        ...["--port", this.port, "--workerd", runtime.default],
+        ...(this.local ? ["--allow-private-network"] : []),
+        ...(address ? ["--companion", address] : []),
+        ...this.args,
+      ].map(String),
+      {
+        env: { ...process.env, ...(token && { PH_COMPANION_TOKEN: token }) },
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+    // The command goes on with a server that does not start, as the platform
+    // does. The test then asks for the reason.
+    const url = `http://127.0.0.1:${this.port}`;
+    // Neither of the two programs can say a word before the end.
+    const end = () => {
+      const both = this.crash(child);
+      return child.kill("SIGKILL") && both;
+    };
+    const kill = () => {
+      const ended = child.exitCode !== null || child.signalCode !== null;
+      if (!ended && !end()) throw Error("one of the two programs did not run");
+    };
+    return { ...(await first(child, { url, kill, end })), child };
+  }
+}
+
 /** A server that somebody else started. */
 class Running extends Target {
   constructor(url) {
@@ -471,20 +570,25 @@ export async function renown(run) {
 const HOSTS = {
   native: () => Native,
   worker: () => Worker,
+  serve: () => Served,
   fleet: async () =>
     process.env.PH_TEST_IMAGE
       ? (await import("./vercel.mjs")).VercelProject
       : (await import("./fleet.mjs")).Fleet,
 };
+/** For the tests, `serve` is a Worker like the other one. */
+export const host = (kind) => (kind === "serve" ? "worker" : kind);
 /**
  * Starts a server and signs in as its administrator. `token` of the target is
  * the one of this account, and each request has it if it names no other.
  * `people.second` is an account without rights.
  *
- * - `kind`: `native`, `worker`, `fleet`, or `url` for a server that runs at
+ * - `kind`: `native`, `worker`, `serve`, `fleet`, or `url` for a server that runs at
  *   `url` already and accepts `token`.
  * - `settings`: the settings of a native server. The sign-in is added.
  * - `packages`: packages of archive.mjs, which the administrator installs.
+ * - `companion`: the program of companion.mjs for a Worker.
+ * - `args`: more arguments of `ph-rs cloud serve`.
  * - `internet`: the port of a server that plays the services of pieces.
  */
 export async function start({
@@ -492,6 +596,8 @@ export async function start({
   settings,
   secrets,
   packages = [],
+  companion,
+  args = [],
   internet,
   url,
   token,
@@ -501,10 +607,9 @@ export async function start({
     target = new Running(url);
     token &&= `Bearer ${token}`;
   } else {
-    if (!HOSTS[kind])
-      throw Error(`A server is native, worker, fleet or url, and not ${kind}`);
+    if (!HOSTS[kind]) throw Error(`A server cannot be ${kind}`);
     const people = await accounts();
-    const { node, authorization, ...rest } = settings;
+    const { node = {}, authorization, ...rest } = settings;
     const signedIn = {
       ...rest,
       node: {
@@ -521,10 +626,11 @@ export async function start({
     const Host = await HOSTS[kind]();
     target = new Host(signedIn, secrets);
     target.people = people;
+    Object.assign(target, { companion, args });
     if (internet) target.meet(internet);
     token = await people.first.token(3600);
   }
-  target.kind = kind;
+  target.kind = host(kind);
   target.token = token;
   if (token) target.headers = { authorization: token };
   try {

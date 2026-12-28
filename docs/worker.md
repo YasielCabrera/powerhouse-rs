@@ -1015,6 +1015,7 @@ node interop/switchboards.mjs --kind worker
 node interop/switchboards.mjs --kind worker --objects 2
 node interop/switchboards.mjs --kind native sockets
 node interop/switchboards.mjs --kind fleet
+node interop/switchboards.mjs --kind serve
 PH_TOKEN=<token of an administrator> node interop/switchboards.mjs --kind url --url https://<your server>
 ```
 
@@ -1053,6 +1054,7 @@ The other tests look inside the object:
 - [container.mjs](../crates/ph-worker/tests/container.mjs) runs code that needs Node in a real container, kills it during a call, and lets it sleep. It needs Docker on Linux, and the internet for one image.
 - [uploads.mjs](../crates/ph-worker/tests/uploads.mjs) uploads, installs and removes a package. It ends the server in the middle of the upload and before the installation, and sends wrong archives.
 - [site.mjs](../crates/ph-worker/tests/site.mjs) asks a native server and a Worker with the same Connect site for the same paths and compares the answers. It counts the starts of the object, and gives it sites that do not fit. The [browser test](../crates/ph-connect/tests/site.mjs) runs Connect from a Worker with `--worker`.
+- [serve.mjs](../crates/ph-worker/tests/serve.mjs) runs [`ph-rs cloud serve`](#run-it-on-a-private-server): two starts with one folder, a `workerd` that ends, both ways to stop, a companion, and the address that a proxy gives. The kind `serve` above and `--serve` for `crash.mjs` and `move.mjs` run these tests against the same command.
 - [cloud.mjs](../crates/ph-worker/tests/cloud.mjs) packs the Worker, and runs `ph-rs cloud init`, `dev` and `deploy --dry-run` and the template with the real `wrangler`. This one needs the npm registry.
 
 The [tests of ph-extensions](../crates/ph-extensions/tests) run the same packages in processes of Node, in isolates of `workerd` and in the companion. They need no build of the Worker.

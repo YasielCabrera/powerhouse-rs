@@ -27,10 +27,9 @@ const root = fileURLToPath(new URL("../../../", import.meta.url));
 const source = (name) => join(root, "crates/ph-worker/npm", name);
 const windows = process.platform === "win32";
 
-/** Gives the path of the packed file. */
-export function pack(examples, release = false) {
+/** Writes the files of the package into this folder. */
+export function unpacked(stage, examples, release = false) {
   const out = folder(examples);
-  const stage = join(out, "npm");
   mkdirSync(stage, { recursive: true });
   for (const name of ["worker.js", "ph_worker.wasm", "quickjs.wasm"])
     copyFileSync(join(out, name), join(stage, name));
@@ -59,6 +58,13 @@ export function pack(examples, release = false) {
     join(stage, "package.json"),
     JSON.stringify({ ...manifest, version }, null, 2) + "\n",
   );
+}
+
+/** Gives the path of the packed file. */
+export function pack(examples, release = false) {
+  const out = folder(examples);
+  const stage = join(out, "npm");
+  unpacked(stage, examples, release);
   const list = execFileSync(
     windows ? "npm.cmd" : "npm",
     ["pack", "--json", "--ignore-scripts", "--pack-destination", out],

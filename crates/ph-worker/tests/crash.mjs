@@ -46,7 +46,7 @@ await check(`${KILLS} kills under load`, OPEN, async (host) => {
     killed = true;
     // A kill is no fault of the job that it cuts off.
     assert.doesNotMatch(host.server.log(), /set aside|EXECUTOR_CRASHED/);
-    await host.server.stop();
+    await host.kill();
     await writing;
     await host.start();
   }
