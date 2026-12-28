@@ -308,7 +308,9 @@ await renown(async (url, _, authorization, { first }) => {
       const refused = await reserve({});
       assert.equal(refused.status, 400);
       assert.equal(code(await refused.json()), "DRIVE_NEEDED");
-      const large = await reserve({ rest: "x".repeat(2 ** 20) });
+      // More than the 16 KiB of an order, and less than the 64 KiB that the
+      // server still reads of a refused body before it closes the connection.
+      const large = await reserve({ rest: "x".repeat(2 ** 15) });
       assert.equal(code(await large.json()), "DRIVE_NEEDED");
       const reserved = await reserve({ documentId: document });
       assert.equal(reserved.status, 201);
