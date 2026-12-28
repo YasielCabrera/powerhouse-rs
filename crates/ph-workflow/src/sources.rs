@@ -1128,20 +1128,14 @@ impl Engine {
                 commit.put(SEEN, &key, json!({"until":now+DEDUPE_MS,"item":mark}));
                 self.store.commit(commit).await?;
             }
-            let size = serde_json::to_vec(&item)?.len();
             let id = format!("piece/{}/{index}", batch.id);
-            let fits = size <= self.limits.input_bytes;
-            let copy = fits.then(|| batch.known.value(&item));
-            let given = if fits {
-                Given {
-                    partial: partial && is_marked(&item),
-                    ..Given::new(item, batch.known.clone())
-                }
-            } else {
-                // Its sender has its answer, so the history shows the loss.
-                tracing::warn!(workflow = flow, size, "a trigger item is too large");
-                Given::too_large(size)
+            let given = Given {
+                partial: partial && is_marked(&item),
+                ..Given::new(item, batch.known.clone())
             };
+            let given = self.item(flow, given)?;
+            let fits = given.too_large.is_none();
+            let copy = fits.then(|| batch.known.value(&given.payload));
             let run = if polled {
                 let Some(run) = self.fire_item(flow, &id, given).await? else {
                     self.note_fired(flow, index, lease).await?;
@@ -1162,6 +1156,16 @@ impl Engine {
         self.forget_values(&prefix).await?;
         self.forget_seen(flow).await?;
         Ok(runs)
+    }
+    /// What nobody can send again with another size. If it is too large for a
+    /// run, the history shows the loss, and the trigger goes on.
+    pub(crate) fn item(&self, flow: &str, given: Given) -> Result<Given> {
+        let size = serde_json::to_vec(&given.payload)?.len();
+        if size <= self.limits.input_bytes {
+            return Ok(given);
+        }
+        tracing::warn!(workflow = flow, size, "a trigger item is too large");
+        Ok(Given::too_large(size))
     }
     /// The next pass goes on with this item. `source` can have the secrets of
     /// the items, so this changes only the row in the store.
