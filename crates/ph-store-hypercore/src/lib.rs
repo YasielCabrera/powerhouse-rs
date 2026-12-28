@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use ph_identity::private;
 use ph_store::{
     StoreError,
-    journal::{Delta, Journal, JournalStore, Loaded},
+    journal::{Contents, Delta, Journal, JournalStore, Loaded},
 };
 use ph_wire::Row;
 use serde::Deserialize;
@@ -123,10 +123,8 @@ impl Driver {
     async fn load(&mut self) -> Result<Loaded> {
         self.send(json!({"method":"load"})).await?;
         let header = self.response().await?;
-        let mut data = Delta {
-            head: serde_json::from_value(header["head"].clone())?,
-            ..Default::default()
-        };
+        let head: String = serde_json::from_value(header["head"].clone())?;
+        let mut data = Contents::new(&head, Vec::new())?;
         loop {
             let mut frame = self.response().await?;
             if frame.is_null() {
@@ -134,8 +132,8 @@ impl Driver {
             }
             let value = frame[1].take();
             match frame[0].as_str() {
-                Some("r") => data.records.push(serde_json::from_value(value)?),
-                Some("e") => data.events.push(serde_json::from_value(value)?),
+                Some("r") => data.record(serde_json::from_value(value)?)?,
+                Some("e") => data.event(serde_json::from_value(value)?)?,
                 Some("p") => data.purged.push(serde_json::from_value(value)?),
                 _ => bail!("invalid journal record type"),
             }

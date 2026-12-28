@@ -26,7 +26,7 @@ impl Journal for Faults {
         }
         Ok(Loaded {
             position: db.0.to_string(),
-            data,
+            data: data.decode()?,
             version: VERSION,
         })
     }

@@ -462,6 +462,65 @@ impl From<Shared> for Line {
     }
 }
 
+/// The contents of a store that opens again, row by row.
+#[derive(Default)]
+pub(crate) struct Resuming {
+    data: Data,
+    last: u64,
+    gap: bool,
+}
+impl Resuming {
+    pub fn record(&mut self, record: StoredRecord) -> Result<()> {
+        validation::record(&record)?;
+        let cell = Arc::new(Cell::new(record.revision, record.value)?);
+        let keys = self.data.records.entry(record.namespace).or_default();
+        if keys.insert(record.key, cell).is_some() {
+            return Err(StoreError::Invalid("duplicate metadata record".into()));
+        }
+        Ok(())
+    }
+    /// The events come in the order of their ordinals.
+    pub fn event(&mut self, event: Event) -> Result<()> {
+        validation::json(&event.payload, MAX_JSON_DEPTH)?;
+        event.validate()?;
+        if event.ordinal <= self.last {
+            return Err(StoreError::Invalid("inconsistent event ordinal".into()));
+        }
+        self.gap |= event.ordinal != self.last + 1;
+        self.last = event.ordinal;
+        let next = self.data.streams.get(&event.stream).map_or(0, Vec::len);
+        if event.index != next as u64 {
+            return Err(StoreError::Invalid("non-contiguous stream index".into()));
+        }
+        self.data.append(Arc::new(Row::new(event)?));
+        Ok(())
+    }
+    pub fn finish(self, head: u64, purged: Vec<String>) -> Result<MemoryStore> {
+        let Self {
+            mut data,
+            last,
+            gap,
+        } = self;
+        validation::counter(head)?;
+        for id in purged {
+            validation::document(&id)?;
+            if data.documents.contains_key(&id) {
+                return Err(StoreError::Invalid("purged document in history".into()));
+            }
+            if !data.purged.insert(id) {
+                return Err(StoreError::Invalid("duplicate purge fence".into()));
+            }
+        }
+        // Only a purge removes ordinals.
+        if last > head || (data.purged.is_empty() && (gap || last != head)) {
+            let text = "the head does not match the event history";
+            return Err(StoreError::Invalid(text.into()));
+        }
+        data.head = head;
+        Ok(MemoryStore(Arc::new(RwLock::new(data))))
+    }
+}
+
 /// Nobody sees the data before the end.
 pub(crate) struct Importing {
     target: MemoryStore,
@@ -514,29 +573,17 @@ impl MemoryStore {
     /// Re-open a journal without clearing live fences. Importing a backup
     /// uses Store::restore instead, which invalidates previous owners.
     pub fn resume(snapshot: Snapshot) -> Result<Self> {
-        snapshot.validate()?;
-        let store = Self::default();
-        store.install(snapshot)?;
-        Ok(store)
-    }
-    pub(crate) fn install(&self, snapshot: Snapshot) -> Result<()> {
-        let mut restored = Data {
-            head: snapshot.head,
-            purged: snapshot.purged.into_iter().collect(),
-            ..Default::default()
-        };
-        for r in snapshot.records {
-            let cell = Arc::new(Cell::new(r.revision, r.value)?);
-            let keys = restored.records.entry(r.namespace).or_default();
-            keys.insert(r.key, cell);
+        if snapshot.version != SNAPSHOT_VERSION {
+            return Err(StoreError::Schema(snapshot.version.into()));
+        }
+        let mut store = Resuming::default();
+        for record in snapshot.records {
+            store.record(record)?;
         }
         for event in snapshot.events {
-            restored.append(Arc::new(Row::new(event)?));
+            store.event(event)?;
         }
-        let mut data = self.write()?;
-        Self::empty(&data)?;
-        *data = restored;
-        Ok(())
+        store.finish(snapshot.head, snapshot.purged)
     }
     pub(crate) fn importing(&self) -> Result<Importing> {
         Self::empty(&*self.read()?)?;

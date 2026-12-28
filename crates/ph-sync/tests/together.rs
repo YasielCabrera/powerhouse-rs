@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use ph_reactor::Reactor;
 use ph_sdk::{Client, Subject};
-use ph_store::journal::{Delta, Journal, JournalStore, Loaded};
+use ph_store::journal::{Contents, Delta, Journal, JournalStore, Loaded};
 use ph_sync::{Remote, Role, SyncManager};
 use std::{
     sync::{
@@ -26,10 +26,7 @@ impl Journal for Counter {
         Ok(Loaded {
             version: 1,
             position: "0".into(),
-            data: Delta {
-                head: "0".into(),
-                ..Default::default()
-            },
+            data: Contents::new("0", Vec::new())?,
         })
     }
     async fn persist(&self, _: &str, _: Delta) -> ph_store::Result<String> {
