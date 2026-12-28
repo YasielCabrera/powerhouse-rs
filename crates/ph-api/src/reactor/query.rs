@@ -59,6 +59,25 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
                 filter.parent_id.is_some() || filter.document_type.is_some(),
                 Fault::INTERNAL.because("Failed to find documents: No search criteria provided")
             );
+            if ctx.searches_objects(&filter) {
+                let cursor = paging["cursor"].as_str().unwrap_or_default();
+                let size = json!({"limit":paging["limit"]});
+                let (previous, limit) = match cursor.is_empty() {
+                    true => {
+                        let paging = Paging::of(&size)?;
+                        (paging.previous, paging.range.len())
+                    }
+                    // The size of a page after the first one.
+                    false => {
+                        let size = json!({"limit":paging["limit"],"cursor":"0"});
+                        (true, Paging::of(&size)?.range.len())
+                    }
+                };
+                let page = ctx.find_in_objects(&filter, cursor, limit).await?;
+                let items: Vec<_> = page.0.iter().map(gql_document).collect();
+                return Ok(json!({"items":items,"hasNextPage":page.1.is_some(),
+                    "hasPreviousPage":previous,"cursor":page.1}));
+            }
             let paging = Paging::of(paging)?;
             let (docs, next) = ctx.find_page(&filter, paging.range.clone()).await?;
             Ok(paging.answer(docs.iter().map(gql_document).collect(), next))

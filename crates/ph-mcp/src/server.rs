@@ -336,6 +336,19 @@ impl Tools {
                         parent_id: parent.clone(),
                         ..Default::default()
                     };
+                    if ctx.searches_objects(&filter) {
+                        let mut cursor = String::new();
+                        cut |= loop {
+                            let left = MAX_LISTED - items.len();
+                            let (found, next) = ctx.find_in_objects(&filter, &cursor, left).await?;
+                            items.extend(found.iter().map(views::summary));
+                            match next {
+                                Some(next) if items.len() < MAX_LISTED => cursor = next,
+                                next => break next.is_some(),
+                            }
+                        };
+                        continue;
+                    }
                     // A page of large documents can end early.
                     let mut from = 0;
                     cut |= loop {

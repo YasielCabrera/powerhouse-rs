@@ -36,6 +36,8 @@ mod headers;
 mod http;
 mod limits;
 mod models;
+mod objects;
+pub use objects::{HOME, MOST_OBJECTS, OBJECT_UNAVAILABLE, Peers};
 mod omitted;
 mod pace;
 mod paths;

@@ -16,6 +16,7 @@ pub use fan::{Cursor, Mode, Page, decode_cursor, encode_cursor};
 pub use ph_remote::{self as remote, Identity as Signer, Propagation, Relationship};
 pub use ph_sdk::{Action, DocumentKey, Filter, OperationFilter, Plan};
 pub use ph_sync_graphql::{Changes, Graphql};
+pub use ph_wire::bucket;
 use serde::{Deserialize, Serialize};
 pub use serde_json::{Value, json};
 use std::{
@@ -196,14 +197,6 @@ pub struct Router {
     writer: ph_remote::Writer,
 }
 
-/// JavaScript's charCodeAt walks UTF-16 units, including surrogate pairs.
-pub fn bucket(key: &str, size: usize) -> Result<usize> {
-    ensure!(size > 0, "empty placement pool");
-    let hash = key.encode_utf16().fold(0x811c9dc5_u32, |h, c| {
-        (h ^ u32::from(c)).wrapping_mul(0x01000193)
-    });
-    Ok(hash as usize % size)
-}
 /// The name of a drive with its branch, as the routes use it.
 pub fn collection(drive: &DocumentKey) -> Result<String> {
     drive.validate()?;

@@ -404,6 +404,11 @@ pub fn authorization(headers: &HeaderMap) -> Result<Option<&str>> {
 /// The answer while nobody can check a credential, because the store is away.
 /// The credential can still be valid, so the client must keep it.
 fn unchecked(error: &anyhow::Error) -> Option<Response> {
+    if Fault::TRUST_UNAVAILABLE.caused(error) {
+        let status = StatusCode::SERVICE_UNAVAILABLE;
+        let text = "Nobody can check the credential now. Try again later.";
+        return Some(failure(status, Fault::TRUST_UNAVAILABLE.name(), text));
+    }
     let reason = crate::store_unavailable(error)?;
     let status = StatusCode::SERVICE_UNAVAILABLE;
     Some(failure(status, crate::STORE_UNAVAILABLE, reason))
@@ -485,8 +490,13 @@ async fn execute(
         Ok(id) => id,
         Err(response) => return response,
     };
+    if let Some(answer) = crate::objects::elsewhere(&api.host, route, &headers, &mut request).await
+    {
+        return answer;
+    }
     let origin = origin(&headers);
     let _running = client.enter(&api.host, &identity).await;
+    let identity = identity.for_request(&headers);
     let mut request = request.data(crate::Headers::new(&headers));
     let answer = api.host.answer();
     if let Some(answer) = &answer {

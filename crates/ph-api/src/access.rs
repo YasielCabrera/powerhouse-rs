@@ -17,6 +17,7 @@ use std::sync::{
     Arc, RwLock, RwLockWriteGuard,
     atomic::{AtomicU64, Ordering},
 };
+use zeroize::Zeroizing;
 mod caller;
 mod creation;
 mod follow;
@@ -62,6 +63,11 @@ fn seconds() -> i64 {
 pub struct Identity {
     pub(crate) claims: Option<Claims>,
     remote: Option<ph_identity::RemoteGrant>,
+    /// What the caller showed, for the other objects of this server. Each of
+    /// them checks it again.
+    pub(crate) bearer: Option<Arc<Zeroizing<String>>>,
+    /// The caller asks the whole server, and not one object of it.
+    everywhere: bool,
 }
 impl Identity {
     pub fn subject(&self) -> Subject {
@@ -72,6 +78,15 @@ impl Identity {
     }
     pub fn claims(&self) -> Option<&Claims> {
         self.claims.as_ref()
+    }
+    pub(crate) fn asks_everywhere(&self) -> bool {
+        self.everywhere
+    }
+    /// Let the lists of this caller go through all objects of the server,
+    /// unless its request names a drive.
+    pub fn for_request(mut self, headers: &axum::http::HeaderMap) -> Self {
+        self.everywhere = !crate::objects::addressed(headers);
+        self
     }
 }
 /// New documents whose owner is not stored yet. Nobody may see them.
@@ -92,7 +107,7 @@ impl Hidden {
     }
 }
 #[derive(Clone)]
-struct Permissions(
+pub(crate) struct Permissions(
     Arc<RwLock<Authorization>>,
     Arc<RwLock<Hidden>>,
     Option<ph_reactor::ParentIndex>,
@@ -101,6 +116,7 @@ struct Permissions(
     /// The permissions of the documents, if the first part has only the
     /// settings.
     Option<Arc<rows::Rows>>,
+    pub(crate) crate::objects::Copies,
 );
 type Links = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 impl Permissions {
@@ -117,6 +133,10 @@ impl Permissions {
         let guard = guard.map_err(|_| anyhow::anyhow!("unavailable policy gate"))?;
         self.3.fetch_add(1, Ordering::SeqCst);
         Ok(guard)
+    }
+    /// The copies of groups changed.
+    pub(crate) fn moved(&self) {
+        self.3.fetch_add(1, Ordering::SeqCst);
     }
     fn ready(&self, id: &str) -> bool {
         self.1.read().is_ok_and(|hidden| !hidden.contains(id))
@@ -198,7 +218,7 @@ impl Permissions {
         user: Option<&str>,
         decision: impl FnOnce(&Authorization, Option<&Links>) -> bool,
     ) -> bool {
-        if !self.ready(id) {
+        if !self.ready(id) || self.5.is_public(id).is_some() {
             return false;
         }
         match self.judge(id, user, decision) {
@@ -208,6 +228,11 @@ impl Permissions {
                 false
             }
         }
+    }
+    /// Like `read`, for a caller and not for a peer: the copy of a group is no
+    /// document of this server.
+    fn shows(&self, actor: &Subject, id: &str) -> bool {
+        self.5.is_public(id).is_none() && self.read(actor, id)
     }
     /// Whether this server can decide about the document, see
     /// [`ph_reactor::ParentIndex::knows`].
@@ -237,6 +262,9 @@ impl Access for Permissions {
         Some(self.3.load(Ordering::SeqCst) + links)
     }
     fn read(&self, actor: &Subject, id: &str) -> bool {
+        if let Some(public) = self.5.is_public(id) {
+            return public;
+        }
         if !self.knows(id) {
             return false;
         }
@@ -349,8 +377,10 @@ pub struct Host {
     pub notice: Option<Notice>,
     /// The processors that have much to catch up.
     pub behind: crate::Behind,
-    permissions: Permissions,
+    pub(crate) permissions: Permissions,
     policy_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The other objects, if several of them are this server.
+    pub(crate) objects: Option<Arc<crate::objects::Objects>>,
 }
 impl Host {
     /// The place of one more answer, on a host with little memory.
@@ -374,6 +404,7 @@ impl Host {
             links,
             Default::default(),
             rows::Rows::new(&reactor).map(Arc::new),
+            Default::default(),
         );
         let host = Self {
             credentials,
@@ -415,6 +446,7 @@ impl Host {
             behind: Default::default(),
             permissions,
             policy_lock,
+            objects: None,
         }
     }
     pub fn audience(mut self, audience: impl Into<String>) -> Self {
@@ -457,12 +489,21 @@ impl Host {
                 .credentials
                 .authenticate_optional(header, seconds(), &self.tokens)?,
             remote: None,
+            bearer: None,
+            everywhere: false,
         })
     }
     pub fn websocket_identity(&self, params: &serde_json::Value) -> Result<Identity> {
         self.authenticate(ph_identity::websocket_authorization(params)?)
     }
     pub async fn authenticate_request(&self, header: Option<&str>) -> Result<Identity> {
+        let mut identity = self.identify(header).await?;
+        if self.objects.is_some() {
+            identity.bearer = header.map(|header| Arc::new(header.to_owned().into()));
+        }
+        Ok(identity)
+    }
+    async fn identify(&self, header: Option<&str>) -> Result<Identity> {
         if let (Some(authority), Some(header)) = (&self.authority, header) {
             let (claims, remote) = authority
                 .authenticate(header, seconds(), &self.tokens)
@@ -470,10 +511,12 @@ impl Host {
             Ok(Identity {
                 claims: Some(claims),
                 remote: Some(remote),
+                bearer: None,
+                everywhere: false,
             })
         } else {
             if header.is_some() {
-                self.credentials.refresh().await?;
+                self.refresh_credentials().await?;
             }
             self.authenticate(header)
         }
@@ -486,7 +529,12 @@ impl Host {
             (Some(authority), Some(claims)) => Some(authority.resume(claims)?),
             _ => None,
         };
-        Ok(Identity { claims, remote })
+        Ok(Identity {
+            claims,
+            remote,
+            bearer: None,
+            everywhere: false,
+        })
     }
     /// Moves when a credential or the permissions change here. Another server
     /// that decides about credentials does not move it.
@@ -536,7 +584,7 @@ impl Host {
         let check = async move {
             let known = async {
                 if identity.remote.is_none() {
-                    host.credentials.refresh().await?;
+                    host.refresh_credentials().await?;
                 }
                 Ok(())
             };
@@ -578,7 +626,7 @@ impl Host {
     /// Learn what other servers with the same store changed about who may do
     /// what. A route that calls [`Host::admit`] needs no call of its own.
     pub async fn renew(&self) -> Result<()> {
-        if self.reactor.store().shared().is_none() {
+        if self.reactor.store().shared().is_none() && !self.reactor.copies_groups() {
             return Ok(());
         }
         // It takes locks too, see `admit`.
@@ -668,7 +716,7 @@ impl Host {
         let view = self
             .reactor
             .view(subject.clone())
-            .with_permissions(move |subject, id| permissions.read(subject, id));
+            .with_permissions(move |subject, id| permissions.shows(subject, id));
         RequestContext {
             host: self.clone(),
             origin: None,
@@ -1214,7 +1262,7 @@ impl RequestContext {
     /// that also loads documents ends with `valid`.
     pub fn reader(&self) -> impl Fn(&str) -> bool + Send + Sync + '_ {
         let valid = self.valid().is_ok();
-        move |id| valid && (self.server || self.host.permissions.read(&self.subject, id))
+        move |id| valid && (self.server || self.host.permissions.shows(&self.subject, id))
     }
     pub fn can_change(&self, id: &str, operation: &str) -> bool {
         self.valid().is_ok()
