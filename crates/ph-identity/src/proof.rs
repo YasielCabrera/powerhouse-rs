@@ -1,7 +1,7 @@
 //! The Renown EIP-712 schema is pinned locally. A proof cannot choose its
 //! own message types, domain chain, primary type or verification method.
 use crate::{Claims, IdentityError, Result};
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset};
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use serde::Deserialize;
 use serde_json::Value;
@@ -142,7 +142,14 @@ pub(crate) fn check_message(address: &str, text: &str, signature: &str) -> Resul
     ));
     check_wallet_signature(address, &digest, signature)
 }
+#[cfg(test)]
+thread_local! {
+    /// How many wallet signatures this thread verified.
+    pub(crate) static VERIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn check_wallet_signature(wallet: &str, digest: &Word, value: &str) -> Result<()> {
+    #[cfg(test)]
+    VERIFIED.set(VERIFIED.get() + 1);
     let encoded = value.strip_prefix("0x").ok_or(IdentityError::Proof)?;
     let mut bytes = [0; 65];
     hex::decode_to_slice(encoded, &mut bytes).map_err(|_| IdentityError::Proof)?;
@@ -168,7 +175,28 @@ fn check_wallet_signature(wallet: &str, digest: &Word, value: &str) -> Result<()
     Ok(())
 }
 
-fn verify(value: &Value, now: Option<i64>) -> Result<Claims> {
+/// The seconds in which a credential is valid.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Window {
+    start: i64,
+    end: i64,
+}
+impl Window {
+    fn new(start: DateTime<FixedOffset>, end: DateTime<FixedOffset>) -> Self {
+        let last = if start < end { end } else { start };
+        Self {
+            start: start.timestamp(),
+            end: last.timestamp(),
+        }
+    }
+    pub fn contains(self, now: i64) -> bool {
+        (self.start..self.end).contains(&now)
+    }
+}
+
+/// The account and the key of a credential, and when it is valid. `now` refuses
+/// one that is not valid at that time before its signature is verified.
+pub(crate) fn verify(value: &Value, now: Option<i64>) -> Result<(Claims, Window)> {
     let message = Message::deserialize(value).map_err(|_| IdentityError::Proof)?;
     let issuer = &message.issuer;
     let proof = &message.proof;
@@ -211,7 +239,8 @@ fn verify(value: &Value, now: Option<i64>) -> Result<Claims> {
         DateTime::parse_from_rfc3339(&message.issuance_date).map_err(|_| IdentityError::Time)?;
     let end =
         DateTime::parse_from_rfc3339(&message.expiration_date).map_err(|_| IdentityError::Time)?;
-    if now.is_some_and(|time| start >= end || time < start.timestamp() || time >= end.timestamp()) {
+    let window = Window::new(start, end);
+    if now.is_some_and(|now| !window.contains(now)) {
         return Err(IdentityError::Time);
     }
     let claims = Claims {
@@ -223,19 +252,19 @@ fn verify(value: &Value, now: Option<i64>) -> Result<Claims> {
     };
     claims.validate()?;
     verify_signature(&message, chain_id)?;
-    Ok(claims)
+    Ok((claims, window))
 }
 
 /// Verify the wallet's signed Renown credential and its time window. Admission
 /// also requires a current authority lookup, since credentials can be revoked.
 pub fn verify_credential(credential: &Value, now_seconds: i64) -> Result<Claims> {
-    verify(credential, Some(now_seconds))
+    verify(credential, Some(now_seconds)).map(|(claims, _)| claims)
 }
 
 /// Verify the original proof for a replicated delegation. Does not evaluate
 /// today's expiry or revocation, so historical verdicts remain deterministic.
 pub fn verify_issued_credential(credential: &Value) -> Result<Claims> {
-    verify(credential, None)
+    verify(credential, None).map(|(claims, _)| claims)
 }
 
 #[cfg(all(feature = "wallet", not(target_arch = "wasm32")))]

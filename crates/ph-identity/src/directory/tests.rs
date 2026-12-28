@@ -1,6 +1,6 @@
 //! What the directory keeps after many sign-ins.
 use super::{issued::ALL_BYTES, *};
-use crate::{AppKey, Wallet, credentials::Registry};
+use crate::{AppKey, Wallet, credentials::Registry, proof::VERIFIED, verify_issued_credential};
 use ph_store::MemoryStore;
 use serde_json::json;
 use std::sync::Arc;
@@ -50,6 +50,7 @@ impl Case {
                 app_key: app.into(),
                 expires_at: Some(end),
             },
+            checked: Checked::default(),
         }
     }
     /// Fill a file with ended credentials of six accounts.
@@ -393,4 +394,59 @@ fn a_key_keeps_the_proof_of_its_last_credential() {
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].credential, case.credential);
     assert_eq!(records(&app(1)).len(), 1);
+}
+
+#[tokio::test]
+async fn a_credential_is_verified_once_and_compared_after_that() {
+    let case = Case::new();
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("credentials.json");
+    for server in [
+        Credentials::default(),
+        Credentials::open_or_create(file).unwrap(),
+    ] {
+        let server = server.with_directory(case.policy.clone()).unwrap();
+        // Without the end that the caller knows, only the record can tell it.
+        let claims = Claims {
+            expires_at: None,
+            ..case.claims()
+        };
+        // Whether the server accepts it, and how many signatures it verified.
+        let ask = |claims: &Claims, now| {
+            let before = VERIFIED.get();
+            let accepted = server.is_authorized(claims, now).unwrap();
+            (accepted, VERIFIED.get() - before)
+        };
+        server.issue(case.credential.clone(), case.now).unwrap();
+        let exported = server.export().unwrap();
+        for _ in 0..3 {
+            assert_eq!(ask(&claims, case.now), (true, 0));
+        }
+
+        // As after a restart.
+        server.copy(exported.clone()).await.unwrap();
+        assert_eq!(ask(&claims, case.now), (true, 1));
+        for _ in 0..3 {
+            assert_eq!(ask(&claims, case.now), (true, 0));
+        }
+        // Everything else still counts each time.
+        assert_eq!(ask(&claims, case.now - HOUR), (false, 0));
+        assert_eq!(ask(&claims, case.now + WEEK + HOUR), (false, 0));
+        let other = Claims {
+            app_key: app(1),
+            ..claims.clone()
+        };
+        assert_eq!(ask(&other, case.now), (false, 0));
+        assert!(server.revoke(&claims).unwrap());
+        assert_eq!(ask(&claims, case.now), (false, 0));
+
+        // Another credential with the same ID, and its signature is wrong.
+        let mut forged = exported.to_string();
+        let end = case.credential["expirationDate"].as_str().unwrap();
+        forged = forged.replace(end, "2999-01-01T00:00:00.000Z");
+        let forged = serde_json::from_str(&forged).unwrap();
+        server.copy(forged).await.unwrap();
+        assert_eq!(ask(&claims, case.now), (false, 1));
+        assert_eq!(ask(&claims, case.now), (false, 0));
+    }
 }

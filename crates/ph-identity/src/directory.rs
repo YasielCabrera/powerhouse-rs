@@ -2,14 +2,17 @@
 //! revocation share the same locked snapshot as the operator's local grants.
 //! Private keys are never accepted here.
 use crate::{
-    Claims, Credentials, IdentityError, Result, proof::check_message, verify_credential,
-    verify_issued_credential,
+    Claims, Credentials, IdentityError, Result,
+    proof::{Window, check_message, verify},
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+};
 use uuid::Uuid;
 
 mod issued;
@@ -60,7 +63,30 @@ pub struct RenownRecord {
     pub credential: Value,
     pub revoked: bool,
     claims: Claims,
+    #[serde(skip)]
+    checked: Checked,
 }
+impl RenownRecord {
+    /// When the credential is valid. None if its signature is wrong, or if it is
+    /// about another account or key. Nothing changes the credential of a record,
+    /// so only the first call verifies the signature.
+    fn window(&self) -> Option<Window> {
+        *self.checked.0.get_or_init(|| {
+            let (claims, window) = verify(&self.credential, None).ok()?;
+            claims.same_binding(&self.claims).then_some(window)
+        })
+    }
+}
+/// What the signature of a record proves, after somebody asked. It follows from
+/// the credential, so it makes no difference between two records.
+#[derive(Clone, Debug, Default)]
+struct Checked(OnceLock<Option<Window>>);
+impl PartialEq for Checked {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UserProfile {
@@ -95,8 +121,9 @@ impl Directory {
     pub(crate) fn admits(&self, claims: &Claims, now: i64) -> bool {
         self.records.of(&claims.address).any(|r| {
             !r.revoked
+                && r.claims.expires_at.is_none_or(|end| now < end)
                 && r.claims.same_binding(claims)
-                && verify_credential(&r.credential, now).is_ok_and(|c| claims.same_binding(&c))
+                && r.window().is_some_and(|window| window.contains(now))
         })
     }
     pub(crate) fn invalidate(&mut self, matches: impl Fn(&Claims) -> bool) -> usize {
@@ -181,7 +208,7 @@ impl Credentials {
         if credential.to_string().len() > 16 * 1024 {
             return Err(IdentityError::Proof);
         }
-        let claims = verify_credential(&credential, now_seconds)?;
+        let (claims, window) = verify(&credential, Some(now_seconds))?;
         if !policy.accepts(&claims) {
             return Err(IdentityError::NotAdmitted);
         }
@@ -212,6 +239,7 @@ impl Credentials {
                 credential,
                 revoked: false,
                 claims,
+                checked: Checked(Some(window).into()),
             };
             let space = is_file.then(|| registry.space()).transpose()?;
             let records = &mut registry.directory.records;
@@ -246,14 +274,16 @@ impl Credentials {
     /// space for it.
     pub fn issued_action(&self, action: &Value) -> Result<Claims> {
         let c = Claims::ordinary(action)?;
-        let records = self.records(&c.address, &c.app_key, true)?;
-        records
-            .iter()
-            .any(|r| {
-                verify_issued_credential(&r.credential).is_ok_and(|proof| c.same_binding(&proof))
+        let policy = self.policy()?;
+        let is_proven = self.read(|registry| {
+            let mut records = registry.directory.records.of(&c.address);
+            records.any(|r| {
+                r.claims.chain_id == policy.chain_id
+                    && r.claims.same_binding(&c)
+                    && r.window().is_some()
             })
-            .then_some(c)
-            .ok_or(IdentityError::NotAdmitted)
+        })?;
+        is_proven.then_some(c).ok_or(IdentityError::NotAdmitted)
     }
     pub fn revoke_issued(&self, id: &str, auth: RenownAuth<'_>, now_ms: i64) -> Result<bool> {
         let policy = self.policy()?;
