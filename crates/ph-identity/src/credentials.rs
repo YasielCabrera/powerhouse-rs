@@ -199,6 +199,23 @@ impl Credentials {
             Storage::Memory(_) | Storage::Disk(..) => edit(self),
         }
     }
+    /// Whether the registry is in a store. Another server can then have a copy.
+    pub fn is_stored(&self) -> bool {
+        matches!(self.0.as_ref(), Storage::Stored(_))
+    }
+    /// Everything of the registry, for [`Self::copy`]. It has no secrets.
+    pub fn export(&self) -> Result<Value> {
+        let snapshot = self.read(Snapshot::from_registry)?;
+        serde_json::to_value(snapshot).map_err(|_| IdentityError::Unavailable)
+    }
+    /// Become the registry that another server exported.
+    pub async fn copy(&self, exported: Value) -> Result<()> {
+        let snapshot: Snapshot =
+            serde_json::from_value(exported).map_err(|_| IdentityError::Unavailable)?;
+        let next = snapshot.into_registry()?;
+        self.change(|copy| copy.edit(|registry| registry.clone_from(&next)))
+            .await
+    }
     /// Whether a check can wait for a file.
     pub fn blocks(&self) -> bool {
         matches!(self.0.as_ref(), Storage::Disk(..))

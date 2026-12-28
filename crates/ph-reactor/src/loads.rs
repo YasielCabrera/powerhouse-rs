@@ -64,6 +64,18 @@ impl Held {
     pub async fn leave(&self) {
         self.0.lock().await.take();
     }
+    /// Wait for another server. It can need the turn of this load meanwhile.
+    pub async fn without<T>(reactor: &Reactor, work: impl Future<Output = T>) -> T {
+        let held = Self::now();
+        if let Some(held) = &held {
+            held.leave().await;
+        }
+        let result = work.await;
+        if let Some(held) = &held {
+            held.come_back(reactor).await;
+        }
+        result
+    }
     pub async fn come_back(&self, reactor: &Reactor) {
         let mut turn = self.0.lock().await;
         if turn.is_none() {

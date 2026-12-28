@@ -17,7 +17,9 @@ pub use check::{Check, Checking, Problem};
 mod client;
 mod compaction;
 mod contents;
+mod copies;
 pub use compaction::{Compacting, Compaction, Pruning, Sweep};
+pub use copies::{GroupHome, GroupPage, GroupPlace, group_elsewhere};
 pub use maintenance::{Rebuilding, Rebuilt};
 mod deletion;
 pub use client::{
@@ -29,7 +31,7 @@ mod drives;
 mod execution;
 mod index;
 pub use drives::{DrivePages, Page, Place};
-pub use index::Summary;
+pub use index::{Summary, place_of};
 mod inspection;
 mod jobs;
 mod scheduler;
@@ -64,6 +66,8 @@ mod recovery;
 mod refusal;
 pub use readonly::{ReadOnlyCount, ReadOnlyModel};
 pub use refusal::is_outage;
+mod taken;
+pub use taken::{NewNames, Reserve};
 mod telemetry;
 mod unnamed;
 pub use unnamed::Unnamed;
@@ -325,6 +329,10 @@ struct Inner {
     guardians: std::sync::Mutex<Vec<Arc<dyn Guardian>>>,
     /// The events of new documents that wait for their owner.
     ownerless: std::sync::Mutex<news::Ownerless>,
+    /// The server that has the groups, if it is not this one.
+    group_home: std::sync::OnceLock<Arc<dyn GroupHome>>,
+    /// The servers that have the other documents.
+    reserve: std::sync::OnceLock<Arc<dyn Reserve>>,
     /// One at a time applies what other processes did to the parents.
     following: tokio::sync::Mutex<()>,
     read_only: std::sync::RwLock<Vec<ReadOnlyModel>>,
@@ -417,6 +425,8 @@ impl Builder {
                 recovery: Default::default(),
                 guardians: Default::default(),
                 ownerless: Default::default(),
+                group_home: Default::default(),
+                reserve: Default::default(),
                 following: Default::default(),
                 parents: Default::default(),
                 read_only: Default::default(),

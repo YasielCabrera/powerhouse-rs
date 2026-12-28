@@ -415,6 +415,12 @@ impl Channel {
     }
 }
 impl SyncManager {
+    /// Whether a client negotiated this channel here.
+    pub async fn serves(&self, id: &str) -> Result<bool> {
+        let key = Role::Serve.key(id);
+        let record = self.reactor.store().get(STATE, &key).await?;
+        Ok(record.value.is_some())
+    }
     pub(crate) async fn maybe(&self, role: Role, id: &str) -> Result<(u64, Option<Channel>)> {
         validate_name(id)?;
         loop {

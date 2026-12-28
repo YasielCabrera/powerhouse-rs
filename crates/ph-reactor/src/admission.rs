@@ -498,6 +498,8 @@ impl Reactor {
             Fault::purged(&key.document_id)
         );
         self.check_space(key, &actions).await?;
+        self.confirm_named(key, &actions).await?;
+        self.reserve_names(key, &actions).await?;
         let mut bindings = SubjectBindings::new();
         let local = matches!(admission, Admission::Local);
         let peer = matches!(admission, Admission::Peer { .. });

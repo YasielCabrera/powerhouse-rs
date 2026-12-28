@@ -362,6 +362,12 @@ pub(crate) fn recent_id(key: &str) -> Option<&str> {
     let place = key.splitn(3, ':').nth(2)?;
     placed(place).map(|(_, id)| id)
 }
+/// The place of a document in a list of its type, for `View::find_after`.
+pub fn place_of(document: &Document) -> String {
+    let header = &document.header;
+    let changed = parse_millis(&header.last_modified_at_utc_iso).unwrap_or_default();
+    place(!changed, &header.id)
+}
 /// `None` for a document that a search never finds.
 fn recent(document: &Document) -> Option<(String, Value)> {
     if !document.ready() || document.deleted() {
@@ -369,8 +375,7 @@ fn recent(document: &Document) -> Option<(String, Value)> {
     }
     let header = &document.header;
     let prefix = recent_prefix(&header.branch, Some(&header.document_type));
-    let changed = parse_millis(&header.last_modified_at_utc_iso).unwrap_or_default();
-    let key = format!("{prefix}{}", place(!changed, &header.id));
+    let key = format!("{prefix}{}", place_of(document));
     Some((key, json!(Summary::of(document))))
 }
 /// Whether nodes of this model have entries.
