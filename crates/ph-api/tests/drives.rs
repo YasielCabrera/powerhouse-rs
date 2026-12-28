@@ -4,7 +4,10 @@ use crate::common;
 use crate::watched;
 use anyhow::{Context, Result, ensure};
 use async_graphql::Variables;
-use ph_api::{Api, ApiBuilder, DriveGraph, Host, Identity, ModelGraph, Request, Value, json};
+use ph_api::{
+    Api, ApiBuilder, DriveGraph, FieldRequest, Host, Identity, ModelGraph, Request, RequestContext,
+    Subgraph, Value, async_trait, json,
+};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_reactor::{MemoryStore, Store};
 use ph_sdk::{Client, Creation, Document, Drive, Relationship, system_models};
@@ -51,6 +54,9 @@ fn build(store: Arc<dyn Store>) -> Result<Api> {
     build_with(store, AuthorizationPolicy::DocumentPermissions)
 }
 fn build_with(store: Arc<dyn Store>, policy: AuthorizationPolicy) -> Result<Api> {
+    builder(store, policy)?.build()
+}
+fn builder(store: Arc<dyn Store>, policy: AuthorizationPolicy) -> Result<ApiBuilder> {
     let mut registry = ph_examples::registry()?;
     system_models::register(&mut registry)?;
     let sprint = registry.latest(ph_examples::SPRINT).context("no model")?;
@@ -62,7 +68,7 @@ fn build_with(store: Arc<dyn Store>, policy: AuthorizationPolicy) -> Result<Api>
     );
     let mut api = ApiBuilder::new(host);
     api.mount(Arc::new(DriveGraph))?;
-    api.graph(sprint)?.build()
+    api.graph(sprint)
 }
 fn named(name: &str) -> Creation {
     Creation {
@@ -527,5 +533,70 @@ async fn a_document_without_a_name_can_be_a_file_of_both_drives() -> Result<()> 
             assert_eq!(node.name == node.id, model == document_drive::ID, "{query}");
         }
     }
+    Ok(())
+}
+
+/// A package that adds a field to the answer of `document`.
+struct Count;
+#[async_trait]
+impl Subgraph for Count {
+    fn name(&self) -> &str {
+        "count"
+    }
+    fn sdl(&self) -> &str {
+        "type Query { ready: Boolean } extend type DocumentWithChildren { childCount: Int! }"
+    }
+    fn custom_field(&self, parent: &str, _: &str) -> bool {
+        parent == "DocumentWithChildren"
+    }
+    async fn resolve(&self, _: &RequestContext, field: FieldRequest) -> Result<Value> {
+        let children = field.parent["childIds"].as_array();
+        Ok(json!(children.context("no children")?.len()))
+    }
+}
+
+/// A document can have very many children, so only a query for them reads them.
+#[tokio::test]
+async fn a_query_reads_the_children_only_if_it_asks_for_them() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let api = builder(store.clone(), AuthorizationPolicy::Open)?;
+    let api = api.graph(Count)?.build()?;
+    let client = Client::new(api.host.reactor.clone());
+    let parent = client.create_named(ph_examples::SPRINT, "Parent").await?;
+    let (key, mut children) = (parent.key(), vec![]);
+    for name in ["One", "Two", "Three"] {
+        let child = client.create_named(ph_examples::SPRINT, name).await?;
+        let link = Relationship::new(&key, &child.header.id, "child");
+        let link = client.execute(&key, vec![link.action("ADD_RELATIONSHIP")]);
+        link.await?.readable().await?.ensure_applied()?;
+        children.push(child.header.id);
+    }
+    let ask = async |fields: &str| {
+        let query = format!(
+            "query($id:String!){{found:document(idOrSlug:$id){{{fields}}}
+                Sprint{{found:document(idOrSlug:$id){{{fields}}}}}}}"
+        );
+        store.take_namespaces();
+        let vars = json!({"id":parent.header.id});
+        let answer = ask_in("", &api, &Identity::default(), &query, vars).await?;
+        assert_eq!(answer["found"], answer["Sprint"]["found"]);
+        let read = store.take_namespaces().remove("reactor.link");
+        anyhow::Ok((answer["found"].clone(), read.unwrap_or_default()))
+    };
+    let (found, read) = ask("document{name}").await?;
+    assert_eq!(found, json!({"document":{"name":"Parent"}}));
+    assert_eq!(read, 0);
+    // Also with another name, and in a fragment.
+    for fields in ["childIds", "document{name} ...{ids:childIds}"] {
+        let (found, read) = ask(fields).await?;
+        let ids = found.get("ids").unwrap_or(&found["childIds"]);
+        assert_eq!(*ids, json!(children), "{fields}");
+        assert_eq!(read, 2 * children.len());
+    }
+    // The code of a package can use them, and the client does not know it.
+    let query = "query($id:String!){found:document(idOrSlug:$id){childCount}}";
+    let vars = json!({"id":parent.header.id});
+    let answer = ask_in("", &api, &Identity::default(), query, vars).await?;
+    assert_eq!(answer["found"]["childCount"], children.len());
     Ok(())
 }

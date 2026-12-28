@@ -6,7 +6,20 @@ use ph_sync::{Channel, Poll, Role};
 use ph_wire::Fault;
 use std::collections::BTreeSet;
 
-pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> Result<Value> {
+/// Whether the answer to `document` needs the children. A package can add fields
+/// to its type, and their code gets the whole answer.
+fn needs_children(selection: &Value) -> bool {
+    let others = |field: &Value| field["name"] != "document" && field["name"] != "__typename";
+    let fields = selection.as_array();
+    fields.is_none_or(|fields| fields.iter().any(others))
+}
+
+pub(crate) async fn resolve(
+    ctx: &RequestContext,
+    field: &str,
+    args: &Value,
+    selection: &Value,
+) -> Result<Value> {
     if !args["consistency"].is_null() {
         ctx.consistent(&input(&args["consistency"], "consistency")?)
             .await?;
@@ -14,37 +27,36 @@ pub(crate) async fn resolve(ctx: &RequestContext, field: &str, args: &Value) -> 
     let paging = &args["paging"];
     match field {
         "documentModels" => {
-            let mut models = vec![];
-            for model in ctx.models().registered() {
-                let kind = model.id();
-                if args["namespace"]
-                    .as_str()
-                    .is_some_and(|n| !kind.starts_with(n))
-                {
-                    continue;
-                }
-                let name = &model.definition()["model"]["name"];
-                models.push(json!({"id":kind,"name":name,"namespace":name.as_str().and_then(|n|n.split('/').next()),
-                    "version":null,"specification":model.api_specification()}));
+            let mut models: Vec<_> = ctx.models().registered().collect();
+            if let Some(namespace) = args["namespace"].as_str() {
+                models.retain(|model| model.id().starts_with(namespace));
             }
             let paging = Paging::of_models(paging)?;
             let more = paging.range.end < models.len();
-            let page = models.into_iter().skip(paging.range.start);
-            let page = page.take(paging.range.len()).collect();
-            Ok(paging.answer(page, paging.next(more)))
+            let page = models.iter().skip(paging.range.start);
+            let page = page.take(paging.range.len()).map(|model| {
+                let name = &model.definition()["model"]["name"];
+                json!({"id":model.id(),"name":name,"namespace":name.as_str().and_then(|n|n.split('/').next()),
+                    "version":null,"specification":model.api_specification()})
+            });
+            Ok(paging.answer(page.collect(), paging.next(more)))
         }
         "document" => {
             let key = key(args, &["idOrSlug", "identifier"])?;
             let options = search(args)?;
-            let children = ctx.edge_page(&key, false, Some("child"), true, 0..usize::MAX);
+            let children = async {
+                if !needs_children(selection) {
+                    return Ok(vec![]);
+                }
+                let page = ctx.edge_page(&key, false, Some("child"), true, 0..usize::MAX);
+                page.await.map(|(edges, _)| edges)
+            };
             let doc = ctx.read_document(&key, options.scopes.as_deref());
             // The document comes last, because it can be large and nothing
             // counts it before the end.
             let (children, doc) = (children.await, doc.await?);
-            let children = children?;
             let mut seen = BTreeSet::new();
-            let child_ids: Vec<_> = children
-                .0
+            let child_ids: Vec<_> = children?
                 .into_iter()
                 .map(|edge| edge.target_id)
                 .filter(|id| seen.insert(id.clone()))
