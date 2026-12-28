@@ -4,7 +4,7 @@
 //! the ones of a push that arrives as a whole.
 use crate::{
     Channel, Envelope, INBOX, Role, Row, SyncManager,
-    inbox::{Admission, Part, Step, Weighed, ordered, steps},
+    inbox::{Admission, Part, Step, Stored, Weighed, ordered, steps},
     moves::door,
     quarantine::temporary,
     received::pack,
@@ -262,15 +262,9 @@ impl Intake {
         let (manager, mut state) = (self.manager, self.channel);
         let high = self.admission.high;
         manager.stage_steps(&mut state, steps, high, rows).await?;
-        match manager.settle(&mut state, true).await {
-            Err(error) if temporary(&error) => tracing::warn!(
-                channel = state.name,
-                "received operations wait for the next poll: {}",
-                ph_wire::reason(&error)
-            ),
-            result => drop(result?),
-        }
-        Ok(true)
+        let page = state.inbox.clone();
+        let applied = manager.settle(&mut state, true).await;
+        manager.answer_push(&state, page, applied.map(drop)).await
     }
 }
 impl SyncManager {
@@ -286,7 +280,9 @@ impl SyncManager {
         let mut batch = Commit::default();
         batch.put(STAGING, state.storage_key(), json!(state.id));
         self.reactor.store().commit(batch).await?;
-        self.clear(INBOX, &state.inbox_prefix(), 8).await?;
+        self.clear_inbox(&state.storage_key(), state.revision, None)
+            .await?;
+        let page = Stored::new(state.revision);
         let last = steps.len().saturating_sub(1);
         let mut staged = 0;
         for (n, (documents, processed)) in steps.into_iter().enumerate() {
@@ -306,21 +302,22 @@ impl SyncManager {
             let part = Part::new(state.transport_id(), (step, processed));
             staged += part.envelopes.len();
             let mut batch = Commit::default();
-            batch.put(INBOX, state.inbox_key(n as u64), pack(&part)?);
+            batch.put(INBOX, state.inbox_key(&page.name, n as u64), pack(&part)?);
             if n < last {
                 self.reactor.store().commit(batch).await?;
                 continue;
             }
             batch.delete(STAGING, state.storage_key());
             state.parts = n as u64 + 1;
+            state.inbox = Some(page.clone());
             state.staged = staged;
             state.progress.seen = state.progress.seen.max(high);
             self.save(state, batch).await?;
         }
         Ok(())
     }
-    /// Remove the steps of pushes whose last commit never came. A smaller push
-    /// that came after such a one has complete steps, and they stay.
+    /// Remove the steps of pushes whose last commit never came. A push that came
+    /// after such a one has complete steps, and they stay.
     pub(crate) async fn forget_staging(&self) -> Result<()> {
         let store = self.reactor.store();
         loop {
@@ -332,9 +329,13 @@ impl SyncManager {
                 let _guard = self.lock(&mark.key).await;
                 let found = store.get(STAGING, &mark.key).await?.value;
                 if let Some(id) = found.as_ref().and_then(|id| id.as_str()) {
-                    let (_, channel) = self.maybe(Role::Serve, id).await?;
-                    if channel.is_none_or(|channel| channel.parts == 0) {
-                        self.clear(INBOX, &format!("{}\n", mark.key), 8).await?;
+                    let (revision, channel) = self.maybe(Role::Serve, id).await?;
+                    let parts = channel.as_ref().map_or(0, |channel| channel.parts);
+                    let page = channel.and_then(|channel| channel.inbox);
+                    // An earlier version stored steps without a name.
+                    if parts == 0 || page.is_some() {
+                        let named = page.as_ref().map(|page| page.name.as_str());
+                        self.clear_inbox(&mark.key, revision, named).await?;
                     }
                     let mut batch = Commit::default();
                     batch.delete(STAGING, mark.key);

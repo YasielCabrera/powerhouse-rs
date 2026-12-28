@@ -1,5 +1,5 @@
 use crate::{
-    Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, SyncManager,
+    Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, STATE, SyncManager,
     quarantine::{Failure, PEER_UNSUPPORTED, UNCLASSIFIED, UNSUPPORTED, temporary},
     received::{pack, unpack},
 };
@@ -9,6 +9,7 @@ use ph_reactor::Reactor;
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, Weight, protocols, validate_name};
+use serde::{Deserialize, Serialize};
 use std::{
     borrow::{Borrow, Cow},
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -20,6 +21,8 @@ use std::{
 const TOGETHER: usize = 16;
 /// The job of a dead letter for a stored page that cannot be read.
 const UNREADABLE: &str = "inbox";
+/// Say it to the peer, which has the operations. It must never read `true`.
+const LOST: &str = "The server does not have all of these operations any more. Send them again.";
 const OUTSIDE_FILTER: &str = "operation outside channel filter";
 
 /// Keys are scoped to a transport batch. TypeScript restarts numbering at 0
@@ -224,14 +227,54 @@ impl Staged {
         Part::new(channel, (groups, self.high))
     }
 }
+/// The parts of one page. Several servers can store a page for a channel at the
+/// same time. Each page has a name, and only the one that the state names
+/// counts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Stored {
+    pub name: String,
+    /// The first part that is not processed.
+    next: u64,
+}
+impl Stored {
+    /// For a page that is stored while its channel is at this revision. Only
+    /// the next revision can name it.
+    pub fn new(revision: u64) -> Self {
+        let name = format!("{}{}", names_at(revision), uuid::Uuid::new_v4());
+        Self { name, next: 0 }
+    }
+}
+/// How the names begin that a page gets at this revision of its channel. They
+/// have the order of the revisions, after the parts of an earlier version.
+fn names_at(revision: u64) -> String {
+    format!("page:{revision:020}-")
+}
+/// Names of channels cannot contain control characters, so no prefix is
+/// ambiguous.
+fn inbox_prefix(channel: &str) -> String {
+    format!("{channel}\n")
+}
 impl Channel {
-    /// Names cannot contain control characters, so no prefix is ambiguous.
     pub(crate) fn inbox_prefix(&self) -> String {
-        format!("{}\n", self.storage_key())
+        inbox_prefix(&self.storage_key())
     }
-    pub(crate) fn inbox_key(&self, part: u64) -> String {
-        format!("{}{part:020}", self.inbox_prefix())
+    pub(crate) fn inbox_key(&self, page: &str, part: u64) -> String {
+        format!("{}{page}\n{part:020}", self.inbox_prefix())
     }
+    /// The keys of the parts that wait. `None` if an earlier version stored
+    /// them, which had no other parts of this channel.
+    pub(crate) fn inbox_keys(&self) -> Option<Vec<String>> {
+        let page = self.inbox.as_ref()?;
+        let parts = page.next..page.next + self.parts;
+        Some(parts.map(|part| self.inbox_key(&page.name, part)).collect())
+    }
+}
+/// Whether a part of a page was not in the store any more.
+fn is_lost(error: &anyhow::Error) -> bool {
+    Fault::of(error).is_some_and(|fault| fault.detail() == Some(LOST))
+}
+fn lost() -> anyhow::Error {
+    Fault::SERVER_BUSY.because(LOST).into()
 }
 
 /// Signature checks take long. Let other tasks run between them.
@@ -582,7 +625,9 @@ impl SyncManager {
             rows.filter_map(|(row, kept)| kept.then_some(row)).collect()
         });
         let groups = group_page(&staged.order, rows.collect());
-        self.clear(INBOX, &state.inbox_prefix(), 8).await?;
+        self.clear_inbox(&state.storage_key(), state.revision, None)
+            .await?;
+        let page = Stored::new(state.revision);
         let mut batch = Commit::default();
         (state.parts, state.staged) = (0, 0);
         for step in steps(groups, staged.high, PAGE)? {
@@ -591,13 +636,54 @@ impl SyncManager {
                 self.reactor.store().commit(batch).await?;
             }
             let part = PartView::new(state.transport_id(), step);
-            batch.put(INBOX, state.inbox_key(state.parts), pack(&part)?);
+            let key = state.inbox_key(&page.name, state.parts);
+            batch.put(INBOX, key, pack(&part)?);
             state.parts += 1;
             state.staged += part.envelopes.len();
         }
+        state.inbox = Some(page);
         state.progress.seen = state.progress.seen.max(staged.high);
         self.save(state, batch).await?;
         Ok(staged)
+    }
+    /// Remove the parts that no state names, now or later. A page that another
+    /// server stores at this revision of the channel can still get its state.
+    /// `named` is the page of the state at this revision.
+    pub(crate) async fn clear_inbox(
+        &self,
+        channel: &str,
+        revision: u64,
+        named: Option<&str>,
+    ) -> Result<()> {
+        let store = self.reactor.store();
+        let prefix = inbox_prefix(channel);
+        let shared = store.shared().is_some();
+        let end = shared.then(|| format!("{prefix}{}", names_at(revision)));
+        let named = named.map(|name| format!("{prefix}{name}\n"));
+        let mut after: Option<String> = None;
+        loop {
+            let entries = store.scan(INBOX, &prefix, after.as_deref(), 8).await?;
+            let Some(last) = entries.last() else {
+                return Ok(());
+            };
+            after = Some(last.key.clone());
+            let mut batch = Commit::default();
+            for entry in entries {
+                if end.as_ref().is_some_and(|end| entry.key >= *end) {
+                    after = None;
+                    break;
+                }
+                if !named.as_ref().is_some_and(|n| entry.key.starts_with(n)) {
+                    batch.delete(INBOX, entry.key);
+                }
+            }
+            if !batch.changes.is_empty() {
+                store.commit(batch).await?;
+            }
+            if after.is_none() {
+                return Ok(());
+            }
+        }
     }
     /// Apply what `stage` stored of these envelopes. More than one part comes
     /// from the store again, one after the other, so that the memory has either
@@ -612,9 +698,10 @@ impl SyncManager {
             rejected: staged.refused,
             ..Default::default()
         };
-        if state.parts == 1 {
+        if state.parts == 1
+            && let Some(key) = state.inbox_keys().and_then(|mut keys| keys.pop())
+        {
             let part = staged.part(state.transport_id(), envelopes.into_owned());
-            let key = state.inbox_key(0);
             self.finish_page(state, part, key, true, &mut receipt)
                 .await?;
             return Ok(receipt);
@@ -622,6 +709,53 @@ impl SyncManager {
         drop(envelopes);
         while self.resume_step(state, true, &mut receipt).await?.is_some() {}
         Ok(receipt)
+    }
+    /// The answer of a push after an attempt to apply this stored page. It is
+    /// `true` only if the store has all of it, or if somebody applied it.
+    pub(crate) async fn answer_push(
+        &self,
+        state: &Channel,
+        page: Option<Stored>,
+        applied: Result<()>,
+    ) -> Result<bool> {
+        match applied {
+            // The operations are stored, and the next poll continues. A
+            // TypeScript client gives them up when it gets an error.
+            Err(error) if temporary(&error) && !is_lost(&error) => {
+                if let Some(page) = page
+                    && self.reactor.store().shared().is_some()
+                {
+                    self.check_stored(state, &page.name).await?;
+                }
+                tracing::warn!(
+                    channel = state.name,
+                    "received operations wait for the next poll: {}",
+                    ph_wire::reason(&error)
+                );
+            }
+            result => result?,
+        }
+        Ok(true)
+    }
+    /// Another server can apply this page at the same time, or find that a part
+    /// of it is missing.
+    async fn check_stored(&self, state: &Channel, page: &str) -> Result<()> {
+        let store = self.reactor.store();
+        loop {
+            let (revision, channel) = self.maybe(state.role, &state.id).await?;
+            let channel = channel.ok_or_else(lost)?;
+            ensure!(channel.lost.as_deref() != Some(page), lost());
+            let waits = channel.inbox.as_ref().is_some_and(|p| p.name == page);
+            let mut whole = true;
+            for key in channel.inbox_keys().filter(|_| waits).unwrap_or_default() {
+                whole &= store.get(INBOX, &key).await?.value.is_some();
+            }
+            if whole {
+                return Ok(());
+            }
+            let state = store.get(STATE, &state.storage_key()).await?;
+            ensure!(state.revision != revision, lost());
+        }
     }
     pub(crate) async fn resume_inbox(&self, state: &mut Channel, fresh: bool) -> Result<bool> {
         // An earlier version stored a page as a whole.
@@ -654,17 +788,28 @@ impl SyncManager {
         if state.parts == 0 {
             return Ok(None);
         }
-        let prefix = state.inbox_prefix();
         let store = self.reactor.store();
-        let Some(entry) = store.scan(INBOX, &prefix, None, 1).await?.pop() else {
-            state.parts = 0;
-            return Ok(None);
+        let found = if let Some(page) = &state.inbox {
+            let key = state.inbox_key(&page.name, page.next);
+            let value = store.get(INBOX, &key).await?.value;
+            value.map(|value| (key, value))
+        } else {
+            let first = store.scan(INBOX, &state.inbox_prefix(), None, 1).await?;
+            first.into_iter().next().map(|part| (part.key, part.value))
         };
-        let page: serde_json::Result<Part> = unpack(entry.value);
+        let Some((key, value)) = found else {
+            // The peer has to send all of it again. The server that stored the
+            // page finds here that it was not applied as a whole.
+            (state.parts, state.staged) = (0, 0);
+            state.lost = state.inbox.take().map(|page| page.name);
+            state.progress.seen = state.progress.processed;
+            self.save(state, Commit::default()).await?;
+            return Err(lost());
+        };
+        let page: serde_json::Result<Part> = unpack(value);
         let envelopes = page.iter().flat_map(|part| &part.envelopes);
         let rows = envelopes.map(|envelope| envelope.rows().len()).sum();
-        self.resume_page(state, page, entry.key, fresh, receipt)
-            .await?;
+        self.resume_page(state, page, key, fresh, receipt).await?;
         Ok(Some(rows))
     }
     async fn resume_page(
@@ -759,11 +904,14 @@ impl SyncManager {
             .await?;
         state.progress.processed = state.progress.processed.max(part.processed);
         state.parts = state.parts.saturating_sub(1);
-        state.staged = if state.parts == 0 {
-            0
+        if state.parts == 0 {
+            (state.staged, state.inbox) = (0, None);
         } else {
-            state.staged.saturating_sub(staged)
-        };
+            state.staged = state.staged.saturating_sub(staged);
+            if let Some(page) = &mut state.inbox {
+                page.next += 1;
+            }
+        }
         let mut batch = Commit::default();
         for failure in failures {
             self.quarantine(state, failure, &mut batch)?;
