@@ -76,10 +76,14 @@ impl Failures {
         self.record(Omission::code(package, &error));
         Ok(())
     }
-    pub async fn close(&self, graph: &NodeGraph, error: anyhow::Error) -> Result<()> {
+    /// Leave out this subgraph, which can still fit later.
+    pub fn refuse(&self, graph: &NodeGraph, error: anyhow::Error) -> Result<()> {
         let node = graph.node();
         let part = (node.kind(), node.export());
-        self.leave_out(node.package().unwrap_or_default(), part, error)?;
+        self.leave_out(node.package().unwrap_or_default(), part, error)
+    }
+    pub async fn close(&self, graph: &NodeGraph, error: anyhow::Error) -> Result<()> {
+        self.refuse(graph, error)?;
         if let Err(error) = graph.close().await {
             tracing::warn!("a subgraph that is left out did not stop: {error:#}");
         }

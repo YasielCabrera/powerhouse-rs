@@ -887,7 +887,8 @@ impl Installation {
         let mut added = vec![];
         for (index, graph) in graphs.into_iter().enumerate() {
             match refused.remove(&index) {
-                Some(error) => failures.close(&graph, error).await?,
+                Some(error) if index < count => failures.close(&graph, error).await?,
+                Some(error) => managed.refuse(graph, error).await?,
                 None if index < count => fits.push(graph),
                 None => added.push(graph),
             }

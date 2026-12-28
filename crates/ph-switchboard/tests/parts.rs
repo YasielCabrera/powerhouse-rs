@@ -25,8 +25,9 @@ use ph_switchboard::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
@@ -203,6 +204,8 @@ struct InProcess {
     ended: AtomicUsize,
     /// How many starts still come too early or fail.
     early: AtomicUsize,
+    /// The packages whose next start comes too early.
+    late: Mutex<BTreeSet<String>>,
     failing: AtomicUsize,
     /// How many starts still find a failure of a moment ago.
     pausing: AtomicUsize,
@@ -222,7 +225,9 @@ impl PackageHost for Hosted {
         _: Option<&Host>,
     ) -> Result<Arc<dyn Code>> {
         let left = |count: &AtomicUsize| count.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
-        if left(&self.0.early).is_ok() {
+        let package = entry.package().context("no package")?;
+        let is_late = self.0.late.lock().unwrap().remove(&package.name);
+        if is_late || left(&self.0.early).is_ok() {
             return Err(StartsLater(entry.export().into()).into());
         }
         if left(&self.0.pausing).is_ok() {
@@ -234,12 +239,14 @@ impl PackageHost for Hosted {
         }
         ensure!(left(&self.0.failing).is_err(), "the platform is busy");
         let description = match entry.kind() {
+            "scalars" => json!({"name":format!("scalars of {}", package.name),"fields":[],
+                "sdl":"scalar Sku"}),
+            // It needs the scalar of another package.
+            "subgraph" if package.name == "goods" => json!({"name":"notes",
+                "fields":["Query.stock"],"sdl":"type Query { stock(of: Sku): String! }"}),
             "subgraph" => json!({"name":"notes","fields":["Query.notes"],
                 "sdl":"type Query { notes: String! }"}),
-            "job" => {
-                let package = entry.package().context("no package")?;
-                json!({"name":format!("{}/clean", package.name)})
-            }
+            "job" => json!({"name":format!("{}/clean", package.name)}),
             kind => bail!("no code for a {kind}"),
         };
         Ok(Arc::new(Export(self.0.clone(), description)))
@@ -282,28 +289,33 @@ impl Drop for Export {
     }
 }
 
-#[tokio::test]
-async fn the_host_learns_about_the_work_of_an_installed_package() -> Result<()> {
-    let folder = tempfile::tempdir()?;
-    std::fs::write(folder.path().join("entry.js"), "export const Entry = {};")?;
-    let mut package = PackageManifest::new("notes");
-    let file = Artifact::capture(folder.path(), "entry.js")?;
+/// A package that an administrator can install.
+fn approved(folder: &Path, name: &str, kinds: &[&str]) -> Result<Approved> {
+    std::fs::write(folder.join("entry.js"), "export const Entry = {};")?;
+    let mut package = PackageManifest::new(name);
+    let file = Artifact::capture(folder, "entry.js")?;
     package.artifacts.push(file);
-    for kind in ["subgraph", "job"] {
+    for kind in kinds {
         package.extensions.push(ExtensionEntry {
-            kind: kind.into(),
+            kind: (*kind).into(),
             export: "Entry".into(),
             path: "entry.js".into(),
             options: json!({}),
         });
     }
-    let manifest = folder.path().join("powerhouse.json");
+    let manifest = folder.join("powerhouse.json");
     std::fs::write(&manifest, serde_json::to_vec(&package)?)?;
     let mut approved = Approved::local(&manifest);
     approved.digest = Some(ph_packages::verify(&manifest)?.digest()?);
+    Ok(approved)
+}
 
+#[tokio::test]
+async fn the_host_learns_about_the_work_of_an_installed_package() -> Result<()> {
+    let folder = tempfile::tempdir()?;
     let mut config = config();
-    config.node.catalog.push(approved);
+    let package = approved(folder.path(), "notes", &["subgraph", "job"])?;
+    config.node.catalog.push(package);
     let runtime = runtime(&config).await?;
     let code = Arc::new(InProcess::default());
     let mut parts = Parts::new(config, &runtime);
@@ -425,6 +437,94 @@ fn start_of(services: &Embedded, package: &str) -> Result<Arc<dyn Duty>> {
     let duties = services.duties().into_iter();
     let mut start = duties.filter(|duty| duty.name().starts_with(&name));
     start.next_back().context("the start of the package")
+}
+
+/// One of them needs the scalar of another one, and two have the same name.
+#[tokio::test]
+async fn the_order_in_which_packages_start_does_not_change_the_schema() -> Result<()> {
+    let served = async |packages: [&str; 3], late: &[&str]| {
+        let config = config();
+        let stored = |name: &str| {
+            let kind = match name {
+                "units" => "scalars",
+                _ => "subgraph",
+            };
+            stored(name, &[kind], json!([]))
+        };
+        let models = Models {
+            packages: packages.into_iter().map(stored).collect::<Result<_>>()?,
+            ..Default::default()
+        };
+        let runtime = with_packages(&config, models).await?;
+        let code = Arc::new(InProcess::default());
+        let names = late.iter().map(|name| (*name).to_owned());
+        code.late.lock().unwrap().extend(names);
+        let mut parts = Parts::new(config, &runtime);
+        parts.packages = Some(Arc::new(Hosted(code)));
+        let services = Services::build(parts).await?;
+        for package in late {
+            let start = start_of(&services, package)?;
+            assert_eq!(start.pass(&Budget::new(1, 1)).await?, Next::Change(None));
+        }
+        let schema = services.api.schema("")?.sdl();
+        let found = (schema, services.api.routes(), ready(&services).await?);
+        services.close().await?;
+        runtime.close().await?;
+        anyhow::Ok(found)
+    };
+    let packages = ["goods", "notes", "units"];
+    let expected = served(packages, &[]).await?;
+    ensure!(expected.0.contains("stock(of: Sku)"), "{}", expected.0);
+    assert_eq!(
+        expected.2,
+        ["subgraph Entry of notes is left out, see the log"]
+    );
+    let [a, b, c] = packages;
+    for order in [
+        [a, b, c],
+        [a, c, b],
+        [b, a, c],
+        [b, c, a],
+        [c, a, b],
+        [c, b, a],
+    ] {
+        assert_eq!(served(packages, &order).await?, expected, "{order:?}");
+    }
+    // Only the scalar comes later, as after an update of its package.
+    let packages = ["units", "goods", "notes"];
+    assert_eq!(served(packages, &["units"]).await?, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_installed_package_brings_back_a_subgraph_that_needs_it() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let mut config = config();
+    let units = approved(folder.path(), "units", &["scalars"])?;
+    config.node.catalog.push(units);
+    let models = Models {
+        packages: vec![
+            stored("goods", &["subgraph"], json!([]))?,
+            stored("notes", &["subgraph"], json!([]))?,
+        ],
+        ..Default::default()
+    };
+    let runtime = with_packages(&config, models).await?;
+    let mut parts = Parts::new(config, &runtime);
+    parts.packages = Some(Arc::new(Hosted(Default::default())));
+    let services = Services::build(parts).await?;
+    let token = sign_in(&services).await?;
+    let left_out = |package: &str| format!("subgraph Entry of {package} is left out, see the log");
+    assert_eq!(ready(&services).await?, [left_out("goods")]);
+    graphql(&services, &token, "{notes}").await?;
+
+    let install = r#"mutation{Packages{installPackage(name:"units"){package{name}}}}"#;
+    graphql(&services, &token, install).await?;
+    assert_eq!(ready(&services).await?, [left_out("notes")]);
+    let answer = graphql(&services, &token, "{stock}").await?;
+    assert_eq!(answer, json!({"stock":"from an isolate"}));
+    services.close().await?;
+    runtime.close().await
 }
 
 #[tokio::test]

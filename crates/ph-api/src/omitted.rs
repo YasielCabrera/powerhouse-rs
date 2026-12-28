@@ -79,6 +79,13 @@ impl Omitted {
     pub fn settle(&self, package: &str) {
         self.lock().waiting.remove(package);
     }
+    /// This export of a package runs after all.
+    pub fn restore(&self, package: &str, part: &str, export: &str) {
+        self.lock().omissions.retain(|o| {
+            (o.package.as_str(), o.part.as_str(), o.export.as_deref())
+                != (package, part, Some(export))
+        });
+    }
     /// The package is no longer installed.
     pub fn forget(&self, package: &str) {
         let mut lists = self.lock();

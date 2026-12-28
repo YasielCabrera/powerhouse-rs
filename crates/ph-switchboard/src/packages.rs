@@ -75,6 +75,8 @@ struct Running {
     has_tables: bool,
     nodes: Vec<Node>,
     graphs: Vec<NodeGraph>,
+    /// Those that do not fit to the subgraphs of the other packages.
+    refused: Vec<NodeGraph>,
     names: BTreeSet<String>,
     /// The workflows get them when the package runs.
     pieces: Vec<Piece>,
@@ -89,6 +91,7 @@ impl Running {
             has_tables: false,
             nodes: vec![],
             graphs: vec![],
+            refused: vec![],
             names: Default::default(),
             pieces: vec![],
         }
@@ -107,6 +110,14 @@ impl Running {
         // in-flight resolver has returned.
         result
     }
+}
+
+/// What became of a subgraph the last time.
+#[derive(Clone, Copy, PartialEq)]
+enum Before {
+    New,
+    Served,
+    Refused,
 }
 
 struct State {
@@ -234,6 +245,7 @@ impl Packages {
             *running = Running {
                 http: running.http.clone(),
                 graphs: std::mem::take(&mut running.graphs),
+                refused: std::mem::take(&mut running.refused),
                 ..Running::new(self.0.provision.background.clone())
             };
         }
@@ -442,10 +454,13 @@ impl Packages {
             Ok(started) => Box::pin(self.join(package, started)).await,
             Err(error) => Err(error),
         };
-        joined.map_err(|error| {
+        if let Err(error) = joined {
             self.set_aside(package, error);
-            anyhow::anyhow!("the package {} did not start", package.name)
-        })
+            // The others may have waited for this one.
+            self.settle_refused().await;
+            anyhow::bail!("the package {} did not start", package.name);
+        }
+        Ok(())
     }
     async fn join(&self, package: &Arc<VerifiedPackage>, started: Vec<Export>) -> Result<()> {
         let state = &self.0;
@@ -453,33 +468,182 @@ impl Packages {
         state.host.omitted.forget(&package.name);
         let failures = state.failures.running();
         let mut running = self.mount(package.clone(), started, &failures).await?;
-        let api = self.api()?;
-        let mut fits = vec![];
-        // The others can name the scalars of these.
-        let mut graphs = std::mem::take(&mut running.graphs);
-        graphs.sort_by_key(|graph| graph.scalars().is_none());
-        for graph in graphs {
-            match api.stage(&[], vec![Arc::new(graph.clone())]) {
-                Ok(schema) => {
-                    schema.publish();
-                    fits.push(graph);
-                }
-                Err(error) => failures.close(&graph, error).await?,
-            }
-        }
-        running.graphs = fits;
-        running.http = Arc::new(package_http::Catalog::with_plugins(
-            &running.nodes,
-            &running.graphs,
-            &[],
-            state.host.limits.max_body_bytes,
-        )?);
+        self.settle(Some((&package.name, &mut running))).await?;
         running.service.release();
         self.publish_pieces(&package.name, &mut running);
         self.active().insert(package.name.clone(), running);
         if let Some(pieces) = &state.provision.pieces {
             pieces.report();
         }
+        Ok(())
+    }
+    /// Choose the subgraphs that this server serves, now that a package has
+    /// started as `next` or that the others have changed. The choice is the one
+    /// of a start that finds all of them, so it does not matter which package
+    /// started first.
+    async fn settle(&self, mut next: Option<(&str, &mut Running)>) -> Result<()> {
+        let api = self.api()?;
+        let new = next
+            .as_mut()
+            .map(|(_, next)| std::mem::take(&mut next.graphs));
+        let new = new.into_iter().flatten();
+        let mut all: Vec<_> = new.map(|graph| (graph, Before::New)).collect();
+        for running in self.active().values() {
+            let served = running.graphs.iter().map(|graph| (graph, Before::Served));
+            let refused = running.refused.iter().map(|graph| (graph, Before::Refused));
+            all.extend(
+                served
+                    .chain(refused)
+                    .map(|(graph, was)| (graph.clone(), was)),
+            );
+        }
+        let packages = self.manager().packages();
+        all.sort_by_cached_key(|(graph, _)| {
+            let node = graph.node();
+            let place = packages
+                .iter()
+                .position(|package| Some(package.name.as_str()) == node.package());
+            let part = place.and_then(|place| {
+                let mut parts = packages[place].extensions.iter();
+                parts.position(|part| part.kind == node.kind() && part.export == node.export())
+            });
+            // The others can name the scalars of these.
+            (graph.scalars().is_none(), place, part)
+        });
+        let shared = all.iter();
+        let shared = shared.map(|(graph, _)| Arc::new(graph.clone()) as Arc<dyn Subgraph>);
+        let shared: Vec<_> = shared.collect();
+        let those = |wanted: &[Before]| -> Vec<_> {
+            let found = all.iter().zip(&shared);
+            let found = found.filter(|((_, was), _)| wanted.contains(was));
+            found.map(|(_, graph)| graph.clone()).collect()
+        };
+        let (new, others) = (
+            those(&[Before::New]),
+            those(&[Before::New, Before::Refused]),
+        );
+        let served = those(&[Before::Served]);
+        let served: Vec<_> = served.iter().map(|graph| graph.name().to_owned()).collect();
+        // The reason is missing for those that nobody tried again.
+        let mut misfits = BTreeMap::new();
+        if others.is_empty() {
+            // Only the routes of the package are new.
+        } else if let Ok(change) = api.stage(&[], others) {
+            change.publish();
+        } else if !self.0.host.omitted.waiting().is_empty()
+            && let Ok(change) = api.stage(&[], new)
+        {
+            // The last package that starts late tries the refused ones again.
+            change.publish();
+            let refused = all.iter().enumerate();
+            let refused = refused.filter(|(_, (_, was))| *was == Before::Refused);
+            misfits.extend(refused.map(|(index, _)| (index, None)));
+        } else {
+            let mut fits: Vec<Arc<dyn Subgraph>> = vec![];
+            let mut start = 0;
+            while start < all.len() {
+                // Halve the distance between a number of the next subgraphs
+                // that fits and one that does not.
+                let (mut good, mut bad) = (0, None);
+                let mut count = all.len() - start;
+                loop {
+                    ph_rt::yield_now().await;
+                    let part = &shared[start..start + count];
+                    match api.stage(&served, [&fits[..], part].concat()) {
+                        Ok(_) => good = count,
+                        Err(error) => bad = Some((count, error)),
+                    }
+                    match &bad {
+                        Some((least, _)) if least - good > 1 => count = (good + least) / 2,
+                        _ => break,
+                    }
+                }
+                fits.extend_from_slice(&shared[start..start + good]);
+                start += good;
+                if let Some((_, error)) = bad {
+                    misfits.insert(start, Some(error));
+                    start += 1;
+                }
+            }
+            let (mut remove, mut insert) = (vec![], vec![]);
+            for (index, (graph, was)) in all.iter().enumerate() {
+                match (*was == Before::Served, misfits.contains_key(&index)) {
+                    (true, true) => remove.push(graph.name().to_owned()),
+                    (false, false) => insert.push(shared[index].clone()),
+                    _ => {}
+                }
+            }
+            if !remove.is_empty() || !insert.is_empty() {
+                api.stage(&remove, insert)?.publish();
+            }
+        }
+        let failures = self.0.failures.running();
+        let mut active = self.active();
+        for running in active.values_mut() {
+            running.graphs.clear();
+            running.refused.clear();
+        }
+        for (index, (graph, was)) in all.into_iter().enumerate() {
+            let node = graph.node();
+            let name = node.package().unwrap_or_default();
+            let running = match &mut next {
+                Some((package, next)) if *package == name => Some(&mut **next),
+                _ => active.get_mut(name),
+            };
+            let running = running.context("inactive package")?;
+            if let Some(error) = misfits.remove(&index) {
+                if was != Before::Refused
+                    && let Some(error) = error
+                {
+                    failures.refuse(&graph, error)?;
+                }
+                running.refused.push(graph);
+                continue;
+            }
+            if was == Before::Refused {
+                let (kind, export) = (node.kind(), node.export());
+                self.0.host.omitted.restore(name, kind, export);
+                tracing::info!("the {kind} {export} of {name} fits now");
+            }
+            running.graphs.push(graph);
+        }
+        let next = next.map(|(_, next)| next);
+        for running in active.values_mut().chain(next) {
+            running.http = Arc::new(package_http::Catalog::with_plugins(
+                &running.nodes,
+                &running.graphs,
+                &[],
+                self.0.host.limits.max_body_bytes,
+            )?);
+        }
+        Ok(())
+    }
+    /// The other packages have changed, so a refused subgraph can fit now.
+    async fn settle_refused(&self) {
+        let refused = |running: &Running| !running.refused.is_empty();
+        if !self.active().values().any(refused) {
+            return;
+        }
+        if let Err(error) = self.settle(None).await {
+            tracing::warn!("the subgraphs that are left out were not tried again: {error:#}");
+        }
+    }
+    /// A restored subgraph does not fit to the others. On a host that starts
+    /// code later, it can fit when another package has started.
+    pub async fn refuse(&self, graph: NodeGraph, error: anyhow::Error) -> Result<()> {
+        let state = &self.0;
+        if !state.provision.hosted() {
+            return state.failures.close(&graph, error).await;
+        }
+        // Until then, this is no reason to stop the start.
+        let failures = match state.host.omitted.waiting().is_empty() {
+            true => state.failures.clone(),
+            false => state.failures.running(),
+        };
+        failures.refuse(&graph, error)?;
+        let mut active = self.active();
+        let package = graph.package().and_then(|name| active.get_mut(name));
+        package.context("inactive package")?.refused.push(graph);
         Ok(())
     }
     /// The code of this package did not start.
@@ -849,6 +1013,7 @@ impl Packages {
         if let Some(running) = self.active().get(&name) {
             running.service.release();
         }
+        self.settle_refused().await;
         Ok(info)
     }
 }
