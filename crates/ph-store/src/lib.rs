@@ -71,11 +71,22 @@ pub enum StoreError {
     /// It has the address of the new server, see [`Moved`].
     #[error("this store moved to {0} and takes no changes any more")]
     Moved(String),
+    /// The backend failed. After a commit, nobody knows whether it has it.
     #[error("storage backend failure: {0}")]
     Backend(String),
+    /// The backend failed before it had the commit, or it took all of it back.
+    #[error("storage backend failure: {0}")]
+    Unwritten(String),
 }
 
 impl StoreError {
+    /// The same failure of a commit that certainly has no effect.
+    pub fn unwritten(self) -> Self {
+        match self {
+            Self::Backend(reason) => Self::Unwritten(reason),
+            other => other,
+        }
+    }
     pub fn is_conflict(&self) -> bool {
         matches!(self, Self::Conflict(_))
     }
@@ -91,7 +102,8 @@ impl StoreError {
             | Self::Newer(_)
             | Self::Unfinished
             | Self::Moved(_)
-            | Self::Backend(_) => true,
+            | Self::Backend(_)
+            | Self::Unwritten(_) => true,
             Self::Invalid(_) | Self::Purged(_) => false,
         }
     }

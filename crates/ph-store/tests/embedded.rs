@@ -499,7 +499,7 @@ async fn a_failed_statement_undoes_the_commit() -> Result<()> {
         .append(common::append("A", "main", "global", 0))
         .purge("B");
     let error = store.commit(batch.clone()).await.unwrap_err();
-    assert!(matches!(error, StoreError::Backend(_)));
+    assert!(matches!(error, StoreError::Unwritten(_)));
     assert!(store.get("job", "a").await?.value.is_none());
     assert!(store.feed(0, 999).await?.is_empty());
     assert!(!store.is_purged("B").await?);

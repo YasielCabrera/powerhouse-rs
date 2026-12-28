@@ -74,7 +74,7 @@ async fn postgres_contract() -> Result<()> {
         .purge("two");
     assert!(matches!(
         a.commit(change.clone()).await,
-        Err(StoreError::Backend(_))
+        Err(StoreError::Unwritten(_))
     ));
     assert_eq!(snapshot, b.export().await?);
     sqlx::query("ALTER TABLE ph_store_clock DROP CONSTRAINT inject_failure")

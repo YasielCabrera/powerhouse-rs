@@ -99,6 +99,29 @@ async fn a_renewal_waits_for_a_commit_on_its_way() -> Result<()> {
     Ok(())
 }
 
+/// The store can have such a commit, so it is no refusal.
+#[tokio::test]
+async fn a_commit_that_waits_when_the_lease_ends_stays_unknown() -> Result<()> {
+    let store = Outage::new();
+    let node = open(&store).await?;
+    store.delay.store(60_000, SeqCst);
+    let mut batch = Commit::default();
+    batch.put("slow", "value", json!(1));
+    let guarded = node.store();
+    let outage = async { store.down.store(true, SeqCst) };
+    let both = async { tokio::join!(guarded.commit(batch), outage) };
+    let (ended, ()) = timeout(LIMIT, both).await?;
+    let Err(StoreError::Backend(reason)) = &ended else {
+        panic!("{ended:?}");
+    };
+    assert!(reason.contains("the lease ended"), "{reason}");
+
+    store.down.store(false, SeqCst);
+    until("the lease comes back", || node.store().writable()).await;
+    node.close().await?;
+    Ok(())
+}
+
 /// Lose the store, let another process write, and return.
 async fn replaced(release: bool) -> Result<()> {
     let store = Outage::new();

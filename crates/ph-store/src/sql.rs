@@ -120,6 +120,12 @@ type Writer<'a, DB> = (
     Transaction<'static, DB>,
     engine::Head,
 );
+/// The same with a commit that only has to end.
+type Prepared<'a, DB> = (
+    Option<tokio::sync::MutexGuard<'a, ()>>,
+    Transaction<'static, DB>,
+    Receipt,
+);
 
 pub trait Backend: Send + Sync {
     type Db: Database;
@@ -439,6 +445,44 @@ where
     let head = engine::locked_head(&mut session).await?;
     Ok((turn, tx, head))
 }
+/// Everything of a commit except its end. If this fails, the store has nothing
+/// of it.
+async fn prepare<B: Backend<Db = DB>, DB: Database>(
+    adapter: &B,
+    batch: Commit,
+) -> Result<Prepared<'_, DB>>
+where
+    DB::Arguments: IntoArguments<DB>,
+    usize: ColumnIndex<DB::Row>,
+    for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
+{
+    let inputs = batch.inputs()?;
+    let (turn, mut tx, head) = writer(adapter).await?;
+    let mut session = Connected::<B>(&mut tx);
+    let receipt = engine::decide(&mut session, &batch, inputs, head).await?;
+    engine::write(&mut session, batch, &receipt, head).await?;
+    Ok((turn, tx, receipt))
+}
+/// Whether the database refused the end of a commit. It then has nothing of it.
+/// After a broken connection nobody knows that.
+fn is_refused(error: &sqlx::Error) -> bool {
+    let sqlx::Error::Database(db) = error else {
+        return false;
+    };
+    // PostgreSQL: integrity (23), a transaction that ended (25 and 40), and no
+    // disk or memory (53). SQLite: a full disk, with all of its variants.
+    db.code().is_some_and(|code| match code.len() {
+        5 => {
+            let refusals = ["23", "25", "40", "53"];
+            refusals.iter().any(|class| code.starts_with(class)) && &*code != "40003"
+        }
+        _ => code.parse::<u32>().is_ok_and(|code| code & 0xff == 13),
+    })
+}
 /// A transaction in which every read shows the same commit.
 async fn snapshot<B: Backend>(adapter: &B) -> Result<Transaction<'static, B::Db>> {
     let begin = B::DIALECT.snapshot().into_sql_str();
@@ -546,14 +590,16 @@ where
     }
 
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
-        let inputs = batch.inputs()?;
-        let (_turn, mut tx, head) = writer(self).await?;
-        let mut session = Connected::<B>(&mut tx);
-        let receipt = engine::decide(&mut session, &batch, inputs, head).await?;
-        engine::write(&mut session, batch, &receipt, head).await?;
+        let prepared = prepare(self, batch).await;
+        let (_turn, tx, receipt) = prepared.map_err(StoreError::unwritten)?;
         #[cfg(feature = "test-hooks")]
         self.observe_commit(false);
-        tx.commit().await?;
+        tx.commit()
+            .await
+            .map_err(|error| match is_refused(&error) {
+                true => StoreError::from(error).unwritten(),
+                false => error.into(),
+            })?;
         #[cfg(feature = "test-hooks")]
         self.observe_commit(true);
         Ok(receipt)

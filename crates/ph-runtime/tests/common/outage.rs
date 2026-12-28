@@ -35,10 +35,24 @@ pub struct Outage<S = MemoryStore> {
     /// The next commit to this namespace reaches the database, and its answer
     /// is lost.
     pub silent: Mutex<Option<&'static str>>,
+    /// The database goes away with that answer.
+    pub leaves: AtomicBool,
+    /// Or only so many reads of a record in the namespace fail after it.
+    pub forgets: AtomicUsize,
+    /// The next commit to this namespace gets no answer, and arrives just
+    /// before the one after it.
+    pub late: Mutex<Option<&'static str>>,
+    waiting: Mutex<Option<Commit>>,
+    /// Or it arrives already before the next read of a record in this namespace.
+    pub overtaken: Mutex<Option<&'static str>>,
+    /// While this names a namespace, reads of its records wait for an answer.
+    pub hangs: Mutex<Option<&'static str>>,
     /// So many reads of a record in the namespace do not reach the database.
     pub unread: Mutex<(&'static str, usize)>,
     /// So many commits to the namespace do not reach it.
     pub unwritten: Mutex<(&'static str, usize)>,
+    /// The database refuses so many commits to the namespace, and says so.
+    pub refused: Mutex<(&'static str, usize)>,
     /// So many commits to the namespace find that another one was first.
     pub raced: Mutex<(&'static str, usize)>,
     pub ended: Mutex<Ended>,
@@ -67,8 +81,15 @@ impl<S: Store> Outage<S> {
             broken: Default::default(),
             fenced: Default::default(),
             silent: Default::default(),
+            leaves: Default::default(),
+            forgets: Default::default(),
+            late: Default::default(),
+            waiting: Default::default(),
+            overtaken: Default::default(),
+            hangs: Default::default(),
             unread: Default::default(),
             unwritten: Default::default(),
+            refused: Default::default(),
             raced: Default::default(),
             ended: Default::default(),
             delay: Default::default(),
@@ -100,6 +121,17 @@ impl<S: Store> Outage<S> {
             return Err(StoreError::Backend("connection refused".into()));
         }
         Ok(&self.inner)
+    }
+    /// The commit without an answer reaches the database.
+    async fn arrive(&self) -> Result<()> {
+        let earlier = self.waiting.lock().unwrap().take();
+        if let Some(earlier) = earlier {
+            self.connect()?.commit(earlier).await?;
+        }
+        Ok(())
+    }
+    fn is_set(name: &Mutex<Option<&'static str>>, namespace: &str) -> bool {
+        name.lock().unwrap().is_some_and(|name| name == namespace)
     }
     /// The lease in the database.
     pub async fn stored(&self) -> Lease {
@@ -153,6 +185,12 @@ impl<S: Store> Store for Outage<S> {
     }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
         self.reads.fetch_add(1, SeqCst);
+        while Self::is_set(&self.hangs, namespace) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if Self::is_set(&self.overtaken, namespace) {
+            self.arrive().await?;
+        }
         Self::fail(&self.unread, [namespace].into_iter())?;
         let mut record = self.connect()?.get(namespace, key).await?;
         let status = record.value.as_ref().map(|value| &value["status"]);
@@ -204,16 +242,36 @@ impl<S: Store> Store for Outage<S> {
         let names = batch.changes.iter().map(|(name, ..)| name.as_str());
         Self::fail(&self.unwritten, names)?;
         let names = batch.changes.iter().map(|(name, ..)| name.as_str());
+        Self::fail(&self.refused, names).map_err(StoreError::unwritten)?;
+        let names = batch.changes.iter().map(|(name, ..)| name.as_str());
         Self::fail(&self.raced, names).map_err(|_| StoreError::Conflict("raced".into()))?;
         if batch.changes.iter().any(|(name, ..)| name == "slow") {
             let delay = self.delay.load(SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
         }
+        self.arrive().await?;
+        let late = self.late.lock().unwrap().take_if(|late| {
+            let mut names = batch.changes.iter().map(|(name, ..)| name);
+            names.any(|name| name == *late)
+        });
+        if late.is_some() {
+            *self.waiting.lock().unwrap() = Some(batch);
+            return Err(StoreError::Backend("connection closed".into()));
+        }
         let mut names = batch.changes.iter().map(|(name, ..)| name.as_str());
         let lost = names.any(|name| self.is_silent(Some(name)));
         let receipt = self.connect()?.commit(batch).await?;
         if lost {
-            *self.silent.lock().unwrap() = None;
+            let name = self.silent.lock().unwrap().take();
+            let reads = self.forgets.swap(0, SeqCst);
+            if let Some(name) = name
+                && reads > 0
+            {
+                *self.unread.lock().unwrap() = (name, reads);
+            }
+            if self.leaves.load(SeqCst) {
+                self.down.store(true, SeqCst);
+            }
             return Err(StoreError::Backend("connection closed".into()));
         }
         Ok(receipt)

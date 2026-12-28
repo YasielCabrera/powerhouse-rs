@@ -5,7 +5,10 @@ use crate::{Result, Value, json};
 use anyhow::Context;
 use ph_api::{FailedJob, Kept, Refusal, RequestContext};
 use ph_drive::document_drive;
-use ph_sdk::{Action, DocumentKey, reactor::is_outage};
+use ph_sdk::{
+    Action, DocumentKey,
+    reactor::{Unanswered, is_outage},
+};
 use ph_wire::Fault;
 use std::{borrow::Cow, fmt};
 
@@ -101,14 +104,19 @@ pub(crate) fn unnoted(
     done: &Result<Value>,
     error: anyhow::Error,
 ) -> anyhow::Error {
+    if let Err(done) = done
+        && let Some(known) = done.downcast_ref::<ReactorError>()
+        && known.name == JOB_PENDING
+    {
+        // It says already what the author has to look for, such as a job.
+        return error.context(ReactorError::pending(&[], &known.message));
+    }
     let (wrote, created) = match done {
         Ok(value) => (WRITES.contains(&op), created_by(op, value)),
         Err(error) => {
-            let known = error.downcast_ref::<ReactorError>();
-            let pending = known.is_some_and(|known| known.name == JOB_PENDING);
             let kept = error.downcast_ref::<Kept>();
             let created = kept.map(|kept| kept.created.clone());
-            (pending || kept.is_some(), created.unwrap_or_default())
+            (kept.is_some(), created.unwrap_or_default())
         }
     };
     if !wrote && args[AFTER].is_null() {
@@ -188,10 +196,16 @@ async fn named(
     let text = || Refusal::of(&error).to_string();
     let kept = error.downcast_ref::<Kept>();
     let created = kept.map(|kept| kept.created.as_slice()).unwrap_or_default();
+    let job = kept.and_then(|kept| kept.job.as_ref());
+    let unanswered = error.downcast_ref::<Unanswered>();
     let lost = is_outage(&error);
     let pending = if is(&[Fault::JOB_TIMEOUT]) {
         Some(format!("{}; its actions may yet be written", text()))
-    } else if let Some(id) = kept.and_then(|kept| kept.job.as_deref()) {
+    } else if let Some(Unanswered { job: id }) = unanswered {
+        Some(format!(
+            "The server lost its store before it knew whether the store has Reactor job {id}; its actions may or may not have been written"
+        ))
+    } else if let Some(id) = job {
         let reason = if lost {
             "the server lost its store before it knew the end"
         } else if is(&[Fault::UNAUTHENTICATED, Fault::TRUST_UNAVAILABLE]) {
@@ -339,8 +353,10 @@ mod tests {
             let error = named(&ctx, op, &after, outage()).await;
             assert_eq!(name(&error), Some(JOB_PENDING), "{op}");
             // Its run fails to note the documents for the same reason.
+            let text = error.to_string();
             let error = unnoted(op, &after, &Err(error), outage());
             assert_eq!(name(&error), Some(JOB_PENDING), "{op}");
+            assert_eq!(error.to_string(), text, "{op}");
             let error = named(&ctx, op, &plain, outage()).await;
             assert_eq!(name(&error), None, "{op}");
             let error = unnoted(op, &plain, &Ok(json!({})), outage());

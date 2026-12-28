@@ -159,7 +159,7 @@ async fn rollback_uncommitted_metadata_and_events() -> Result<()> {
         .purge("B");
     assert!(matches!(
         db.commit(batch.clone()).await,
-        Err(StoreError::Backend(_))
+        Err(StoreError::Unwritten(_))
     ));
     assert_eq!(db.head().await?, 0);
     assert!(db.get("job", "a").await?.value.is_none());

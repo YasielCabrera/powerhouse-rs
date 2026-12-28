@@ -558,7 +558,9 @@ impl<S: Sql> Store for EmbeddedStore<S> {
                 engine::write(&mut session, batch, &receipt, head).await?;
                 Ok(receipt)
             })
-        })?;
+        });
+        // The host takes everything back after an error.
+        let receipt = receipt.map_err(StoreError::unwritten)?;
         if let Some(moved) = moved {
             *lock(&self.moved) = moved;
         }

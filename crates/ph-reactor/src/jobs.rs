@@ -411,6 +411,57 @@ fn follow(actions: &mut [&mut Action], newest: i64, now: i64) -> Result<bool> {
     Ok(true)
 }
 
+/// The pauses in milliseconds before a commit without an answer is sent again.
+const LOST_ANSWER: [u32; 5] = [50, 100, 200, 400, 800];
+/// The longest time for all of that. Each look can wait for a connection, and
+/// nobody else can use the queues meanwhile.
+const LOST_ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
+/// New jobs for one commit.
+struct Offer<'a> {
+    jobs: &'a [Job],
+    /// Only for several jobs, with the ID of their batch.
+    index: Option<(&'a String, &'a BatchIndex)>,
+    /// The IDs of the jobs for each queue.
+    grouped: &'a BTreeMap<String, Vec<String>>,
+    affected: &'a BTreeSet<String>,
+}
+/// What the store said to new jobs. With an error in its place, it certainly
+/// does not have them.
+enum Offered {
+    Accepted,
+    /// Another commit was faster.
+    Raced,
+    /// It did not answer, so it can have them.
+    Lost(anyhow::Error),
+}
+
+/// The store did not answer the commit of a job. It can have the job, so a
+/// caller that writes again can write twice.
+#[derive(Debug)]
+pub struct Unanswered {
+    /// The first job of the commit.
+    pub job: String,
+}
+impl Unanswered {
+    fn of(error: anyhow::Error, job: Option<&String>) -> anyhow::Error {
+        match job {
+            Some(job) => error.context(Self { job: job.clone() }),
+            None => error,
+        }
+    }
+}
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the store can have the job {}, but did not answer",
+            self.job
+        )
+    }
+}
+impl std::error::Error for Unanswered {}
+
 async fn pause(time: Duration) {
     wait(u32::try_from(time.as_millis()).unwrap_or(u32::MAX).max(1)).await;
 }
@@ -484,8 +535,12 @@ impl Reactor {
         let ahead = self.ahead();
         let handles = ahead.reserve(inputs, ids).await?;
         // The queue is free again. Later jobs can be in the same write.
-        ahead.settle().await?;
-        Ok(handles)
+        match ahead.settle().await {
+            Err(error) if refusal::is_unknown(&error) => {
+                Err(Unanswered::of(error, handles.first().map(|job| &job.id)))
+            }
+            settled => settled.map(|()| handles),
+        }
     }
     /// Give the actions that this process just made a place behind everything
     /// that is stored or waits, so that they only append. The caller holds the
@@ -531,6 +586,8 @@ impl Reactor {
         }
         Ok(newest)
     }
+    /// After a lost answer this sends the jobs again under the same IDs. The
+    /// store accepts them only once, also if the first commit arrives late.
     async fn reserve(
         &self,
         mut inputs: Vec<Input>,
@@ -576,69 +633,151 @@ impl Reactor {
             .scheduler
             .queues(grouped.keys().map(String::as_str))
             .await;
+        let offer = Offer {
+            jobs: &jobs,
+            index: index.as_ref().map(|index| (&meta.batch_id, index)),
+            grouped: &grouped,
+            affected: &affected,
+        };
+        let mut accepted = false;
         for _ in 0..MAX_TRIES {
-            let mut batch = Commit::default();
-            self.stage_profile(&mut batch).await?;
-            if let Some(index) = &index {
-                batch
-                    .guard(BATCH, &meta.batch_id, 0)
-                    .put(BATCH, &meta.batch_id, json!(index));
+            match self.offer(&offer, &mut inputs).await? {
+                Offered::Accepted => {}
+                Offered::Raced => continue,
+                Offered::Lost(error) => self.offer_again(&offer, &mut inputs, error).await?,
             }
-            // This fence covers a pending create on a previously unseen branch.
-            // The eraser reads it before checking queues on all branches.
-            for id in &affected {
-                ensure!(!self.store().is_purged(id).await?, Fault::purged(id));
-                batch
-                    .guard(crate::PURGED, id, 0)
-                    .put(crate::ADMISSIONS, id, json!(true));
+            accepted = true;
+            break;
+        }
+        if !accepted {
+            return Err(over_limit());
+        }
+        let handles = jobs.iter().map(|j| {
+            j.notify(self);
+            WriteHandle {
+                reactor: self.durable(),
+                id: j.id.clone(),
+                key: j.key(),
+                batch: meta.clone(),
             }
-            let mut queues = BTreeMap::new();
-            for key in grouped.keys() {
-                let (rev, current) = self.record::<Queue>(QUEUE, key).await?;
-                queues.insert(key.clone(), (rev, current.unwrap_or_default()));
+        });
+        Ok(handles.collect())
+    }
+    /// Whether the store has these jobs. One commit has all of them.
+    async fn has(&self, jobs: &[Job]) -> Result<bool> {
+        let Some(first) = jobs.first() else {
+            return Ok(false);
+        };
+        Ok(self.store().get(JOB, &first.id).await?.value.is_some())
+    }
+    /// Send jobs again whose commit got no answer. It succeeds when the store
+    /// has them.
+    async fn offer_again(
+        &self,
+        offer: &Offer<'_>,
+        inputs: &mut [Input],
+        mut lost: anyhow::Error,
+    ) -> Result<()> {
+        let again = async {
+            for pause in LOST_ANSWER {
+                wait(pause).await;
+                for _ in 0..MAX_TRIES {
+                    let offered = match self.has(offer.jobs).await {
+                        Ok(true) => return Some(Ok(())),
+                        Ok(false) => self.offer(offer, inputs).await,
+                        Err(error) => Err(error),
+                    };
+                    let error = match offered {
+                        Ok(Offered::Accepted) => return Some(Ok(())),
+                        // It can be the first commit that was faster.
+                        Ok(Offered::Raced) => continue,
+                        Ok(Offered::Lost(error)) => error,
+                        Err(error) if is_outage(&error) => error,
+                        // The first commit can have arrived after the look, and
+                        // its own jobs then fill the queue. If it did not, it
+                        // cannot arrive any more, because the queue or the
+                        // document is no longer what it expects.
+                        Err(error) => match self.has(offer.jobs).await {
+                            Ok(true) => return Some(Ok(())),
+                            Ok(false) => return Some(Err(error)),
+                            Err(error) => error,
+                        },
+                    };
+                    lost = error;
+                    break;
+                }
             }
-            let newest = self.follow_queues(&mut inputs, &queues).await?;
-            for (key, (rev, mut queue)) in queues {
-                let additions = &grouped[&key];
-                let (waiting, most) = (queue.jobs.len(), self.config().queue_capacity);
-                ensure!(
-                    waiting + additions.len() <= most,
-                    crate::exceeded(
-                        format!("QueueFullError: {waiting} jobs wait for this document"),
-                        "maxQueuedJobs",
-                        most
-                    )
-                );
-                queue.jobs.extend(additions.iter().cloned());
-                queue.newest = newest.get(&key).copied().or(queue.newest);
-                batch.guard(QUEUE, &key, rev).put(QUEUE, &key, json!(queue));
-            }
-            for (job, input) in jobs.iter().zip(&inputs) {
-                batch
-                    .guard(JOB, &job.id, 0)
-                    .put(JOB, &job.id, json!(job))
-                    .put(INPUT, &job.id, json!(input));
-            }
-            match self.store().commit(batch).await {
-                Err(e) if e.is_conflict() => continue,
-                Err(e) => return Err(e.into()),
-                Ok(_) => {
-                    return Ok(jobs
-                        .iter()
-                        .map(|j| {
-                            j.notify(self);
-                            WriteHandle {
-                                reactor: self.durable(),
-                                id: j.id.clone(),
-                                key: j.key(),
-                                batch: meta.clone(),
-                            }
-                        })
-                        .collect());
+            None
+        };
+        let again = ph_rt::time::timeout(LOST_ANSWER_LIMIT, again).await;
+        if let Ok(Some(ended)) = again {
+            return ended;
+        }
+        // If the store has the jobs, they run when it is back.
+        for input in inputs.iter() {
+            self.durable().start(input.key.clone());
+        }
+        Err(Unanswered::of(lost, offer.jobs.first().map(|job| &job.id)))
+    }
+    /// Send new jobs to the store.
+    async fn offer(&self, offer: &Offer<'_>, inputs: &mut [Input]) -> Result<Offered> {
+        let &Offer {
+            jobs,
+            index,
+            grouped,
+            affected,
+        } = offer;
+        let mut batch = Commit::default();
+        self.stage_profile(&mut batch).await?;
+        if let Some((id, index)) = index {
+            batch.guard(BATCH, id, 0).put(BATCH, id, json!(index));
+        }
+        // This fence covers a pending create on a previously unseen branch.
+        // The eraser reads it before checking queues on all branches.
+        for id in affected {
+            ensure!(!self.store().is_purged(id).await?, Fault::purged(id));
+            batch
+                .guard(crate::PURGED, id, 0)
+                .put(crate::ADMISSIONS, id, json!(true));
+        }
+        let mut queues = BTreeMap::new();
+        for key in grouped.keys() {
+            let (rev, current) = self.record::<Queue>(QUEUE, key).await?;
+            queues.insert(key.clone(), (rev, current.unwrap_or_default()));
+        }
+        let newest = self.follow_queues(inputs, &queues).await?;
+        for (key, (rev, mut queue)) in queues {
+            let additions = &grouped[&key];
+            let (waiting, most) = (queue.jobs.len(), self.config().queue_capacity);
+            ensure!(
+                waiting + additions.len() <= most,
+                crate::exceeded(
+                    format!("QueueFullError: {waiting} jobs wait for this document"),
+                    "maxQueuedJobs",
+                    most
+                )
+            );
+            queue.jobs.extend(additions.iter().cloned());
+            queue.newest = newest.get(&key).copied().or(queue.newest);
+            batch.guard(QUEUE, &key, rev).put(QUEUE, &key, json!(queue));
+        }
+        for (job, input) in jobs.iter().zip(inputs.iter()) {
+            batch
+                .guard(JOB, &job.id, 0)
+                .put(JOB, &job.id, json!(job))
+                .put(INPUT, &job.id, json!(input));
+        }
+        match self.store().commit(batch).await {
+            Ok(_) => Ok(Offered::Accepted),
+            Err(error) if error.is_conflict() => Ok(Offered::Raced),
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                match refusal::is_unknown(&error) {
+                    true => Ok(Offered::Lost(error)),
+                    false => Err(error),
                 }
             }
         }
-        Err(over_limit())
     }
 
     /// One FIFO per document and branch. The guarded head, queue and job
@@ -911,7 +1050,7 @@ impl Reactor {
                     .await?
             }
             Err(err) => {
-                if refusal::is_unknown(&err) {
+                if refusal::is_down(&err) {
                     let others = queues.into_values().chain(input.successors);
                     let unsure = Unsure {
                         id,
@@ -959,7 +1098,7 @@ impl Reactor {
             && self.projections_enabled()
             && let Err(err) = self.publish_committed(&id, turn).await
         {
-            if refusal::is_short(&err) || refusal::is_unknown(&err) {
+            if refusal::is_short(&err) || refusal::is_down(&err) {
                 let unsure = Unsure {
                     id,
                     others: vec![],
