@@ -1,5 +1,5 @@
-//! The Reactor of a workflow piece: what it may not write, and the errors that
-//! its code compares by their names. Both are as in TypeScript.
+//! The Reactor of a workflow piece: what it may call, and the errors that its
+//! code compares by their names. Both are as in TypeScript.
 use super::action;
 use crate::{Result, Value, json};
 use anyhow::Context;
@@ -16,6 +16,26 @@ const JOB_PENDING: &str = "ReactorJobPendingError";
 const MODEL_UNAVAILABLE: &str = "DocumentModelUnavailableError";
 /// Set in the arguments of each call of a piece.
 pub(super) const OUTCOMES: &str = "outcomes";
+const READS: [&str; 11] = [
+    "describeModels",
+    "draft",
+    "drive.get",
+    "drive.list",
+    "find",
+    "get",
+    "getOperations",
+    "invokeModel",
+    "modulePage",
+    "queryIndex",
+    "relationships",
+];
+const WRITES: [&str; 5] = [
+    "create",
+    "delete",
+    "drive.addFile",
+    "drive.addFolder",
+    "execute",
+];
 
 #[derive(Debug)]
 pub(crate) struct ReactorError {
@@ -57,6 +77,10 @@ pub(crate) async fn service(
 }
 /// A piece changes documents only with the operations of their models.
 fn check(op: &str, args: &Value) -> Result<(), ReactorError> {
+    if !READS.contains(&op) && !WRITES.contains(&op) {
+        let text = format!("{op} is not available to workflow pieces");
+        return Err(ReactorError::denied(text));
+    }
     if op == "delete" && args["propagate"] == "cascade" {
         return Err(ReactorError::denied(
             "Cascade delete is not offered to pieces",
@@ -193,4 +217,37 @@ fn denial(id: &str, denied: &[(usize, &str, String)]) -> String {
     format!(
         "The run user may not apply {what} to document {id}; denied action indexes: [{indexes}]"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ph_api::{Host, Identity};
+    use ph_sdk::Reactor;
+
+    fn context() -> Result<RequestContext> {
+        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        Ok(Host::open(reactor).request(Identity::default()))
+    }
+
+    #[tokio::test]
+    async fn a_piece_has_only_the_calls_of_its_client() -> Result<()> {
+        let ctx = context()?;
+        for op in [
+            "rename",
+            "upgrade",
+            "batch",
+            "undo",
+            "drive.remove",
+            "taken",
+        ] {
+            let error = service(&ctx, op, &mut json!({"id":"a"}), true).await;
+            let error = error.err().context("an open call")?;
+            let error = error.downcast::<ReactorError>()?;
+            assert_eq!(error.name, ACCESS_DENIED);
+            let text = format!("{op} is not available to workflow pieces");
+            assert_eq!(error.to_string(), text);
+        }
+        Ok(())
+    }
 }
