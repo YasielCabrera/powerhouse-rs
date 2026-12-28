@@ -32,7 +32,7 @@ impl Subgraph for ReactorGraph {
             return mutation::push(ctx, req.arguments).await;
         }
         match req.parent_type.as_str() {
-            "Query" => query::resolve(ctx, &req.field, &req.arguments).await,
+            "Query" => query::resolve(ctx, &req.field, &req.arguments, &req.selection).await,
             "Mutation" => mutation::resolve(ctx, &req.field, &req.arguments, &req.selection).await,
             "PHDocument" if ctx.identity.asks_everywhere() && !ctx.has(&req.parent).await? => {
                 Err(Fault::BAD_USER_INPUT

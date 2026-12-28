@@ -261,12 +261,12 @@ impl Subgraph for ModelGraph {
         let kind = self.model.id();
         match req.field.as_str() {
             "documents" | "findDocuments" => {
-                let mut selection = args.clone();
-                selection["search"]["type"] = json!(kind);
-                query::resolve(ctx, "findDocuments", &selection).await
+                let mut search = args.clone();
+                search["search"]["type"] = json!(kind);
+                query::resolve(ctx, "findDocuments", &search, &req.selection).await
             }
             "document" => {
-                let output = query::resolve(ctx, "document", args).await?;
+                let output = query::resolve(ctx, "document", args, &req.selection).await?;
                 let asked = id(args, &["idOrSlug", "identifier"])?;
                 ensure!(
                     output["document"]["documentType"] == kind,
@@ -275,7 +275,7 @@ impl Subgraph for ModelGraph {
                 Ok(output)
             }
             "documentOutgoingRelationships" | "documentIncomingRelationships" => {
-                let mut output = query::resolve(ctx, &req.field, args).await?;
+                let mut output = query::resolve(ctx, &req.field, args, &req.selection).await?;
                 if req.field == "documentOutgoingRelationships"
                     && let Some(items) = output["items"].as_array_mut()
                 {
