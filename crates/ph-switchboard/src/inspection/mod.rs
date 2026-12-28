@@ -39,6 +39,10 @@ pub(super) struct Inspector {
     facts: Value,
     throttle: Arc<Throttle>,
     slots: Arc<tokio::sync::Semaphore>,
+    /// A host with a small memory keeps the history of one document at a time.
+    /// [`ph_reactor::Reactor::in_turn`] is not enough, because it lets others
+    /// load while a model in a companion runs.
+    history: Arc<tokio::sync::Semaphore>,
 }
 
 /// As in TypeScript, the same answer for a document that does not exist.
@@ -107,6 +111,7 @@ impl Inspector {
             peers,
             throttle: Arc::new(Throttle::new(config.server.inspection_calls_per_minute)),
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            history: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
 
@@ -207,6 +212,10 @@ impl Subgraph for Inspector {
                 let scopes = served.state.as_object().into_iter().flatten();
                 let scopes: BTreeSet<_> = scopes.map(|(scope, _)| scope.clone()).collect();
                 let key = served.key();
+                let _alone = match r.config().page_weight {
+                    Some(_) => Some(self.history.acquire().await?),
+                    None => None,
+                };
                 let found = r.in_turn(r.validate_document(&key)).await?;
                 // The rights can have ended during the replay.
                 ensure!(ctx.can_read(&served.header.id), unreadable());
