@@ -103,6 +103,9 @@ fn report(command: &Command, found: Value) -> Result<Value> {
     for document in &check.waiting {
         eprintln!("Note: {document}.");
     }
+    for time in &check.times {
+        eprintln!("Warning: {time}.");
+    }
     if check.more > 0 {
         eprintln!(
             "Note: the check found {} more entries like these.",

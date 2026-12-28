@@ -279,6 +279,29 @@ pub fn parse_millis(s: &str) -> Result<i64> {
     Ok(instant.timestamp_millis())
 }
 
+/// Whether a new operation can have this time: UTC with a `Z`, and with or
+/// without a part of a second. TypeScript refuses every other form. Stored
+/// operations can have another one, and [`parse_millis`] reads them.
+pub fn is_operation_time(s: &str) -> bool {
+    let Some(time) = s.strip_suffix('Z') else {
+        return false;
+    };
+    let (time, part) = match time.split_once('.') {
+        Some((time, part)) => (time, Some(part)),
+        None => (time, None),
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let form = time.bytes().map(|b| match b {
+        b'0'..=b'9' => b'0',
+        other => other,
+    });
+    form.eq(*b"0000-00-00T00:00:00")
+        && part.is_none_or(digits)
+        // Neither has a leap second.
+        && !time.ends_with("60")
+        && parse_millis(s).is_ok()
+}
+
 pub fn millis_iso(ms: i64) -> Result<String> {
     Ok(chrono::DateTime::from_timestamp_millis(ms)
         .context("time out of range")?
@@ -492,6 +515,49 @@ mod tests {
         let op = Operation::new(&key, Action::new("GO", json!({})));
         op.validate(&key).unwrap();
         assert!(op.validate(&DocumentKey::main("example")).is_err());
+    }
+    /// The answers of `isValidISOTimestamp` in TypeScript.
+    #[test]
+    fn a_new_operation_has_a_time_that_typescript_accepts() {
+        for time in [
+            "2026-01-02T03:04:05Z",
+            "2026-01-02T03:04:05.6Z",
+            "2026-01-02T03:04:05.678Z",
+            "2026-01-02T03:04:05.678901234Z",
+            "2026-01-02T03:04:05.6789012345678Z",
+            "0000-01-01T00:00:00Z",
+            "9999-12-31T23:59:59.999Z",
+        ] {
+            assert!(is_operation_time(time), "{time}");
+        }
+        for time in [
+            "2026-01-02T03:04:05+00:00",
+            "2026-01-02T03:04:05.678+02:00",
+            "2026-01-02t03:04:05z",
+            "2026-01-02 03:04:05Z",
+            "2026-01-02T03:04Z",
+            "2026-01-02",
+            "2026-01-02T03:04:05",
+            "2026-01-02T03:04:05.Z",
+            "+002026-01-02T03:04:05Z",
+            " 2026-01-02T03:04:05Z",
+            "2026-01-02T03:04:05Z\n",
+            "2026-13-02T03:04:05Z",
+            "2026-00-10T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-02-32T03:04:05Z",
+            "2026-01-02T24:00:01Z",
+            "2026-01-02T03:60:05Z",
+            "2026-01-02T03:04:60Z",
+            "1767323045678",
+            "",
+        ] {
+            assert!(!is_operation_time(time), "{time}");
+        }
+        // JavaScript moves these to the next day.
+        for time in ["2026-02-30T03:04:05Z", "2026-01-02T24:00:00Z"] {
+            assert!(!is_operation_time(time), "{time}");
+        }
     }
     #[test]
     fn increasing_ids() {

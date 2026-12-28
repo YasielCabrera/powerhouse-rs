@@ -37,6 +37,7 @@ faults! {
     FORBIDDEN = "FORBIDDEN",
     GROUP_IN_USE = "GroupInUseError",
     INTERNAL = "INTERNAL_SERVER_ERROR",
+    INVALID_OPERATION_TIMESTAMP = "InvalidOperationTimestampError",
     INVALID_SIGNATURE = "InvalidSignatureError",
     JOB_TIMEOUT = "JobTimeoutError",
     MODEL_UNAVAILABLE = "ModelUnavailable",

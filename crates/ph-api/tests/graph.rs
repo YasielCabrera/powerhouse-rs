@@ -112,6 +112,38 @@ async fn a_client_cannot_use_a_slug_twice() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn an_action_needs_a_time_that_typescript_accepts() -> Result<()> {
+    let api = api()?;
+    let create = r#"mutation{Sprint{createDocument(name:"Any",slug:"a"){id}}}"#;
+    graphql(&api, create, json!({})).await?;
+    let stored = api.host.reactor.store().head().await?;
+    for time in ["2026-01-02T03:04:05.678+00:00", "2026-01-02T03:04:05+02:00"] {
+        let mut action = json!(Action::new("SET_GOAL", json!({"goal":"Late"})));
+        action["timestampUtcMs"] = json!(time);
+        let vars = json!({"action":action});
+        for field in [
+            "execute(documentIdOrSlug",
+            "mutateDocument(documentIdentifier",
+        ] {
+            let query =
+                format!(r#"mutation($action:JSONObject!){{{field}:"a",actions:[$action]){{id}}}}"#);
+            let query = match field.starts_with("execute") {
+                true => query.replace("JSONObject", "ActionInput"),
+                false => query,
+            };
+            let request = Request::new(query).variables(Variables::from_json(vars.clone()));
+            let refused = api.execute("", Identity::default(), request).await?;
+            let error = json!(refused.errors)[0].clone();
+            let code = &error["extensions"]["code"];
+            assert_eq!(code, "InvalidOperationTimestampError", "{error}");
+            assert!(error["message"].as_str().unwrap().contains(time), "{error}");
+        }
+    }
+    assert_eq!(api.host.reactor.store().head().await?, stored);
+    Ok(())
+}
+
 struct Echo(&'static str, &'static str);
 #[async_trait]
 impl Subgraph for Echo {
