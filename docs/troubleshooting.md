@@ -43,6 +43,7 @@ RUST_LOG=debug ph-switchboard               # more details in the log
 | `UNAUTHENTICATED` with a new token | The server cannot confirm the account | Check `PH_RENOWN_URL`. For development, [approve your own identity](operations.md#develop-without-a-renown-service) |
 | `HOST_NOT_ALLOWED` | The request uses a name that the server does not know | Set `PH_SWITCHBOARD_PUBLIC_URL` or `PH_SWITCHBOARD_ALLOWED_HOSTS`. See [addresses, browsers and proxies](operations.md#addresses-browsers-and-proxies) |
 | A document does not exist, but you know that it does | The account has no permission. The answer is the same in both cases | Ask for a grant. See [what anonymous callers can read](operations.md#what-anonymous-callers-can-read) |
+| `AmbiguousIdentifierError` | The text is the ID of one document and the slug of another one from a peer | Open the other document by its own ID, and give it another slug |
 | Status 503 on everything except `/health` | The server waits for its store or its database | Wait. The log names the reason |
 | Documents do not arrive on another server | A peer refused them, or it is away | [Find out why a peer does not sync](operations.md#find-out-why-a-peer-does-not-sync) |
 

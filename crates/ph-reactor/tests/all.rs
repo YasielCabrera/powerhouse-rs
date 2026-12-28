@@ -27,6 +27,7 @@ mod repeated;
 mod retries;
 mod scheduler;
 mod signatures;
+mod slugs;
 mod states;
 mod targets;
 mod unnamed;

@@ -526,6 +526,7 @@ if (profiles.has("interop")) {
     "licensed.mjs",
     "mesh.mjs",
     "late-edit.mjs",
+    "same-slug.mjs",
     "upgrade-order.mjs",
     "refused-edits.mjs",
     "start-time.mjs",

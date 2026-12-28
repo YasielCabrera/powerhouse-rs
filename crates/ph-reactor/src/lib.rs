@@ -37,6 +37,7 @@ mod inventory;
 pub use inventory::Inventory;
 mod jobs;
 mod scheduler;
+mod slugs;
 mod states;
 mod structure;
 pub use scheduler::WorkerStats;
@@ -625,8 +626,8 @@ impl Reactor {
         let live = document.filter(|doc| doc.ready() && !doc.deleted());
         Ok(live.map(|doc| doc.header.document_type))
     }
-    /// A document as it is now, for `HEAD` and `VIEW`. Many callers can ask for
-    /// the same one at once.
+    /// A document as it is now, for `HEAD`, `VIEW` and `SLUG`. Many callers can
+    /// ask for the same one at once.
     async fn latest(&self, ns: &'static str, key: &str) -> Result<ph_store::Record> {
         if self.2 == State::Ahead {
             return Ok(self.store().get(ns, key).await?);

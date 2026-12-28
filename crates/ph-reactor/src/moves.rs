@@ -419,7 +419,7 @@ impl Reactor {
                     key.document_id
                 ))
             );
-            self.aliases(&mut batch, key, None, &head).await?;
+            self.settle_slug(key, None, &head, &mut batch).await?;
             head.index_references(&mut batch, false);
             if !end.accounts.is_empty() {
                 batch.put(ACCOUNTS, &slot, json!(end.accounts));
