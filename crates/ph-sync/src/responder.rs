@@ -240,7 +240,10 @@ impl SyncManager {
             }
         }
         for letter in &channel.dead_letters {
-            if channel.is_local_report(letter) || !self.access.read(subject, &letter.document_id) {
+            if channel.is_local_report(letter)
+                || !self.access.read(subject, &letter.document_id)
+                || self.is_stale(&channel, letter).await?
+            {
                 continue;
             }
             // The client itself sent a document that does not exist here.
