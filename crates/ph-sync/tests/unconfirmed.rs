@@ -532,3 +532,29 @@ async fn a_purge_that_takes_long_stops_no_document() -> Result<()> {
     }
     Ok(())
 }
+
+/// The store can have lost its last commits, so the channel looks at the log
+/// again. It does so in the exchange that confirms a document that was held.
+#[tokio::test(start_paused = true)]
+async fn a_look_at_the_log_again_keeps_the_place_of_a_confirmed_document() -> Result<()> {
+    let server = Server::new();
+    let app = App::new(&server).await?;
+    let stopped = app.id(0).to_owned();
+    server.state().stopped.insert(stopped.clone());
+    let mut sent = vec![app.edit(0, "held").await?];
+    app.exchange(&server).await?;
+    sent.push(app.edit(0, "later").await?);
+    sent.push(app.edit(1, "other").await?);
+    app.exchange(&server).await?;
+
+    sent.push(app.edit(0, "last").await?);
+    server.state().accept(&stopped);
+    app.client.reactor().look_again();
+    let result = app.exchange(&server).await?;
+    assert_eq!((result.pending, result.dead_letters), (0, 0));
+    let state = server.state();
+    for id in &sent {
+        assert_eq!(count(&state.applied, id), 1);
+    }
+    Ok(())
+}
