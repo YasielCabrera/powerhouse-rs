@@ -8,6 +8,11 @@ fn node() -> Result<(Client, SyncManager)> {
     let r = Reactor::memory(ph_examples::registry()?)?;
     Ok((Client::new(r.clone()), SyncManager::new(r)))
 }
+/// The channel of each peer, its state and whether it refused.
+fn states(peers: Vec<ph_sync::Unconfirmed>) -> Vec<(String, &'static str, bool)> {
+    let peers = peers.into_iter();
+    peers.map(|p| (p.channel, p.state, p.refused)).collect()
+}
 
 #[tokio::test]
 async fn negotiated_marker_releases_a_hold_scrubs_every_copy_and_prevents_revival() -> Result<()> {
@@ -65,7 +70,10 @@ async fn negotiated_marker_releases_a_hold_scrubs_every_copy_and_prevents_reviva
         "document-purge"
     );
     assert!(b.read().get(&file.key()).await?.is_some());
-    assert_eq!(hub.marker_pending(id).await?, ["serve:erase"]);
+    assert_eq!(
+        states(hub.marker_pending(id).await?),
+        [("serve:erase".into(), "held", false)]
+    );
     let new = old.with_purge_authorities([a.reactor().identity().did().into()])?;
     let result = new.sync(&remote, &source, LIMIT).await?;
     assert_eq!(result.received, 1);
@@ -108,7 +116,9 @@ async fn wrong_authority_never_deletes_a_live_replica_or_counts_as_verified_deli
     assert_eq!(result.rejected, 1);
     assert!(b.read().get(&doc.key()).await?.is_some());
     assert!(!b.reactor().store().is_purged(id).await?);
-    assert_eq!(hub.marker_pending(id).await?, ["serve:peer"]);
+    let refused = states(hub.marker_pending(id).await?);
+    assert_eq!(refused.len(), 1);
+    assert!(refused[0].0 == "serve:peer" && refused[0].2);
     assert!(
         hub.load(Role::Serve, "peer")
             .await?
@@ -134,8 +144,8 @@ async fn push_to_a_trusted_peer_and_hold_while_offline() -> Result<()> {
     b.delete(&doc.key(), Propagation::Orphan).await?;
     b.reactor().purge(&doc.header.id).await?;
     assert_eq!(
-        client.marker_pending(&doc.header.id).await?,
-        ["request:offline"]
+        states(client.marker_pending(&doc.header.id).await?),
+        [("request:offline".into(), "connected", false)]
     );
     let exchange = client.sync(&remote, &peer, LIMIT).await?;
     assert_eq!(exchange.pushed, 1);

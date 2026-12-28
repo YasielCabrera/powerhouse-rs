@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use ph_rt::duty::{Budget, Duty, Moment, Next};
 use ph_sdk::reactor::{PurgeCandidate, PurgeOptions};
 use ph_store::{Commit, Lease, StoreError};
+use ph_sync::Unconfirmed;
 use ph_wire::Fault;
 use ph_wire::{millis_iso, parse_millis, validate_name};
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,33 @@ pub struct ErasureItem {
     /// No step runs before this time, in milliseconds since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,
+    /// What the audit says about the peers so far.
+    #[serde(default, skip_serializing_if = "Told::is_empty")]
+    told: Told,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct Told {
+    /// A keyed hash of the peers in the last entry `waiting`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    waiting: Option<String>,
+    /// Keyed hashes of the channels whose refusal has its entry.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    refused: BTreeSet<String>,
+    /// The peers of an erased drive, after the entry about its marker. The
+    /// next step deletes their channels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removes: Option<BTreeSet<Peer>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Peer {
+    remote: String,
+    id: String,
+}
+impl Told {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 fn is_zero(count: &u32) -> bool {
     *count == 0
@@ -184,7 +212,7 @@ impl Privacy {
         large: Vec<String>,
     ) -> Result<ErasureRequest> {
         validate_name(requested_by)?;
-        let plan = self.plan(ids).await?;
+        let plan = self.plan(ids.clone()).await?;
         ensure!(
             !plan.items.iter().any(|i| i.live),
             Fault::DOCUMENT_NOT_DELETED.because("delete live documents before requesting erasure")
@@ -208,7 +236,7 @@ impl Privacy {
             &key,
             None,
             "requested",
-            json!({"deadline":deadline,"allowLarge":large}),
+            json!({"ids":ids,"deadline":deadline,"allowLarge":large}),
             &at,
         );
         for item in plan.items {
@@ -232,6 +260,7 @@ impl Privacy {
                 purged_at: None,
                 attempts: 0,
                 retry_at: None,
+                told: Told::default(),
             });
         }
         let request = ErasureRequest {
@@ -289,14 +318,15 @@ impl Privacy {
     /// Returns 0 while another host has the lease.
     pub async fn tick(&self) -> Result<usize> {
         let mut turn = Turn::default();
-        self.go_on(&mut turn, &Budget::unlimited()).await?;
+        while !self.go_on(&mut turn, &Budget::unlimited()).await? {}
         if !turn.away {
             let _guard = self.lock.lock().await;
             self.index.catch_up().await?;
         }
         Ok(turn.moved)
     }
-    /// Take steps of a turn while the budget lasts. True after the last one.
+    /// Take steps of a turn while the budget lasts. True after the last one. An
+    /// item that has its next step at once also ends the call.
     async fn go_on(&self, turn: &mut Turn, budget: &Budget) -> Result<bool> {
         let _guard = self.lock.lock().await;
         let store = self.host.reactor.store();
@@ -375,6 +405,7 @@ impl Privacy {
             }
         });
         for (revision, mut req) in requests {
+            let mut again = false;
             let mut batch = Commit::default();
             let mut dirty = false;
             let mut spent = false;
@@ -421,18 +452,29 @@ impl Privacy {
                 let events = match step {
                     Ok(None) if item.attempts == 0 => continue,
                     Ok(None) => {
-                        item.last_error = None;
+                        let waits = item.status == ItemStatus::Waiting;
+                        item.last_error = waits.then(|| AWAITING.to_owned());
                         vec![]
                     }
                     Ok(Some(step)) => {
+                        if step.again {
+                            turn.done.remove(&(req.request_id.clone(), id.clone()));
+                            again = true;
+                        }
+                        if let Some(told) = step.told {
+                            item.told = told;
+                        }
+                        if step.status == ItemStatus::Purged {
+                            // An earlier version did not store the time.
+                            let earlier = item.status == ItemStatus::Purged;
+                            let since = if earlier { &item.updated_at } else { &at };
+                            item.purged_at.get_or_insert(since.clone());
+                        }
                         turn.purging |= step.status == ItemStatus::Purging;
                         item.status = step.status;
                         item.last_error = step.waits.map(str::to_owned);
                         item.marker_ordinal = step.marker.or(item.marker_ordinal);
                         item.updated_at.clone_from(&at);
-                        if step.status == ItemStatus::Purged {
-                            item.purged_at = Some(at.clone());
-                        }
                         turn.moved += 1;
                         step.events
                     }
@@ -490,7 +532,7 @@ impl Privacy {
                     .put(REQUESTS, key, json!(req));
                 store.commit(batch).await?;
             }
-            if spent {
+            if spent || again {
                 return Ok(false);
             }
         }
@@ -535,18 +577,20 @@ impl Privacy {
         match item.status {
             ItemStatus::Waiting => {
                 let pending = sync.delete_pending(id).await?;
-                let detail = json!({"pending":pending.len()});
                 if !pending.is_empty() && now < parse_millis(&req.deadline)? {
-                    if item.last_error.as_deref() == Some(AWAITING) {
-                        return Ok(None);
-                    }
-                    return Ok(Some(Step {
+                    let news = self.waiting(item, "delete", &pending);
+                    return Ok(news.map(|(peers, detail)| Step {
                         waits: Some(AWAITING),
+                        told: Some(Told {
+                            waiting: Some(peers),
+                            ..Told::default()
+                        }),
                         ..Step::new(ItemStatus::Waiting, vec![("waiting", detail)])
                     }));
                 }
                 let mut events = vec![("purging", Value::Null)];
                 if !pending.is_empty() {
+                    let detail = json!({"deadline":req.deadline,"pending":self.peers(&pending)});
                     events.insert(0, ("deadline-passed", detail));
                 }
                 Ok(Some(Step::new(ItemStatus::Purging, events)))
@@ -591,20 +635,33 @@ impl Privacy {
                     }));
                 };
                 sync.scrub_purged(id).await?;
-                let detail = json!({"markerOrdinal":marker.ordinal});
+                let detail = json!({"ordinal":marker.ordinal,
+                    "removedRows":{"operations":marker.operations}});
                 Ok(Some(Step {
                     marker: Some(marker.ordinal),
                     ..Step::new(ItemStatus::Purged, vec![("purged", detail)])
                 }))
             }
             ItemStatus::Purged => {
-                let pending = sync.marker_pending(id).await?;
-                let elapsed = now.saturating_sub(parse_millis(&item.updated_at)?);
-                let grace = i64::try_from(self.options.marker_grace_ms).unwrap_or(i64::MAX);
-                if !pending.is_empty() && elapsed < grace {
-                    return Ok(None);
+                let Some(removes) = &item.told.removes else {
+                    return self.settle(item, now).await;
+                };
+                let channels = sync.states_where(|ch| ch.drive == *id).await?;
+                // One of them can be new since the last step.
+                let mut all: BTreeSet<_> = removes.iter().cloned().collect();
+                all.extend(channels.iter().map(|ch| self.peer(&ch.id, &ch.name)));
+                if all.len() > removes.len() {
+                    let told = Told {
+                        removes: Some(all),
+                        ..item.told.clone()
+                    };
+                    return Ok(Some(Step {
+                        told: Some(told),
+                        again: true,
+                        ..Step::new(ItemStatus::Purged, vec![])
+                    }));
                 }
-                for ch in sync.states().await?.iter().filter(|ch| ch.drive == *id) {
+                for ch in channels {
                     sync.remove(ch.role, &ch.id).await?;
                 }
                 self.host
@@ -612,21 +669,110 @@ impl Privacy {
                         p.remove_document(id);
                     })
                     .await?;
-                let state = match pending.is_empty() {
-                    true => "marker-converged",
-                    false => "marker-undelivered",
-                };
-                Ok(Some(Step::new(
-                    ItemStatus::Erased,
-                    vec![
-                        (state, json!({"pending":pending.len()})),
-                        ("remotes-removed", Value::Null),
-                        ("permissions-erased", Value::Null),
-                    ],
-                )))
+                Ok(Some(Step {
+                    told: Some(Told::default()),
+                    ..Step::new(
+                        ItemStatus::Erased,
+                        vec![
+                            ("remotes-removed", json!({"remotes":removes})),
+                            ("permissions-erased", Value::Null),
+                        ],
+                    )
+                }))
             }
             ItemStatus::Erased => Ok(None),
         }
+    }
+
+    /// Write down which peers have the marker of a purged document, before the
+    /// next step deletes the channels that know it.
+    async fn settle(&self, item: &ErasureItem, now: i64) -> Result<Option<Step>> {
+        let (id, sync) = (&item.document_id, &self.host.sync);
+        let pending = sync.marker_pending(id).await?;
+        let purged = item.purged_at.as_ref().unwrap_or(&item.updated_at);
+        let elapsed = now.saturating_sub(parse_millis(purged)?);
+        let grace = i64::try_from(self.options.marker_grace_ms).unwrap_or(i64::MAX);
+
+        let mut told = item.told.clone();
+        let mut events = vec![];
+        for peer in pending.iter().filter(|peer| peer.refused) {
+            if told.refused.insert(self.secret.subject_hash(&peer.channel)) {
+                let mut detail = json!(self.peer(&peer.id, &peer.name));
+                detail["kind"] = json!("refusal");
+                detail["branch"] = json!("main");
+                events.push(("marker-undelivered", detail));
+            }
+        }
+        if !pending.is_empty() && elapsed < grace {
+            if let Some((peers, detail)) = self.waiting(item, "marker", &pending) {
+                told.waiting = Some(peers);
+                events.push(("waiting", detail));
+            }
+            let changed = !events.is_empty();
+            return Ok(changed.then(|| Step {
+                told: Some(told),
+                ..Step::new(ItemStatus::Purged, events)
+            }));
+        }
+        let (kind, ordinal) = ("outcome", item.marker_ordinal);
+        events.push(if pending.is_empty() {
+            ("marker-converged", json!({"kind":kind,"ordinal":ordinal}))
+        } else {
+            // One that has a new version since then did not take it either.
+            let refused = |peer: &&Unconfirmed| {
+                let channel = self.secret.subject_hash(&peer.channel);
+                told.refused.contains(&channel)
+            };
+            let refused = self.peers(pending.iter().filter(refused));
+            let detail = json!({"kind":kind,"ordinal":ordinal,"markerGraceExpired":true,
+                "pending":self.peers(&pending),"refused":refused});
+            ("marker-undelivered", detail)
+        });
+        let channels = sync.states_where(|ch| ch.drive == *id).await?;
+        let channels = channels.iter().map(|ch| self.peer(&ch.id, &ch.name));
+        told.removes = Some(channels.collect());
+        Ok(Some(Step {
+            told: Some(told),
+            again: true,
+            ..Step::new(ItemStatus::Purged, events)
+        }))
+    }
+    /// The hash and the entry of the peers that did not confirm, if they are
+    /// news. How the connections do is no news, because it can change with each
+    /// attempt.
+    fn waiting(
+        &self,
+        item: &ErasureItem,
+        stage: &str,
+        pending: &[Unconfirmed],
+    ) -> Option<(String, Value)> {
+        let peers = pending.iter();
+        let peers: BTreeSet<_> = peers.map(|p| (&p.channel, p.state == "held")).collect();
+        let peers = self.secret.subject_hash(&json!([stage, peers]).to_string());
+        let detail = json!({"stage":stage,"pending":self.peers(pending)});
+        (item.told.waiting.as_ref() != Some(&peers)).then_some((peers, detail))
+    }
+    fn peers<'a>(&self, peers: impl IntoIterator<Item = &'a Unconfirmed>) -> Vec<Value> {
+        let mut peers: Vec<_> = peers.into_iter().collect();
+        peers.sort_by_key(|peer| (&peer.name, &peer.channel));
+        let peers = peers.into_iter().map(|peer| {
+            let mut value = json!(self.peer(&peer.id, &peer.name));
+            value["state"] = json!(peer.state);
+            value["lastExchangeAt"] =
+                json!(peer.last_exchange_at.and_then(|at| millis_iso(at).ok()));
+            value
+        });
+        peers.collect()
+    }
+    /// A person can have put an identity or a credential into both.
+    fn peer(&self, id: &str, name: &str) -> Peer {
+        Peer {
+            remote: self.hidden(name),
+            id: self.hidden(id),
+        }
+    }
+    fn hidden(&self, text: &str) -> String {
+        ph_wire::redact(&self.secret.hide_identifiers(text))
     }
 
     /// Note why a step failed and when it runs again. Returns the audit of an
@@ -637,7 +783,7 @@ impl Privacy {
         item: &mut ErasureItem,
         error: &anyhow::Error,
     ) -> Result<Option<(&'static str, Value)>> {
-        let reason = ph_wire::redact(&self.secret.hide_identifiers(&format!("{error:#}")));
+        let reason = self.hidden(&format!("{error:#}"));
         // Counted from the end of the attempt, so that a purge that takes the
         // whole timeout leaves room for other requests.
         let doubled = 1_u64 << item.attempts.min(20);
@@ -817,6 +963,9 @@ struct Step {
     events: Vec<(&'static str, Value)>,
     /// The budget ended in the middle of the step.
     unfinished: bool,
+    told: Option<Told>,
+    /// The next step follows at once.
+    again: bool,
 }
 impl Step {
     fn new(status: ItemStatus, events: Vec<(&'static str, Value)>) -> Self {
@@ -826,6 +975,8 @@ impl Step {
             marker: None,
             events,
             unfinished: false,
+            told: None,
+            again: false,
         }
     }
 }

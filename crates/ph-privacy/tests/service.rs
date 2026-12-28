@@ -373,3 +373,155 @@ async fn retain_permissions_until_the_peer_has_seen_and_acknowledged_the_marker(
     assert!(h.sync.channels().await?.is_empty());
     Ok(())
 }
+
+fn admin() -> Subject {
+    Subject {
+        address: Some(ADMIN.to_owned()),
+        key: None,
+    }
+}
+async fn entries(service: &Privacy, request: &str, event: &str) -> Result<Vec<serde_json::Value>> {
+    let events = service.audit(request).await?.into_iter();
+    let events = events.filter(|entry| entry["event"] == event);
+    Ok(events.map(|mut entry| entry["detail"].take()).collect())
+}
+
+/// Two peers that never come back, and what the record says about them.
+#[tokio::test]
+async fn the_record_names_the_peers_that_never_confirmed() -> Result<()> {
+    for deadline in [None, Some(1)] {
+        let h = host(Reactor::memory(ph_examples::registry()?)?);
+        let service = |grace| {
+            let options = Options {
+                marker_grace_ms: grace,
+                ..Options::default()
+            };
+            Privacy::new(h.clone(), key(), options)
+        };
+        let c = Client::new(h.reactor.clone());
+        let doc = c.create_named(ph_examples::DRIVE, "shared").await?;
+        let id = &doc.header.id;
+        h.edit_permissions(|p| p.set_owner(id, ADMIN)).await?;
+        let hub = h.sync.peer(admin());
+        // A person chose the names, and one has an identity and a credential.
+        let named = format!("of {ADMIN} at http://me:hunter2@home/");
+        for (peer, name) in [("a", "laptop"), ("b", &named)] {
+            let mut remote = Remote::drive(peer, id);
+            remote.name = name.into();
+            let peer = SyncManager::new(Reactor::memory(ph_examples::registry()?)?);
+            peer.sync(&remote, &hub, Duration::from_secs(20)).await?;
+        }
+        c.delete(&doc.key(), Propagation::Orphan).await?;
+        let hidden = format!("of hmac:{} at http://", key().subject_hash(ADMIN));
+
+        let r = service(60_000)?;
+        let request = r.request(vec![id.clone()], ADMIN, deadline, vec![]).await?;
+        let request = &request.request_id;
+        for _ in 0..4 {
+            r.tick().await?;
+        }
+        let requested = &entries(&r, request, "requested").await?[0];
+        assert_eq!(requested["ids"], json!([id]));
+        let waiting = entries(&r, request, "waiting").await?;
+        // Nothing changed after the first entry.
+        assert_eq!(waiting.len(), 1);
+        let peers = &waiting[0]["pending"];
+        assert_eq!(peers.as_array().map(Vec::len), Some(2));
+        assert_eq!(peers[0]["id"], "a");
+        assert_eq!(peers[0]["remote"], "laptop");
+        assert!(peers[0]["lastExchangeAt"].is_string());
+        let name = peers[1]["remote"].as_str().unwrap_or_default();
+        assert!(name.starts_with(&hidden), "{name}");
+        if deadline.is_none() {
+            assert_eq!(waiting[0]["stage"], "delete");
+            assert_eq!(peers[0]["state"], "connected");
+            continue;
+        }
+        assert_eq!(waiting[0]["stage"], "marker");
+        let passed = &entries(&r, request, "deadline-passed").await?[0];
+        assert_eq!(passed["pending"][0]["remote"], "laptop");
+        let purged = &entries(&r, request, "purged").await?[0];
+        assert!(purged["removedRows"]["operations"].as_u64() > Some(1));
+        let undelivered = entries(&r, request, "marker-undelivered").await?;
+        assert!(undelivered.is_empty());
+
+        let r = service(0)?;
+        r.tick().await?;
+        let undelivered = json!({
+            "kind": "outcome", "ordinal": purged["ordinal"], "markerGraceExpired": true,
+            "pending": peers, "refused": []
+        });
+        let told = entries(&r, request, "marker-undelivered").await?;
+        assert_eq!(told, [undelivered]);
+        let removed = entries(&r, request, "remotes-removed").await?;
+        assert_eq!(
+            removed[0]["remotes"][0],
+            json!({"id": "a", "remote": "laptop"})
+        );
+        assert_eq!(removed[0]["remotes"][1]["remote"], name);
+        assert!(h.sync.channels().await?.is_empty());
+        assert_eq!(r.status(request).await?.status, RequestStatus::Complete);
+        for namespace in ["privacy.audit", "privacy.requests"] {
+            let rows = h.reactor.store().scan(namespace, "", None, 100).await?;
+            assert!(!rows.is_empty());
+            let rows = serde_json::to_string(&rows)?;
+            assert!(!rows.contains(ADMIN) && !rows.contains("hunter2"), "{rows}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_peer_that_refuses_the_marker_has_one_entry() -> Result<()> {
+    let mut h = host(Reactor::memory(ph_examples::registry()?)?);
+    let own = h.reactor.identity().did().to_owned();
+    h.sync = h.sync.clone().with_purge_authorities([own])?;
+    let c = Client::new(h.reactor.clone());
+    let doc = c.create_named(ph_examples::DRIVE, "shared").await?;
+    let id = &doc.header.id;
+    h.edit_permissions(|p| p.set_owner(id, ADMIN)).await?;
+    let hub = h.sync.peer(admin());
+    // It trusts the erasures of somebody else.
+    let other = AppKey::generate();
+    let peer = SyncManager::new(Reactor::memory(ph_examples::registry()?)?)
+        .with_purge_authorities([other.did().to_owned()])?;
+    let (remote, time) = (Remote::drive("laptop", id), Duration::from_secs(20));
+    peer.sync(&remote, &hub, time).await?;
+    c.delete(&doc.key(), Propagation::Orphan).await?;
+    peer.sync(&remote, &hub, time).await?;
+
+    let service = |grace| {
+        let options = Options {
+            marker_grace_ms: grace,
+            ..Options::default()
+        };
+        Privacy::new(h.clone(), key(), options)
+    };
+    let r = service(600_000)?;
+    let request = r.request(vec![id.clone()], ADMIN, None, vec![]).await?;
+    let request = &request.request_id;
+    for _ in 0..3 {
+        r.tick().await?;
+    }
+    peer.sync(&remote, &hub, time).await?;
+    let channel = &h.sync.channels().await?[0];
+    let refusal = json!({
+        "kind": "refusal", "id": channel.id, "remote": "laptop", "branch": "main"
+    });
+    for _ in 0..2 {
+        // A new start of the service.
+        let r = service(600_000)?;
+        for _ in 0..2 {
+            r.tick().await?;
+        }
+        let told = entries(&r, request, "marker-undelivered").await?;
+        assert_eq!(told, std::slice::from_ref(&refusal));
+    }
+    let r = service(0)?;
+    r.tick().await?;
+    let told = entries(&r, request, "marker-undelivered").await?;
+    assert_eq!(told.len(), 2);
+    assert_eq!(told[1]["refused"][0]["remote"], "laptop");
+    assert_eq!(r.status(request).await?.status, RequestStatus::Complete);
+    Ok(())
+}

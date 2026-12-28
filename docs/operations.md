@@ -1530,6 +1530,21 @@ mutation { requestErasure(ids: ["<id>"]) { requestId status } }
 - **Nobody can download the files of the document any more**, if no other document uses them. A Worker deletes their bytes at once. A native server keeps the bytes until [`attachments.unusedDays`](#remove-unused-attachments) removes them, so set this option if an erasure must include the files.
 - **Backups are your task.** The server cannot remove a document from a backup of the database, a snapshot of the disk or a recovery of the platform. For a [Worker](worker.md#analytics-privacy-and-the-ai-gateway), the platform can take the database back to any moment of the last 30 days. The field `recoverableUntil` has the time after which no such copy is left. It is `null` until all documents of the request are purged, and always on a native server.
 
+#### Which peers still have the data
+
+The store keeps a record of each request under `privacy.audit`. An application reads it with `Privacy::audit`. A peer has the `id` and the name (`remote`) of its channel there. The first three entries also have the time of its last exchange, `lastExchangeAt`, and the [`state` of its connection](#find-out-why-a-peer-does-not-sync). A peer that has not come back for a long time can still be `connected`, so look at the time. The state `held` means that the peer cannot take the change.
+
+| Entry | When it is written |
+| --- | --- |
+| `waiting` | The list of the peers that did not confirm is new or changed. `stage` is `delete` before the purge and `marker` after it |
+| `deadline-passed` | The purge began at the end of the time limit, without these peers |
+| `marker-undelivered` with `"kind": "outcome"` | The wait for the peers ended. `pending` has the ones that never confirmed the erasure, and `refused` the ones that refused it. Ask their owners to delete their copy |
+| `marker-undelivered` with `"kind": "refusal"` | One peer refused the erasure. It has one such entry |
+| `marker-converged` | No channel waits any more. This does not count a peer without a channel here, and one that may not read the document any more. For a second request for the same drive, look at the record of the first |
+| `remotes-removed` | The channels of an erased drive are gone. The entry has the names of their peers, and none for another document |
+
+The addresses and keys of users in these names are replaced by a keyed hash, and credentials are removed.
+
 ### An erasure that does not finish
 
 Each document of an erasure request moves on its own. When a step fails, the reason is in `lastError` of that document and in the log, and the other documents and requests continue.

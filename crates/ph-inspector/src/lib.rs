@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use ph_drive::document_drive;
 use ph_sdk::{Document, DocumentKey, DriveLayout, Filter, Registry};
+pub use ph_sync::connection;
 use ph_sync::{Channel, Health, Role};
 use ph_wire::Fault;
 use serde_json::{Value, json};
@@ -196,18 +197,6 @@ pub fn remote(ch: &Channel, health: Option<&Health>, now: i64) -> Value {
             "snapshot":snapshot(ch, health)},
         "meta":{"id":ch.id,"name":ch.name,"role":ch.role,"collectionId":ch.collection_id,"filter":ch.filter,
             "peerManifest":ch.peer, "held":info.held}})
-}
-/// The state of the connection in the words of TypeScript. `exchanged` is
-/// whether the channel ever had an exchange.
-pub fn connection(role: Role, exchanged: bool, health: Option<&Health>) -> &'static str {
-    match (role, health) {
-        (Role::Serve, _) if exchanged => "connected",
-        (Role::Serve, _) => "connecting",
-        (Role::Request, None) => "disconnected",
-        (Role::Request, Some(h)) if h.failures > 0 => "error",
-        (Role::Request, Some(h)) if h.last_success_at.is_some() => "connected",
-        (Role::Request, Some(_)) => "connecting",
-    }
 }
 /// The fields of TypeScript, and the reason of the last failure.
 fn snapshot(ch: &Channel, health: Option<&Health>) -> Value {
