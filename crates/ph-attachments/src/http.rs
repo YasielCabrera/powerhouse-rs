@@ -130,6 +130,9 @@ impl Routes {
                 ),
                 Error::Missing
             );
+            // The link ends with the document.
+            let live = reactor.stored_type(&key).await?;
+            ensure!(live.is_some(), Error::Missing);
             (key, None)
         } else {
             let doc = self
@@ -138,21 +141,11 @@ impl Routes {
                 .get(&key)
                 .await?
                 .ok_or(Error::Missing)?;
-            let access = doc
-                .state
-                .as_object()
-                .context("missing scopes")?
-                .keys()
-                .cloned()
-                .collect();
-            (doc.key(), Some(access))
+            (doc.key(), Some(crate::packages::scopes_of(&doc)?))
         };
-        let refs = self
-            .service
-            .applied_references(&key, allowed.as_ref())
-            .await
-            .map_err(|_| Error::Missing)?;
-        ensure!(refs.contains_key(hash), Error::Missing);
+        let files = &self.service.files;
+        let is_named = files.is_named(&key.document_id, hash, allowed.as_ref(), false);
+        ensure!(is_named.await?, Error::Missing);
         Ok(key.document_id)
     }
     fn base_url(&self, headers: &HeaderMap) -> Result<Url> {

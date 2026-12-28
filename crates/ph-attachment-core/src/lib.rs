@@ -1,12 +1,8 @@
 //! Attachment protocol shared by Switchboard, native applications and Wasm.
-//! Only active, authorized operation inputs establish read access to a blob.
-use anyhow::{Context, Result, ensure};
-use ph_model::Model;
-use ph_sdk::{Action, DOCUMENT, DocumentKey, Reactor};
+//! Only stored, authorized operation inputs establish read access to a blob.
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
 
 mod index;
 pub use index::{Files, UNUSED, Uses, names, records};
@@ -188,8 +184,8 @@ pub fn validate_hash(hash: &str) -> Result<()> {
     );
     Ok(())
 }
-/// V1 references name content. Only successfully applied, typed inputs can
-/// establish reachability from a document. Never scan arbitrary JSON strings.
+/// V1 references name content. Only typed inputs that were stored without an
+/// error give access to it through a document, never any JSON string.
 pub fn reference(hash: &str) -> Result<String> {
     validate_hash(hash)?;
     Ok(format!("attachment://v1:{hash}"))
@@ -200,112 +196,4 @@ pub fn parse_ref(value: &str) -> Result<String> {
     let digest = digest.to_ascii_lowercase();
     validate_hash(&digest).map_err(|_| invalid())?;
     Ok(digest)
-}
-
-pub fn references(model: &Model, action: &Action) -> Result<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
-    if let Some(op) = model.operation(&action.kind)
-        && op["scope"] == action.scope
-    {
-        visit(
-            model.specification(),
-            &op["input"],
-            &action.input,
-            0,
-            &mut out,
-        )?;
-    }
-    Ok(out)
-}
-
-fn visit(
-    spec: &Value,
-    ty: &Value,
-    value: &Value,
-    depth: usize,
-    out: &mut BTreeSet<String>,
-) -> Result<()> {
-    ensure!(depth <= 128, "attachment input too deep");
-    if value.is_null() || ty.is_null() {
-        return Ok(());
-    }
-    match ty["kind"].as_str() {
-        Some("list") => {
-            for element in value.as_array().context("invalid attachment list")? {
-                visit(spec, &ty["item"], element, depth + 1, out)?;
-            }
-        }
-        Some("scalar" | "named") if ty["name"] == "AttachmentRef" => {
-            out.insert(parse_ref(value.as_str().unwrap_or_default())?);
-        }
-        Some("named") => {
-            let types = spec["types"].as_array().context("missing types")?;
-            if let Some(resolved) = types.iter().find(|t| t["name"] == ty["name"]) {
-                visit(spec, resolved, value, depth + 1, out)?;
-            }
-        }
-        Some("object" | "input") => {
-            for field in ty["fields"].as_array().context("invalid input type")? {
-                let key = field["key"]
-                    .as_str()
-                    .or(field["name"].as_str())
-                    .context("missing input field")?;
-                visit(spec, &field["type"], &value[key], depth + 1, out)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-/// The boolean marks a reference signed by this particular application.
-/// A remote action containing a known hash cannot prompt this app to
-/// upload bytes from its cache to another peer.
-pub async fn applied_references(
-    reactor: &Reactor,
-    key: &DocumentKey,
-    scopes: Option<&BTreeSet<String>>,
-) -> Result<BTreeMap<String, bool>> {
-    let projection = reactor.replay(key).await?;
-    let mut out = BTreeMap::new();
-    if !projection.document.ready() || projection.document.deleted() {
-        return Ok(out);
-    }
-    let mut version = 0;
-    for op in projection.rows {
-        if op.error.is_some() || op.denied_reason.is_some() {
-            continue;
-        }
-        let a = &op.action;
-        if a.scope == DOCUMENT && a.kind == "UPGRADE_DOCUMENT" {
-            version = u32::try_from(
-                a.input["toVersion"]
-                    .as_u64()
-                    .context("invalid upgrade version")?,
-            )?;
-        }
-        if !projection.applied.contains(&a.id) || scopes.is_some_and(|s| !s.contains(&a.scope)) {
-            continue;
-        }
-        let registry = reactor.registry();
-        let model = registry
-            .get(&projection.document.header.document_type, version)
-            .context("missing model for attachment")?;
-        // A browser profile can keep its app key while switching wallets.
-        // Only an action from this account can initiate a background upload.
-        let user = reactor.identity().user();
-        let local = a.signer_key() == Some(reactor.identity().did())
-            && a.context.as_ref().is_some_and(|context| {
-                let signer = &context["signer"]["user"];
-                signer["address"]
-                    .as_str()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&user.address))
-                    && signer["networkId"] == user.network_id
-                    && signer["chainId"] == user.chain_id
-            });
-        for digest in references(model, a)? {
-            *out.entry(digest).or_insert(false) |= local;
-        }
-    }
-    Ok(out)
 }

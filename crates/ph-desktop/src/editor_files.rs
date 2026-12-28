@@ -249,7 +249,8 @@ mod tests {
             .is_err()
         );
         ws.runtime.client.undo(&key, "global").await?;
-        assert!(call(&mut ws, &key, "download", input).await.is_err());
+        // As in TypeScript, the stored operation gives the right.
+        assert_eq!(call(&mut ws, &key, "download", input).await?, "YWJj");
         ws.close().await
     }
     #[tokio::test]

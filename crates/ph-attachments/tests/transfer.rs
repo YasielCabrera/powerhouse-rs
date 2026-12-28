@@ -202,10 +202,11 @@ async fn streamed_replication_eviction_and_revocation() -> Result<()> {
         );
         server.stop().await?;
     }
+    // The operation stays in the history, which everybody here can read.
     source.undo(&doc.key(), "global").await?;
-    assert_eq!(reqwest::get(signed).await?.status(), 404);
-    assert!(remote.pull(&cache, &user, id, &hash).await.is_err());
-    source.redo(&doc.key(), "global").await?;
+    assert_eq!(reqwest::get(signed).await?.status(), 200);
+    let again = remote.pull(&cache, &user, id, &hash).await?;
+    assert!(matches!(again, Fetch::Stored(_)));
     host.credentials.revoke(&claims)?;
     assert!(remote.push(&local, &hash).await.is_err());
     assert_eq!(

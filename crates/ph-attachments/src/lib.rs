@@ -58,8 +58,7 @@ const OWNERS: &str = "attachments.owners";
 
 use ph_attachment_core::validate_hash;
 pub use ph_attachment_core::{
-    Error, Header, Options, Reservation, Room, Status, Upload, applied_references, hash, parse_ref,
-    reference, references,
+    Error, Header, Options, Reservation, Room, Status, Upload, hash, parse_ref, reference,
 };
 
 /// The bytes that all callers without an account can store, if nobody sets

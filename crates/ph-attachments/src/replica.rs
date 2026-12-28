@@ -5,11 +5,10 @@ use crate::{Error, Fetch, Remote, Service, Status};
 use anyhow::Result;
 use ph_attachment_sync::{Outcome, Rest, Transport};
 pub use ph_attachment_sync::{TransferMode, TransferReport};
-use ph_sdk::DocumentKey;
 use ph_sync::Channel;
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -23,19 +22,6 @@ pub struct Replica {
     mode: TransferMode,
     budget: usize,
     rest: Arc<Rest>,
-}
-
-impl Service {
-    /// The boolean marks a reference signed by this particular application.
-    /// A remote action containing a known hash cannot prompt this app to
-    /// upload bytes from its cache to another peer.
-    pub async fn applied_references(
-        &self,
-        key: &DocumentKey,
-        scopes: Option<&BTreeSet<String>>,
-    ) -> Result<BTreeMap<String, bool>> {
-        crate::applied_references(&self.reactor, key, scopes).await
-    }
 }
 
 impl Replica {
