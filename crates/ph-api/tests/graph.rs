@@ -1,4 +1,4 @@
-use crate::common;
+use crate::{common, watched::Watched};
 use anyhow::{Context, Result, ensure};
 use async_graphql::Variables;
 use futures::{FutureExt, Stream, StreamExt};
@@ -7,8 +7,9 @@ use ph_api::{
     Value, async_trait, json,
 };
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
+use ph_reactor::MemoryStore;
 use ph_sdk::{AUTH, Action, Admission, Client, Creation, DocumentKey};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering::SeqCst};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn api() -> Result<Api> {
@@ -541,6 +542,40 @@ async fn a_subscriber_gets_the_status_of_a_job_now_and_at_its_end() -> Result<()
     let finished = job_changes(&api, &nobody, &job.id).await?;
     let all: Vec<_> = finished.collect().await;
     assert_eq!(all, ["READ_READY"]);
+    Ok(())
+}
+
+/// A client can wait for a wrong ID for days. The status of a job that it sees
+/// still arrives at once, also if another server runs the job.
+#[tokio::test(start_paused = true)]
+async fn a_subscriber_of_an_unknown_job_reads_the_store_only_now_and_then() -> Result<()> {
+    for shared in [false, true] {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let reactor = common::builder(ph_examples::registry()?).store(store.clone());
+        let api = Api::new(Host::open(reactor.build()?))?;
+        let reactor = &api.host.reactor;
+        let made = reactor.create(ph_examples::SPRINT, Creation::default());
+        let key = made.await?.document().await?.key();
+        store.shares.store(shared, SeqCst);
+        let nobody = Identity::default();
+
+        let mut unknown = job_changes(&api, &nobody, "no-such-job").await?;
+        store.take_namespaces();
+        let minute = Duration::from_secs(60);
+        let answer = tokio::time::timeout(minute, unknown.next()).await;
+        assert!(answer.is_err(), "{answer:?}");
+        let read = store.take_namespaces()["reactor.job"];
+        assert!((2..=20).contains(&read), "{read} reads, shared: {shared}");
+
+        let goal = Action::new("SET_GOAL", json!({"goal":"a"}));
+        let job = reactor.accept(&key, vec![goal], Admission::Local).await?;
+        let mut running = job_changes(&api, &nobody, &job.id).await?;
+        assert_eq!(running.next().await, Some(json!("PENDING")));
+        reactor.run(&key).await?;
+        job.readable().await?;
+        let rest = tokio::time::timeout(Duration::from_millis(500), running.collect::<Vec<_>>());
+        assert_eq!(rest.await?.last(), Some(&json!("READ_READY")));
+    }
     Ok(())
 }
 
