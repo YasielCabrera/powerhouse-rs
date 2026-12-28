@@ -1,10 +1,75 @@
-//! What a host tells to the others.
+//! What a host tells to the others, and how these read it.
 use anyhow::{Context, Result};
 use ph_host::{Export, Server, Sources};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const SWITCHBOARD: &str = "@powerhousedao/ph-cli/runners/switchboard";
+
+fn output(host: &str, path: Value) -> Value {
+    json!({"$output": {"host": host, "path": path}})
+}
+/// The outputs of a Switchboard without the MCP plugin.
+fn switchboard(port: u16) -> Value {
+    let origin = format!("http://localhost:{port}");
+    json!({
+        "origin": origin,
+        "endpoints": {"graphql": format!("{origin}/graphql")},
+        "drives": {"team": {"id": "t1", "url": format!("{origin}/d/t1")}},
+    })
+}
+fn resolve(input: Value) -> Result<Value, String> {
+    let outputs = [(("api".into(), "api".into()), switchboard(1))];
+    let sources = Sources {
+        outputs: outputs.into(),
+        ..Default::default()
+    };
+    let resolved = sources.resolve(&input);
+    resolved.map_err(|error| format!("{error:#}"))
+}
+
+#[test]
+fn an_absent_optional_output_leaves_its_property_out() {
+    let mcp = output("api", json!(["endpoints", "mcp"]));
+    let over = json!({"$map": {"over": mcp, "to": {"$item": []}}});
+    let resolved = resolve(json!({"mcp": mcp, "all": over, "name": "web"}));
+    assert_eq!(resolved, Ok(json!({"name": "web"})));
+
+    let map = json!({"$map": {"over": output("api", json!(["drives"])), "to": mcp}});
+    for (input, part) in [
+        (json!({"a": [mcp]}), "cannot be an item of a list"),
+        (json!({"a": {"$concat": ["x", mcp]}}), "absent $concat"),
+        (json!({"a": map}), "cannot be the whole $map template"),
+    ] {
+        let error = resolve(input).unwrap_err();
+        assert!(error.contains(part), "{error}");
+    }
+}
+
+#[test]
+fn a_misspelled_output_is_an_error_that_lists_the_right_ones() {
+    for (path, parts) in [
+        (
+            json!(["endpoints", "mpc"]),
+            ["\"api\"", "endpoints.mpc", ": graphql"],
+        ),
+        (
+            json!(["endpoints", "mcp", "url"]),
+            ["\"api\"", "endpoints.mcp", ": graphql"],
+        ),
+        (
+            json!(["drives", "tema", "url"]),
+            ["\"api\"", "drives.tema", ": team"],
+        ),
+    ] {
+        let error = resolve(json!({"a": output("api", path)})).unwrap_err();
+        for part in parts {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+    }
+    let error = resolve(output("other", json!([]))).unwrap_err();
+    assert!(error.contains("--outputs"), "{error}");
+}
 
 /// A Switchboard with a drive of its own, one of the workflows plugin and one
 /// on another server.
