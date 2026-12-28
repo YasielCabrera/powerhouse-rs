@@ -83,7 +83,7 @@ pub use unnamed::Unnamed;
 mod upgrades;
 pub use telemetry::{Failure, Observation, Observer, notify};
 mod view;
-pub use admission::{Admission, SignerTrust, UnknownSigner, check_signature};
+pub use admission::{Admission, Answers, Questions, SignerTrust, UnknownSigner, check_signature};
 use anyhow::{Result, ensure};
 pub use batch::{Batch, LoadPlan, Plan};
 pub use execution::{Dispatch, event_row, is_replay};
@@ -166,7 +166,8 @@ pub struct Config {
     /// The pause before the first retry. Each later one is four times longer.
     pub retry_delay: Duration,
     /// How long one request asks again for the trust of its signers. For
-    /// [`Reactor::ingest`], how long nobody asks again about a signer.
+    /// [`Reactor::ask`], how long nobody asks again about a signer. For
+    /// [`Reactor::ingest`], 15 times as long about anybody.
     pub trust_retry: Duration,
     pub executors: usize,
     /// Publish committed snapshots on a separate serial work queue.

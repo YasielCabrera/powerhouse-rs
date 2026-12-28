@@ -3,6 +3,7 @@ use anyhow::Result;
 use ph_identity::{Authority, Claims, IdentityError, IssuedCredentials, RenownClient};
 use ph_sdk::{Action, reactor::SignerTrust};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::time::Duration;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -62,28 +63,29 @@ pub(super) struct Trust {
     /// Whether the permissions in a document decide about its edits.
     pub enforced: bool,
 }
-#[async_trait::async_trait]
-impl SignerTrust for Trust {
-    async fn authorize(&self, action: &Action) -> Result<Option<String>> {
-        let action = serde_json::to_value(action)?;
-        let signer = Claims::ordinary(&action);
-        if let Ok(signer) = &signer
-            && signer.same_binding(&self.own)
-        {
-            return Ok(Some(self.own.address.clone()));
-        }
-        let claims = match self.historical.authorize_action(&action) {
-            Ok(c) => Ok(c),
-            Err(_) if let Some(directory) = &self.local => directory.issued_action(&action),
-            Err(_) if signer.as_ref().is_ok_and(Claims::is_device) => {
-                Err(IdentityError::NotAdmitted)
-            }
-            Err(e) => match &self.remote {
-                Some(remote) => remote.issued(&action).await,
-                None => Err(e),
-            },
+type Proof = Result<Claims, IdentityError>;
+impl Trust {
+    /// What this server knows about a signer, or `None` if it has to ask.
+    fn proof(&self, action: &Value) -> Option<Proof> {
+        let signer = match Claims::ordinary(action) {
+            Ok(signer) => signer,
+            Err(error) => return Some(Err(error)),
         };
-        match claims {
+        if signer.same_binding(&self.own) {
+            return Some(Ok(self.own.clone()));
+        }
+        match self.historical.authorize_action(action) {
+            Ok(proof) => Some(Ok(proof)),
+            Err(_) if let Some(directory) = &self.local => Some(directory.issued_action(action)),
+            Err(_) if signer.is_device() => Some(Err(IdentityError::NotAdmitted)),
+            Err(error) => match &self.remote {
+                Some(remote) => remote.known_issued(&signer).map(Ok),
+                None => Some(Err(error)),
+            },
+        }
+    }
+    fn account(&self, proof: Proof) -> Result<Option<String>> {
+        match proof {
             Ok(c) => Ok(Some(c.address)),
             Err(error) if self.strict => Err(error.into()),
             // A service that is away did not say that the key has no account.
@@ -95,13 +97,28 @@ impl SignerTrust for Trust {
         }
     }
 }
+#[async_trait::async_trait]
+impl SignerTrust for Trust {
+    async fn authorize(&self, action: &Action) -> Result<Option<String>> {
+        let action = serde_json::to_value(action)?;
+        let proof = match (self.proof(&action), &self.remote) {
+            (None, Some(remote)) => remote.issued(&action).await,
+            (known, _) => known.unwrap_or(Err(IdentityError::NotAdmitted)),
+        };
+        self.account(proof)
+    }
+    fn known(&self, action: &Action) -> Option<Result<Option<String>>> {
+        let action = serde_json::to_value(action).ok()?;
+        self.proof(&action).map(|proof| self.account(proof))
+    }
+}
 
 #[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use ph_identity::{AppKey, Wallet};
     use ph_signing::{Identity, User};
-    use serde_json::{Value, json};
+    use serde_json::json;
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -189,6 +206,7 @@ mod tests {
             let error = error.downcast_ref();
             assert!(matches!(error, Some(IdentityError::Unavailable)));
         }
+        assert!(open.known(&named).is_none());
         // Without permissions nobody needs the account.
         assert_eq!(off.authorize(&named).await?, None);
         // An edit that names no account has nothing to wait for.
@@ -198,6 +216,7 @@ mod tests {
         // Nor has a key that signs without an account.
         let device = edit(&key, &ph_identity::device_address(key.did()))?;
         assert_eq!(open.authorize(&device).await?, None);
+        assert!(matches!(open.known(&device), Some(Ok(None))));
         let error = strict.authorize(&device).await.unwrap_err();
         let error = error.downcast_ref();
         assert!(matches!(error, Some(IdentityError::NotAdmitted)));
@@ -219,6 +238,7 @@ mod tests {
         for trust in [&open, &strict, &off] {
             let account = trust.authorize(&named).await?;
             assert!(account.is_some_and(|a| a.eq_ignore_ascii_case(&wallet.address())));
+            assert!(matches!(trust.known(&named), Some(Ok(Some(_)))));
         }
         Ok(())
     }

@@ -7,7 +7,7 @@ use crate::{
     unchecked::Unchecked,
 };
 use anyhow::{Context, Result};
-use ph_reactor::UnknownSigner;
+use ph_reactor::{Answers, UnknownSigner};
 use ph_store::{Commit, Entry, Space};
 use ph_wire::{Fault, Refusal, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,8 @@ pub(crate) const UNSUPPORTED: &str = "UNSUPPORTED_PROTOCOL";
 /// decides with either of the two.
 pub(crate) const UNCLASSIFIED: &str = "UNCLASSIFIED";
 /// The most dead letters of a channel, as in TypeScript. More documents can
-/// wait. A reset of the channel reports the next ones.
+/// wait. A reset of the channel reports the next ones. The letters about an
+/// outage of the sign-in service have the same limit for themselves.
 const MAX_LETTERS: usize = 100;
 /// Newer rows join the last part up to this size, except for the first part,
 /// which holds the rows of the dead letter.
@@ -194,6 +195,11 @@ fn cause(letter: &DeadLetter) -> Option<Cause> {
         _ => Some(Cause::Refused),
     }
 }
+/// The letter of a document that goes on by itself when somebody can tell who
+/// signed its operations.
+fn is_unchecked(letter: &DeadLetter) -> bool {
+    letter.error.contains(&Fault::TRUST_UNAVAILABLE.to_string())
+}
 /// The failure is not about the rows. The same page can succeed later.
 pub(crate) fn temporary(error: &anyhow::Error) -> bool {
     // This is about one signer, so only the documents of that one wait.
@@ -265,8 +271,14 @@ impl Channel {
         self.add_letter(letter);
     }
     pub(crate) fn add_letter(&mut self, letter: DeadLetter) {
-        let bounded = |d: &&DeadLetter| d.error_type != HASH_MISMATCH;
+        // An outage must not hide what needs a person.
+        let unchecked = is_unchecked(&letter);
+        let bounded =
+            |d: &&DeadLetter| d.error_type != HASH_MISMATCH && is_unchecked(d) == unchecked;
         if self.dead_letters.iter().filter(bounded).count() >= MAX_LETTERS {
+            if unchecked {
+                return;
+            }
             // A report about a dropped row makes place for a newer one.
             let waiting = |d: &DeadLetter| {
                 let job = self.quarantined.get(&d.document_id).map(|q| &q.job);
@@ -317,6 +329,19 @@ impl SyncManager {
         let store = self.reactor.store();
         // A part is at most one internal page.
         Ok(store.scan(QUARANTINE, &prefix, after, 8).await?)
+    }
+    /// The key and the rows of the next part of a waiting document.
+    pub(crate) async fn next_part(
+        &self,
+        ch: &Channel,
+        id: &str,
+        after: Option<&str>,
+    ) -> Result<Option<(String, Vec<Row>)>> {
+        let prefix = ch.quarantine_prefix(Some(id));
+        let store = self.reactor.store();
+        let part = store.scan(QUARANTINE, &prefix, after, 1).await?.pop();
+        part.map(|part| Ok((part.key, unpack(part.value)?)))
+            .transpose()
     }
     /// Keep the rows of a failure and report it. The channel continues after
     /// the caller has saved the batch.
@@ -385,9 +410,9 @@ impl SyncManager {
         }
         let retry = ch.quarantined.get(id).is_some_and(|entry| entry.retry);
         if retry {
-            match self.apply(ch, rows, false, receipt).await? {
+            match self.apply(ch, rows, false, None, receipt).await? {
                 None => {
-                    self.release(ch, id, receipt).await?;
+                    self.release(ch, id, None, receipt).await?;
                     return Ok(());
                 }
                 Some(failure) => rows = failure.rows,
@@ -413,11 +438,13 @@ impl SyncManager {
         self.save(ch, batch).await
     }
     /// Apply the waiting rows of a document in their order. Without a result
-    /// some of them still wait, and the dead letter names the reason.
+    /// some of them still wait, and the dead letter names the reason. With
+    /// `answers`, this asks nobody else about a signer.
     pub(crate) async fn release(
         &self,
         ch: &mut Channel,
         id: &str,
+        answers: Option<&Answers>,
         receipt: &mut ProgressReceipt,
     ) -> Result<bool> {
         let mut after = None;
@@ -442,7 +469,7 @@ impl SyncManager {
             for part in parts {
                 let rows: Vec<Row> = unpack(part.value)?;
                 let count = rows.len();
-                let failure = self.apply(ch, rows, false, receipt).await?;
+                let failure = self.apply(ch, rows, false, answers, receipt).await?;
                 let mut batch = Commit::default();
                 let mut stop = false;
                 match failure {
@@ -499,6 +526,7 @@ impl SyncManager {
     }
     /// Give each waiting document one more attempt, in both directions.
     pub(crate) async fn retry_documents(&self, ch: &mut Channel) -> Result<usize> {
+        ch.forget_attempts();
         self.retry_where(ch, |_| true).await
     }
     /// The same at a start. Many documents can wait for room, and without room
@@ -514,9 +542,16 @@ impl SyncManager {
         wanted: impl Fn(&Quarantine) -> bool,
     ) -> Result<usize> {
         ch.offer_again();
+        // The questions about signers can take long, so they come later.
+        ch.ask_soon()?;
+        let mut count = 0;
+        let wanted = |entry: &Quarantine| entry.unchecked.is_none() && wanted(entry);
         let waiting = ch.quarantined.iter().filter(|(_, entry)| wanted(entry));
         let waiting: Vec<_> = waiting.map(|(id, _)| id.clone()).collect();
-        let count = self.retry_each(ch, waiting).await?;
+        for id in waiting {
+            let done = self.release(ch, &id, None, &mut Default::default()).await?;
+            count += usize::from(done);
+        }
         self.save(ch, Commit::default()).await?;
         Ok(count)
     }
@@ -528,7 +563,7 @@ impl SyncManager {
         }
         ch.forget_letters(id);
         self.save(ch, batch).await?;
-        self.release(ch, id, &mut Default::default()).await?;
+        self.release(ch, id, None, &mut Default::default()).await?;
         Ok(())
     }
     /// Delete the waiting rows of a purged document.

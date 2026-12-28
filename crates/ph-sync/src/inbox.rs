@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use futures::stream::{self, StreamExt};
-use ph_reactor::Reactor;
+use ph_reactor::{Answers, Reactor};
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, Weight, protocols, validate_name};
@@ -1051,13 +1051,15 @@ impl SyncManager {
         state: &mut Channel,
         rows: Vec<Row>,
         fresh: bool,
+        answers: Option<&Answers>,
         receipt: &mut ProgressReceipt,
     ) -> Result<Option<Failure>> {
         let readable = match self.check_document(state, &rows, fresh) {
             Ok(readable) => readable,
             Err(error) => return Ok(Some(Failure { rows, error })),
         };
-        let run = run_rows(&self.reactor, &state.storage_key(), &rows, readable).await?;
+        let channel = state.storage_key();
+        let run = run_rows(&self.reactor, &channel, &rows, readable, answers).await?;
         Ok(self.record(state, rows, run, receipt))
     }
     /// The rows of one document in a task of their own, because most of the
@@ -1070,7 +1072,7 @@ impl SyncManager {
     ) -> Result<(Vec<Row>, Run)> {
         let (reactor, channel) = (self.reactor.clone(), channel.to_owned());
         let run = async move {
-            let run = run_rows(&reactor, &channel, &rows, readable).await?;
+            let run = run_rows(&reactor, &channel, &rows, readable, None).await?;
             anyhow::Ok((rows, run))
         };
         ph_rt::spawn(run).await?
@@ -1113,7 +1115,13 @@ impl SyncManager {
     }
 }
 /// Run the readable rows. The next one is a failure.
-async fn run_rows(reactor: &Reactor, channel: &str, rows: &[Row], readable: usize) -> Result<Run> {
+async fn run_rows(
+    reactor: &Reactor,
+    channel: &str,
+    rows: &[Row],
+    readable: usize,
+    answers: Option<&Answers>,
+) -> Result<Run> {
     let mut run = Run::default();
     let config = reactor.config();
     for chunk in chunks(
@@ -1121,7 +1129,7 @@ async fn run_rows(reactor: &Reactor, channel: &str, rows: &[Row], readable: usiz
         config.max_actions,
         config.max_state_bytes,
     )? {
-        let job = match reactor.ingest(channel, chunk).await {
+        let job = match reactor.ingest_with(channel, chunk, answers).await {
             Ok(job) => job,
             Err(error) if temporary(&error) => return Err(error),
             Err(error) => {

@@ -3,8 +3,8 @@
 use anyhow::{Context, Result};
 use ph_model::{Model, ModelError, Registry};
 use ph_reactor::{
-    Action, Admission, Config, Creation, DocumentKey, Job, JobStatus, Reactor, Subject,
-    UnknownSigner,
+    Action, Admission, Answers, Config, Creation, DocumentKey, Job, JobStatus, Questions, Reactor,
+    Subject, UnknownSigner,
 };
 use ph_signing::Identity;
 use ph_store::MemoryStore;
@@ -337,14 +337,44 @@ async fn one_question_is_enough_for_the_documents_of_a_peer() -> Result<()> {
     assert_eq!(asked.load(SeqCst), 1);
     assert!(signers.iter().all(|signer| *signer == signers[0]));
 
-    // Another signer has a question of its own.
+    // Another signer has to wait until somebody asks without a rush.
     let other = Reactor::memory(ph_examples::registry()?)?;
     let key = sprint(&other).await?;
     let rows = other.local().operations(&key, &Default::default()).await?;
     let error = reactor.ingest("peer", &rows).await.err();
     let error = error.context("nobody checked the signer")?;
-    assert_ne!(error.downcast_ref::<UnknownSigner>(), signers.first());
+    let unknown = error.downcast_ref::<UnknownSigner>();
+    let unknown = unknown.context("the signer is missing")?;
+    assert!(signers[0].asked && !unknown.asked);
+    assert_ne!(unknown.signer, signers[0].signer);
+    assert_eq!(asked.load(SeqCst), 1);
+    let (mut questions, mut answers) = (Questions::default(), Answers::default());
+    let signer = questions.add(&rows[0].operation.action)?;
+    let signer = signer.context("the action has a delegation")?;
+    assert_eq!(signer, unknown.signer);
+    reactor.ask(&[signer], &mut questions, &mut answers).await;
+    assert!(answers.has_silence());
+    assert_eq!(answers.is_silent(&unknown.signer), Some(true));
+    assert_eq!(answers.is_silent(&signers[0].signer), None);
     assert_eq!(asked.load(SeqCst), 2);
+    Ok(())
+}
+
+/// The answer about the key itself must not come from such an action.
+#[test]
+fn a_delegation_needs_no_question() -> Result<()> {
+    let data = include_str!("../../ph-identity/tests/fixtures/renown.json");
+    let mut data: serde_json::Value = serde_json::from_str(data)?;
+    let delegated: Action = serde_json::from_value(data["action"].clone())?;
+    let signatures = &mut data["action"]["context"]["signer"]["signatures"];
+    let mut own = signatures[1].take();
+    own[3] = "".into();
+    *signatures = json!([own]);
+    let ordinary: Action = serde_json::from_value(data["action"].take())?;
+
+    let mut questions = Questions::default();
+    assert_eq!(questions.add(&delegated)?, None);
+    assert!(questions.add(&ordinary)?.is_some());
     Ok(())
 }
 
