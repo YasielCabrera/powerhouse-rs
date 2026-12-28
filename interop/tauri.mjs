@@ -138,7 +138,7 @@ async function replacesEarlierApp() {
       encoding: "utf8",
     }),
   );
-  assert.equal(report.documents, 2);
+  assert.equal(report.documents, 5);
   await start();
   const response = await fetch(origin + "/graphql/r", {
     method: "POST",

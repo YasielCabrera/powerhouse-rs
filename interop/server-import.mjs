@@ -22,6 +22,7 @@ import { requestStop } from "@powerhousedao/host-core";
 import { Kysely, PostgresDialect } from "kysely";
 import pg from "pg";
 import { fingerprint, inOrder } from "./earlier-desktop.mjs";
+import { treeOf, treeQuery } from "./earlier-drive.mjs";
 import {
   featureFlags,
   owner,
@@ -153,8 +154,12 @@ try {
   );
   assert.deepEqual(
     Object.keys(reasons).sort(),
-    [...[ids.memo, ids.earlier, ids.design, ids.broken, ids.dependent]].sort(),
+    [
+      ...[ids.memo, ids.earlier, ids.design, ids.broken, ids.dependent],
+      ids.bare,
+    ].sort(),
   );
+  assert.match(reasons[ids.bare], /no files or folders[^]*relationships/);
   assert.match(reasons[ids.memo], /no document model/);
   assert.match(reasons[ids.design], /design of a document model/);
   const design = plan.skipped.find(({ id }) => id === ids.design);
@@ -165,7 +170,7 @@ try {
   assert.match(reasons[ids.broken], /differs from the original/);
   assert.match(reasons[ids.dependent], /differs from the original/);
   assert.match(reasons[ids.earlier], /earlier document format/);
-  const count = store.documents.length + 40 + 1;
+  const count = store.documents.length + 40 + 2;
   assert.deepEqual(
     [plan.written, plan.documents, plan.erased],
     [false, count, 1],
@@ -284,7 +289,10 @@ try {
       .filter((row) => row.namespace === "switchboard.permissions")
       .map((row) => [row.key, row.value]),
   );
-  const [office] = again.newDrives;
+  const drives = Object.fromEntries(
+    again.newDrives.map((drive) => [drive.earlierId, drive]),
+  );
+  const { office, studio } = drives;
   const granted = grants[ids.loose];
   assert.deepEqual(
     [granted.owner, granted.protected, granted.grants, granted.operations],
@@ -335,6 +343,8 @@ try {
     nodes.map(({ id, name: title }) => [id, title]),
     [[ids.kept, "Kept"]],
   );
+  const tree = await ask(treeQuery, { id: studio.id });
+  assert.deepEqual(treeOf(tree), store.tree.nodes);
   // A server that ends by itself gives its lease back. Windows has no signal
   // for that.
   const closed = once(host, "close");

@@ -9,6 +9,7 @@ import { createRoot } from "react-dom/client";
 import { useRelationalQuery } from "@powerhousedao/reactor-browser";
 import { attachProfile } from "../../js/profile.mjs";
 import { SprintGoals } from "../../../../interop/connect-relational.ts";
+import { writeEarlierReactorDrive } from "../../../../interop/earlier-drive.mjs";
 import { workerNameForGen, readWorkerGen } from "connect/worker-name";
 import { DriveCollectionId } from "@powerhousedao/reactor";
 import { Sprint, baseDocumentModels } from "./typescript-models.mjs";
@@ -340,6 +341,8 @@ globalThis.addDefaultDrive = async (id, name) => {
   draft.header.name = name;
   await (await client.write.create(draft)).document();
 };
+globalThis.addReactorDrive = (id) =>
+  writeEarlierReactorDrive(client.read, client.write, id);
 globalThis.addFolderFile = async (drive, folder, type, name) => {
   const { nodeId } = await client.write.drives.addFolder(drive, folder);
   const draft = await client.read.newDocument(type);

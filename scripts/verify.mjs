@@ -535,6 +535,7 @@ if (profiles.has("interop")) {
     "hypercore.mjs",
     "desktop-import.mjs",
     "server-import.mjs",
+    "drive-order.mjs",
     "earlier-protocol.mjs",
     "design-documents.mjs",
     "mcp.mjs",
