@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <script nonce="{nonce}">
+      /* script */
+    </script>
+    <meta charset="utf-8" />
+    <meta name="robots" content="noindex" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Powerhouse · GraphiQL</title>
+    <style>
+      body {
+        height: 100%;
+        margin: 0;
+        width: 100%;
+        overflow: hidden;
+      }
+
+      #graphiql {
+        height: 100vh;
+      }
+    </style>
+    <script crossorigin src="{assets}/react.js"></script>
+    <script crossorigin src="{assets}/react-dom.js"></script>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="{assets}/graphiql.css" />
+    <link rel="stylesheet" href="{assets}/explorer.css" />
+  </head>
+
+  <body>
+    <div id="graphiql">Loading...</div>
+    <script src="{assets}/graphiql.js"></script>
+    <script crossorigin src="{assets}/explorer.js"></script>
+    <script nonce="{nonce}">
+      const address = (path, protocol) => {
+        const url = new URL(path, window.location.origin);
+        if (protocol) url.protocol = url.protocol.replace("http", protocol);
+        return url.toString();
+      };
+      ReactDOM.createRoot(document.getElementById("graphiql")).render(
+        React.createElement(GraphiQL, {
+          ...phPreset,
+          fetcher: GraphiQL.createFetcher({
+            url: address("{endpoint}"),
+            subscriptionUrl: address("{endpoint}/subscriptions", "ws"),
+            fetch: (url, options = {}) =>
+              fetch(url, { ...options, credentials: "same-origin" }),
+          }),
+          defaultEditorToolsVisibility: true,
+          plugins: [GraphiQLPluginExplorer.explorerPlugin()],
+        }),
+      );
+    </script>
+  </body>
+</html>
