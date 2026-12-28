@@ -22,6 +22,7 @@ mod requester;
 mod responder;
 mod state;
 mod status;
+mod tally;
 mod unconfirmed;
 mod visible;
 use anyhow::{Result, ensure};
@@ -37,6 +38,7 @@ pub use status::SyncStatus;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock, Weak};
+pub use tally::Totals;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 const STATE: &str = "sync.channel";
@@ -109,6 +111,7 @@ pub struct SyncManager {
     purge_authorities: Arc<BTreeSet<String>>,
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
     known: Arc<std::sync::Mutex<visible::Memory>>,
+    tally: Arc<tally::Tally>,
     forget_after: std::time::Duration,
     health: Arc<std::sync::Mutex<BTreeMap<String, Health>>>,
     page_size: usize,
@@ -146,6 +149,7 @@ impl SyncManager {
             purge_authorities: Arc::default(),
             locks: Arc::default(),
             known: Arc::default(),
+            tally: Arc::default(),
             forget_after: std::time::Duration::from_secs(600),
             health: Arc::default(),
             page_size: 128,

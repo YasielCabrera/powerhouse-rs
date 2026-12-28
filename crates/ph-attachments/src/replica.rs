@@ -119,6 +119,13 @@ impl Drop for Active<'_> {
     }
 }
 impl Service {
+    /// The storage keys of the channels with a failed transfer.
+    pub fn failing_channels(&self) -> Vec<String> {
+        let reports = self.replication.lock().unwrap_or_else(|e| e.into_inner());
+        let failing = reports.iter().filter(|(_, r)| !r.failures.is_empty());
+        let keys = failing.map(|(id, _)| ph_sync::Role::Request.key(id));
+        keys.collect()
+    }
     /// The transfers of these channels whose last attempt failed, the latest
     /// one first. Only for an administrator, because a file name can be private.
     pub async fn failed_transfers(&self, channels: &[Channel]) -> Result<Vec<serde_json::Value>> {

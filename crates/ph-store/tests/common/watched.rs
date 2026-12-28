@@ -37,6 +37,9 @@ pub struct Watched {
     pub waiting: Notify,
     /// While true, a commit that adds events succeeds but does not answer.
     pub silent: AtomicBool,
+    /// The next commit that changes a record of this namespace succeeds, but
+    /// its answer is lost.
+    pub unanswered: Mutex<Option<&'static str>>,
     /// The next commit that adds events breaks the read of a head after it.
     pub cut: AtomicBool,
     broken: AtomicBool,
@@ -94,6 +97,7 @@ impl Watched {
             held: AtomicBool::new(false),
             waiting: Notify::new(),
             silent: AtomicBool::new(false),
+            unanswered: Mutex::new(None),
             cut: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             page: AtomicU32::new(u32::MAX),
@@ -332,7 +336,14 @@ impl Store for Watched {
         let written = batch.changes.len() + batch.appends.len();
         let appends = !batch.appends.is_empty();
         let new = batch.appends.len() as u32;
+        let unanswered = self.unanswered.lock().unwrap().take_if(|namespace| {
+            let changes = &batch.changes;
+            changes.iter().any(|change| change.0 == *namespace)
+        });
         let receipt = self.inner.commit(batch).await?;
+        if unanswered.is_some() {
+            return Err(StoreError::Backend("the connection ended".into()));
+        }
         let archive = self.archive.load(SeqCst);
         if archive > 0 && self.appended.fetch_add(new, SeqCst) + new >= archive {
             self.appended.store(0, SeqCst);

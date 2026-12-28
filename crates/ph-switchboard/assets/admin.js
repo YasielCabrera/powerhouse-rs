@@ -4,7 +4,6 @@ const $ = id => document.getElementById(id);
 const sections = {overview:"Reactor overview",channels:"Sync channels",processors:"Processors & jobs",catalog:"Models & packages"};
 const count = n => Number(n).toLocaleString();
 const quantity = (n,one,plural=one+"s") => count(n)+" "+(n===1?one:plural);
-const sum = (a,key) => a.reduce((n,x)=>n+x[key],0);
 const element = (tag,text,cls) => {
   const el=document.createElement(tag);
   if(text!=null)el.textContent=text;
@@ -83,14 +82,14 @@ function uptime(seconds){
   return (total>=60?Math.floor(total/60)+"h ":"")+total%60+"m";
 }
 function overview(){
-  const {platform:p,workers,channels,processors,head,subgraphs}=data;
+  const {platform:p,workers,channels,channelTotals:all,processors,head,subgraphs}=data;
   const max=Math.max(0,...processors.map(p=>p.lag));
   const sorted=[...channels].sort((a,b)=>Number(issue(b))-Number(issue(a)));
   $("summary").replaceChildren(
     number("Log position",head,"Latest committed ordinal"),
-    number("Sync channels",channels.length,quantity(sum(channels,"pending"),"outgoing row")+" pending"),
+    number("Sync channels",all.channels,quantity(all.pending,"outgoing row")+" pending"),
     number("Processor lag",max,quantity(processors.length,"registered processor")),
-    number("Protocol holds",sum(channels,"holds"),quantity(sum(channels,"deadLetters"),"rejected batch","rejected batches"))
+    number("Protocol holds",all.holds,quantity(all.deadLetters,"rejected batch","rejected batches"))
   );
   $("small-channels").replaceChildren(channelTable(sorted.slice(0,5),true));
   $("small-processors").replaceChildren(processorTable([...processors].sort((a,b)=>b.lag-a.lag).slice(0,5)));
@@ -139,7 +138,7 @@ function catalog(){
 function render(){
   if(!data)return;
   $("title").textContent=sections[active];
-  $("description").textContent=({overview:data.platform.name+" · "+data.platform.models.length+" model versions across "+data.subgraphs.length+" subgraphs",channels:"Channel positions and delivery problems. The latest 100 items per category are shown for each channel.",processors:"Projection checkpoints and supervised jobs on this host.",catalog:"Registered code-first models and approved package contents."})[active];
+  $("description").textContent=({overview:data.platform.name+" · "+data.platform.models.length+" model versions across "+data.subgraphs.length+" subgraphs",channels:(data.channelTotals.channels>data.channels.length?"The "+data.channels.length+" channels with the most problems, of "+count(data.channelTotals.channels)+". ":"Channel positions and delivery problems. ")+"At most 100 items per category are shown for each channel.",processors:"Projection checkpoints and supervised jobs on this host.",catalog:"Registered code-first models and approved package contents."})[active];
   $("status").textContent=paused?"Paused":"Live";
   $("status").className="badge"+(paused?" off":"");
   $("clock").textContent="Updated "+new Date(data.observedAt*1000).toLocaleTimeString();

@@ -161,7 +161,8 @@ impl Services<'_> {
         let mut services = Box::pin(installation.embed(config, runtime, &[], place)).await?;
         if let Some(reports) = reports {
             let engine = services.workflow_engine.clone();
-            services.router = reports.follow(services.router, runtime.reactor(), engine);
+            let sync = services.api.host.sync.clone();
+            services.router = reports.follow(services.router, &sync, engine);
         }
         Ok(services)
     }

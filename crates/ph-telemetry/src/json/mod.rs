@@ -15,7 +15,8 @@ pub use errors::Reporter;
 use metrics::Metrics;
 use opentelemetry::{Array, KeyValue, Value, metrics::Meter};
 use ph_http::{Client, Request, StatusCode, Url};
-use ph_reactor::{Observer, Reactor};
+use ph_reactor::Observer;
+use ph_sync::SyncManager;
 use ph_workflow::Engine;
 use serde_json::{Value as Json, json};
 use std::{
@@ -108,9 +109,9 @@ impl Exporter {
     }
     /// Send what there is. A collector that does not answer costs nothing but a
     /// warning: the data waits for the next call, up to a limit.
-    pub async fn send(&self, reactor: &Reactor, workflows: Option<&Engine>) {
+    pub async fn send(&self, sync: &SyncManager, workflows: Option<&Engine>) {
         if self.metrics_to.is_some()
-            && let Err(error) = self.record.sample(reactor, &[], workflows).await
+            && let Err(error) = self.record.sample(sync, &[], workflows).await
         {
             tracing::warn!("some values of the telemetry are missing: {error:#}");
         }

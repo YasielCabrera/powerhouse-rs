@@ -11,7 +11,7 @@ use ph_extensions::Runner;
 use ph_reactor::{JobStatus, Observation, Observer, Reactor};
 use ph_rt::time::Instant;
 use ph_store::PoolObserver;
-use ph_sync::{Role, SyncManager};
+use ph_sync::SyncManager;
 use ph_workflow::Engine;
 use std::{
     collections::HashMap,
@@ -259,10 +259,11 @@ impl<T: Traces> Record<T> {
         let observer: Arc<dyn PoolObserver> = self.clone();
         reactor.store().observe_pool(Arc::downgrade(&observer));
     }
-    /// Read the values that nobody reports.
+    /// Read the values that nobody reports. `sync` has to be the one that the
+    /// server works with, because it counts the remotes in memory.
     pub async fn sample(
         &self,
-        reactor: &Reactor,
+        sync: &SyncManager,
         runners: &[Runner],
         workflows: Option<&Engine>,
     ) -> Result<()> {
@@ -274,6 +275,7 @@ impl<T: Traces> Record<T> {
             m.suspended.record(counts.suspended as u64, &[]);
         }
         let m = &self.metrics;
+        let reactor = sync.reactor();
         let store = reactor.store();
         if let Some(s) = store.pool_stats() {
             m.pool.record(s.size.into(), &pool());
@@ -281,16 +283,13 @@ impl<T: Traces> Record<T> {
             m.waiting.record(s.waiting as u64, &pool());
         }
         let head = store.head().await?;
-        let queue = reactor.queue_state().await?;
+        let queue = reactor.queue_page(0).await?;
         m.depth.record(queue.total_pending as u64, &[]);
         m.active.record(queue.total_executing as u64, &[]);
         let written = self.jobs().values().filter(|j| j.written.is_some()).count();
         m.chain.record(written as u64, &[]);
-        let remote_count = SyncManager::new(reactor.clone())
-            .states_where(|c| c.role == Role::Request)
-            .await?
-            .len();
-        m.remotes.record(remote_count as u64, &[]);
+        let remotes = sync.totals().await?.remotes;
+        m.remotes.record(remotes as u64, &[]);
         m.head.record(head, &[]);
         // The store advances its head in the transaction of a write, so only
         // operations that no reader sees yet are between it and this ordinal.

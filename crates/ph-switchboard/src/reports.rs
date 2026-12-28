@@ -13,7 +13,8 @@ use axum::{
     response::Response,
 };
 use ph_attachments::Report;
-use ph_sdk::reactor::{Observer, Reactor};
+use ph_sdk::reactor::Observer;
+use ph_sync::SyncManager;
 use ph_telemetry::json::{Exporter, Reporter};
 use ph_workflow::Engine;
 use prometheus_client::{
@@ -46,7 +47,7 @@ struct Inner {
     counts: Option<Counts>,
     numbers: Numbers,
     /// Set when the services are complete.
-    of: OnceLock<(Reactor, Option<Engine>)>,
+    of: OnceLock<(SyncManager, Option<Engine>)>,
 }
 #[derive(Clone)]
 pub(crate) struct Numbers(Arc<Read>);
@@ -138,24 +139,23 @@ impl Reports {
     }
     /// Does nothing before [`Services::build`](crate::Services::build) is done.
     pub async fn send_telemetry(&self) {
-        let (Some(exporter), Some((reactor, workflows))) = (&self.0.exporter, self.0.of.get())
-        else {
+        let (Some(exporter), Some((sync, workflows))) = (&self.0.exporter, self.0.of.get()) else {
             return;
         };
         let meter = exporter.meter("powerhouse");
         for one in (self.0.numbers.0)() {
             meter.f64_gauge(one.name).build().record(one.value, &[]);
         }
-        exporter.send(reactor, workflows.as_ref()).await;
+        exporter.send(sync, workflows.as_ref()).await;
     }
 
     /// Observe the requests of this router, and take the values of the others.
-    pub(crate) fn follow(&self, router: Router, reactor: &Reactor, of: Option<Engine>) -> Router {
-        let _ = self.0.of.set((reactor.clone(), of));
+    pub(crate) fn follow(&self, router: Router, sync: &SyncManager, of: Option<Engine>) -> Router {
+        let _ = self.0.of.set((sync.clone(), of));
         let Some(exporter) = &self.0.exporter else {
             return router;
         };
-        exporter.record().attach_pool(reactor);
+        exporter.record().attach_pool(sync.reactor());
         let record = exporter.record().clone();
         router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let record = record.clone();
