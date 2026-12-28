@@ -840,11 +840,17 @@ impl Packages {
         let done = match change {
             Ok(change) => self.finish(change, authorize).await?,
             // The caller repeats a change that is done, but nobody could say so.
+            // Any other error is about a new change, such as an update.
             Err(error) => {
-                let done = self.done_later();
-                let same =
-                    |done: &Wanted| done.info.name == name && done.models.is_some() == install;
-                done.filter(same).ok_or(error)?
+                let nothing_to_do = match install {
+                    true => "PackageAlreadyInstalledError",
+                    false => "PackageNotInstalledError",
+                };
+                let repeated = error.to_string().contains(nothing_to_do);
+                let done = self.done_later().filter(|done| {
+                    repeated && done.info.name == name && done.models.is_some() == install
+                });
+                done.ok_or(error)?
             }
         };
         if let Err(error) = crate::objects::tell(&self.0.host).await {
