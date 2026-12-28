@@ -95,6 +95,10 @@ const writing = (method) =>
     method,
   );
 
+// The pauses before another search for files that nobody uses, in milliseconds.
+const FIRST_LOOK = 1000;
+const LAST_LOOK = 300_000;
+
 export class ReactorHost {
   constructor(options) {
     this.options = options;
@@ -128,6 +132,8 @@ export class ReactorHost {
     this.inflight = new Set();
     this.accepted = new Set();
     this.arrivals = [];
+    this.patience = FIRST_LOOK;
+    this.stopping = false;
     this.tasks = Promise.resolve();
     this.user = options.user ?? null;
     // Whose documents the profile has, for a person.
@@ -418,6 +424,7 @@ export class ReactorHost {
   }
   // Releases everything that the next owner of the profile needs.
   async shutdown({ erase = false, forget = false } = {}) {
+    this.stopping = true;
     clearTimeout(this.expiry);
     clearTimeout(this.placing);
     this.arrivals = [];
@@ -425,6 +432,7 @@ export class ReactorHost {
     this.network.ports.close();
     await this.processors.close();
     await Promise.allSettled([...this.inflight]);
+    clearTimeout(this.recheck);
     const { instance, journal } = this;
     try {
       if (instance) await within(instance.drain(), 5000);
@@ -455,7 +463,7 @@ export class ReactorHost {
     const old = this.instance;
     let key, next;
     let drained = false;
-    this.updating = true;
+    this.updating = this.stopping = true;
     try {
       await this.network.stop();
       await this.processors.stop();
@@ -571,8 +579,10 @@ export class ReactorHost {
       throw error;
     } finally {
       key?.fill(0);
-      this.updating = false;
+      this.updating = this.stopping = false;
       if (this.instance) {
+        // Also what the last worker left.
+        this.cleanFiles();
         await this.processors.start();
         // On first boot Network.open restores the remotes before scheduling.
         if (old) this.network.schedule();
@@ -593,20 +603,36 @@ export class ReactorHost {
   }
   async removeErased() {
     const { instance, journal } = this;
+    let waits = false;
     try {
+      // The first search reads the whole log. Files can be stored meanwhile, and
+      // a Reactor that stops leaves the rest to the next one.
+      while (!this.stopping && (await instance.indexFiles()));
       const removed = await journal.removeFiles(async () => {
         this.cleaning = undefined;
-        return JSON.parse(await instance.erasedFiles());
+        if (this.stopping) return [];
+        const found = JSON.parse(await instance.erasedFiles());
+        waits = found.waits;
+        return found.unused;
       });
       if (removed.length) await instance.forgetErased(JSON.stringify(removed));
+      if (waits) this.cleanLater();
+      else this.patience = FIRST_LOOK;
     } catch (error) {
       this.cleaning = undefined;
       console.warn("The files of an erased document stay until later", error);
     }
   }
+  // An operation that waits for its turn, or for a repair, names one of these
+  // files. Nothing tells when the last one ends.
+  cleanLater() {
+    clearTimeout(this.recheck);
+    this.recheck = setTimeout(() => {
+      if (this.instance && !this.stopping) this.cleanFiles();
+    }, this.patience);
+    this.patience = Math.min(this.patience * 2, LAST_LOOK);
+  }
   watch(instance) {
-    // Also what the last worker left.
-    this.cleanFiles();
     instance.listen((raw) => {
       if (this.closed || this.updating || instance !== this.instance) return;
       const event = JSON.parse(raw);

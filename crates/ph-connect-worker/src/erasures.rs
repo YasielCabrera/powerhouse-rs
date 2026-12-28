@@ -22,43 +22,61 @@ impl Erasure for Watcher {
     fn erased(&self) {}
 }
 
+/// The files of erased documents.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ErasedFiles {
+    /// Nobody uses these.
+    pub unused: Vec<String>,
+    /// An operation that waits names another one, so ask again later.
+    pub waits: bool,
+}
+
 impl Service {
-    /// The files of erased documents that nobody uses. Delete them, and then
-    /// call [`Service::forget_erased`].
-    pub async fn erased_files(&self) -> Result<Vec<String>> {
+    /// Read the next operations of the log, if [`Service::erased_files`] needs
+    /// them. Returns whether there can be more. The first search reads the whole
+    /// log, and others can store a file between two pages.
+    pub async fn index_files(&self) -> Result<bool> {
+        let reactor = self.client.reactor();
+        let notes = reactor.store().scan(ERASED, "", None, 1).await?;
+        if notes.is_empty() {
+            return Ok(false);
+        }
+        Files::new(reactor.clone()).advance(256).await
+    }
+    /// Delete the unused ones, and then call [`Service::forget_erased`]. Nobody
+    /// may store a file between the two.
+    pub async fn erased_files(&self) -> Result<ErasedFiles> {
         let reactor = self.client.reactor();
         let store = reactor.store().as_ref();
         let mut notes = vec![];
         scan_all(store, ERASED, |note| notes.push(note)).await?;
         if notes.is_empty() {
-            return Ok(vec![]);
+            return Ok(ErasedFiles::default());
         }
         let files = Files::new(reactor.clone());
         // An operation goes from the first of these to the second.
         let waiting = files.waiting().await?;
         while files.advance(256).await? {}
         let erased = files.erased().await?;
-        let (mut unused, mut batch) = (vec![], Commit::default());
+        let (mut found, mut batch) = (ErasedFiles::default(), Commit::default());
         for note in notes {
             if waiting.contains(&note.key) {
-                // The next call decides.
-                continue;
-            }
-            if files.is_used(&note.key, &erased).await? {
+                found.waits = true;
+            } else if files.is_used(&note.key, &erased).await? {
                 batch
                     .guard(ERASED, &note.key, note.revision)
                     .delete(ERASED, note.key);
             } else {
-                unused.push(note.key);
+                found.unused.push(note.key);
             }
         }
         if !batch.changes.is_empty() {
             match store.commit(batch).await {
-                Err(error) if error.is_conflict() => {}
+                Err(error) if error.is_conflict() => found.waits = true,
                 result => drop(result?),
             }
         }
-        Ok(unused)
+        Ok(found)
     }
     /// The bytes of these files are gone, or somebody attaches them again.
     pub async fn forget_erased(&self, hashes: &[String]) -> Result<()> {

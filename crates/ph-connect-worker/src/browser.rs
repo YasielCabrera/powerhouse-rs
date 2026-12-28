@@ -472,11 +472,16 @@ impl WorkerReactor {
             .map(|v| v.to_string())
             .map_err(error)
     }
+    /// See [`Service::index_files`].
+    #[wasm_bindgen(js_name=indexFiles)]
+    pub async fn index_files(&self) -> std::result::Result<bool, JsValue> {
+        self.service.index_files().await.map_err(error)
+    }
     /// See [`Service::erased_files`].
     #[wasm_bindgen(js_name=erasedFiles)]
     pub async fn erased_files(&self) -> std::result::Result<String, JsValue> {
-        let files = self.service.erased_files().await.map_err(error)?;
-        Ok(json!(files).to_string())
+        let found = self.service.erased_files().await.map_err(error)?;
+        Ok(json!({"unused":found.unused,"waits":found.waits}).to_string())
     }
     #[wasm_bindgen(js_name=forgetErased)]
     pub async fn forget_erased(&self, hashes: String) -> std::result::Result<(), JsValue> {
