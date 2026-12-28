@@ -1,6 +1,6 @@
 //! Attachment service for a bound package request. No bearer credential or
 //! store path crosses the extension boundary. Each read is authorized using
-//! the caller's current scopes and an applied, typed document reference.
+//! the caller's current scopes and a stored, typed document reference.
 use super::*;
 use anyhow::Context;
 use base64::{Engine, engine::general_purpose::STANDARD};

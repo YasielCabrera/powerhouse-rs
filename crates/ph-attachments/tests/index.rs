@@ -6,8 +6,8 @@ use ph_attachment_core::Files;
 use ph_attachments::{Options, Routes, Service, hash, reference, router};
 use ph_examples::files;
 use ph_rt::duty::Budget;
-use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation, Reactor, Registry};
-use ph_store::{Commit, MemoryStore, Store};
+use ph_sdk::{AUTH, Action, Client, DocumentKey, GLOBAL, Propagation, Reactor, Registry};
+use ph_store::{Commit, MemoryStore, Moved, Store};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -191,6 +191,31 @@ async fn a_model_can_come_after_the_operations() -> Result<()> {
     store.take_logs();
     assert!(files.is_named(id, &hash, None, false).await?);
     assert_eq!(store.take_logs(), [""; 0]);
+    Ok(())
+}
+
+/// It answers for its files until nobody reads it, but changes no data.
+#[tokio::test]
+async fn a_store_that_moved_away_takes_the_index() -> Result<()> {
+    let (store, client) = started()?;
+    let files = Files::new(client.reactor().clone());
+    let key = document(&client, "Notes").await?;
+    attach(&client, &key, FILE).await?;
+    let (unused, hash) = ("attachments.unused", hash(FILE));
+    let mut batch = Commit::default();
+    batch.put(unused, &hash, json!({}));
+    store.commit(batch).await?;
+    let mut batch = Commit::default();
+    batch.close(&Moved {
+        to: "https://example.com".into(),
+        id: "move".into(),
+        at: 1,
+        target: None,
+    });
+    store.commit(batch).await?;
+    read_all(&files).await?;
+    assert_eq!(files.position().await?, store.head().await?);
+    assert!(store.get(unused, &hash).await?.value.is_some());
     Ok(())
 }
 

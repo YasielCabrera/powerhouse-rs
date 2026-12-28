@@ -376,7 +376,12 @@ impl Files {
     /// before the next search for unused files. After an erasure, that search
     /// decides about the file.
     async fn use_again(&self, hashes: BTreeSet<String>, batch: &mut Commit) -> Result<()> {
-        let noted = records(self.reactor.store().as_ref(), UNUSED, hashes).await?;
+        let store = self.reactor.store();
+        // A store that moved away takes the index, and no change of its data.
+        if store.moved_to().is_some() {
+            return Ok(());
+        }
+        let noted = records(store.as_ref(), UNUSED, hashes).await?;
         for (hash, (revision, note)) in noted {
             if note["removing"] != true && note["erased"] != true {
                 batch.guard(UNUSED, &hash, revision).delete(UNUSED, &hash);
@@ -418,11 +423,11 @@ impl Files {
         let _turn = turn.lock().await;
         // Another reader can note the file at any moment. So look for the
         // record after the position, or neither of the two has the file.
-        let after = self.read_through(id).await?;
+        let (place, after) = self.read_through(id).await?;
         if known().await? {
             return Ok(true);
         }
-        let mut rest = self.read_rest(id, after).await?;
+        let mut rest = self.read_rest(id, place, after).await?;
         let rest = rest.remove(&(id.to_owned(), hash.to_owned()));
         Ok(rest.is_some_and(|(document_type, places)| {
             let mut uses = Uses::default();
@@ -431,15 +436,18 @@ impl Files {
         }))
     }
     /// The last event up to which the index has this document.
-    async fn read_through(&self, id: &str) -> Result<u64> {
+    async fn read_through(&self, id: &str) -> Result<(Place, u64)> {
         let store = self.reactor.store();
         let mark = by_document(id, "");
         let read = store.get(BY_DOCUMENT, &mark).await?.value;
         let read = read.and_then(|value| value["at"].as_u64()).unwrap_or(0);
-        Ok(self.position().await?.max(read))
+        let place = Place::read(store.as_ref()).await?;
+        let after = place.at.max(read);
+        Ok((place, after))
     }
     /// The files that a document names after this event.
-    async fn read_rest(&self, id: &str, mut after: u64) -> Result<Found> {
+    /// `place` is from before this read.
+    async fn read_rest(&self, id: &str, place: Place, mut after: u64) -> Result<Found> {
         let store = self.reactor.store();
         let (before, mut found) = (after, Found::new());
         let rows = self.page(PAGE);
@@ -453,17 +461,16 @@ impl Files {
         }
         // The answer is right in any case, and the next one repeats the work.
         if after > before
-            && let Err(error) = self.note(id, after, &found).await
+            && let Err(error) = self.note(id, place, after, &found).await
         {
             tracing::debug!(document = id, "its files are not noted: {error:#}");
         }
         Ok(found)
     }
-    async fn note(&self, id: &str, at: u64, found: &Found) -> Result<()> {
+    async fn note(&self, id: &str, mut place: Place, at: u64, found: &Found) -> Result<()> {
         let _entering = self.reactor.enter([id.to_owned()])?;
         let store = self.reactor.store();
         for _ in 0..TRIES {
-            let place = Place::read(store.as_ref()).await?;
             let mut batch = Commit::default();
             place.guard(&mut batch);
             batch.put(POSITION, TURN, json!({}));
@@ -471,6 +478,11 @@ impl Files {
             match store.commit(batch).await {
                 Err(error) if error.is_conflict() => {}
                 result => return Ok(result.map(drop)?),
+            }
+            place = Place::read(store.as_ref()).await?;
+            // The document can have left since somebody read it.
+            if store.document(id, MAIN, 0, 1).await?.is_empty() {
+                return Ok(());
             }
         }
         anyhow::bail!("attachment store busy")

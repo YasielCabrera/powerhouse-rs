@@ -1,6 +1,6 @@
 //! File operations for one selected editor. The active package must opt in.
 //! Paths and storage handles remain native. Every read is checked against a
-//! typed, applied reference on the selected document and its visible scopes.
+//! typed, stored reference on the selected document and its visible scopes.
 use crate::{Workspace, editor_bridge};
 use anyhow::{Context, Result, bail, ensure};
 use ph_attachments::{Service, Streams, parse_ref};

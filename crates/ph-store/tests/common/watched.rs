@@ -384,6 +384,9 @@ impl Store for Watched {
     async fn purge_rest(&self) -> Result<bool> {
         self.inner.purge_rest().await
     }
+    fn moved_to(&self) -> Option<Arc<str>> {
+        self.inner.moved_to()
+    }
     async fn begin_export(&self) -> Result<Box<dyn ph_store::Export + '_>> {
         self.inner.begin_export().await
     }

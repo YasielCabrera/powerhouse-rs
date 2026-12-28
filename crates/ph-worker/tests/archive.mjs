@@ -135,6 +135,9 @@ function closed(all, end) {
 const OWN = [
   "$ph/lease",
   "attachments.compared",
+  "attachments.names",
+  "attachments.names.position",
+  "attachments.references",
   "host.secrets.v1.check",
   "runtime.checked",
   "runtime.duties",
