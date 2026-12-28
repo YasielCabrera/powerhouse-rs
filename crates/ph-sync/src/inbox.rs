@@ -891,6 +891,7 @@ impl SyncManager {
             } else if self.reactor.store().is_purged(&id).await? {
                 // Stale pre-erasure mail is harmless. The real marker is
                 // scheduled independently for this peer on its next poll.
+                self.note_copy(state, &id).await?;
                 receipt.refused += rows.len();
             } else if state.quarantined.contains_key(&id) {
                 self.park(state, &id, rows, receipt).await?;

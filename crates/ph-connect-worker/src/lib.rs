@@ -25,6 +25,7 @@ use uuid::Uuid;
 pub const PROTOCOL_VERSION: u32 = 4;
 pub struct Service {
     files: attachments::Reservations,
+    promised: erasures::Promised,
     pub max_attachment_bytes: u64,
     /// This site cannot verify an account, so everyone edits as the guest. The
     /// page still names the account in its drafts.
@@ -96,15 +97,12 @@ struct Call<'a> {
 impl Service {
     pub fn new(client: Client) -> Self {
         let reactor = client.reactor();
-        let files = attachments::Reservations::default();
-        reactor.watch_erasures(Arc::new(erasures::Watcher {
-            store: reactor.store().clone(),
-            promised: files.promised.clone(),
-        }));
+        reactor.watch_erasures(Arc::new(erasures::Watcher(reactor.store().clone())));
         let sync = SyncManager::new(reactor.clone()).follow_erasures();
         let analytics = ph_analytics::Analytics::new(client.reactor().clone());
         Self {
-            files,
+            files: Default::default(),
+            promised: Default::default(),
             max_attachment_bytes: attachments::MAX_BYTES,
             guests_only: false,
             client,

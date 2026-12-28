@@ -102,10 +102,25 @@ impl Channel {
             // Until the position is behind it.
             self.marker_acks.insert(id.to_owned(), record.ordinal);
         }
+        self.count_again();
+    }
+    /// The peer has this erased document, so it has to hear of the erasure if
+    /// it did not get the marker.
+    fn learn_of_copy(&mut self, id: &str) {
+        let told = self.marker_acks.contains_key(id) || self.marker_refusals.contains(id);
+        if !told && !self.has_marker(id) {
+            // An erasure behind the position is found again with this one.
+            self.created.insert(id.to_owned());
+            self.owed.insert(id.to_owned());
+            self.count_again();
+        }
+    }
+    /// What the peer knows about a document changed, and it can be one of the
+    /// held ones.
+    fn count_again(&mut self) {
         if let Some(now) = &mut self.erasures
             && now.held > 0
         {
-            // It can be one of the held ones, so count them again.
             (now.seen, now.held) = (now.told, 0);
         }
         self.memo.markers = None;
@@ -140,18 +155,11 @@ impl Channel {
         self.outbox.retain(|p| !p.marker);
     }
     /// The peer announced something else, so maybe it takes other markers now.
-    /// `took` tells whether it took some before.
-    pub(crate) fn offer_markers_again(&mut self, took: bool) {
-        let takes = self.takes_markers();
-        if takes {
+    pub(crate) fn offer_markers_again(&mut self) {
+        if self.takes_markers() {
             self.owed.append(&mut self.marker_refusals);
         }
         if let Some(now) = &mut self.erasures {
-            if takes && !took && self.role == Role::Request {
-                // An app passed the erasures that this server did not need, see
-                // `announces`. The server can have such a document by now.
-                now.told = 0;
-            }
             (now.seen, now.held) = (now.told, 0);
         }
     }
@@ -233,9 +241,9 @@ impl Channel {
 impl SyncManager {
     /// Whether the peer hears of this erasure also if it never had the document.
     fn announces(&self, ch: &Channel, record: &Erased) -> bool {
-        // An app that has it from a server does not hold it for another one that
-        // never had the document.
-        let is_news = !self.follows(ch) || record.source_peer.is_none() || ch.takes_markers();
+        // An app that has it from a server does not tell another one that never
+        // had the document. That one can refuse it, and then the app holds it.
+        let is_news = !self.follows(ch) || record.source_peer.is_none();
         is_news
             && record.collections.contains(&ch.drive)
             && (ch.role != Role::Serve || !record.hidden && self.access.read(&ch.owner, &record.id))
@@ -381,6 +389,19 @@ impl SyncManager {
             if ch.quarantined.remove(id).is_some() {
                 self.discard(ch, id).await?;
             }
+        }
+        Ok(())
+    }
+    /// The peer sent operations of a document that is erased here. An app passed
+    /// the erasure if it did not know that this server has the document.
+    pub(crate) async fn note_copy(&self, ch: &mut Channel, id: &str) -> Result<()> {
+        if !self.follows(ch) {
+            return Ok(());
+        }
+        let looked = self.reactor.structure().await?;
+        let list = self.reactor.erasures(looked).await?;
+        if list.get(id).is_some_and(|record| ch.carries(record)) {
+            ch.learn_of_copy(id);
         }
         Ok(())
     }

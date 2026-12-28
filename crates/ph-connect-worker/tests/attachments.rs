@@ -4,6 +4,9 @@ use ph_connect_worker::{Service, attachments::MAX_BYTES};
 use ph_reactor::Admission;
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation, Reactor, Registry};
 use serde_json::{Value, json};
+use std::sync::Arc;
+
+mod clock;
 
 #[tokio::test]
 async fn binary_requests_observe_port_ownership_checksums_and_retractions() -> Result<()> {
@@ -120,10 +123,7 @@ async fn an_erasure_names_the_files_that_no_other_document_uses() -> Result<()> 
     let service = Service::new(client.clone());
     assert_eq!(unused(&service).await?, std::slice::from_ref(&own));
 
-    // Somebody attaches the file again.
-    let options = json!(Options::new("film.raw", "video/raw").hash_first(&own, 3));
-    let reserved = service.attachment("a", "reserve", &options, &[]).await?;
-    service.attachment("a", "send", &reserved, b"own").await?;
+    service.forget_erased(&[own]).await?;
     assert_eq!(unused(&service).await?, [""; 0]);
 
     erase(&documents[1]).await?;
@@ -148,56 +148,52 @@ async fn an_erasure_names_the_files_that_no_other_document_uses() -> Result<()> 
 }
 
 #[tokio::test]
-async fn an_erasure_keeps_a_file_that_somebody_attaches_now() -> Result<()> {
+async fn an_erasure_keeps_a_file_that_somebody_attached_lately() -> Result<()> {
     let mut registry = Registry::new();
     registry.register(ph_examples::files::model()?)?;
-    let client = Client::new(Reactor::memory(registry)?);
+    let clock = Arc::new(clock::Clock::default());
+    let reactor = Reactor::builder(registry).store(clock.clone()).build()?;
+    let client = Client::new(reactor);
     let service = Service::new(client.clone());
     let film = hash(b"film");
-    let options = json!(Options::new("film.raw", "video/raw").hash_first(&film, 4));
     let document = async |name: &str| -> Result<DocumentKey> {
-        let document = client.create_named(ph_examples::files::ID, name).await?;
-        Ok(document.key())
-    };
-    let attach = async |key: &DocumentKey| {
+        let key = client.create_named(ph_examples::files::ID, name).await?;
+        let key = key.key();
         let input = json!({"name":"film","attachment":reference(&film)?});
-        client.apply(key, Action::new("ADD_FILE", input)).await?;
-        anyhow::Ok(())
+        client.apply(&key, Action::new("ADD_FILE", input)).await?;
+        Ok(key)
     };
     let erase = async |key: &DocumentKey| {
         client.delete(key, Propagation::Orphan).await?;
         client.reactor().purge(&key.document_id).await
     };
-    // The reservation can come before the edit, and the bytes after it.
-    let first = document("First").await?;
-    let reserved = service.attachment("a", "reserve", &options, &[]).await?;
-    attach(&first).await?;
-    service.attachment("a", "send", &reserved, b"film").await?;
-    service.attachment("a", "finish", &reserved, &[]).await?;
-
-    // The worker has the file, so nobody sends it for the second document.
-    let reserved = service.attachment("a", "reserve", &options, &[]).await?;
-    erase(&first).await?;
-    let found = service.erased_files().await?;
-    assert!(found.waits && found.unused.is_empty());
-    service.attachment("a", "finish", &reserved, &[]).await?;
-    // This erasure has no note any more, and a later one does not count either.
-    assert_eq!(service.erased_files().await?, Default::default());
-    let other = document("Other").await?;
-    attach(&other).await?;
-    service.attachment("b", "reserve", &options, &[]).await?;
-    erase(&other).await?;
-    let found = service.erased_files().await?;
-    assert!(found.waits && found.unused.is_empty());
-
-    let second = document("Second").await?;
-    attach(&second).await?;
-    assert_eq!(service.erased_files().await?, Default::default());
-    // The edit came, so the file goes with its last document at once.
-    erase(&second).await?;
-    let found = service.erased_files().await?;
-    assert!(!found.waits);
-    assert_eq!(found.unused, [film]);
+    let waits = async || -> Result<bool> {
+        let found = service.erased_files().await?;
+        assert_eq!(found.unused, [""; 0]);
+        Ok(found.waits)
+    };
+    let whole = json!(Options::new("film.raw", "video/raw"));
+    let known = json!(Options::new("film.raw", "video/raw").hash_first(&film, 4));
+    // The worker has the bytes of the second one already.
+    for (options, method) in [(&whole, "send"), (&known, "finish")] {
+        let first = document("First").await?;
+        let reserved = service.attachment("a", "reserve", options, &[]).await?;
+        service.attachment("a", method, &reserved, b"film").await?;
+        erase(&first).await?;
+        assert!(waits().await?);
+        // Another document with it comes and goes before the edit.
+        let other = document("Other").await?;
+        assert!(!waits().await?);
+        erase(&other).await?;
+        clock.pass_minutes(14);
+        assert!(waits().await?);
+        // Nobody saved the edit.
+        clock.pass_minutes(1);
+        let found = service.erased_files().await?;
+        assert!(!found.waits);
+        assert_eq!(found.unused, std::slice::from_ref(&film));
+        service.forget_erased(&found.unused).await?;
+    }
     Ok(())
 }
 
