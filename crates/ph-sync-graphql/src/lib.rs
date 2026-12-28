@@ -67,13 +67,14 @@ pub fn is_late(error: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref().is_some_and(late))
 }
 /// Whether the server gave no usable answer: the network failed, the time ran
-/// out, or the status is 500 or more. A write can still have happened.
+/// out, the status is 500 or more, or the server itself does not know the end of
+/// a write. A write can still have happened.
 pub fn is_outage(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         let lost = cause.downcast_ref().is_some_and(ph_http::Error::is_outage);
-        lost || cause
-            .downcast_ref::<Refused>()
-            .is_some_and(|refused| refused.status >= 500)
+        lost || cause.downcast_ref::<Refused>().is_some_and(|refused| {
+            refused.status >= 500 || refused.code.as_deref() == Some("WRITE_UNCONFIRMED")
+        })
     })
 }
 

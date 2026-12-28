@@ -29,3 +29,4 @@ A failed call has `_meta.error` with one of these codes:
 - `INVALID_ACTION`: an argument or an action is wrong. `failures` lists each rejected action.
 - `REDUCER_ERROR`: the document model or the server could not apply the change.
 - `CONFLICT`: someone else changed the same data. Read it again before you retry.
+- `WRITE_UNCONFIRMED`: the server lost its database, and the change can be done already. Read the document before you send it again.

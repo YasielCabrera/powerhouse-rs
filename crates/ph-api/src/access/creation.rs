@@ -2,7 +2,6 @@
 //! host journals those facts with the creation, but applies local permissions
 //! in its own transaction. No network import can mint a host receipt.
 use super::*;
-use crate::Kept;
 use opentelemetry::context::FutureExt;
 use ph_reactor::{Batch, CREATED, Plan, is_outage};
 use ph_wire::DOCUMENT;
@@ -99,7 +98,9 @@ impl RequestContext {
         drafts: &[serde_json::Value],
     ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
         let (handle, children) = self.submit_drafts(parent, changes, drafts).await?;
-        handle.readable().await?.ensure_applied()?;
+        let job = handle.readable().await;
+        let job = job.map_err(|error| Kept::with_lost(error, &handle.id))?;
+        job.ensure_applied()?;
         Ok((handle, children))
     }
     /// Like `link_drafts`, but the caller looks at the change of the parent

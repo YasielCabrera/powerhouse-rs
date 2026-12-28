@@ -480,6 +480,12 @@ async fn route(
                 let body = json!({"error":late.to_string(),"code":late.code()});
                 (StatusCode::GATEWAY_TIMEOUT, axum::Json(body)).into_response()
             }
+            // The client must not simply send its write again.
+            Some(unsure) if unsure.code() == ph_api::WRITE_UNCONFIRMED => {
+                let job = unsure.extensions().get("jobId");
+                let body = json!({"error":unsure.to_string(),"code":unsure.code(),"jobId":job});
+                (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(body)).into_response()
+            }
             _ => {
                 let lost = ph_api::undecided(&error).is_some();
                 if !lost && !error.is::<ph_api::Consequence>() {

@@ -1,7 +1,7 @@
 use super::{Options, not_a_drive, read, refused, schema, views};
 use crate::error::{Code, Failure, ToolError};
 use anyhow::{Context, Result, bail, ensure};
-use ph_api::{RequestContext, is_drive};
+use ph_api::{Kept, RequestContext, is_drive};
 use ph_drive::Kind;
 use ph_sdk::{
     Action, Creation, Document, DocumentKey, Fault, Outcome, model::Model, reactor::is_outage,
@@ -127,7 +127,8 @@ async fn file(
         let mut error = ToolError::of(&error);
         error.message = format!(
             "It is not known whether drive {} has the new document {id}: {}. Look for it before the next try",
-            drive.document_id, error.message
+            drive.document_id,
+            error.message.trim_end_matches('.')
         );
         return Err(error.into());
     }
@@ -295,7 +296,8 @@ pub(crate) async fn add(
     let handle = ctx
         .submit(&key, expanded.into_iter().flatten().collect())
         .await?;
-    let job = handle.readable().await?;
+    let job = handle.readable().await;
+    let job = job.map_err(|error| Kept::with_lost(error, &handle.id))?;
     let outcome = job.result.context("submission failed")?;
     let mut at = 0;
     let mut success = true;

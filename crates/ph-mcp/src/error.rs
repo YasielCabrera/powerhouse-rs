@@ -12,6 +12,8 @@ pub enum Code {
     InvalidAction,
     ReducerError,
     Conflict,
+    /// Only of this server. The write can be done.
+    WriteUnconfirmed,
 }
 impl Code {
     pub fn name(self) -> &'static str {
@@ -21,6 +23,7 @@ impl Code {
             Self::InvalidAction => "INVALID_ACTION",
             Self::ReducerError => "REDUCER_ERROR",
             Self::Conflict => "CONFLICT",
+            Self::WriteUnconfirmed => ph_api::WRITE_UNCONFIRMED,
         }
     }
 }
@@ -39,6 +42,8 @@ pub struct ToolError {
     pub code: Code,
     pub message: String,
     pub failures: Vec<Failure>,
+    /// The job to look for before the write is sent again.
+    pub job: Option<String>,
 }
 impl fmt::Display for ToolError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -53,6 +58,7 @@ impl ToolError {
             code,
             message: message.into(),
             failures: vec![],
+            job: None,
         }
     }
     pub fn not_found(message: impl Into<String>) -> Self {
@@ -87,6 +93,7 @@ impl ToolError {
             },
             message,
             failures,
+            job: None,
         }
     }
     /// The code of any error. The text is what GraphQL would show.
@@ -98,7 +105,9 @@ impl ToolError {
             e.downcast_ref()
                 .is_some_and(ph_store::StoreError::is_conflict)
         });
+        let job = ph_api::unconfirmed(error).map(str::to_owned);
         let code = match Fault::of(error) {
+            _ if job.is_some() => Code::WriteUnconfirmed,
             None if conflict => Code::Conflict,
             None => Code::ReducerError,
             Some(fault) => {
@@ -131,7 +140,10 @@ impl ToolError {
                 }
             }
         };
-        Self::new(code, ph_api::Refusal::of(error).to_string())
+        Self {
+            job,
+            ..Self::new(code, ph_api::Refusal::of(error).to_string())
+        }
     }
 }
 impl ToolError {
@@ -140,6 +152,9 @@ impl ToolError {
         if !self.failures.is_empty() {
             let failure = |f: &Failure| json!({"index":f.index,"type":f.kind,"code":f.code.name(),"errors":[f.error]});
             error["failures"] = self.failures.iter().map(failure).collect();
+        }
+        if let Some(job) = &self.job {
+            error["jobId"] = json!(job);
         }
         error
     }

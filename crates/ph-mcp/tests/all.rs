@@ -2,6 +2,9 @@
 
 mod http;
 mod lists;
+#[path = "../../ph-runtime/tests/common/outage.rs"]
+mod outage;
+mod outages;
 mod rights;
 mod schemas;
 #[cfg(feature = "native")]

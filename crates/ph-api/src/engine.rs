@@ -26,7 +26,7 @@ use futures::{Stream, StreamExt};
 use ph_identity::IdentityError;
 use ph_model::{DomainError, ModelError};
 use ph_policy::PolicyError;
-use ph_reactor::{Failure, ModelUnavailable, Observation};
+use ph_reactor::{Failure, ModelUnavailable, Observation, Unanswered};
 use ph_signing::SignatureError;
 use ph_store::StoreError;
 use ph_wire::{Fault, Weight};
@@ -769,7 +769,7 @@ fn context(
 /// The codes that only the server itself gives. Clients and peers decide with
 /// them, so package code cannot use them: a sync client continues after some,
 /// and others say that a request never ran.
-const SERVER_CODES: [&str; 24] = [
+const SERVER_CODES: [&str; 25] = [
     "AUTH_EVALUATION_UNSUPPORTED",
     "ActionDeniedError",
     "ChannelOwnerMismatchError",
@@ -794,11 +794,15 @@ const SERVER_CODES: [&str; 24] = [
     "TOO_MANY_SUBSCRIPTIONS",
     "TRUST_UNAVAILABLE",
     "WORKFLOW_SYNCING",
+    WRITE_UNCONFIRMED,
 ];
 
 const INTERNAL: &str = "INTERNAL_SERVER_ERROR";
 /// The server has no lease of its store now. HTTP answers have the status 503.
 pub const STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
+/// The server lost its store during a write. The write can be done, so a client
+/// must not simply repeat it. `jobId` has the job to look for.
+pub const WRITE_UNCONFIRMED: &str = "WRITE_UNCONFIRMED";
 /// Why a write is refused while the server has no lease on its store.
 pub const NOT_WRITABLE: &str = "The server cannot check permissions or write now, because it lost the connection to its store. Try again later.";
 
@@ -837,6 +841,16 @@ impl Refusal {
     pub fn extensions(&self) -> &serde_json::Map<String, Value> {
         &self.extensions
     }
+    fn unconfirmed(job: &str) -> Self {
+        let mut refusal = Self::new(
+            WRITE_UNCONFIRMED,
+            format!(
+                "The server lost the connection to its store, so it does not know whether this write is done. When the server answers again, look for the job {job} first, for example with the query jobStatus. Send the write again only if there is no such job or if it failed."
+            ),
+        );
+        refusal.extensions.insert("jobId".into(), json!(job));
+        refusal
+    }
     /// The same failure with a text that says more.
     pub(crate) fn wrapped(self, message: String) -> Self {
         let unexpected = self.unexpected;
@@ -849,6 +863,10 @@ impl Refusal {
     pub fn of(error: &anyhow::Error) -> Self {
         if let Some(refusal) = error.downcast_ref::<Self>() {
             return refusal.clone();
+        }
+        if let Some(job) = unconfirmed(error) {
+            tracing::warn!("nobody knows the end of the job {job}: {error:#}");
+            return Self::unconfirmed(job);
         }
         let mut chain = error.chain();
         if let Some(to) = chain.find_map(|cause| match cause.downcast_ref()? {
@@ -946,8 +964,9 @@ impl Refusal {
         }
     }
     /// An error of this server that comes back through package code. A failed
-    /// job has the name of its fault instead of a code.
-    pub fn returned(message: String, code: &str) -> Self {
+    /// job has the name of its fault instead of a code. `job` is the one that a
+    /// client has to look for.
+    pub fn returned(message: String, code: &str, job: Option<&str>) -> Self {
         if let Some(fault) = Fault::named(code) {
             let named = message.strip_prefix(code);
             let detail = named.and_then(|text| text.strip_prefix(": "));
@@ -959,7 +978,11 @@ impl Refusal {
         } else {
             INTERNAL
         };
-        Self::new(code, message)
+        let mut refusal = Self::new(code, message);
+        if let Some(job) = job {
+            refusal.extensions.insert("jobId".into(), json!(job));
+        }
+        refusal
     }
     /// Package code did not answer in its time.
     pub fn timeout(message: String) -> Self {
@@ -1050,6 +1073,13 @@ impl Kept {
     pub fn with_job(error: anyhow::Error, id: &str) -> anyhow::Error {
         Self::add(error, |kept| kept.job = Some(id.to_owned()))
     }
+    /// The same, but only if the request lost the store after it had the job.
+    pub fn with_lost(error: anyhow::Error, id: &str) -> anyhow::Error {
+        match store_unavailable(&error) {
+            Some(_) => Self::with_job(error, id),
+            None => error,
+        }
+    }
     fn add(mut error: anyhow::Error, change: impl FnOnce(&mut Self)) -> anyhow::Error {
         if let Some(kept) = error.downcast_mut::<Self>() {
             change(kept);
@@ -1104,6 +1134,15 @@ pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
         }
         _ => None,
     })
+}
+/// The job of a write whose end nobody knows, because the store went away. A
+/// caller must look for this job before it writes again.
+pub fn unconfirmed(error: &anyhow::Error) -> Option<&str> {
+    if let Some(unanswered) = error.downcast_ref::<Unanswered>() {
+        return Some(&unanswered.job);
+    }
+    store_unavailable(error)?;
+    error.downcast_ref::<Kept>()?.job.as_deref()
 }
 /// The code and the text of an answer to a caller whom nobody can check now.
 /// The credential can still be valid, so the client must keep it.

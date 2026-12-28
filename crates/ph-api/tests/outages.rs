@@ -3,7 +3,7 @@ use crate::common;
 use crate::outage;
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
-use outage::Outage;
+use outage::{Ended, Outage};
 use ph_api::{
     ApiBuilder, FieldRequest, Host, Identity, ModelGraph, RequestContext, Subgraph, Value,
     async_trait, json,
@@ -11,7 +11,7 @@ use ph_api::{
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
-use ph_sdk::Creation;
+use ph_sdk::{Creation, DocumentKey};
 use ph_store::Store;
 use std::{
     sync::{Arc, atomic::Ordering::SeqCst},
@@ -255,5 +255,52 @@ async fn an_outage_is_not_an_answer_about_a_credential() -> Result<()> {
     assert_eq!(ask().await?.0, 200);
     credentials.change(|all| all.revoke(&claims)).await?;
     assert_eq!(ask().await?.0, 401);
+    Ok(())
+}
+
+/// A client that writes again without action IDs writes twice. So the answer
+/// names the job, and has no status that makes clients repeat the request.
+#[tokio::test]
+async fn a_write_whose_end_nobody_knows_names_its_job() -> Result<()> {
+    let store = Outage::new();
+    let reactor = common::builder(ph_examples::registry()?).store(store.clone());
+    let host = Host::open(reactor.build()?);
+    let ctx = host.request(Identity::default());
+    let api = ApiBuilder::new(host.clone()).build()?;
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/graphql", socket.local_addr()?);
+    tokio::spawn(axum::serve(socket, ph_api::router(api)).into_future());
+    let client = reqwest::Client::new();
+    for accepted in [false, true] {
+        let id = ctx.create(ph_examples::SPRINT, sprint()).await?.header.id;
+        if accepted {
+            *store.ended.lock().unwrap() = Ended::Unread;
+        } else {
+            store.leaves.store(true, SeqCst);
+            store.lose("reactor.job");
+        }
+        let query = "mutation($id:String!,$actions:[JSONObject!]!){mutateDocument(documentIdentifier:$id,actions:$actions){id}}";
+        let actions =
+            json!([{"type":"ADD_TASK","scope":"global","input":{"id":"1","title":"Once"}}]);
+        let body = json!({"query":query,"variables":{"id":id,"actions":actions}});
+        let answer = client.post(&url).json(&body).send().await?;
+        *store.ended.lock().unwrap() = Ended::Stored;
+        store.leaves.store(false, SeqCst);
+        store.down.store(false, SeqCst);
+        assert_eq!(answer.status().as_u16(), 200);
+        let answer: Value = answer.json().await?;
+        let error = &answer["errors"][0];
+        let extensions = &error["extensions"];
+        assert_eq!(extensions["code"], "WRITE_UNCONFIRMED", "{answer}");
+        let job = extensions["jobId"].as_str().context("no job")?;
+        let text = error["message"].as_str().context("no text")?;
+        assert!(text.contains(&format!("the job {job} first")), "{text}");
+        // The store had the write.
+        let handle = host.reactor.handle(job).await?;
+        let written = tokio::time::timeout(Duration::from_secs(20), handle.document());
+        written.await??;
+        let document = ctx.require(&DocumentKey::main(&id)).await?;
+        assert_eq!(document.revision("global"), 1);
+    }
     Ok(())
 }

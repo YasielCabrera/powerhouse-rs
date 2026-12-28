@@ -65,7 +65,8 @@ pub use behind::{Behind, Lagging, Looking};
 pub use drives::{DriveGraph, is_drive};
 pub use engine::{
     Api, ApiBuilder, Consequence, Events, FailedJob, FieldRequest, GraphChange, Kept, NOT_WRITABLE,
-    Refusal, STORE_MOVED, STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable, undecided,
+    Refusal, STORE_MOVED, STORE_UNAVAILABLE, Subgraph, WRITE_UNCONFIRMED, WeakApi,
+    store_unavailable, unconfirmed, undecided,
 };
 pub use headers::Headers;
 pub use http::large::{Bodies, Large, Moves, StoredBody};
