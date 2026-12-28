@@ -40,7 +40,7 @@ A project of `ph-rs cloud init --platform fly` is one native server on one machi
 | Workflows | Run in the server | Run in one copy at a time. If all copies can stop, a timer has to [call the server](operations.md#separate-the-requests-from-the-background-work) | [An alarm](worker.md#the-alarm) wakes the object for them |
 | Search | Finds the documents of the whole server | The same | The same. With several objects, the first one [asks the others](worker.md#what-a-client-has-to-do) |
 | Files | A folder or an S3 bucket | An S3 bucket only | An R2 bucket. The platform limits [one upload](worker.md#attachments), to 100 MB on its smaller plans |
-| Erase documents | Yes | No, the start is refused with `privacy` | Yes, with one object. With several, the start is refused |
+| Erase documents | Yes | No, the start is refused with `privacy` | Yes, with one object, but the platform can bring back the last 30 days of the whole store, and nobody can remove one document from that. The answer names the day in `recoverableUntil`. With several objects, the start is refused |
 | Backup | `ph-rs backup`, of a stopped or a running server | `ph-rs backup --url`, or the tools of PostgreSQL | `ph-rs backup --url`, one for each object. The platform also keeps each moment of the last 30 days |
 | Update | Stop the old one, start the new one | One copy after the other, except after [some changes of the store](operations.md#several-servers-with-one-store) | `ph-rs cloud deploy`. Some requests can fail for a moment |
 | Nobody uses it | It runs on | Copies that only answer requests can stop. One for the background work runs on | The object sleeps after about 10 seconds. An open Connect with a synchronized drive [keeps it awake](worker.md#typescript-clients) |
@@ -100,12 +100,12 @@ CI runs the steps 1 to 3 with the commands of this page, in [a test](../crates/p
 | Replace a secret | `npx wrangler secret put NAME`, and write the new value into `.prod.vars` too. For the two keys of the server, follow [Change the keys](worker.md#change-the-keys) |
 | Change a setting | Edit `PH_CONFIG` in `wrangler.jsonc`, and deploy. [The reference](settings.md) says which settings work in a Worker |
 | Install a package | [`ph-rs install NAME --url … --server-token-env …`](worker.md#install-a-package), with the variable that has the token of an administrator. This needs no deployment |
-| Update the server | Install the newer npm package in the project, and deploy. [The command says what changes in the store](worker.md#update-it-and-go-back) |
+| Update the server | Install the newer npm package in the project, and deploy. For a `.tgz` file, copy it over the one in the project, run `npm install ./<name of the file>` there, and deploy. `ph-rs cloud init` keeps the old file. [The command says what changes in the store](worker.md#update-it-and-go-back) |
 | Go back to the version before | [`ph-rs cloud rollback`](worker.md#update-it-and-go-back). **It can cost the newest edits**, and the command says so before |
 | Make a backup | [`ph-rs backup --url …`](worker.md#back-up-and-move-a-store), one for each object. Save the two keys apart. [The files](worker.md#the-attachments-of-a-moved-store) and [the tables of packages](operations.md#back-up-the-tables-of-packages) are not in it |
 | Restore a backup | [`ph-rs restore --url …`](worker.md#restore-into-a-worker), into a new and empty server |
 | Move a native server into a Worker, or back | [`ph-rs cloud move`](operations.md#move-a-server-to-a-worker-or-back) |
-| Get more space or speed | Add [objects](worker.md#several-objects), and [move a drive](worker.md#move-a-drive) from one to another |
+| Get more space or speed | Add [objects](worker.md#several-objects), and [move a drive](worker.md#move-a-drive) from one to another. The number of objects can only grow, and `ph-rs cloud move` and going back to an earlier store do not work with several |
 | Watch the server | [The log and the metrics](worker.md#logs-metrics-traces-and-error-reports), and `/ready` |
 
 **The limits** are in the Worker guide: for [requests and memory](worker.md#limits), [the size of the database](worker.md#a-database-that-is-nearly-full), [models](worker.md#limits-of-a-model) and [code of packages](worker.md#limits-of-package-code). [What does not work yet](worker.md#what-does-not-work-yet) is there, too.
