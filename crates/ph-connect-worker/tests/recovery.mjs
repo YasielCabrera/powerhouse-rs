@@ -214,6 +214,15 @@ try {
   assert((await largest(repaired, "limit")).file < 8 * MIB);
   console.log("PASS a file above the limit of a value works and is cleaned");
 
+  const compared = await repaired.evaluate(() =>
+    ask("test-files", "test-compared"),
+  );
+  assert.deepEqual(compared.different, []);
+  assert.equal(compared.lists, 1);
+  console.log(
+    "PASS the browser has the files of the memory, and listed them once",
+  );
+
   // The worker ends without closing its database.
   const cut = await tab();
   await boot(cut, "cut");

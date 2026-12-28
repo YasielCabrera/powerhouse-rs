@@ -27,6 +27,13 @@ export class ProfileFiles extends IdbFs {
   #hasLargeFile = false;
   // When a file changed last.
   #time = 0;
+  // The files that were written since the last flush. Without this set, files can
+  // also be new, gone or renamed, and the next flush has to look at all of them.
+  #written;
+  // The files in the browser and their times. Nobody else writes them while the
+  // worker has the profile, so it needs the slow list only when it opens the
+  // profile and after a flush that failed.
+  #stored;
   constructor(name, onFault) {
     super(name);
     this.onFault = onFault;
@@ -40,8 +47,9 @@ export class ProfileFiles extends IdbFs {
   async initialSyncFs() {
     const { FS } = this.pg.Module;
     await this.#connect();
-    this.#track(FS.filesystems.MEMFS.ops_table);
+    this.#track(FS.filesystems);
     this.#storeParts(FS);
+    this.#keepList(FS);
     await super.initialSyncFs();
   }
   get #connections() {
@@ -77,8 +85,15 @@ export class ProfileFiles extends IdbFs {
   // A flush finds a changed file by its time alone, and PGlite does not set that
   // of a file that became shorter. So each change here has a time of its own,
   // also if the clock stands still or goes back.
-  #track({ dir: { node: folders }, file: { node: nodes, stream: streams } }) {
+  #track({ MEMFS, IDBFS }) {
+    const { dir, file } = MEMFS.ops_table;
+    const [folders, nodes, streams] = [dir.node, file.node, file.stream];
+    // PostgreSQL also has files outside the database, which nobody stores.
+    const add = (node) => {
+      if (node.mount.type === IDBFS) this.#written?.add(node);
+    };
     const touch = (node) => {
+      add(node);
       this.#time = Math.max(this.#time + 1, Date.now());
       node.mtime = node.ctime = this.#time;
     };
@@ -86,8 +101,16 @@ export class ProfileFiles extends IdbFs {
     folders.mknod = (...args) => {
       const node = mknod(...args);
       touch(node);
+      this.#written = undefined;
       return node;
     };
+    for (const name of ["rename", "unlink", "rmdir"]) {
+      const change = folders[name];
+      folders[name] = (...args) => {
+        this.#written = undefined;
+        return change(...args);
+      };
+    }
     const changed = (node, from, to) => {
       touch(node);
       if (node.usedBytes > splitAbove) this.#hasLargeFile = true;
@@ -99,6 +122,7 @@ export class ProfileFiles extends IdbFs {
     const { setattr } = nodes;
     nodes.setattr = (node, attr) => {
       const before = node.usedBytes;
+      add(node);
       setattr(node, attr);
       if (attr.size !== undefined && node.usedBytes !== before)
         changed(node, Math.min(before, node.usedBytes), node.usedBytes);
@@ -119,6 +143,35 @@ export class ProfileFiles extends IdbFs {
       const result = msync(stream, buffer, offset, length, flags);
       changed(stream.node, offset, offset + length);
       return result;
+    };
+  }
+  // With the list in memory, a flush also takes its copy of the files in one
+  // step. No transaction can change them between the list and the copy.
+  #keepList(FS) {
+    const { IDBFS } = FS.filesystems;
+    const { getLocalSet, getRemoteSet, reconcile } = IDBFS;
+    IDBFS.getLocalSet = (mount, done) => {
+      const written = this.#stored && this.#written;
+      this.#written = new Set();
+      if (!written) return getLocalSet(mount, done);
+      const entries = { ...this.#stored };
+      for (const node of written)
+        // PostgreSQL can still write to a file that it deleted.
+        if (node.parent.contents[node.name] === node)
+          entries[FS.getPath(node)] = { timestamp: new Date(node.mtime) };
+      done(null, { type: "local", entries });
+    };
+    IDBFS.getRemoteSet = (mount, done) => {
+      if (!this.#stored) return getRemoteSet(mount, done);
+      const db = IDBFS.dbs[mount.mountpoint];
+      done(null, { type: "remote", db, entries: this.#stored });
+    };
+    IDBFS.reconcile = (from, to, done) => {
+      this.#stored = undefined;
+      reconcile(from, to, (error) => {
+        if (!error) this.#stored = from.entries;
+        done(error);
+      });
     };
   }
   #storeParts(FS) {
@@ -249,6 +302,7 @@ export class ProfileFiles extends IdbFs {
     // After a failed flush the memory is ahead of the disk. Only a new owner
     // that reads the disk again can continue.
     if (this.fault) throw this.fault;
+    if (this.#written?.size === 0) return;
     try {
       if (this.#hasLargeFile) await this.#allowParts();
       await super.syncToFs();
@@ -256,6 +310,7 @@ export class ProfileFiles extends IdbFs {
       const reason = [cause?.name, cause?.message].filter(Boolean).join(": ");
       const failure = new Error("StorageWriteFailed: " + reason, { cause });
       for (const file of this.#split.values()) file.known = false;
+      this.#written = undefined;
       if (this.onFault) {
         this.fault ??= failure;
         this.onFault(this.fault);

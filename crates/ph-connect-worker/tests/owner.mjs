@@ -283,6 +283,85 @@ async function rows({ cut }) {
   const { rows } = await db.query("SELECT count(*)::int AS rows FROM cut");
   return rows[0];
 }
+// How often this worker asked the browser for all files of a database.
+const lists = new Map();
+const { openKeyCursor } = IDBIndex.prototype;
+IDBIndex.prototype.openKeyCursor = function (...args) {
+  const { name } = this.objectStore.transaction.db;
+  lists.set(name, (lists.get(name) ?? 0) + 1);
+  return openKeyCursor.apply(this, args);
+};
+// Creates, renames and deletes files of the database. After each flush, the
+// browser must have the same files as the memory.
+async function compareFiles() {
+  const { db } = host.journal;
+  const statements = [
+    "CREATE TABLE made AS SELECT repeat(md5(n::text),45) AS text FROM generate_series(1,5000) n",
+    "CREATE TABLE kept AS SELECT * FROM made",
+    "VACUUM FULL made",
+    "CREATE INDEX kept_text ON kept(md5(text))",
+    "CHECKPOINT",
+    "DROP TABLE made",
+    "UPDATE kept SET text='short'",
+    "CHECKPOINT",
+    "COPY kept TO '/tmp/kept'",
+    "COPY kept TO '/tmp/kept'",
+  ];
+  const { FS } = db.Module;
+  const [[name, browser]] = Object.entries(FS.filesystems.IDBFS.dbs);
+  const [made, renamed] = [name + "/made", name + "/renamed"];
+  const different = [];
+  for (const change of [
+    ...statements.map((sql) => () => db.exec(sql)),
+    () => FS.writeFile(made, "text"),
+    () => FS.writeFile(made, "more"),
+    () => FS.rename(made, renamed),
+    () => FS.truncate(renamed, 2),
+    () => FS.unlink(renamed),
+  ]) {
+    await change();
+    // No other query runs until the end.
+    await db.runExclusive(compareAll);
+  }
+  return { different, lists: lists.get(name) };
+  async function compareAll() {
+    await db.syncToFs();
+    const answer = (request) =>
+      new Promise((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    const files = () =>
+      browser.transaction("FILE_DATA").objectStore("FILE_DATA");
+    const paths = new Set(await answer(files().getAllKeys()));
+    const compare = async (path, node) => {
+      const entry = await answer(files().get(path));
+      paths.delete(path);
+      let same = Number(entry?.timestamp) === Number(node.mtime);
+      if (same && FS.isFile(node.mode)) {
+        const parts = [...paths].filter((key) => key.startsWith(path + "\n"));
+        const values = entry.contents ? [entry.contents] : [];
+        for (const key of parts.sort()) {
+          values.push(await answer(files().get(key)));
+          paths.delete(key);
+        }
+        const stored = new Uint8Array(await new Blob(values).arrayBuffer());
+        const bytes = FS.readFile(path);
+        same =
+          stored.length === bytes.length &&
+          stored.every((byte, i) => byte === bytes[i]);
+      }
+      if (!same) different.push(path);
+      if (FS.isDir(node.mode))
+        for (const [name, child] of Object.entries(node.contents))
+          await compare(path + "/" + name, child);
+    };
+    const root = FS.lookupPath(name).node;
+    for (const [child, node] of Object.entries(root.contents))
+      await compare(name + "/" + child, node);
+    different.push(...paths);
+  }
+}
 // The rows of a processor table of this size. With `refuse`, the browser refuses
 // one write in the middle of a change, and the next change comes after it.
 async function projection({ mib, refuse }) {
@@ -391,6 +470,8 @@ async function open(port) {
       port.postMessage({ k: "test-projected", ...(await projection(e.data)) });
     if (e.data?.k === "test-rows")
       port.postMessage({ k: "test-counted", ...(await rows(e.data)) });
+    if (e.data?.k === "test-files")
+      port.postMessage({ k: "test-compared", ...(await compareFiles()) });
     if (e.data?.k === "test-measure")
       port.postMessage({ k: "test-measured", ...(await measure()) });
     if (e.data?.k === "test-purge") {

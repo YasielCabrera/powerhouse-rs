@@ -226,6 +226,17 @@ One small edit writes 2.2 MiB on average and at most 3.5 MiB, with the largest t
 
 408 MiB of attached files add 1 MiB to the memory of the database and nothing to that of the Reactor. The profile opens in 1.5 to 1.7 seconds with and without them. [The test of the files](../crates/ph-connect-worker/tests/stored-files.mjs) also covers a full browser, a page that closes between the two writes, and the files of an earlier release.
 
+### An edit in a browser
+
+The time until an edit is confirmed and the page shows it, in Chrome 159 on the same Windows computer. The page of Connect uses the TypeScript worker or the Rust worker, without a server.
+
+| Documents in the profile | TypeScript worker, half and 90 % of the edits | Rust worker, half and 90 % of the edits |
+| --- | --- | --- |
+| 20 | 46 and 57 ms | 27 and 34 ms |
+| 1,000 | 53 and 72 ms | 24 and 33 ms |
+
+The Rust worker needed 92 and 103 ms with 20 documents when each write listed all files of the database in the browser first. It now lists them when it opens the profile, and again only after a write that failed. An edit needs two writes: one keeps its job, and one keeps its result. To repeat this, run [the measurement](../crates/ph-connect-worker/tests/connect/edits.mjs) with `owner` or `reference` and the number of documents, after the build of the browser profile.
+
 ### Load test
 
 ```sh
