@@ -1,6 +1,5 @@
 use crate::{
     Channel, Envelope, Page, Poll, Role, SyncManager, Touch, Touched, Transport, moves::door,
-    quarantine::temporary,
 };
 use anyhow::{Result, ensure};
 use ph_reactor::Subject;
@@ -148,7 +147,7 @@ impl SyncManager {
             return Ok(true);
         };
         let id = first.channel_meta.id.clone();
-        let (mut tries, mut envelopes) = (0, Some(envelopes));
+        let (mut tries, mut envelopes) = (0, envelopes);
         loop {
             match self.push_once(subject, &id, &mut envelopes).await {
                 Err(error) if self.raced(&error, &mut tries).await => {}
@@ -156,39 +155,24 @@ impl SyncManager {
             }
         }
     }
-    /// The envelopes are gone when all of them are stored. Another try then
-    /// only applies them.
+    /// The envelopes are gone when all of them are stored. No conflict comes
+    /// after that, so nobody tries again without them.
     async fn push_once(
         &self,
         subject: &Subject,
         id: &str,
-        given: &mut Option<Cow<'_, [Envelope]>>,
+        envelopes: &mut Cow<'_, [Envelope]>,
     ) -> Result<bool> {
         let _guard = self.lock(&Role::Serve.key(id)).await;
         let mut channel = self.served(id, subject).await?;
-        let settled = self.settle(&mut channel, false).await;
-        let applied = if let Some(envelopes) = given.as_deref() {
-            settled?;
-            self.settled(&channel)?;
-            let _entering = self.reactor.enter([door(&channel.drive)])?;
-            let staged = self.stage(&mut channel, envelopes).await?;
-            let envelopes = given.take().unwrap_or_default();
-            let finished = self.finish(&mut channel, envelopes, staged);
-            finished.await.map(drop)
-        } else {
-            settled.map(drop)
-        };
-        match applied {
-            // The operations are stored, and the next poll continues. A
-            // TypeScript client gives them up when it gets an error.
-            Err(error) if temporary(&error) => tracing::warn!(
-                channel = channel.name,
-                "received operations wait for the next poll: {}",
-                ph_wire::reason(&error)
-            ),
-            result => result?,
-        }
-        Ok(true)
+        self.settle(&mut channel, false).await?;
+        self.settled(&channel)?;
+        let _entering = self.reactor.enter([door(&channel.drive)])?;
+        let staged = self.stage(&mut channel, envelopes).await?;
+        let page = channel.inbox.clone();
+        let envelopes = std::mem::take(envelopes);
+        let applied = self.finish(&mut channel, envelopes, staged).await;
+        self.answer_push(&channel, page, applied.map(drop)).await
     }
     pub async fn poll(&self, subject: &Subject, input: Poll) -> Result<Page> {
         let mut tries = 0;

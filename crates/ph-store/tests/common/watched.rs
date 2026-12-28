@@ -70,6 +70,8 @@ pub struct Watched {
     /// operations. Zero is never.
     pub archive: AtomicU32,
     appended: AtomicU32,
+    /// Tell the program that other servers use this store too.
+    pub shares: AtomicBool,
 }
 
 /// The next scan of this namespace tells `read` that it has its rows, and gives
@@ -120,6 +122,7 @@ impl Watched {
             rival: Mutex::new(None),
             archive: AtomicU32::new(0),
             appended: AtomicU32::new(0),
+            shares: AtomicBool::new(false),
         })
     }
     fn inner(&self) -> &Arc<dyn Store> {
@@ -216,6 +219,9 @@ impl AtOnce for Watched {
 impl Store for Watched {
     fn at_once(&self) -> Option<&dyn AtOnce> {
         self.inner().at_once().map(|_| self as _)
+    }
+    fn shared(&self) -> Option<u64> {
+        self.shares.load(SeqCst).then_some(1)
     }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
         self.ask();

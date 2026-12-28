@@ -1,6 +1,7 @@
 use crate::{
     Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
     drives::DRIVES,
+    inbox::Stored,
     quarantine::{Quarantine, Rejection},
     queue::Queue,
     retention::{SWEEP, removed_key},
@@ -118,6 +119,12 @@ pub struct Channel {
     /// Parts of a received page that are stored and not yet processed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub(crate) parts: u64,
+    /// Which stored parts these are. An earlier version did not name them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inbox: Option<Stored>,
+    /// The last page with a part that was not in the store any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lost: Option<String>,
     #[serde(default)]
     pub progress: Progress,
     #[serde(default)]
@@ -327,6 +334,8 @@ impl Channel {
             scanned_events: false,
             staged: 0,
             parts: 0,
+            inbox: None,
+            lost: None,
             progress: Progress::default(),
             outbox: Queue::default(),
             unsent: 0,

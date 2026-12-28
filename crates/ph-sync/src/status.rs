@@ -169,6 +169,18 @@ impl SyncManager {
         if let Some(page) = store.get(INBOX, &ch.storage_key()).await?.value {
             add(serde_json::from_value(page).unwrap_or_default());
         }
+        if ch.parts == 0 {
+            return Ok(());
+        }
+        if let Some(keys) = ch.inbox_keys() {
+            for key in keys {
+                let part = store.get(INBOX, &key).await?.value;
+                if let Some(Ok(part)) = part.map(unpack::<Part>) {
+                    add(part.envelopes);
+                }
+            }
+            return Ok(());
+        }
         let mut after = None;
         while let Some(part) = store.scan(INBOX, &prefix, after.as_deref(), 1).await?.pop() {
             if let Ok(part) = unpack::<Part>(part.value) {
