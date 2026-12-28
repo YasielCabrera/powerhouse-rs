@@ -43,7 +43,8 @@ impl Folder {
     }
 }
 /// A finished file is on the disk before the store knows it. Else a power
-/// failure could leave an empty file that counts as available.
+/// failure could leave an empty file that counts as available. On Windows this
+/// writes only the bytes of the file, and not its new name in the folder.
 fn on_disk(directory: &Path) -> Result<LocalFileSystem> {
     Ok(LocalFileSystem::new_with_prefix(directory)?.with_fsync(true))
 }

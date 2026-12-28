@@ -176,7 +176,7 @@ impl Setup {
 
 #[tokio::test]
 async fn the_bytes_of_an_upload_stay_in_the_bucket() -> Result<()> {
-    for (has_digests, work) in [(true, (0, 0, 1)), (false, (1, 0, 1))] {
+    for (has_digests, work) in [(true, (0, 0, 2)), (false, (1, 0, 2))] {
         let setup = Setup::new(has_digests).await?;
         let sent = setup.send(FILE).await?;
         assert!(setup.is_available().await?);
@@ -196,7 +196,9 @@ async fn wrong_bytes_are_refused_and_removed() -> Result<()> {
             assert!(!setup.is_available().await?);
             assert!(lock(&setup.bucket).files.is_empty());
             assert!(setup.service.stat(&hash(FILE)).await.is_err());
-            assert_eq!(setup.work().2, 0);
+            // Only a bucket without digests has to copy the file to check it.
+            let copies = usize::from(!has_digests && data == WRONG);
+            assert_eq!(setup.work(), (copies, 0, copies));
         }
     }
     Ok(())
@@ -209,7 +211,7 @@ async fn lookups_at_the_same_time_cause_one_check() -> Result<()> {
     let looks = (0..4).map(|_| setup.is_available());
     let seen = futures::future::try_join_all(looks).await?;
     assert_eq!(seen, [true; 4]);
-    assert_eq!(setup.work(), (1, 0, 1));
+    assert_eq!(setup.work(), (1, 0, 2));
     Ok(())
 }
 
@@ -248,6 +250,19 @@ async fn a_bucket_that_ignores_the_condition_publishes_no_other_bytes() -> Resul
         assert!(!setup.is_available().await?);
         assert!(!setup.is_available().await?);
         assert!(lock(&setup.bucket).files.is_empty());
+
+        // The file of an earlier upload stays, whatever comes for the second.
+        let second = setup.send(FILE).await?;
+        lock(&setup.bucket).files.remove(&second);
+        setup.send(FILE).await?;
+        assert!(setup.is_available().await?);
+        let files = [(second.clone(), FILE.into())];
+        lock(&setup.bucket).files.extend(files);
+        lock(&setup.bucket).rival = Some((second, WRONG.into()));
+        setup.service.sweep().await?;
+        assert!(lock(&setup.bucket).rival.is_none());
+        assert_eq!(setup.content().await?, FILE);
+        assert_eq!(lock(&setup.bucket).files.len(), 1);
     }
     Ok(())
 }
@@ -258,7 +273,7 @@ async fn a_busy_bucket_gets_another_request() -> Result<()> {
     setup.send(FILE).await?;
     lock(&setup.bucket).busy = 2;
     assert!(setup.is_available().await?);
-    assert_eq!(setup.work(), (0, 0, 1));
+    assert_eq!(setup.work(), (0, 0, 2));
     Ok(())
 }
 
