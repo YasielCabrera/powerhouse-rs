@@ -140,8 +140,9 @@ async fn offline_upload_authenticated_download_restart_and_no_cache_oracle() -> 
     assert_eq!(recovered.attachments.downloaded, 1);
     host.client.undo(&file.key(), "global").await?;
     local.evict(&server_copy.hash).await?;
-    assert_eq!(session.sync(DEADLINE).await?.attachments.downloaded, 0);
-    assert!(local.get(&server_copy.hash).await.is_err());
+    // As in TypeScript, the stored operation gives the right, also after an undo.
+    assert_eq!(session.sync(DEADLINE).await?.attachments.downloaded, 1);
+    local.get(&server_copy.hash).await?;
     desktop.close().await?;
     sb.stop().await
 }

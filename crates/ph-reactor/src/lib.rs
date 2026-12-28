@@ -29,6 +29,7 @@ pub use deletion::{DeleteTarget, Propagation};
 mod distant;
 mod drives;
 mod execution;
+pub mod files;
 mod index;
 pub use drives::{DrivePages, Page, Place};
 pub use index::{Summary, place_of};

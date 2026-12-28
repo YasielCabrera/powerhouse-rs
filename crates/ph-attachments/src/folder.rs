@@ -92,6 +92,7 @@ impl Service {
             json!(header),
         );
         store.commit(commit).await?;
+        self.changed();
         Ok(true)
     }
 }

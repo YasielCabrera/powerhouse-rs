@@ -1,4 +1,9 @@
 //! Transfers of attached files between two reactors over HTTP.
+#[path = "../../ph-store/tests/common/closed.rs"]
+mod closed;
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;
+
 use anyhow::Result;
 use ph_api::{ApiBuilder, Host, Server, serve_router};
 use ph_attachment_sync::{Outcome, TransferMode, TransferReport, Transport, grant, reconcile};
@@ -6,6 +11,7 @@ use ph_attachments::{Error, Options, Replica, Routes, Service, hash, reference};
 use ph_examples::files;
 use ph_identity::{AppKey, Claims};
 use ph_sdk::{Action, Client, DocumentKey, Reactor, Registry};
+use ph_store::MemoryStore;
 use ph_sync::{Channel, Remote, Role, SyncManager};
 use ph_sync_graphql::Graphql;
 use serde_json::json;
@@ -21,6 +27,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy},
     net::{TcpListener, TcpStream},
 };
+use watched::Watched;
 
 const NAME: &str = "laptop";
 const LIMIT: Duration = Duration::from_secs(30);
@@ -31,6 +38,7 @@ fn models() -> Result<Registry> {
     let mut models = Registry::new();
     models.register(ph_examples::drive()?)?;
     models.register(files::model()?)?;
+    models.register(ph_sdk::system_models::group()?)?;
     Ok(models)
 }
 
@@ -97,12 +105,15 @@ struct Pair {
     host: Client,
     hub: Service,
     laptop: Client,
+    /// The store of the laptop.
+    store: Arc<Watched>,
     local: Service,
     line: Line,
     cut: Arc<AtomicBool>,
     sync: SyncManager,
     remote: Remote,
     peer: Graphql,
+    drive: DocumentKey,
     document: DocumentKey,
 }
 impl Pair {
@@ -130,7 +141,9 @@ impl Pair {
         let server = serve_router(router, "127.0.0.1:0".parse()?).await?;
         let origin = format!("http://{}", server.address);
 
-        let laptop = Client::new(Reactor::memory(models()?)?);
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let laptop = Reactor::builder(models()?).store(store.clone()).build()?;
+        let laptop = Client::new(laptop);
         let local = Service::memory(laptop.reactor().clone());
         let cut = Arc::<AtomicBool>::default();
         let files = ph_attachments::Remote::new(&relay(server.address, cut.clone()).await?)?;
@@ -148,7 +161,9 @@ impl Pair {
             remote: Remote::drive(NAME, &drive.document_id),
             peer: Graphql::new(&format!("{origin}/graphql/r"))?,
             laptop,
+            store,
             local,
+            drive,
             document,
         })
     }
@@ -222,6 +237,116 @@ async fn a_file_moves_once_in_each_direction() -> Result<()> {
     assert_eq!((again.cached, again.uploaded, again.downloaded), (2, 0, 0));
     assert_eq!((again.pending, again.failed), (0, 0));
     assert_eq!(pair.requests(), before);
+    pair.server.stop().await
+}
+
+/// A server that follows another one looks for files every few seconds.
+#[tokio::test]
+async fn a_pass_reads_no_history_without_a_change() -> Result<()> {
+    let pair = Pair::open().await?;
+    let drive = pair.host.drive(&pair.drive);
+    for n in 1..100 {
+        drive.create(files::ID, &format!("Note {n}"), None).await?;
+    }
+    store(&pair.hub, &pair.host, b"first").await?;
+    attach(&pair.host, &pair.document, b"first").await?;
+    pair.channel().await?;
+    assert_eq!(pair.transfer(TransferMode::Auto).await?.downloaded, 1);
+    pair.store.take_logs();
+    assert_eq!(pair.transfer(TransferMode::Auto).await?.cached, 1);
+    assert_eq!(pair.store.take_logs(), [""; 0]);
+
+    // One new file does not touch the history of the other documents.
+    store(&pair.local, &pair.laptop, b"second").await?;
+    attach(&pair.laptop, &pair.document, b"second").await?;
+    pair.channel().await?;
+    pair.store.take_logs();
+    assert_eq!(pair.transfer(TransferMode::Auto).await?.uploaded, 1);
+    let mut read = pair.store.take_logs();
+    read.dedup();
+    let changed = pair.document.document_id.as_str();
+    assert!(read.is_empty() || read == [changed], "{read:?}");
+    assert_eq!(pair.transfer(TransferMode::Auto).await?.cached, 2);
+    assert_eq!(pair.store.take_logs(), [""; 0]);
+    pair.server.stop().await
+}
+
+#[tokio::test]
+async fn a_pass_without_a_change_does_not_look_at_each_file() -> Result<()> {
+    let pair = Pair::open().await?;
+    let drive = pair.host.drive(&pair.drive);
+    store(&pair.hub, &pair.host, b"first").await?;
+    for n in 0..100 {
+        let document = drive.create(files::ID, &format!("Note {n}"), None).await?;
+        attach(&pair.host, &document.key(), b"first").await?;
+    }
+    let channel = pair.channel().await?;
+    let replica = &pair.line.replica;
+    assert_eq!(replica.reconcile(&channel).await?.downloaded, 1);
+    assert_eq!(replica.reconcile(&channel).await?.cached, 100);
+    pair.store.take();
+    assert_eq!(replica.reconcile(&channel).await?.cached, 100);
+    let read = pair.store.take().read;
+    assert!(read < 10, "{read} records");
+
+    pair.local.evict(&hash(b"first")).await?;
+    assert_eq!(replica.reconcile(&channel).await?.downloaded, 1);
+    assert_eq!(bytes(&pair.local, b"first").await?, b"first");
+    // A new operation, also without a new file in the store here.
+    replica.reconcile(&channel).await?;
+    store(&pair.local, &pair.laptop, b"second").await?;
+    attach(&pair.laptop, &pair.document, b"second").await?;
+    let channel = pair.channel().await?;
+    assert_eq!(replica.reconcile(&channel).await?.uploaded, 1);
+    pair.server.stop().await
+}
+
+#[tokio::test]
+async fn one_question_can_be_about_very_many_files() -> Result<()> {
+    let pair = Pair::open().await?;
+    let digests: Vec<_> = (0..=ph_store::MAX_PAGE)
+        .map(|n| hash(&n.to_le_bytes()))
+        .collect();
+    let digests = digests.iter().map(String::as_str).collect();
+    assert!(pair.line.replica.cached_of(&digests).await?.is_empty());
+    pair.server.stop().await
+}
+
+#[tokio::test]
+async fn a_closed_group_holds_back_only_the_files_of_its_documents() -> Result<()> {
+    let pair = Pair::open().await?;
+    let drive = pair.host.drive(&pair.drive);
+    let guarded = drive.create(files::ID, "Guarded", None).await?.key();
+    for (document, data) in [(&guarded, b"guarded".as_slice()), (&pair.document, b"free")] {
+        store(&pair.hub, &pair.host, data).await?;
+        attach(&pair.host, document, data).await?;
+    }
+    let laptop = &pair.laptop;
+    let group = laptop.create_named(ph_sdk::system_models::GROUP, "Team");
+    let group = group.await?.key();
+    let member = Action::new("ADD_MEMBER", json!({"address":"0xmember"}));
+    laptop.apply(&group, member).await?;
+    let grant = |id: &str, principal, can: &str| {
+        json!({"id":id,"effect":"allow","description":"","principal":principal,
+            "capability":{"can":can}})
+    };
+    let grants = [
+        grant("team", json!({"group":group.document_id}), "read"),
+        grant("read", json!({"anyone":true}), "read"),
+        grant("write", json!({"anyone":true}), "execute"),
+    ];
+    let init = json!({"version":1,"grants":grants});
+    let init = Action::scoped(ph_sdk::AUTH, "INITIALIZE_AUTH", init);
+    pair.host.apply(&guarded, init).await?;
+    let channel = pair.channel().await?;
+    laptop.reactor().refresh_groups().await?;
+    let (id, head) = (&group.document_id, group.storage_key());
+    closed::close(pair.store.as_ref(), id, &head).await?;
+
+    let report = pair.line.replica.reconcile(&channel).await?;
+    assert_eq!((report.downloaded, report.failed), (1, 0));
+    assert_eq!(bytes(&pair.local, b"free").await?, b"free");
+    assert!(pair.local.stat(&hash(b"guarded")).await.is_err());
     pair.server.stop().await
 }
 

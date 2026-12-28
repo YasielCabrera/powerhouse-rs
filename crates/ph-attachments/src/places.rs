@@ -7,8 +7,9 @@
 //!
 //! A database that goes back to an earlier time knows its earlier names. The
 //! bytes of a removed file therefore stay for `kept_days`.
-use crate::{Error, HEADER, Service, Status, duty::Page, objects::copied, unused::names};
+use crate::{Error, HEADER, Service, Status, duty::Page, objects::copied};
 use anyhow::{Context, Result};
+use ph_attachment_core::names;
 use ph_rt::duty::{Budget, Duty, Next};
 use ph_store::Commit;
 use serde::{Deserialize, Serialize};

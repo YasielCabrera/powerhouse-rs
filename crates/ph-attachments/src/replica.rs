@@ -3,12 +3,18 @@
 //! remain retryable across restarts, even after the operations have settled.
 use crate::{Error, Fetch, Remote, Service, Status};
 use anyhow::Result;
-use ph_attachment_sync::{Outcome, Transport};
+use ph_attachment_sync::{Outcome, Rest, Transport};
 pub use ph_attachment_sync::{TransferMode, TransferReport};
 use ph_sdk::DocumentKey;
 use ph_sync::Channel;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 #[derive(Clone)]
 pub struct Replica {
@@ -16,6 +22,7 @@ pub struct Replica {
     remote: Remote,
     mode: TransferMode,
     budget: usize,
+    rest: Arc<Rest>,
 }
 
 impl Service {
@@ -38,6 +45,7 @@ impl Replica {
             remote,
             mode,
             budget: 32,
+            rest: Default::default(),
         }
     }
     pub fn with_budget(mut self, max_requests: usize) -> Self {
@@ -80,6 +88,22 @@ impl Transport for Replica {
             Err(e) => Err(e),
         }
     }
+    async fn cached_of(&self, digests: &BTreeSet<&str>) -> Result<BTreeSet<String>> {
+        let digests = digests.iter().map(|digest| (*digest).to_owned());
+        let store = self.service.reactor.store().as_ref();
+        let headers = ph_attachment_core::records(store, crate::HEADER, digests).await?;
+        let mut cached = BTreeSet::new();
+        for (digest, (_, header)) in headers {
+            let header: crate::Header = serde_json::from_value(header)?;
+            if header.status == Status::Available {
+                cached.insert(digest);
+            }
+        }
+        Ok(cached)
+    }
+    fn rest(&self) -> Option<(&Rest, u64)> {
+        Some((&self.rest, self.service.changes.load(Ordering::SeqCst)))
+    }
     async fn exchange(&self, document_id: &str, digest: &str, upload: bool) -> Result<Outcome> {
         let _active = Active::new(&self.service.fetching);
         if upload {
@@ -105,7 +129,7 @@ impl Transport for Replica {
         )
     }
 }
-use std::sync::atomic::{AtomicUsize, Ordering};
+
 struct Active<'a>(&'a AtomicUsize);
 impl<'a> Active<'a> {
     fn new(counter: &'a AtomicUsize) -> Self {

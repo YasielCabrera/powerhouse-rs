@@ -72,7 +72,8 @@ const READERS: &[(&str, Place)] = &[
         let records = records.filter_map(|(_, record)| record["cursor"].as_u64());
         records.chain(drive["joined"].as_u64()).min()
     }),
-    ("attachments.names.position", Value::as_u64),
+    // The position of one document only saves work, so it is not in this list.
+    ("attachments.names.position", |row| row["at"].as_u64()),
     ("runtime.used-models", |used| used["through"].as_u64()),
 ];
 

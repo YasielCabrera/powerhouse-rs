@@ -6,6 +6,7 @@ use crate::{
     ACCOUNTS, ADMISSIONS, DocumentKey, HEAD, HELD, MAX_TRIES, QUEUE, Reactor, SLUG,
     SubjectBindings, VIEW, conflict,
     execution::Head,
+    files,
     index::{CARD, Index, is_drive as is_drive_type},
     links::{Linked, Published, difference, is_child},
     maintenance::Publication,
@@ -467,6 +468,11 @@ impl Reactor {
     pub async fn forget_document(&self, id: &str, keys: &[DocumentKey]) -> Result<()> {
         for _ in 0..MAX_TRIES {
             let mut batch = Commit::default();
+            // Nobody may add files of the document after they were read here.
+            for key in [files::FEED, files::TURN] {
+                let place = self.store().get(files::POSITION, key).await?;
+                batch.guard(files::POSITION, key, place.revision);
+            }
             let mut index = Index::new(self);
             for key in keys.iter().filter(|key| key.document_id == id) {
                 let slot = key.storage_key();
@@ -499,10 +505,13 @@ impl Reactor {
             for key in keys.iter().filter(|key| key.document_id == id) {
                 batch.delete(CARD, key.storage_key());
             }
+            self.forget_files(id, &mut batch).await?;
             batch
                 .remove(id)
                 .delete(ADMISSIONS, id)
-                .delete(crate::CREATED, id);
+                .delete(crate::CREATED, id)
+                // Who read the operations before cannot add their files now.
+                .put(files::POSITION, files::TURN, json!({}));
             match self.commit_heads(batch, &[]).await {
                 Err(error) if conflict(&anyhow::Error::from(error.clone())) => continue,
                 result => drop(result?),

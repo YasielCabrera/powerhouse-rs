@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::Result;
 use ph_rt::duty::{Budget, Duty, Next};
+use ph_sdk::Fault;
 use ph_store::Commit;
 use ph_wire::parse_millis;
 use std::{
@@ -28,6 +29,9 @@ const LONGEST: i64 = 60 * 60_000;
 const PAGE: u32 = 512;
 /// The clocks of two servers, or of a server and its storage, can differ.
 const MARGIN: Duration = Duration::from_secs(60);
+/// Something else has to end first, such as the removal of another server or
+/// the move of a drive. Files can be closed until then.
+const SOON: Duration = Duration::from_secs(60);
 
 /// When the next sweep is due, by the clock of the store.
 #[derive(Clone, Default)]
@@ -202,6 +206,7 @@ impl Service {
                 removal: Mutex::default(),
             }),
         ];
+        duties.push(Arc::new(Index(self.clone())));
         if self.own_names {
             duties.push(Arc::new(Strays::new(self.clone())));
         }
@@ -287,6 +292,32 @@ fn after(millis: i64) -> Next {
     Next::after(Duration::from_millis(millis.max(0).unsigned_abs()))
 }
 
+/// Reads the log for the index of the files, so that no request has to read the
+/// history of an old document.
+struct Index(Service);
+#[ph_rt::async_trait]
+impl Duty for Index {
+    fn name(&self) -> &str {
+        "powerhouse/attachments/index"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        loop {
+            let rows = self.0.files.page(budget.page(256));
+            match self.0.files.advance(rows).await {
+                Ok(true) => {}
+                Ok(false) => return Ok(Next::after(Unused::INTERVAL)),
+                Err(error) if Fault::DRIVE_MOVING.caused(&error) => return Ok(Next::after(SOON)),
+                Err(error) => return Err(error),
+            }
+            budget.item();
+            budget.rows(rows as usize);
+            if budget.spent() {
+                return Ok(Next::Now);
+            }
+        }
+    }
+}
+
 struct Unused {
     service: Service,
     /// It holds a lease, so nobody else begins between two passes.
@@ -294,8 +325,6 @@ struct Unused {
 }
 impl Unused {
     const INTERVAL: Duration = Duration::from_secs(60 * 60);
-    /// Files can be closed until the removal of another server ends.
-    const ELSEWHERE: Duration = Duration::from_secs(60);
 
     async fn remove(&self, budget: &Budget) -> Result<Next> {
         let removal = lock(&self.removal).take();
@@ -303,7 +332,7 @@ impl Unused {
             Some(removal) => removal,
             None => match self.service.start_removal().await? {
                 Start::Nothing => return Ok(Next::after(Self::INTERVAL)),
-                Start::Elsewhere => return Ok(Next::after(Self::ELSEWHERE)),
+                Start::Elsewhere => return Ok(Next::after(SOON)),
                 Start::Begun(removal) => removal,
             },
         };
@@ -335,7 +364,9 @@ impl Duty for Unused {
         self.remove(budget).await.or_else(|error| {
             let reason = ph_wire::reason(&error);
             tracing::warn!("unused attachments were not removed: {reason}");
-            Ok(Next::after(Self::INTERVAL))
+            let is_moving = Fault::DRIVE_MOVING.caused(&error);
+            let wait = if is_moving { SOON } else { Self::INTERVAL };
+            Ok(Next::after(wait))
         })
     }
     async fn woken(&self) {

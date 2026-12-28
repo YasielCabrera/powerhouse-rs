@@ -8,18 +8,15 @@
 //! erasure of the document ends the use.
 use crate::{HEADER, Header, OWNERS, Service, Status};
 use anyhow::{Context, Result, ensure};
+use ph_attachment_core::{UNUSED, names};
 use ph_rt::duty::Budget;
+use ph_sdk::reactor::files::BY_FILE;
 use ph_store::{Commit, Entry, Lease};
 use ph_wire::parse_millis;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// `<hash>/<document id>` for each document with an operation that names it.
-const NAMES: &str = "attachments.names";
-const CURSOR: &str = "attachments.names.position";
-/// Available files that no document uses, and since when.
-const UNUSED: &str = "attachments.unused";
 const LEASE: &str = "attachments.unused";
 const LEASE_MS: u64 = 10 * 60_000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -62,17 +59,6 @@ struct Unused {
     /// it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     erased: bool,
-}
-
-/// Every hash that the text names, also inside JSON in a string and with
-/// other letters than `reference` writes.
-pub(crate) fn names(value: &Value) -> BTreeSet<String> {
-    let text = value.to_string().to_ascii_lowercase();
-    text.match_indices("v1:")
-        .filter_map(|(at, mark)| text.get(at + mark.len()..at + mark.len() + 64))
-        .filter(|hash| crate::validate_hash(hash).is_ok())
-        .map(str::to_owned)
-        .collect()
 }
 
 /// A removal on its way. It has the lease until `Service::end_removal`.
@@ -270,49 +256,8 @@ impl Service {
     }
     /// Whether there can be more operations after this page.
     async fn read_page(&self, lease: &mut Lease, rows: u32) -> Result<bool> {
-        let store = self.reactor.store();
-        loop {
-            self.renew(lease).await?;
-            let record = store.get(CURSOR, "feed").await?;
-            let after = record.value.and_then(|v| v.as_u64()).unwrap_or(0);
-            let events = store.feed(after, rows).await?;
-            let Some(last) = events.last() else {
-                return Ok(false);
-            };
-            let mut batch = Commit::default();
-            batch
-                .fence(lease)
-                .guard(CURSOR, "feed", record.revision)
-                .put(CURSOR, "feed", json!(last.ordinal));
-            let mut found = BTreeSet::new();
-            for event in &events {
-                for hash in names(&event.payload) {
-                    found.insert((hash, &event.stream.document_id));
-                }
-            }
-            let hashes: BTreeSet<_> = found.iter().map(|(hash, _)| hash.as_str()).collect();
-            for (hash, id) in &found {
-                batch.put(NAMES, format!("{hash}/{id}"), json!({}));
-            }
-            // The time without a use starts again, also if the document is
-            // erased before the next pass. After an erasure, the end of this
-            // pass decides about the file.
-            let hashes: Vec<_> = hashes.into_iter().collect();
-            for row in store.lookup(UNUSED, &hashes).await? {
-                let unused: Unused = serde_json::from_value(row.value)?;
-                if !unused.removing && !unused.erased {
-                    batch
-                        .guard(UNUSED, &row.key, row.revision)
-                        .delete(UNUSED, &row.key);
-                }
-            }
-            match store.commit(batch).await {
-                // A reservation used one of the files. Read the page again.
-                Err(error) if error.is_conflict() => continue,
-                result => result?,
-            };
-            return Ok(events.len() >= rows as usize);
-        }
+        self.renew(lease).await?;
+        self.files.advance(rows).await
     }
     async fn erased(&self) -> Result<BTreeSet<String>> {
         let mut erased = BTreeSet::new();
@@ -422,7 +367,7 @@ impl Service {
         let mut position = after.map(|hash| format!("{hash}0"));
         loop {
             let store = self.reactor.store();
-            let page = store.scan(NAMES, "", position.as_deref(), PAGE).await?;
+            let page = store.scan(BY_FILE, "", position.as_deref(), PAGE).await?;
             for row in &page {
                 let (hash, id) = row.key.split_once('/').context("invalid name")?;
                 if hash > last {
@@ -443,7 +388,7 @@ impl Service {
         let prefix = format!("{hash}/");
         let mut after = None::<String>;
         loop {
-            let page = store.scan(NAMES, &prefix, after.as_deref(), PAGE).await?;
+            let page = store.scan(BY_FILE, &prefix, after.as_deref(), PAGE).await?;
             if page
                 .iter()
                 .any(|row| !erased.contains(&row.key[prefix.len()..]))
@@ -509,6 +454,7 @@ impl Service {
                 Err(error) if error.is_conflict() => continue,
                 result => result?,
             };
+            self.changed();
             closed.push((hash, unused));
         }
         if closed.is_empty() {
@@ -603,6 +549,7 @@ impl Service {
                 Err(error) if error.is_conflict() => {}
                 result => {
                     result?;
+                    self.changed();
                     tracing::info!(hash, "kept an attachment that a document started to use");
                     return Ok(None);
                 }
