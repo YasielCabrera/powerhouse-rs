@@ -388,6 +388,7 @@ if (hosts) {
     "interop/*.test.{ts,mjs}",
     "crates/ph-*/js/*.test.mjs",
     "crates/ph-*/tests/*.test.mjs",
+    "scripts/*.test.mjs",
     "scripts/load/*.test.mjs",
   ]).sort();
   if (!files.length) throw Error("Missing interop tests");

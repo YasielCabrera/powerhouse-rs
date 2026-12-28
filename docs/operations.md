@@ -754,7 +754,7 @@ Operations of any size that are already on the server reach every client through
 
 ### Keep a server running
 
-**Run each server under a supervisor** that starts it again after an exit, such as systemd, Docker with a restart policy or Kubernetes. The exit code is 0 after a normal stop, and 1 if the server failed or another process took its store, so a policy such as `on-failure` works, too. A server with [its own `main`](applications.md#run-and-build-the-apps-of-a-project) from an earlier version can need a change for this. Use `/health` to decide about a restart and `/ready` to decide about traffic. A liveness check on `/ready` would restart a healthy server during every outage of the database.
+**Run each server under a supervisor** that starts it again after an exit, such as systemd, Docker with a restart policy or Kubernetes. The exit code is 0 after a normal stop, and 1 if the server failed or another process took its store, so a policy such as `on-failure` works, too. A server with [its own `main`](applications.md#run-the-apps-of-a-project) from an earlier version can need a change for this. Use `/health` to decide about a restart and `/ready` to decide about traffic. A liveness check on `/ready` would restart a healthy server during every outage of the database.
 
 ### What a start does
 
