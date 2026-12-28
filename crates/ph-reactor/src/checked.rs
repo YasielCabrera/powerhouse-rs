@@ -15,8 +15,14 @@ use std::{
     },
 };
 
-/// More answers than a few pages have. Beyond it the answers are forgotten.
-const LIMIT: usize = 16 * 1024;
+/// More answers than the largest push needs. Beyond it the answers are
+/// forgotten. A server with little memory keeps fewer, and checks the others
+/// of such a push again. Both numbers fill the table of the map.
+const LIMIT: usize = if cfg!(target_arch = "wasm32") {
+    56 * 1024
+} else {
+    112 * 1024
+};
 /// How many checks one task makes.
 #[cfg(not(target_arch = "wasm32"))]
 const CHUNK: usize = 16;
@@ -24,6 +30,8 @@ const CHUNK: usize = 16;
 /// The person of a valid delegation, or why the signature is refused.
 type Answer = Result<Option<String>, SignatureError>;
 type Question = [u8; 32];
+/// The same in little space.
+type Kept = Result<Option<Box<str>>, Box<SignatureError>>;
 
 fn question(key: &DocumentKey, action: &Action) -> Option<Question> {
     let content = serde_json::to_vec(&(&key.document_id, &key.branch, action)).ok()?;
@@ -32,11 +40,11 @@ fn question(key: &DocumentKey, action: &Action) -> Option<Question> {
 
 #[derive(Default)]
 pub(crate) struct Checked {
-    answers: Mutex<HashMap<Question, Answer>>,
+    answers: Mutex<HashMap<Question, Kept>>,
     made: AtomicU64,
 }
 impl Checked {
-    fn answers(&self) -> MutexGuard<'_, HashMap<Question, Answer>> {
+    fn answers(&self) -> MutexGuard<'_, HashMap<Question, Kept>> {
         self.answers.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn ask(&self, key: &DocumentKey, action: &Action) -> Answer {
@@ -48,8 +56,13 @@ impl Checked {
         if answers.len() >= LIMIT {
             answers.clear();
         }
-        answers.insert(question, answer);
+        let answer = answer.map(|person| person.map(Into::into));
+        answers.insert(question, answer.map_err(Box::new));
     }
+}
+fn answer(kept: Kept) -> Answer {
+    kept.map(|person| person.map(Into::into))
+        .map_err(|error| *error)
 }
 
 impl Reactor {
@@ -71,7 +84,7 @@ impl Reactor {
                 known => known.cloned(),
             }
         };
-        known.unwrap_or_else(|| {
+        known.map(answer).unwrap_or_else(|| {
             let answer = self.0.checked.ask(key, action);
             if answer.is_ok() {
                 self.0.checked.keep(question, answer.clone());
@@ -89,7 +102,9 @@ impl Reactor {
             }
             known
         });
-        known.unwrap_or_else(|| self.0.checked.ask(key, action))
+        known
+            .map(answer)
+            .unwrap_or_else(|| self.0.checked.ask(key, action))
     }
     /// Check the signatures of a page on all executors. `verify_received` then
     /// has its answers. It still decides about each row.
@@ -126,5 +141,31 @@ impl Reactor {
         #[cfg(target_arch = "wasm32")]
         let _ = rows;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_answers_of_the_largest_push_stay() {
+        assert!(size_of::<(Question, Kept)>() <= 56);
+        let checked = Checked::default();
+        let question = |n: usize| {
+            let mut question = [0; 32];
+            question[..8].copy_from_slice(&n.to_le_bytes());
+            question
+        };
+        for n in 0..100_000 {
+            checked.keep(question(n), Ok(None));
+        }
+        assert_eq!(checked.answers().len(), 100_000);
+        for n in 100_000..200_000 {
+            checked.keep(question(n), Ok(Some("person".into())));
+            assert!(checked.answers().len() <= LIMIT);
+        }
+        let last = checked.answers().remove(&question(199_999)).map(answer);
+        assert_eq!(last, Some(Ok(Some("person".into()))));
     }
 }

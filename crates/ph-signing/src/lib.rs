@@ -11,6 +11,10 @@ use ph_wire::Action;
 pub use ph_wire::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, PoisonError},
+};
 
 mod curve;
 mod refusal;
@@ -329,7 +333,25 @@ fn check(doc: &str, branch: &str, action: &Action, signed_by: curve::Check) -> C
     }
 }
 
+/// The keys of the last signatures. Most operations of a page have the same
+/// few keys. TypeScript keeps as many.
+static KEYS: Mutex<BTreeMap<Box<str>, VerifyingKey>> = Mutex::new(BTreeMap::new());
+const KEPT_KEYS: usize = 1024;
+
 fn verifying_key(did: &str) -> Option<VerifyingKey> {
+    let keys = || KEYS.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = keys().get(did).copied();
+    known.or_else(|| {
+        let key = decoded_key(did)?;
+        let mut keys = keys();
+        if keys.len() >= KEPT_KEYS {
+            keys.clear();
+        }
+        keys.insert(did.into(), key);
+        Some(key)
+    })
+}
+fn decoded_key(did: &str) -> Option<VerifyingKey> {
     let encoded = did.strip_prefix(DID_PREFIX).filter(|e| e.len() <= 50)?;
     let bytes = bs58::decode(encoded).into_vec().ok()?;
     if bytes.len() != 35 {
@@ -341,6 +363,29 @@ fn verifying_key(did: &str) -> Option<VerifyingKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_known_key_is_the_decoded_one() {
+        let bytes = |n: usize| {
+            let mut secret = [1; 32];
+            secret[..8].copy_from_slice(&n.to_be_bytes());
+            secret
+        };
+        for n in 0..KEPT_KEYS + 5 {
+            let key = SigningKey::from_slice(&bytes(n)).unwrap();
+            let point = key.verifying_key().to_encoded_point(true);
+            let did = bs58::encode([&P256_PREFIX, point.as_bytes()].concat()).into_string();
+            let did = format!("{DID_PREFIX}{did}");
+            for _ in 0..2 {
+                assert_eq!(verifying_key(&did).as_ref(), Some(key.verifying_key()));
+            }
+            let other = did.replace(&did[did.len() - 1..], "0");
+            assert_eq!(verifying_key(&other), None);
+            let keys = KEYS.lock().unwrap();
+            assert!(keys.len() <= KEPT_KEYS);
+            assert!(!keys.contains_key(other.as_str()));
+        }
+    }
 
     /// The operations of the released contract, as they are and with each part
     /// of the signature changed.
