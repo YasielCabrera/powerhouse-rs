@@ -754,7 +754,28 @@ The app stays small for these reasons. Keep them in mind when you write an edito
 - **The program has no driver for PostgreSQL.** An app of your own that keeps its store there turns on the feature `postgres` of `ph-desktop`.
 - **The program exports no functions.** The linker of macOS otherwise keeps the names of all of them, which are 4 MB here. An app of your own gets this with the same [build script](../crates/ph-desktop/build.rs).
 
-On Ubuntu 24.04 (arm64, one run on a hosted computer, without a graphics card and with a display of one pixel per point) the same command gave 36.9 MB for the program, 55 MB of memory after the start, 118 MB with the large drive and also after the scroll, and 1.6 ms for a frame of the scroll. The command is written for Windows too, but nobody has run it there yet.
+On Ubuntu 24.04 (arm64, one run on a hosted computer, without a graphics card and with a display of one pixel per point) the same command gave 36.9 MB for the program, 55 MB of memory after the start, 118 MB with the large drive and also after the scroll, and 1.6 ms for a frame of the scroll.
+
+On Windows 11 (build 26300) with an Intel Core i7-1165G7, its built-in graphics and a display of 1.25 pixels per point, the middle values of three runs on 2026-12-28 were these. Other programs used two of the eight threads all the time.
+
+| Number | Windows |
+| --- | --- |
+| Size of the program | 41.9 MB |
+| Start until the first frame, with an existing profile | 293 ms (265 to 707) |
+| Memory after the start | 51.5 MB (51.4 to 51.7) |
+| Processor during a minute without input | 0.36 % of a core (0.31 to 0.49) |
+| Frames during that minute | 0 |
+| Start with a drive of 10,000 documents | 3.6 s (3.5 to 3.8) |
+| Memory with this drive | 79.7 MB (79.4 to 83.2) |
+| Memory at the end of a scroll through it | 84.7 MB (84.4 to 88.8) |
+| Memory 10 seconds later | 81.2 MB (80.6 to 85.3) |
+| Frame during this scroll | 1.5 ms |
+| Slowest 5% of these frames | 2.4 ms (2.4 to 2.5) |
+| Start with a document of 20,000 operations | 287 ms (286 to 298) |
+| First page of its revision history | 57 ms (52 to 63) |
+| Memory with this page open | 54.4 MB (54.2 to 63.9) |
+
+Windows counts the time of a processor in steps of 15.6 ms, so its value without input is rough. A count of the processor cycles gave 0.2 %. About half of it is a thread of the graphics driver, which wakes about 70 times a second. The other half is the app, which looks four times a second whether another start of the same profile wants its window.
 
 The nightly checks fail when the memory, the size or the number of frames is above its limit on Linux arm64. A limit is the measured value in [the file of the limits](../scripts/load/desktop.mjs) and 10 % more for the memory, or 5 % more for the size. Ten frames in the minute without input are permitted, because the system can ask for some. The times are printed and never fail, because hosted computers are slow in different ways. It also has values for macOS arm64. Change a limit only together with the reason for the growth.
 
