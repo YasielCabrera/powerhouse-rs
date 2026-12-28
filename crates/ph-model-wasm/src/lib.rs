@@ -286,6 +286,7 @@ fn embedded(guest: Arc<Guest>, description: Value) -> Result<Vec<Model>> {
                 serde_json::from_value::<Transition>(response).map_err(fault)
             },
         )?
+        .without_context()
         .with_host_input_validation()
         .with_input_validator(move |operation, input| {
             let result = validation.invoke(json!({
@@ -371,7 +372,8 @@ impl WasmOptions {
                 guest.invoke(json!({
                 "method":"reduce","kind":action["type"],"state":state,"input":action["input"]
             })).map(Transition::new)
-            })?;
+            })?
+            .without_context();
         schema::verify(&model, &description)?;
         Ok(model)
     }

@@ -1,14 +1,16 @@
 //! An edit that is older than the newest operation must give what a replay of
-//! the whole history gives, without that replay. An action that the server
-//! makes itself should not be older at all.
+//! the whole history gives, without that replay. The same is true for an undo.
+//! An action that the server makes itself should not be older at all.
 use crate::host::{Folder, Host};
 use anyhow::{Context, Result};
 use ph_model::{DomainError, Model, ModelBuilder, ModelType, Registry};
-use ph_reactor::{Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Store, is_replay};
+use ph_reactor::{
+    Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Store, View, is_replay,
+};
 use ph_signing::{Identity, User};
 use ph_store::{embedded::EmbeddedStore, segments::Segments};
 use ph_wire::{
-    AUTH, Coordinates, GLOBAL, LOCAL, Operation, Row, millis_iso, parse_millis, timestamp,
+    AUTH, Coordinates, GLOBAL, HEADER, LOCAL, Operation, Row, millis_iso, parse_millis, timestamp,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -49,6 +51,23 @@ fn mix(factor: i64, calls: &Arc<AtomicUsize>) -> Result<Model> {
         .build()?;
     Ok(model)
 }
+/// The result also depends on the other scope, as in a JavaScript model.
+fn linked(calls: &Arc<AtomicUsize>) -> Result<Model> {
+    let base = mix(31, calls)?;
+    let definition = base.definition().clone();
+    let model = Model::new(definition, 1, move |state, action, context| {
+        let other = match action["scope"] == LOCAL {
+            true => GLOBAL,
+            false => LOCAL,
+        };
+        let other = context["state"][other]["n"].as_i64().unwrap_or_default();
+        let mut next = base.reduce(state, action, context)?;
+        let own = next.state["n"].as_i64().unwrap_or_default();
+        next.state["n"] = json!((own + 3 * other) % 1_000_003);
+        Ok(next)
+    })?;
+    Ok(model)
+}
 fn open(interval: u32, calls: &Arc<AtomicUsize>) -> Result<Reactor> {
     open_over(Arc::new(MemoryStore::default()), interval, 31, calls)
 }
@@ -58,10 +77,13 @@ fn open_over(
     factor: i64,
     calls: &Arc<AtomicUsize>,
 ) -> Result<Reactor> {
+    open_model(store, json!({"interval":interval}), mix(factor, calls)?)
+}
+fn open_model(store: Arc<dyn Store>, keyframes: Value, model: Model) -> Result<Reactor> {
     let mut registry = Registry::new();
-    registry.register_all([mix(factor, calls)?, ph_system_models::group()?])?;
+    registry.register_all([model, ph_system_models::group()?])?;
     let config = Config {
-        keyframes: serde_json::from_value(json!({"default":{"interval":interval}}))?,
+        keyframes: serde_json::from_value(json!({"default":keyframes}))?,
         ..Config::default()
     };
     // Every account in these tests is the one that the signature names.
@@ -256,9 +278,17 @@ async fn an_edit_from_before_a_segment_is_like_any_late_edit() -> Result<()> {
     plain.execute(&key, next).await?.ensure_success()?;
     let document = r.local().require(&key).await?;
     assert_eq!(document, plain.local().require(&key).await?);
+    // An undo of one of the last edits needs none either.
+    let undo = r.local().undo_group(&key, GLOBAL, false).await?;
+    let undo = Action::new("RETRACT", json!({"target":undo[0]}));
+    let undo = vec![signed(&who, &key, now + 1, undo)?];
+    r.execute(&key, undo.clone()).await?.ensure_success()?;
     assert_eq!(folder.reads.load(SeqCst), 0);
+    plain.execute(&key, undo).await?.ensure_success()?;
+    let document = r.local().require(&key).await?;
+    assert_eq!(document, plain.local().require(&key).await?);
 
-    // One belongs among the new operations. 100 operations are after the second
+    // One belongs among the new operations. 101 operations are after the second
     // one, and more than 1,000 after the last one, which `maxRewind` does not
     // allow.
     for (at, allowed) in [(11_505, true), (11_005, true), (505, false)] {
@@ -292,6 +322,60 @@ async fn an_edit_from_before_a_segment_is_like_any_late_edit() -> Result<()> {
     assert_eq!(r.history(&key).await?.streams, before.streams);
     assert_eq!(r.rebuild(&key).await?, r.local().require(&key).await?);
     assert!(r.check().await?.problems.is_empty());
+    Ok(())
+}
+
+/// An edit, its undo and its redo, again and again. Each of them starts at one
+/// of the last keyframes.
+#[tokio::test]
+async fn an_undo_costs_less_than_a_replay() -> Result<()> {
+    const INTERVAL: usize = 10;
+    for reads_other_scopes in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let model = match reads_other_scopes {
+            true => linked(&calls)?,
+            false => mix(31, &calls)?,
+        };
+        let store = Arc::new(MemoryStore::default());
+        let r = open_model(store, json!({"interval":INTERVAL}), model)?;
+        let key = r.create(KIND, Creation::default()).await?;
+        let key = key.document().await?.key();
+        let edit = |by: usize| Action::new("FOLD", json!({"by":by}));
+        for n in 0..300 {
+            r.execute(&key, vec![edit(n)]).await?;
+        }
+        let view = r.local();
+        for n in 0..10 {
+            // Each retraction reduces the rows before it again, so a tail with
+            // many of them costs more.
+            for by in 0..2 * INTERVAL + n {
+                r.execute(&key, vec![edit(by)]).await?;
+            }
+            let before = r.local().require(&key).await?.state;
+            for redo in [false, true] {
+                calls.store(0, SeqCst);
+                let targets = view.undo_group(&key, GLOBAL, redo).await?;
+                assert_eq!(targets.len(), 1);
+                let action = Action::new("RETRACT", json!({"target":targets[0]}));
+                let job = r.execute(&key, vec![action]).await?;
+                job.ensure_applied()?;
+                let count = calls.load(SeqCst);
+                assert!(count < 8 * INTERVAL, "{count} reductions");
+                let after = r.local().require(&key).await?.state;
+                assert_eq!(after == before, redo);
+            }
+            // The GraphQL API and the packages count the steps.
+            calls.store(0, SeqCst);
+            let undo = vec![Action::new("UNDO", json!({"count":2}))];
+            let undo = view.expand_retractions(&key, undo).await?;
+            assert_eq!(undo[0].len(), 2);
+            let count = calls.load(SeqCst);
+            assert!(count < 8 * INTERVAL, "{count} reductions");
+        }
+        let before = r.local().require(&key).await?;
+        r.check().await?.passed()?;
+        assert_eq!(r.rebuild(&key).await?, before);
+    }
     Ok(())
 }
 
@@ -390,30 +474,43 @@ fn person(name: &str) -> Identity {
 struct Twins {
     late: Reactor,
     full: Reactor,
+    /// The reductions of each one.
+    calls: [Arc<AtomicUsize>; 2],
 }
 impl Twins {
-    fn new(interval: u32) -> Result<Self> {
+    fn over(keyframes: Value, model: impl Fn(&Arc<AtomicUsize>) -> Result<Model>) -> Result<Self> {
+        let calls: [Arc<AtomicUsize>; 2] = Default::default();
+        let open = |keyframes: Value, calls: &Arc<AtomicUsize>| {
+            let store = Arc::new(MemoryStore::default());
+            open_model(store, keyframes, model(calls)?)
+        };
         Ok(Self {
-            late: open(interval, &Default::default())?,
-            full: open(u32::MAX, &Default::default())?,
+            late: open(keyframes, &calls[0])?,
+            full: open(json!({"interval":u32::MAX}), &calls[1])?,
+            calls,
         })
+    }
+    fn new(interval: u32) -> Result<Self> {
+        Self::over(json!({"interval":interval}), |calls| mix(31, calls))
     }
     /// Continue with what `change` makes of the stores.
     async fn reopen(self, interval: u32, factor: i64, change: impl Fn(&mut Value)) -> Result<Self> {
-        let again = async |r: &Reactor, interval| {
+        let again = async |r: &Reactor, interval, calls: &Arc<AtomicUsize>| {
             let mut image = r.store().export().await?;
             for event in &mut image.events {
                 change(&mut event.payload);
             }
             let store = Arc::new(MemoryStore::resume(image)?);
-            open_over(store, interval, factor, &Default::default())
+            open_over(store, interval, factor, calls)
         };
         Ok(Self {
-            late: again(&self.late, interval).await?,
-            full: again(&self.full, u32::MAX).await?,
+            late: again(&self.late, interval, &self.calls[0]).await?,
+            full: again(&self.full, u32::MAX, &self.calls[1]).await?,
+            calls: self.calls,
         })
     }
-    async fn arrive(&self, key: &DocumentKey, kind: &str, actions: Vec<Action>) -> Result<()> {
+    /// Whether the store with keyframes needed fewer reductions.
+    async fn arrive(&self, key: &DocumentKey, kind: &str, actions: Vec<Action>) -> Result<bool> {
         let rows = actions.into_iter().map(|action| Row {
             context: Coordinates {
                 document_id: key.document_id.clone(),
@@ -425,10 +522,15 @@ impl Twins {
             operation: Operation::new(key, action),
         });
         let rows: Vec<_> = rows.collect();
+        for calls in &self.calls {
+            calls.store(0, SeqCst);
+        }
         for r in [&self.late, &self.full] {
             r.ingest("peer", &rows).await?.ensure_success()?;
         }
-        self.compare(key).await
+        let [late, full] = [&self.calls[0], &self.calls[1]].map(|calls| calls.load(SeqCst));
+        self.compare(key).await?;
+        Ok(late < full)
     }
     async fn compare(&self, key: &DocumentKey) -> Result<()> {
         let (late, full) = (&self.late, &self.full);
@@ -515,6 +617,248 @@ async fn late_edits_keep_the_permissions_of_their_authors() -> Result<()> {
     Ok(())
 }
 
+/// What a client gets for its actions. The IDs of the new retractions differ,
+/// so their places stand for them.
+async fn expanded(view: &View, key: &DocumentKey, actions: &[Action]) -> Value {
+    let groups = match view.expand_retractions(key, actions.to_vec()).await {
+        Ok(groups) => groups,
+        Err(error) => return json!(format!("{error:#}")),
+    };
+    let sizes: Vec<_> = groups.iter().map(Vec::len).collect();
+    let every: Vec<_> = groups.into_iter().flatten().collect();
+    let names = every.iter().map(|action| {
+        let target = &action.input["target"];
+        let place = every.iter().position(|other| *target == other.id);
+        json!([action.kind, target, place]).to_string()
+    });
+    let mut names: Vec<_> = names.collect();
+    for (at, action) in every.iter().enumerate() {
+        for name in &mut names {
+            *name = name.replace(&action.id, &format!("#{at}"));
+        }
+    }
+    json!([sizes, names])
+}
+
+/// Edits, undo, redo and other retractions in a random order. Some are late,
+/// some come before their target, and a guest may not change everything.
+#[tokio::test]
+async fn retractions_give_the_result_of_a_full_replay() -> Result<()> {
+    let guest = person("guest");
+    // Whether the model reads the other scope, whether the document has edits
+    // there, and its permissions. The guest may only edit some states then.
+    let when = json!({"gt":[{"attr":"doc.global.n"},{"lit":400_000}]});
+    let cases = [
+        (false, true, Some(None)),
+        (false, true, Some(Some(when))),
+        (false, true, None),
+        (true, false, None),
+        (true, true, None),
+    ];
+    let cases = cases.into_iter().cycle().take(10);
+    for (seed, (reads, both, permissions)) in (0..).zip(cases) {
+        let mut dice = Dice(seed);
+        let keyframes = match seed < 5 {
+            true => json!({"interval":3}),
+            false => json!({"interval":4,"keep":3}),
+        };
+        let twins = match reads {
+            true => Twins::over(keyframes, linked)?,
+            false => Twins::over(keyframes, |calls| mix(31, calls))?,
+        };
+        let owner = twins.late.identity().clone();
+        let key = twins.create(KIND).await?;
+        let start = parse_millis(&timestamp())? + 1_000;
+        if let Some(when) = permissions {
+            let mut init = grants(&owner, json!({"address":guest.user().address}));
+            if let Some(when) = when {
+                init.input["grants"][1]["where"] = when;
+            }
+            let init = signed(&owner, &key, start, init)?;
+            twins.arrive(&key, KIND, vec![init]).await?;
+        }
+        let views = [&twins.late, &twins.full].map(|r| r.local().unrestricted());
+        let mut known: Vec<(&str, String)> = vec![];
+        let mut waiting: Vec<Action> = vec![];
+        let mut shorter = 0;
+        for n in 0..70 {
+            if dice.roll(20) == 0 {
+                let editor = json!({"preferredEditor":format!("editor-{n}")});
+                let editor = Action::scoped(HEADER, "SET_PREFERRED_EDITOR", editor);
+                let editor = signed(&owner, &key, start + 10 * n, editor)?;
+                twins.arrive(&key, KIND, vec![editor]).await?;
+            }
+            let who = [&owner, &owner, &guest][dice.roll(3) as usize];
+            let scope = if both && dice.roll(3) == 0 {
+                LOCAL
+            } else {
+                GLOBAL
+            };
+            let offset = if dice.roll(5) == 0 { dice.roll(150) } else { 0 };
+            let at = (start + 10 * n + 9 - offset).max(start + 1);
+            let step = dice.roll(10);
+            let target = match step {
+                4..=6 => {
+                    let redo = step == 6;
+                    let targets = views[0].undo_group(&key, scope, redo).await?;
+                    assert_eq!(targets, views[1].undo_group(&key, scope, redo).await?);
+                    targets.first().map(|id| (scope, id.clone()))
+                }
+                7 if !known.is_empty() => {
+                    let (place, id) = known[dice.roll(known.len() as u64) as usize].clone();
+                    // Sometimes the target is in another scope.
+                    let place = if dice.roll(4) == 0 { scope } else { place };
+                    Some((place, id))
+                }
+                8 => {
+                    let action = fold(who, &key, scope, at, dice.roll(100))?;
+                    let target = (scope, action.id.clone());
+                    waiting.push(action);
+                    Some(target)
+                }
+                _ => None,
+            };
+            let action = match target {
+                Some((scope, target)) => {
+                    let retract = Action::scoped(scope, "RETRACT", json!({"target":target}));
+                    signed(who, &key, at, retract)?
+                }
+                None if step == 9 && !waiting.is_empty() => waiting.remove(0),
+                None => fold(who, &key, scope, at, dice.roll(100))?,
+            };
+            let place = if action.scope == LOCAL { LOCAL } else { GLOBAL };
+            known.push((place, action.id.clone()));
+            let undoes = action.kind == "RETRACT";
+            let fewer = twins.arrive(&key, KIND, vec![action]).await?;
+            shorter += usize::from(undoes && fewer);
+            for scope in [GLOBAL, LOCAL] {
+                let targets = views[0].targets(&key, scope).await?;
+                assert_eq!(targets, views[1].targets(&key, scope).await?, "{seed} {n}");
+            }
+
+            // A client can send several steps together with other actions.
+            let (place, id) = known[dice.roll(known.len() as u64) as usize].clone();
+            let undo = Action::scoped(place, "UNDO", json!({"count":1 + dice.roll(3)}));
+            let redo = Action::scoped(place, "REDO", json!({}));
+            let mut edit = fold(&owner, &key, place, start, 1)?;
+            match dice.roll(3) {
+                // An earlier retraction names this one, or it is there already.
+                0 => edit.id = id.clone(),
+                1 if !waiting.is_empty() => edit = waiting[0].clone(),
+                _ => (),
+            }
+            let retract = Action::scoped(place, "RETRACT", json!({"target":id}));
+            let batch = match dice.roll(5) {
+                0 => vec![undo],
+                1 => vec![redo],
+                2 => vec![edit, undo, redo],
+                3 => vec![retract, redo],
+                _ => vec![undo, retract, edit, redo],
+            };
+            let got = expanded(&views[0], &key, &batch).await;
+            let expected = expanded(&views[1], &key, &batch).await;
+            assert_eq!(got, expected, "{seed} {n}");
+        }
+        // A model that reads both scopes needs every operation.
+        assert!(shorter > 0 || (reads && both), "{seed}");
+        for r in [&twins.late, &twins.full] {
+            let before = r.local().require(&key).await?;
+            assert!(r.check().await?.problems.is_empty());
+            assert_eq!(r.rebuild(&key).await?, before);
+        }
+    }
+    Ok(())
+}
+
+/// A target can be older than the keyframe of the last undo.
+#[tokio::test]
+async fn a_redo_after_an_old_retraction_belongs_to_it() -> Result<()> {
+    let who = person("owner");
+    let twins = Twins::new(4)?;
+    let key = twins.create(KIND).await?;
+    let start = parse_millis(&timestamp())? + 1_000;
+    let mut ids = vec![];
+    for n in 0..20 {
+        let action = fold(&who, &key, GLOBAL, start + n, n)?;
+        ids.push(action.id.clone());
+        twins.arrive(&key, KIND, vec![action]).await?;
+    }
+    let undo = twins.late.local().undo_group(&key, GLOBAL, false).await?;
+    let undo = Action::new("RETRACT", json!({"target":undo[0]}));
+    let undo = signed(&who, &key, start + 100, undo)?;
+    twins.arrive(&key, KIND, vec![undo]).await?;
+    let old = Action::new("RETRACT", json!({"target":ids[0]}));
+    let batch = [old.clone(), Action::new("REDO", json!({}))];
+    for r in [&twins.late, &twins.full] {
+        let groups = r.local().expand_retractions(&key, batch.to_vec()).await?;
+        assert_eq!(groups[1][0].input["target"], old.id);
+    }
+    Ok(())
+}
+
+/// The other scope has all the edits, or nobody undid one of them.
+#[tokio::test]
+async fn a_search_without_a_result_costs_at_most_one_replay() -> Result<()> {
+    let who = person("owner");
+    let twins = Twins::new(4)?;
+    let key = twins.create(KIND).await?;
+    let start = parse_millis(&timestamp())? + 1_000;
+    for n in 0..60 {
+        let action = fold(&who, &key, LOCAL, start + n, n)?;
+        twins.arrive(&key, KIND, vec![action]).await?;
+    }
+    let (r, calls) = (&twins.late, &twins.calls[0]);
+    calls.store(0, SeqCst);
+    r.replay(&key).await?;
+    let whole = calls.load(SeqCst);
+    let view = r.local();
+    for (scope, redo, most) in [(GLOBAL, false, whole), (LOCAL, true, whole / 3)] {
+        calls.store(0, SeqCst);
+        assert!(view.undo_group(&key, scope, redo).await?.is_empty());
+        let count = calls.load(SeqCst);
+        assert!(count <= most, "{scope}: {count} of {whole}");
+        let kind = if redo { "REDO" } else { "UNDO" };
+        let action = vec![Action::scoped(scope, kind, json!({}))];
+        calls.store(0, SeqCst);
+        let error = view.expand_retractions(&key, action).await.unwrap_err();
+        assert!(format!("{error:#}").contains("no applicable"), "{error:#}");
+        let count = calls.load(SeqCst);
+        assert!(count <= most, "{scope}: {count} of {whole}");
+    }
+    Ok(())
+}
+
+/// A client gets the same refusal for a target that is not there, or that is
+/// undone already.
+#[tokio::test]
+async fn a_refused_undo_has_the_error_of_a_full_replay() -> Result<()> {
+    let who = person("owner");
+    let twins = Twins::new(4)?;
+    let key = twins.create(KIND).await?;
+    let start = parse_millis(&timestamp())? + 1_000;
+    let mut ids = vec![];
+    for n in 0..20 {
+        let action = fold(&who, &key, GLOBAL, start + n, n)?;
+        ids.push(action.id.clone());
+        twins.arrive(&key, KIND, vec![action]).await?;
+    }
+    let retract = |at: i64, target: &str| {
+        let action = Action::new("RETRACT", json!({"target":target}));
+        signed(&who, &key, start + at, action)
+    };
+    let undo = retract(100, &ids[18])?;
+    twins.arrive(&key, KIND, vec![undo]).await?;
+    for (target, reason) in [(&*ids[18], "target-retracted"), ("other", "target-missing")] {
+        let action = retract(200, target)?;
+        for r in [&twins.late, &twins.full] {
+            let error = r.execute(&key, vec![action.clone()]).await.unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+    twins.compare(&key).await
+}
+
 /// An earlier version did not store the account of a signer in the copies of
 /// an operation that a late edit moves.
 #[tokio::test]
@@ -580,7 +924,7 @@ async fn a_late_edit_after_another_reducer_replays_everything() -> Result<()> {
 
 /// The nodes of this drive are apart from its state, also in a keyframe.
 #[tokio::test]
-async fn late_edits_of_a_document_drive_give_the_result_of_a_full_replay() -> Result<()> {
+async fn late_edits_and_undos_of_a_document_drive_give_the_result_of_a_full_replay() -> Result<()> {
     use ph_system_models::document_drive;
     let open = |interval: u32| {
         let mut registry = Registry::new();
@@ -602,6 +946,7 @@ async fn late_edits_of_a_document_drive_give_the_result_of_a_full_replay() -> Re
         let first = first.map(|op| op.action.clone()).collect();
         plain.execute(&key, first).await?;
         let start = parse_millis(&timestamp())? + 1_000;
+        let mut live: Vec<String> = vec![];
         for n in 0..60 {
             let id = format!("n{}", dice.roll(12));
             let name = format!("Name {}", dice.roll(3));
@@ -613,6 +958,12 @@ async fn late_edits_of_a_document_drive_give_the_result_of_a_full_replay() -> Re
                 _ => ("SET_DRIVE_NAME", json!({"name":name})),
             };
             let mut action = Action::new(kind, input);
+            if live.len() > 2 && dice.roll(6) == 0 {
+                let target = live.remove(live.len() - 1 - dice.roll(2) as usize);
+                action = Action::new("RETRACT", json!({"target":target}));
+            } else {
+                live.push(action.id.clone());
+            }
             let at = start + 10 * n + dice.roll(60) - 30;
             action.timestamp_utc_ms = millis_iso(at.max(start))?;
             who.sign(&key.document_id, &mut action, "")?;

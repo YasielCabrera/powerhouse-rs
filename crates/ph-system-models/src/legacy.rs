@@ -102,5 +102,5 @@ where
         }
         Ok(next)
     })?;
-    Ok(model.with_raw_dispatch())
+    Ok(model.with_raw_dispatch().without_context())
 }

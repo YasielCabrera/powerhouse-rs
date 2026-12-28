@@ -459,7 +459,7 @@ pub fn model() -> Result<Model> {
             reduce(declared()?, state, action)
         })?;
         // Another thread can be first. Every caller then gets that one.
-        let _ = MODEL.set(model.with_raw_dispatch());
+        let _ = MODEL.set(model.with_raw_dispatch().without_context());
     }
     MODEL
         .get()

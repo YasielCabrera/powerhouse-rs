@@ -3,7 +3,7 @@
 //! belongs to the prefix, so an operation that sorts before it needs a replay.
 use crate::{
     Delta, Document, Evidence, GroupMark, History, Projection, Replay, ReplayOptions, Targets,
-    upgrades::is_migration,
+    retraction::unmet, upgrades::is_migration,
 };
 use anyhow::{Context, Result};
 use ph_wire::{
@@ -112,7 +112,8 @@ impl Checkpoint {
         }
         Ok(())
     }
-    /// Go on after these rows. It then has no checksum yet.
+    /// Go on after these rows. It then has no checksum yet. The prefix must not
+    /// have the target of a retraction that these rows lack.
     pub(crate) fn follow(
         &mut self,
         rows: &[Operation],
@@ -120,6 +121,10 @@ impl Checkpoint {
     ) -> Result<()> {
         for row in rows {
             self.cover(&row.action)?;
+        }
+        for (scope, target) in unmet(rows.iter().map(|row| &row.action)) {
+            let targets = self.forward.entry(scope.into()).or_default();
+            targets.insert(target.into());
         }
         self.groups = groups;
         self.checksum.clear();
@@ -169,29 +174,12 @@ impl Checkpoint {
             through_action: None,
             options,
             forward: BTreeMap::new(),
-            groups,
+            groups: BTreeMap::new(),
             checksum: String::new(),
             unsealed: false,
         };
-        for op in &p.rows {
-            checkpoint.cover(&op.action)?;
-            if op.action.kind == "RETRACT"
-                && let Some(target) = op.action.input["target"].as_str()
-            {
-                checkpoint
-                    .forward
-                    .entry(op.action.scope.clone())
-                    .or_default()
-                    .insert(target.into());
-            }
-        }
-        for op in &p.rows {
-            if let Some(ids) = checkpoint.forward.get_mut(&op.action.scope) {
-                ids.remove(&op.action.id);
-            }
-        }
-        checkpoint.forward.retain(|_, v| !v.is_empty());
-        checkpoint.checksum = checkpoint.seal(&p.document, &p.targets)?;
+        checkpoint.follow(&p.rows, groups)?;
+        checkpoint.seal_for(&p.document, &p.targets)?;
         Ok(Some(checkpoint))
     }
     pub fn valid(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> bool {
@@ -233,15 +221,21 @@ impl Checkpoint {
                 && self.forward == current.forward
                 && self.valid(doc, targets))
     }
+    /// Whether the result of the prefix is all that these new actions need.
     pub fn can_append(&self, options: ReplayOptions, actions: &[Action]) -> bool {
+        !actions.is_empty()
+            && actions.iter().all(|a| a.kind != "RETRACT")
+            && self.precedes(options, actions)
+    }
+    /// Whether all of these actions sort after the prefix, and it says nothing
+    /// about them yet. A retraction among them can still change the prefix.
+    pub fn precedes(&self, options: ReplayOptions, actions: &[Action]) -> bool {
         self.options == options
-            && !actions.is_empty()
             && actions.iter().all(|a| {
                 matches!(a.scope.as_str(), DOCUMENT | GLOBAL | LOCAL)
                     && !matches!(
                         a.kind.as_str(),
-                        "RETRACT"
-                            | "UNDO"
+                        "UNDO"
                             | "REDO"
                             | "CREATE_DOCUMENT"
                             | "UPGRADE_DOCUMENT"
@@ -255,11 +249,13 @@ impl Checkpoint {
                                     .as_ref()
                                     .is_some_and(|last| compare_ids(&a.id, last).is_gt()))
                     })
-                    && !self
-                        .forward
-                        .get(&a.scope)
-                        .is_some_and(|ids| ids.contains(&a.id))
+                    && !self.awaits(a)
             })
+    }
+    /// Whether a retraction in the prefix names this action, which is not there.
+    pub fn awaits(&self, action: &Action) -> bool {
+        let named = self.forward.get(&action.scope);
+        named.is_some_and(|ids| ids.contains(&action.id))
     }
 }
 /// A prepared suffix only contains new physical rows and their observations.

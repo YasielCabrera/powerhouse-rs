@@ -622,7 +622,8 @@ impl Declaration {
                 .get(name)
                 .ok_or_else(|| ModelError::Invalid(format!("unknown operation {name}")))?;
             method(state, action, ctx)
-        })?;
+        })?
+        .without_context();
         Arc::make_mut(&mut model.contract).predicates = package;
         model
             .contract
