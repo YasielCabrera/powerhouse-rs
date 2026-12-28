@@ -350,6 +350,10 @@ impl Permissions {
     }
 }
 impl Access for Permissions {
+    fn version(&self) -> Option<u64> {
+        // Both only move up, so each change of one of them moves the sum.
+        self.versions().map(|now| now.rules + now.links)
+    }
     fn versions(&self) -> Option<AccessVersion> {
         let links = match &self.2 {
             Some(index) => index.version().ok()?,
