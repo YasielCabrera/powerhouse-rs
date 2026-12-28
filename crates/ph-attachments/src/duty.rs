@@ -177,6 +177,11 @@ impl Service {
                 }
                 // Nobody tells this server about the end of such an upload.
                 result.soonest = Some(now);
+                // The check of another server decides, also after the end of
+                // the reservation.
+                if pending.is_checked(now) {
+                    continue;
+                }
             }
             let expires = parse_millis(&pending.reservation.expires_at_utc)?;
             if expires > now {

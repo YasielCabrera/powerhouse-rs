@@ -38,6 +38,8 @@ export async function bucket() {
       const source = decodeURIComponent(from).replace(/^\/?[^/]*\//, "");
       const found = objects.get(source);
       if (!found) return [404, ""];
+      const expected = headers["x-amz-copy-source-if-match"];
+      if (expected && expected !== etag(found.data)) return [412, ""];
       const text = put(key, found.data);
       return [200, `<CopyObjectResult>${text}</CopyObjectResult>`];
     }
@@ -64,6 +66,8 @@ export async function bucket() {
       etag: etag(data),
       "last-modified": time.toUTCString(),
     };
+    if (headers["x-amz-checksum-mode"] === "ENABLED")
+      more["x-amz-checksum-sha256"] = checksum(data);
     // What a signed address says about the file.
     for (const name of ["content-type", "content-disposition"]) {
       const value = query.get("response-" + name);
