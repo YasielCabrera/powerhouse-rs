@@ -4,7 +4,7 @@ use crate::Verb;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -22,7 +22,11 @@ pub struct Sources {
     pub hidden: Hidden,
     /// Producer folder and member key → actual output document.
     pub outputs: BTreeMap<(String, String), Value>,
+    /// Finds the outputs of a running host that `outputs` does not have, by
+    /// its folder and the member key of the token.
+    pub running: Option<Running>,
 }
+pub type Running = Box<dyn Fn(&str, Option<&str>) -> Result<Value>>;
 
 /// Values of variables, to keep them out of messages. A value can be a secret,
 /// so an output shows the name of its variable instead.
@@ -144,6 +148,7 @@ impl Sources {
         let mut resolver = Resolver {
             sources: self,
             stack: vec![],
+            found: BTreeMap::new(),
             remaining: 100_000,
         };
         resolver.render(input, 0)?.context("empty host expression")
@@ -178,6 +183,8 @@ fn plain(value: Value) -> Value {
 struct Resolver<'a> {
     sources: &'a Sources,
     stack: Vec<Frame>,
+    /// All tokens of one host read the same answer of a running host.
+    found: BTreeMap<(String, Option<String>), Value>,
     remaining: usize,
 }
 
@@ -190,22 +197,33 @@ impl Resolver<'_> {
             .context("unbound map element")
     }
     /// What the host in this folder tells to others.
-    fn outputs(&self, host: &str, member: Option<&str>) -> Result<&Value> {
-        let mut given = self
-            .sources
+    fn outputs(&mut self, host: &str, member: Option<&str>) -> Result<&Value> {
+        let sources = self.sources;
+        let mut given = sources
             .outputs
             .iter()
             .filter(|((folder, key), _)| folder == host && member.is_none_or(|m| key == m));
-        let (_, outputs) = given.next().with_context(|| {
+        if let Some((_, outputs)) = given.next() {
+            ensure!(
+                given.next().is_none(),
+                "ambiguous output from {host}, select a member"
+            );
+            return Ok(outputs);
+        }
+        let running = sources.running.as_ref().with_context(|| {
             format!(
                 "the outputs of the host {host:?} are not known here. Add them to the JSON file of --outputs"
             )
         })?;
-        ensure!(
-            given.next().is_none(),
-            "ambiguous output from {host}, select a member"
-        );
-        Ok(outputs)
+        Ok(
+            match self
+                .found
+                .entry((host.to_owned(), member.map(String::from)))
+            {
+                Entry::Occupied(found) => found.into_mut(),
+                Entry::Vacant(place) => place.insert(running(host, member)?),
+            },
+        )
     }
     fn render(&mut self, input: &Value, depth: u32) -> Result<Option<Value>> {
         ensure!(

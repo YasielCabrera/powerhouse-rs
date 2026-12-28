@@ -683,6 +683,107 @@ fn a_site_gets_the_ids_of_the_drives_and_the_plain_value_of_an_escape() {
     assert_eq!(*name, "${projectRoot}");
 }
 
+/// A host reads the outputs of another one that runs, without a file of them.
+/// They also have the drive that the package of a plugin declares.
+#[test]
+fn a_site_uses_the_outputs_of_a_running_server() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path();
+    let write = |name: &str, text: &str| fs::write(folder.join(name), text).unwrap();
+    let host = |name: &str, runner: Value, config: Value| {
+        let export = json!({
+            "format": "ph-host-export", "version": 1, "name": name, "members": {},
+            "project": {"name": "team", "root": "/project"},
+            "host": {"name": name, "runner": runner, "config": config},
+        });
+        write(&format!("{name}.json"), &export.to_string());
+    };
+    let module = |name: &str| format!("@powerhousedao/ph-cli/runners/{name}");
+    let read = |path: Value| json!({"$output": {"host": "api", "path": path}});
+    let site = |slug: &str| {
+        let drive = read(json!(["drives", slug, "url"]));
+        let config = json!({"drives": {"defaultDrives": [{"url": drive, "name": "Notes"}]}});
+        host("web", json!({"module": module("connect")}), config);
+    };
+    let plugin = r#"export const plugin = {
+        name: "notes",
+        contributions: { drives: [{ slug: "notes", name: "Notes", projectHash: true }] },
+    };"#;
+    let mut package = ph_packages::PackageManifest::new("@team/notes");
+    write("plugin.mjs", plugin);
+    let artifact = ph_packages::Artifact::capture(folder, "plugin.mjs").unwrap();
+    package.artifacts.push(artifact);
+    package.extensions.push(ph_packages::ExtensionEntry {
+        kind: "plugin".into(),
+        export: "plugin".into(),
+        path: "plugin.mjs".into(),
+        options: json!({"module": "@team/notes"}),
+    });
+    write("powerhouse.json", &json!(package).to_string());
+    let runner = json!({"module": module("switchboard"), "plugins": ["@team/notes"]});
+    host("api", runner, json!({}));
+    site("notes");
+
+    let check = |more: &[&str], others: &str| {
+        let run = ["run", "web.json", "--connect", "site.zip", "--check"];
+        let mut command = command(folder, &[&run[..], more].concat());
+        command.env("PH_OUTPUT_DATA_DIRS", others);
+        outcome(command)
+    };
+    let missing = |(output, error): (String, String)| {
+        assert!(output.is_empty(), "{output}");
+        assert!(error.contains("Start it first: ph-rs run api."), "{error}");
+    };
+    missing(check(&[], ""));
+
+    let start = [
+        "--memory",
+        "--package",
+        "powerhouse.json",
+        "run",
+        "api.json",
+    ];
+    let start = [&start[..], &["--port", "0", "--user-data", "data"]].concat();
+    let server = Server::start(command(folder, &start));
+    let record = fs::read(folder.join("data/.ph/run/api.json")).unwrap();
+    let record: Value = serde_json::from_slice(&record).unwrap();
+    let drives = &record["outputs"]["drives"];
+    let slugs: Vec<_> = drives.as_object().unwrap().keys().collect();
+    assert_eq!(slugs, ["notes", "powerhouse"]);
+    let url = drives["notes"]["url"].as_str().unwrap();
+    let path = url.split_once("/d/").unwrap().1;
+    let id = &server.read(&format!("/d/{path}"))["id"];
+    assert_eq!(drives["notes"]["id"], *id);
+
+    // A site that was built for these outputs.
+    write(
+        "outputs.json",
+        &json!({"api": record["outputs"]}).to_string(),
+    );
+    let inspect = ["host", "inspect", "web.json", "--outputs", "outputs.json"];
+    let (output, error) = outcome(command(folder, &inspect));
+    let inspected: Value = serde_json::from_str(&output).expect(&error);
+    let public = &inspected["connect"];
+    assert_eq!(public["connect"]["drives"]["defaultDrives"][0]["url"], url);
+    fs::create_dir(folder.join("site")).unwrap();
+    write("site/index.html", "<!doctype html><title>Team</title>");
+    write("site/powerhouse.config.json", &public.to_string());
+    let pack = ["connect", "pack", "site", "-o", "site.zip"];
+    outcome(command(folder, &pack));
+
+    missing(check(&[], ""));
+    for (more, others) in [(&["--user-data", "data"][..], ""), (&[], "data")] {
+        let (output, error) = check(more, others);
+        assert!(!output.is_empty(), "{error}");
+    }
+    site("note");
+    let (_, error) = check(&[], "data");
+    assert!(
+        error.contains("drives.note. At this level is: notes"),
+        "{error}"
+    );
+}
+
 /// The error about workflows without an administrator is a set of instructions.
 /// Follow them literally, in an empty folder.
 #[test]

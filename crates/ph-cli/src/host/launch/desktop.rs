@@ -273,7 +273,7 @@ impl Package {
             "--port needs --tauri for packaging. Check a host with ph-rs run HOST --check"
         );
         // The installed app starts with this verb, so it has those plugins.
-        let (export, deployment, hidden) = run.load(Verb::Run)?;
+        let (export, deployment, hidden) = run.load(Verb::Run, false)?;
         let built = self.package(run, options, export, deployment);
         built.map_err(|error| hidden.error(error))
     }

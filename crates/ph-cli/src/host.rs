@@ -1,7 +1,7 @@
 use crate::shared::{self, uses};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
-use ph_host::{Deployment, Export, Hidden, Sources, Verb};
+use ph_host::{Deployment, Export, Hidden, Running, Sources, Verb};
 use ph_identity::AuthorizationPolicy;
 use serde_json::{Value, json};
 mod launch;
@@ -128,8 +128,14 @@ impl Input {
     }
     /// Resolve a host. The names of its variables take the place of their
     /// values in every message.
-    fn deploy(&self, export: &Export, verb: Verb) -> Result<(Deployment, Hidden)> {
+    fn deploy(
+        &self,
+        export: &Export,
+        verb: Verb,
+        running: Option<Running>,
+    ) -> Result<(Deployment, Hidden)> {
         let mut sources = self.sources()?;
+        sources.running = running;
         sources.verb = verb;
         sources.shell = Some(|name| std::env::var(name).ok());
         let hidden = sources.hidden.clone();
@@ -139,7 +145,7 @@ impl Input {
     /// The host and what a server of its project would not have.
     fn deployment(&self, packages: &[PathBuf]) -> Result<(Deployment, Hidden)> {
         let (mut deployment, hidden) =
-            self.deploy(&Export::read(&fs::read(&self.file)?)?, Verb::Run)?;
+            self.deploy(&Export::read(&fs::read(&self.file)?)?, Verb::Run, None)?;
         if let Some(server) = &deployment.switchboard {
             let project = self.folder();
             let found = Supplied::with_project(project, packages)

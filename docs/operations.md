@@ -45,7 +45,7 @@ ph-rs host import desktop.json --project-root "$PROJECT" \
 
 The exporter is the package `@powerhousedao/host-core` that Node finds from the project, or else from its `@powerhousedao/ph-cli`. This works with npm and pnpm. `--source PATH` or `PH_TS_SOURCE` names a prepared TypeScript checkout instead and always wins. `ph-rs run NAME` and `ph-rs dev NAME` use the same exporter.
 
-Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. Use `--outputs producers.json` for consumer inputs. `ph-rs host resolve expression.json` resolves a token template independently. Neither command installs packages. [Supply the models and packages](#models-and-packages-of-a-host) of the project with `--package`.
+Read `deployment/deployment.json` for notices. The deployment contains only the relevant `switchboard.json`, `desktop.json` and public `connect.json` files. These two commands do not look for running hosts. Use `--outputs producers.json` for the [outputs of other hosts](#outputs-and-escapes-of-a-host-file). `ph-rs host resolve expression.json` resolves a token template independently. Neither command installs packages. [Supply the models and packages](#models-and-packages-of-a-host) of the project with `--package`.
 
 To start the host directly, provide the JSON export or substitute the host name in its trusted project. Use `--connect site.zip --connect-sha256 HEX` for a prebuilt site or `--app PATH` to compile the host's Connect member. The [reusable shell](connect.md#reuse-the-connect-shell) also works here. Leave both options off for a server without a site. A compound host shares one HTTP origin.
 
@@ -85,6 +85,20 @@ An entry in `runner.plugins` with a `verbs` list works only for those verbs, and
 ### Outputs and escapes of a host file
 
 A member can use the outputs of the Switchboard of its host with `$output`, such as `drives.SLUG.url` and `drives.SLUG.id`. A server creates its drives, so nobody knows their ids before the first start. `host inspect` and the files of `host import` have `${drive:SLUG}` instead. The server replaces it when it serves the site, and refuses to start with a site that needs a drive of another server. As in TypeScript, a drive with a `remote` has no outputs.
+
+A host without members reads the outputs of another host that runs. Start the producer first:
+
+```sh
+ph-rs run api
+ph-rs run web --connect site.zip   # in a second terminal
+```
+
+- `ph-rs run` and `ph-rs dev` look in the run records of the project. `{ host: "api" }` finds the host from the folder `hosts/api`, or a member from this folder in a compound host. With `member`, it finds only that member.
+- A JSON export has no folders, so the host must have the same name as its folder.
+- The start fails when no such host runs, or when more than one does. The error names them and the command to use.
+- With a data folder for each host, list the folders of the others in `PH_OUTPUT_DATA_DIRS`, separated as in `PATH`.
+- `--outputs producers.json` is an object of host names and outputs, and it wins over a running host. An installer needs it, because `ph-rs run HOST build` does not read running hosts.
+- A page on another port also needs [`server.origins`](#addresses-browsers-and-proxies) on the server.
 
 `endpoints.mcp` exists only with the MCP plugin. Without it, a property that reads this output is left out. Every other output that does not exist is an error.
 
