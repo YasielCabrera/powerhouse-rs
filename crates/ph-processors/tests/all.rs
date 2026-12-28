@@ -4,6 +4,7 @@ mod drives;
 #[path = "common/every.rs"]
 mod every;
 mod idle;
+mod independent;
 mod moves;
 mod revisions;
 mod upgrade;

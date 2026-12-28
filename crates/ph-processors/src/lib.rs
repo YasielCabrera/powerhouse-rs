@@ -1,5 +1,6 @@
 //! Durable processor execution for native and browser Reactors. The host
 //! provides a processor and controls which services it is allowed to call.
+mod air;
 mod drives;
 #[cfg(test)]
 extern crate self as ph_processors;
@@ -9,7 +10,7 @@ mod earlier;
 mod every;
 pub use drives::RecordStatus;
 mod factory;
-pub use factory::{DriveFactory, FactoryHost, HandlerFailed, TablesConflict};
+pub use factory::{DriveFactory, FactoryHost, GuestEnded, HandlerFailed, TablesConflict};
 mod handover;
 pub use handover::{Handover, Installation, Succession};
 mod inspection;

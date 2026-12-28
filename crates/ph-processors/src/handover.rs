@@ -66,7 +66,7 @@ impl Handover {
         }
         let left = || end.saturating_duration_since(Instant::now());
         for old in old.iter().filter(|old| old.name() == runner.name()) {
-            match timeout(left(), old.exclusive.clone().lock_owned()).await {
+            match timeout(left(), old.stopped()).await {
                 Ok(paused) => self.paused.push(paused),
                 Err(_) => return Ok(()),
             }

@@ -119,7 +119,7 @@ impl Runner {
         self.change_drive(drive, None).await
     }
     async fn change_drive(&self, key: &str, drive: Option<Drive>) -> Result<()> {
-        let _exclusive = self.exclusive.lock().await;
+        let _exclusive = self.stopped().await;
         let mut lease = self.acquire().await?;
         let changed = async {
             let (mut revision, mut cp, _) = self.enter(&mut lease).await?;

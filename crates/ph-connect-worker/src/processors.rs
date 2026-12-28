@@ -111,6 +111,11 @@ mod guest {
             // The owner built the module, and it has no server policy.
             Ok(Value::Null)
         }
+        /// They share one PGlite, which has one session, and nobody can end a
+        /// handler here. So no handler waits for another one in its own time.
+        fn places(&self) -> usize {
+            1
+        }
         async fn request(&self, payload: Value, _: Duration) -> Result<Value> {
             self.reactor.check_author()?;
             let result = invoke(self.host, payload.to_string())

@@ -748,7 +748,7 @@ A separate class of the Worker, `Tables`, has the connections, so the rows do no
 
 - **Each statement runs in a transaction**, because the pool gives the connection to another caller after it. So `CREATE INDEX CONCURRENTLY`, `VACUUM`, `LISTEN`, cursors and other things that need a session do not work. Use `db.transaction()` and never `BEGIN` or `COMMIT` in SQL of your own.
 - **A transaction has 30 seconds.** Then the server rolls it back, and the error names the limit.
-- A package has at most 4 connections at once, and all packages together 16. A call waits up to 10 seconds for one.
+- A package has at most 4 connections at once, and all packages together 16. A call waits up to 10 seconds for one. Up to 2 processors of a factory work at the same time.
 - An answer has at most 8 MiB of rows.
 - Values have the types of `pg`: `count(*)` is a string, a date is a `Date` in UTC, and `bytea` is a `Buffer`. An `interval` is an object without the methods of `pg`.
 

@@ -162,7 +162,7 @@ async function openServer({ url, schema, name }) {
   const { target, optional } = connection(url);
   const pool = new pg.Pool({
     ...target,
-    max: 4,
+    max: 8,
     connectionTimeoutMillis: 5000,
     application_name: "powerhouse-package/" + name,
   });

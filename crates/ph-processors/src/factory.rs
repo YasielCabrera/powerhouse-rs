@@ -2,7 +2,7 @@
 //! one set of processors per drive, and each of them gets the operations of the
 //! whole server that its filter selects. Rust keeps their filters, positions
 //! and failures, and asks the guest only to run a handler.
-use crate::{Result, Value, json};
+use crate::{Result, Value, air::PLACES, json};
 use anyhow::ensure;
 use ph_drive::DRIVE;
 use ph_rt::async_trait;
@@ -10,8 +10,13 @@ use std::{collections::BTreeSet, time::Duration};
 
 /// The handlers of one factory. A handler that throws is an answer,
 /// `{"error": message}`. With `"conflict": true` it is a [`TablesConflict`],
-/// and not the fault of the handler. An `Err` means that the host cannot run it now: the
-/// record is not parked, and the delivery is tried again.
+/// and not the fault of the handler. An `Err` means that the host cannot run it
+/// now: the record is not parked, and the delivery is tried again.
+///
+/// A processor has one call at a time, but several processors of the factory
+/// can have theirs at the same time. `object` in the description of a processor
+/// is the name of its object, and a delivery has the same name. If the object
+/// still works, `busy` is the name in the delivery that it works for.
 #[async_trait]
 pub trait FactoryHost: Send + Sync {
     fn factory(&self) -> &DriveFactory;
@@ -43,6 +48,16 @@ pub trait FactoryHost: Send + Sync {
     async fn ready(&self) -> Result<()> {
         Ok(())
     }
+    /// How many processors can work at the same time.
+    fn places(&self) -> usize {
+        PLACES
+    }
+    /// Whether the guest still answers while a call is over its limit, and no
+    /// other call can be the one that it waited for. If not, the call gets a
+    /// second try without the others.
+    async fn answers(&self) -> bool {
+        true
+    }
     async fn request(&self, payload: Value, limit: Duration) -> Result<Value>;
 }
 
@@ -55,6 +70,18 @@ impl std::fmt::Display for HandlerFailed {
     }
 }
 impl std::error::Error for HandlerFailed {}
+
+/// The guest ended during a call. Each call that it had can be the reason, so
+/// this one runs again without the others. If the guest then ends again, that
+/// parks its record.
+#[derive(Debug)]
+pub struct GuestEnded(pub String);
+impl std::fmt::Display for GuestEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for GuestEnded {}
 
 /// Another transaction was in the way of the one that has the rows of a
 /// delivery. The database took all of it back, and usually takes it when it

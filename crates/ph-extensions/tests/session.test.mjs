@@ -154,3 +154,117 @@ test("a processor and its tables move together", async () => {
   const { error } = await deliver(9, 10, { check: true, head: 10 });
   assert.match(error, /Clear and replay the processor/);
 });
+
+test("processors that run side by side read a state once", async () => {
+  const read = recentStates();
+  const ends = [];
+  const load = () =>
+    new Promise((resolve, reject) => ends.push({ resolve, reject }));
+  const settled = () => new Promise((resolve) => setImmediate(resolve));
+  const both = [read("a", load), read("a", load)];
+  await settled();
+  assert.equal(ends.length, 1);
+  ends[0].resolve({ state: "one" });
+  assert.deepEqual(await Promise.all(both), ["one", "one"]);
+  // The first request ended before its answer. The other one asks itself.
+  const first = assert.rejects(read("b", load), /gone/);
+  const second = read("b", load);
+  await settled();
+  ends[1].reject(new Error("gone"));
+  await first;
+  await settled();
+  ends[2].resolve({ state: "two" });
+  assert.equal(await second, "two");
+  assert.equal(await read("b", load), "two");
+  assert.equal(ends.length, 3);
+});
+
+test("a processor that works for one drive tells the others", async () => {
+  let end;
+  const got = [];
+  const processor = {
+    onOperations(operations) {
+      got.push(operations[0].context.ordinal);
+      return new Promise((resolve) => (end = resolve));
+    },
+    onDisconnect() {},
+  };
+  const session = processorSession({
+    create: () => () => [{ processor }],
+    call: async () => undefined,
+  });
+  const names = {};
+  for (const id of ["one", "two"]) {
+    const { records } = await session.openDrive({
+      drive: { id, branch: "main" },
+    });
+    names[id] = records[0].object;
+  }
+  assert.equal(names.one, names.two);
+  const deliver = (id, ordinal, object) =>
+    session.deliver({
+      drive: { id, branch: "main" },
+      slot: "0",
+      rows: [row(ordinal)],
+      object,
+    });
+  const first = deliver("one", 1, "a name from an earlier process");
+  // It is busy from the moment at which it begins to read.
+  const { busy, error } = await deliver("two", 2, names.two);
+  assert.equal(busy, "a name from an earlier process");
+  assert.match(error, /ProcessorBusy/);
+  while (!end) await new Promise((resolve) => setImmediate(resolve));
+  end();
+  assert.deepEqual(await first, { delivered: 1 });
+  const second = deliver("two", 2);
+  end = undefined;
+  while (!end) await new Promise((resolve) => setImmediate(resolve));
+  end();
+  assert.deepEqual(await second, { delivered: 1 });
+  assert.deepEqual(got, [1, 2]);
+});
+
+test("a new process runs the factory once for each drive", async () => {
+  const made = [];
+  const got = [];
+  let created = 0;
+  const session = processorSession({
+    async create() {
+      const first = ++created === 1;
+      await undefined;
+      if (first) throw new Error("too late");
+      return async (drive) => {
+        made.push(drive.id);
+        await undefined;
+        return [0, 1].map((slot) => ({
+          processor: {
+            onOperations: () => void got.push([drive.id, slot]),
+            onDisconnect() {},
+          },
+        }));
+      };
+    },
+    call: async () => undefined,
+  });
+  // The host knows the drives already, so it opens none of them again.
+  const deliver = (id, slot) =>
+    session.deliver({
+      drive: { id, branch: "main" },
+      slot,
+      rows: [row(1)],
+    });
+  const all = () =>
+    Promise.all([
+      deliver("one", "0"),
+      deliver("one", "1"),
+      deliver("two", "0"),
+      deliver("two", "1"),
+    ]);
+  // Only the request that failed gets the error. The others try it again.
+  const [failed, ...others] = await all();
+  assert.equal(failed.error, "too late");
+  for (const answer of others) assert.deepEqual(answer, { delivered: 1 });
+  assert.equal(created, 2);
+  assert.deepEqual(made.sort(), ["one", "two"]);
+  assert.equal(got.length, 3);
+});
