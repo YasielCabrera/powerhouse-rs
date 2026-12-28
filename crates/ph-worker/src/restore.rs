@@ -260,7 +260,7 @@ impl Fill for Archive {
             // Each page is a transaction, and the store lets others go on between
             // them.
             let mut page = ph_store::Export::next(&mut reader).await?;
-            page.lines.retain(|line| !SyncManager::is_manifest(line));
+            SyncManager::prepare_restore(&mut page.lines)?;
             let place = serde_json::to_value(reader.place())?;
             import.add_noted(page.lines, place).await?;
             if let Some(head) = page.head {

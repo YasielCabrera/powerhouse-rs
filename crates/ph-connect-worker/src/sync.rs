@@ -1,5 +1,5 @@
 use super::*;
-use ph_rt::async_trait;
+use ph_rt::{async_trait, duty::Budget};
 use ph_sync::{Envelope, Page, Poll, Remote, Role, Touch, Touched, Transport};
 use ph_sync_graphql::Graphql;
 use std::{collections::BTreeMap, future::Future, sync::Mutex, time::Duration};
@@ -207,7 +207,9 @@ impl Service {
                     self.sync.greet(&target, &peer).await?;
                     Value::Null
                 } else if args[2] == true {
-                    json!(self.sync.sync_after_restore(&target, &peer, limit).await?)
+                    let budget = Budget::unlimited();
+                    let first = self.sync.sync_after_restore(&target, &peer, limit, &budget);
+                    json!(first.await?)
                 } else {
                     json!(self.sync.sync(&target, &peer, limit).await?)
                 }

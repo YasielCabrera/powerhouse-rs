@@ -1,6 +1,7 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use ph_reactor::MemoryStore;
+use ph_rt::duty::Budget;
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Reactor, Subject};
 use ph_sync::{
     Envelope, Filter, Manifest, Page, Poll, Remote, Role, SyncManager, Touch, Touched, Transport,
@@ -604,7 +605,9 @@ async fn backup_predating_a_remote_ack_reboots_without_losing_either_edit() -> R
     assert_eq!(before.progress, unchanged.progress);
     assert!(unchanged.replacement_id.is_none());
 
-    requester.sync_after_restore(&remote, &peer, TIME).await?;
+    requester
+        .sync_after_restore(&remote, &peer, TIME, &Budget::unlimited())
+        .await?;
     let rebound = requester.load(Role::Request, &remote.id).await?;
     assert_ne!(rebound.transport_id(), remote.id);
     assert_eq!(rebound.info().pending, 0);
@@ -627,6 +630,92 @@ async fn backup_predating_a_remote_ack_reboots_without_losing_either_edit() -> R
         ids,
         ["common", "draft after restore", "later", "server saw this"]
     );
+    Ok(())
+}
+
+/// The peer does not send again what the lost store had confirmed.
+/// A server that announces this key.
+struct WithKey(ph_sync::LocalPeer, Option<&'static str>);
+#[async_trait]
+impl Transport for WithKey {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        let mut response = self.0.touch(input).await?;
+        response.manifest.as_mut().unwrap().app_key = self.1.map(Into::into);
+        Ok(response)
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        self.0.poll(input).await
+    }
+    async fn push(&self, page: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+        self.0.push(page, revision).await
+    }
+}
+
+#[tokio::test]
+async fn a_backup_from_before_a_received_edit_gets_that_edit_again() -> Result<()> {
+    // A TypeScript server without an identity has no key.
+    for key in [Some("server"), None] {
+        restore_with(key).await?;
+    }
+    Ok(())
+}
+async fn restore_with(key: Option<&'static str>) -> Result<()> {
+    let (host, server) = app()?;
+    let (old, previous) = app()?;
+    let drive = host.create_named(ph_examples::DRIVE, "Backup").await?;
+    let doc = host
+        .drive(&drive.key())
+        .create(ph_examples::SPRINT, "Field trip", None)
+        .await?;
+    let remote = Remote::drive("laptop", &drive.header.id);
+    let peer = WithKey(server.peer(user()), key);
+    previous.sync(&remote, &peer, TIME).await?;
+    let backup = old.reactor().store().export().await?;
+    let goal = |goal: &str| Action::new("SET_GOAL", json!({"goal":goal}));
+    host.apply(&doc.key(), goal("after the backup")).await?;
+    previous.sync(&remote, &peer, TIME).await?;
+    previous.sync(&remote, &peer, TIME).await?;
+
+    let (restored, requester) = app()?;
+    let mut lines = backup.into_export()?;
+    let mut copy = restored.reactor().store().begin_import().await?;
+    let head = loop {
+        let mut page = lines.next().await?;
+        SyncManager::prepare_restore(&mut page.lines)?;
+        copy.add(page.lines).await?;
+        if let Some(head) = page.head {
+            break head;
+        }
+    };
+    copy.finish(head).await?;
+    requester.recover().await?;
+    if key.is_some() {
+        // It can be another server, so nothing changes until someone decides.
+        let other = WithKey(server.peer(user()), Some("other"));
+        for _ in 0..2 {
+            let error = requester
+                .sync_after_restore(&remote, &other, TIME, &Budget::unlimited())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("ChannelRestoreRefusedError"));
+        }
+    }
+    requester
+        .sync_after_restore(&remote, &peer, TIME, &Budget::unlimited())
+        .await?;
+    let doc = restored.read().require(&doc.key()).await?;
+    assert_eq!(doc.state[GLOBAL]["goal"], "after the backup");
+    let first = requester.load(Role::Request, &remote.id).await?.info();
+    assert!(first.replacement_id.is_some());
+
+    // The next start is a normal one.
+    let restarted = SyncManager::new(restored.reactor().clone());
+    let again = restarted
+        .sync_after_restore(&remote, &peer, TIME, &Budget::unlimited())
+        .await?;
+    assert_eq!((again.received, again.pushed), (0, 0));
+    let second = restarted.load(Role::Request, &remote.id).await?.info();
+    assert_eq!(second.replacement_id, first.replacement_id);
     Ok(())
 }
 
@@ -669,7 +758,7 @@ async fn a_future_ack_cannot_skip_pending_work_even_during_restore() -> Result<(
     };
     assert!(
         local
-            .sync_after_restore(&remote, &invalid, TIME)
+            .sync_after_restore(&remote, &invalid, TIME, &Budget::unlimited())
             .await
             .unwrap_err()
             .to_string()
@@ -696,7 +785,7 @@ async fn a_future_ack_cannot_skip_pending_work_even_during_restore() -> Result<(
             change_key,
         };
         let error = local
-            .sync_after_restore(&remote, &forged, TIME)
+            .sync_after_restore(&remote, &forged, TIME, &Budget::unlimited())
             .await
             .unwrap_err();
         assert!(error.to_string().contains(if change_key {
@@ -709,7 +798,9 @@ async fn a_future_ack_cannot_skip_pending_work_even_during_restore() -> Result<(
         assert_eq!(after.pending, before.pending);
         assert_eq!(after.replacement_id, None);
     }
-    let resumed = local.sync_after_restore(&remote, &peer, TIME).await?;
+    let resumed = local
+        .sync_after_restore(&remote, &peer, TIME, &Budget::unlimited())
+        .await?;
     assert_eq!((resumed.pushed, resumed.pending), (0, 0));
     Ok(())
 }

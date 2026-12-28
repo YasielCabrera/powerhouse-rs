@@ -12,7 +12,13 @@ use ph_sync::{Exchange, Remote, SyncManager};
 use ph_sync_graphql::Graphql;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 use tokio::sync::Mutex;
 
 /// The name in the log, which filters of operators use.
@@ -74,6 +80,7 @@ impl Peer {
             manager: manager.clone(),
             attachments,
             transfers: Default::default(),
+            met: Default::default(),
         })
     }
 }
@@ -85,6 +92,9 @@ pub struct PeerSession {
     manager: SyncManager,
     attachments: Option<Replica>,
     transfers: Arc<Mutex<Option<Transfers>>>,
+    /// Whether an exchange succeeded. Before that, the store can be an older
+    /// copy than the peer knows.
+    met: Arc<AtomicBool>,
 }
 /// A large file can take longer than one exchange of operations.
 struct Transfers {
@@ -168,10 +178,17 @@ impl PeerSession {
         budget: &Budget,
     ) -> Result<SyncReport> {
         let started = Instant::now();
-        let operations = self
-            .manager
-            .sync_within(&self.remote, &self.transport, timeout, budget)
-            .await?;
+        let (remote, transport) = (&self.remote, &self.transport);
+        let operations = if self.met.load(Relaxed) {
+            let work = self.manager.sync_within(remote, transport, timeout, budget);
+            work.await?
+        } else {
+            let first = self
+                .manager
+                .sync_after_restore(remote, transport, timeout, budget);
+            first.await?
+        };
+        self.met.store(true, Relaxed);
         let service = self.attachments.as_ref();
         let mut transferring = false;
         let attachments = if let Some(service) = service.filter(|_| !operations.paused) {

@@ -258,10 +258,8 @@ impl SyncManager {
         transport: &dyn Transport,
         restored: bool,
     ) -> Result<Option<String>> {
-        let same = |a: &Option<Manifest>, b: &Option<Manifest>| {
-            let key = |m: &Option<Manifest>| m.as_ref().and_then(|m| m.app_key.clone());
-            key(a).is_some() && key(a) == key(b)
-        };
+        let key = |m: &Option<Manifest>| m.as_ref().and_then(|m| m.app_key.clone());
+        let known = key(&ch.peer);
         let mut touch = remote.touch(self);
         touch.id = ch.transport_id().to_owned();
         let mut reply = transport.touch(touch.clone()).await?;
@@ -269,17 +267,27 @@ impl SyncManager {
         // A backup can predate a push that this same peer has committed.
         // Its ack is invalid for the restored queue. Never skip any of the
         // local queue, even when all of its positions fall under that ack.
+        // A backup can also predate operations that came from the peer, which
+        // does not send again what the lost store confirmed. Only the restore
+        // itself can tell that.
+        let announced = key(&reply.manifest);
+        let replaced = known.is_some() && known != announced;
+        let ahead = reply.ack_ordinal > ch.progress.emitted && known.is_some() && !replaced;
         if restored
-            && reply.ack_ordinal > ch.progress.emitted
+            && (ch.restored || ahead)
             && ch.last_exchange_at.is_some()
             && !ch.is_local_port()
-            && same(&ch.peer, &reply.manifest)
         {
+            // Not every server has a key.
+            ensure!(
+                !replaced,
+                "ChannelRestoreRefusedError: the server has another key than at the time of the backup. Check its address, or connect to it with another channel name"
+            );
             ensure!(ch.staged == 0, "UnprocessedInbox");
             touch.id = uuid::Uuid::new_v4().to_string();
             let fresh = transport.touch(touch.clone()).await?;
             ensure!(
-                fresh.success && fresh.ack_ordinal == 0 && same(&fresh.manifest, &ch.peer),
+                fresh.success && fresh.ack_ordinal == 0 && key(&fresh.manifest) == announced,
                 "ChannelRestoreRefusedError"
             );
             // Install the new binding and a full rescan in a single guarded
@@ -296,6 +304,7 @@ impl SyncManager {
             ch.unconfirmed = Default::default();
             reply = fresh;
         }
+        ch.restored &= !restored;
         let revision = reply.manifest.as_ref().map(|m| m.revision.clone());
         ch.negotiate(reply.manifest)?;
         // A new start can confirm later rows, but it lost the ones before them.
@@ -365,13 +374,25 @@ impl SyncManager {
         timeout: Duration,
         budget: &Budget,
     ) -> Result<Exchange> {
+        self.observed(remote, transport, timeout, false, budget)
+            .await
+    }
+
+    async fn observed(
+        &self,
+        remote: &Remote,
+        transport: &dyn Transport,
+        timeout: Duration,
+        restored: bool,
+        budget: &Budget,
+    ) -> Result<Exchange> {
         let observed = self.observe(&remote.id);
         let transport = Stoppable {
             transport,
             stop: budget.stop(),
         };
         let result = self
-            .exchange(remote, &transport, timeout, false, budget)
+            .exchange(remote, &transport, timeout, restored, budget)
             .await;
         // The end of this host is not a failure of the peer.
         if result.is_ok() || !budget.stop().is_cancelled() {
@@ -391,7 +412,8 @@ impl SyncManager {
         Ok(!ch.catch_up.is_empty() || ch.outbox.iter().any(|p| !p.taken))
     }
 
-    /// First exchange after opening a saved profile or restoring a backup.
+    /// As [`SyncManager::sync_within`], for the first exchange after opening a
+    /// saved profile or restoring a backup.
     /// A previously negotiated peer may have progressed beyond that image.
     /// In that case restart on a new empty transport channel, keeping the
     /// configured remote, endpoint, filter, and signed operations intact.
@@ -401,14 +423,10 @@ impl SyncManager {
         remote: &Remote,
         transport: &dyn Transport,
         timeout: Duration,
+        budget: &Budget,
     ) -> Result<Exchange> {
-        let observed = self.observe(&remote.id);
-        let budget = Budget::unlimited();
-        let result = self
-            .exchange(remote, transport, timeout, true, &budget)
-            .await;
-        observed.end(&result);
-        result
+        self.observed(remote, transport, timeout, true, budget)
+            .await
     }
 
     async fn exchange(
