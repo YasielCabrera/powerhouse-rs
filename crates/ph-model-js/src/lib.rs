@@ -49,6 +49,10 @@ pub struct NodeOptions {
     /// The calls of a workflow piece after which another process gets the next
     /// one. Nothing else uses it.
     pub max_requests: u32,
+    /// A replay sends many operations in one message, which ends after this
+    /// time. The edits of all other documents with a model of this process wait
+    /// for it.
+    pub batch: Duration,
     /// End the process after this time without a call. The next call starts it
     /// again, which takes a part of a second. None keeps it.
     pub idle: Option<Duration>,
@@ -123,6 +127,7 @@ impl Default for NodeOptions {
             max_frame_bytes: 16 * 1024 * 1024,
             heap_mb: 256,
             max_requests: 1000,
+            batch: Duration::from_millis(100),
             idle: None,
             output: Output::Log,
             package: None,
