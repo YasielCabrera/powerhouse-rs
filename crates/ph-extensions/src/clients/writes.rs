@@ -70,6 +70,23 @@ async fn evaluate(ctx: &RequestContext, args: &Value) -> Result<Value> {
     Ok(json!(ctx.evaluate_actions(&key, &candidates).await?))
 }
 
+/// Create a document with its place in another one. A piece learns itself
+/// whether the other document took the change.
+pub(super) async fn create_in(
+    ctx: &RequestContext,
+    args: &Value,
+    parent: &DocumentKey,
+    changes: Vec<Action>,
+    document: &Value,
+) -> Result<Value> {
+    let drafts = std::slice::from_ref(document);
+    let (link, mut children) = match of_piece(args) {
+        true => ctx.submit_drafts(parent, changes, drafts).await?,
+        false => ctx.link_drafts(parent, changes, drafts).await?,
+    };
+    let child = children.pop().context("missing child receipt")?;
+    composite(ctx, args, child, vec![link], None).await
+}
 async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
     let document = match args.get("document") {
         Some(doc) => doc.clone(),
@@ -89,16 +106,9 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
     if let Some(parent) = parent {
         let target = required(&document["header"], "id")?;
         let action = ph_sdk::Relationship::new(&parent, target, "child").action("ADD_RELATIONSHIP");
-        let (link, mut children) = ctx.link_drafts(&parent, vec![action], &[document]).await?;
-        composite(
-            ctx,
-            children.pop().context("missing create job")?,
-            vec![link],
-            None,
-        )
-        .await
+        create_in(ctx, args, &parent, vec![action], &document).await
     } else {
-        receipt(ctx, ctx.create_draft(&document).await?).await
+        receipt(ctx, args, ctx.create_draft(&document).await?).await
     }
 }
 
@@ -200,7 +210,7 @@ pub(super) async fn service(ctx: &RequestContext, op: &str, args: &Value) -> Res
                 )
                 .await?;
             return Ok(
-                json!({"removed":receipt(ctx,removed).await?,"added":receipt(ctx,added).await?}),
+                json!({"removed":receipt(ctx,args,removed).await?,"added":receipt(ctx,args,added).await?}),
             );
         }
         "delete" => {
@@ -219,11 +229,11 @@ pub(super) async fn service(ctx: &RequestContext, op: &str, args: &Value) -> Res
                 return Ok(json!(result));
             }
             for h in handles {
-                result.push(composite(ctx, h, parts.clone(), None).await?);
+                result.push(composite(ctx, args, h, parts.clone(), None).await?);
             }
             return Ok(json!(result));
         }
         _ => bail!(Fault::FORBIDDEN.because(format!("unsupported service {op}"))),
     };
-    receipt(ctx, handle).await
+    receipt(ctx, args, handle).await
 }

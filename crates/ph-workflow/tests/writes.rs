@@ -2,13 +2,13 @@
 use crate::{places::on_each_host, support};
 use anyhow::{Context, Result, ensure};
 use ph_api::{Api, ApiBuilder, Host, Identity, RequestContext};
-use ph_extensions::NodeOptions;
+use ph_extensions::{Node, NodeOptions, PackageEntry, PieceCall};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
-use ph_sdk::{Creation, Reactor};
+use ph_sdk::{Client, Creation, DocumentKey, Grant, Principal, Reactor, Subject, system_models};
 use ph_workflow::{
-    pieces::{Access, Grant},
+    pieces::{self, Access},
     *,
 };
 use std::{
@@ -20,6 +20,7 @@ use support::*;
 on_each_host! {
     a_rejected_action_fails_the_step_with_its_reason,
     a_write_without_permission_names_the_denied_actions,
+    a_piece_adds_files_and_folders_to_a_drive,
     a_piece_deletes_no_children_and_runs_no_action_of_the_lifecycle,
 }
 
@@ -30,6 +31,9 @@ const EDITOR: &str = "0x000000000000000000000000000000000000bbbb";
 
 struct Setup {
     engine: Engine,
+    host: Host,
+    entry: PackageEntry,
+    options: NodeOptions,
     api: Api,
     login: Identity,
     admin: RequestContext,
@@ -52,7 +56,7 @@ impl Setup {
             Ok(key.bearer(address, "eip155", 1, now, 600, None)?)
         };
         let (admin, editor) = (bearer(ADMIN)?, bearer(EDITOR)?);
-        let grant = Grant {
+        let grant = pieces::Grant {
             write: true,
             ..Default::default()
         };
@@ -69,7 +73,7 @@ impl Setup {
         let package = json!({"name":PIECE,"version":"1"});
         let entry = place.entry(path.to_str().context("path")?, "piece", "piece", package)?;
         let mut builder = Builder::new(memory())
-            .piece(entry, options, access.clone())
+            .piece(entry.clone(), options.clone(), access.clone())
             .await?;
         for (id, action) in [
             ("change", "change"),
@@ -86,18 +90,26 @@ impl Setup {
             builder = builder.workflow(flow(id, Value::Null, vec![step])?)?;
         }
         let engine = builder.build()?;
+        let mut registry = system_models::registry()?;
+        registry.register_all([
+            ph_examples::sprint()?,
+            system_models::document_drive::model()?,
+        ])?;
         let policy = AuthorizationPolicy::DocumentPermissions;
         let permissions = Authorization::new(policy, [ADMIN.into()], true);
-        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        let reactor = Reactor::memory(registry)?;
         let host = Host::new(reactor, permissions, credentials);
         let context =
             |token: &str| -> Result<_> { Ok(host.request(host.authenticate(Some(token))?)) };
         let login = host.authenticate(Some(&admin))?;
         let (admin, editor) = (context(&admin)?, context(&editor)?);
-        let api = ApiBuilder::new(host).build()?;
+        let api = ApiBuilder::new(host.clone()).build()?;
         access.attach(&api)?;
         Ok(Self {
             engine,
+            host,
+            entry,
+            options,
             api,
             login,
             admin,
@@ -112,7 +124,7 @@ impl Setup {
     }
     async fn run(&self, flow: &str, how: &str, id: &str, actions: Value) -> Result<Run> {
         let input = json!({"how":how,"id":id,"actions":actions});
-        let delivery = format!("{how} {actions}");
+        let delivery = format!("{how} {id} {actions}");
         self.engine.run(flow, &delivery, input).await
     }
     async fn explain(&self, how: &str, id: &str, actions: Value) -> Result<Value> {
@@ -185,10 +197,97 @@ async fn a_write_without_permission_names_the_denied_actions(place: Place) -> Re
     let step = &run.steps[0];
     assert_eq!(step.error_name.as_deref(), Some("ReactorAccessDeniedError"));
     let goal = |doc: ph_sdk::Document| doc.state["global"]["goal"].clone();
-    let key = ph_sdk::DocumentKey::new(&id, "main");
+    let key = DocumentKey::new(&id, "main");
     assert_eq!(goal(s.admin.require(&key).await?), "");
     let run = s.run("change", "execute", &id, json!([actions[1]])).await?;
     assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
+    Ok(())
+}
+
+/// Another try of it would write the same again.
+#[tokio::test]
+async fn a_write_that_its_author_cannot_read_is_applied() -> Result<()> {
+    let s = Setup::start(Place::Node).await?;
+    let id = s.sprint(&s.editor).await?;
+    let client = Client::new(s.host.reactor.clone());
+    let key = DocumentKey::new(&id, "main");
+    let editor = || Principal::Address(EDITOR.into());
+    let grants = vec![
+        client.owner_grant(),
+        Grant::read("document", editor(), "document"),
+        Grant::read("local", editor(), "local"),
+        Grant::execute("write", editor(), "global"),
+        Grant::read("hidden", editor(), "global").deny(),
+    ];
+    client.sharing(&key).initialize(grants).await?;
+    // As a workflow document writes: the server signs for the person.
+    let person = Subject {
+        address: Some(EDITOR.into()),
+        ..Default::default()
+    };
+    let context = s.host.acting_for(person);
+    let node = Node::open(s.entry.clone(), s.options.clone()).await?;
+    let goal = |text: &str| action("SET_GOAL", json!({"goal":text}));
+    let missing = action("COMPLETE_TASK", json!({"id":"none"}));
+    for (how, actions, output) in [
+        (
+            "executeAsync",
+            json!([goal("One")]),
+            json!({"job":"READ_READY"}),
+        ),
+        (
+            "write",
+            json!([goal("Two"), missing]),
+            json!({"kinds":["applied","reducer-error"]}),
+        ),
+    ] {
+        let input = json!({"how":how,"id":id,"actions":actions});
+        let call = PieceCall {
+            arguments: json!({"task":"run","kind":"action","name":"change",
+                "context":{"version":"1","propsValue":input}}),
+            context: Some(&context),
+            write: true,
+            ..Default::default()
+        };
+        let reply = node.piece(call).await?;
+        assert_eq!(reply["value"], output, "{reply}");
+    }
+    node.close().await?;
+    assert!(context.require(&key).await?.state["global"].is_null());
+    let doc = client.rename(&key, "Done").await?;
+    assert_eq!(doc.state["global"]["goal"], "Two");
+    Ok(())
+}
+
+async fn a_piece_adds_files_and_folders_to_a_drive(place: Place) -> Result<()> {
+    let s = Setup::start(place).await?;
+    for (model, file) in [
+        (system_models::document_drive::ID, "ADD_FILE"),
+        (system_models::DRIVE, "ADD_RELATIONSHIP"),
+    ] {
+        let drive = s.editor.create(model, Creation::default()).await?.header.id;
+        let made = s.explain("addFile", &drive, Value::Null).await?;
+        assert_eq!(made["done"]["name"], "New", "{made}");
+        let made = s.explain("addFolder", &drive, Value::Null).await?;
+        assert_eq!(made["done"]["kind"], "folder", "{made}");
+        assert_eq!(made["done"]["name"], "Folder", "{made}");
+        assert_eq!(made["done"]["known"], true, "{made}");
+
+        let drive = s.admin.create(model, Creation::default()).await?.header.id;
+        s.admin.grant(&drive, EDITOR, PermissionLevel::Read).await?;
+        for (how, kind) in [("addFile", file), ("addFolder", "ADD_FOLDER")] {
+            let known = s.explain(how, &drive, Value::Null).await?;
+            assert_eq!(known["name"], "ReactorAccessDeniedError", "{known}");
+            assert_eq!(known["indexes"], json!([0]), "{known}");
+            let message = known["message"].as_str().context("no message")?;
+            assert!(message.contains(&format!("apply {kind} (")), "{message}");
+        }
+    }
+    let id = s.sprint(&s.editor).await?;
+    let known = s.explain("addFile", &id, Value::Null).await?;
+    assert_eq!(known["name"], "ReactorAccessDeniedError", "{known}");
+    let reason = format!("Document {id} is a lab/sprint, not a drive");
+    assert_eq!(known["message"], reason);
     Ok(())
 }
 
@@ -227,9 +326,7 @@ async fn a_piece_deletes_no_children_and_runs_no_action_of_the_lifecycle(
         let known = s.explain(how, &id, actions).await?;
         assert_eq!(known["name"], "ReactorAccessDeniedError", "{known}");
         assert_eq!(known["message"], reason);
-        s.editor
-            .require(&ph_sdk::DocumentKey::new(&id, "main"))
-            .await?;
+        s.editor.require(&DocumentKey::new(&id, "main")).await?;
     }
     let run = s.run("change", "delete", &id, Value::Null).await?;
     assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);

@@ -45,6 +45,8 @@ const NAMED = new Set([
 const fromServer = new WeakMap();
 function serverError(text, code, error = new Error(text)) {
   if (NAMED.has(code)) error.name = code;
+  if (code === "ReactorActionsFailedError")
+    error.rejected = [{ kind: "reducer-error", message: text }];
   fromServer.set(error, { text, code });
   return error;
 }
