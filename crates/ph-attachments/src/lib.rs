@@ -41,14 +41,17 @@ pub use object_store;
 use object_store::ObjectStore;
 use objects::Objects;
 use ph_rt::time::Instant;
-use ph_sdk::{Reactor, Subject};
+use ph_sdk::{Reactor, Subject, reactor::PURGED};
 use ph_store::Commit;
 use ph_wire::{millis_iso, parse_millis, timestamp};
 pub use references::DownloadSigner;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::Duration,
+};
 pub use transfer::{Fetch, Remote};
 
 const HEADER: &str = "attachments.metadata";
@@ -98,6 +101,8 @@ pub struct Service {
     /// The storage does not find a file by its content.
     own_names: bool,
     erased: Arc<tokio::sync::Notify>,
+    /// See `follow_erasures`.
+    follows: Arc<std::sync::atomic::AtomicBool>,
     /// Goes up when a file becomes available here or stops to be.
     changes: Arc<std::sync::atomic::AtomicU64>,
     staging_failed: Arc<std::sync::atomic::AtomicBool>,
@@ -147,6 +152,7 @@ impl Service {
             reactor,
             own_names: blobs.place(&"0".repeat(64)).is_none(),
             erased: Default::default(),
+            follows: Default::default(),
             changes: Default::default(),
             blobs,
             staging_failed: Default::default(),
@@ -403,6 +409,24 @@ impl Service {
         }
         result
     }
+    /// Whether this download is for a document that somebody erased meanwhile.
+    async fn is_late(
+        &self,
+        pending: &Pending,
+        header: &Header,
+        commit: &mut Commit,
+    ) -> Result<bool> {
+        let document = pending.reservation.options.document_id.as_deref();
+        let Some(id) = document.filter(|_| header.source == "sync" && self.follows.load(SeqCst))
+        else {
+            return Ok(false);
+        };
+        if self.reactor.store().is_purged(id).await? {
+            return Ok(true);
+        }
+        commit.guard(PURGED, id, 0);
+        Ok(false)
+    }
     /// `order` is the revision of the order that brought the bytes.
     async fn register(
         &self,
@@ -432,7 +456,7 @@ impl Service {
             ensure!(self.blobs.exists(name).await?, "attachment store busy");
             let mut commit = Commit::default();
             let mut selected = header.clone();
-            let mut spare = false;
+            let (mut spare, mut late) = (false, false);
             if let Some(item) = existing.value
                 && item["status"] == "available"
             {
@@ -444,8 +468,14 @@ impl Service {
             } else {
                 self.count(&mut commit, &pending.owner, &header).await?;
                 self.settle_place(&mut commit, &hash, name).await?;
+                late = self.is_late(pending, &header, &mut commit).await?;
             }
-            self.start_again(&mut commit, &hash).await?;
+            if late {
+                let store = self.reactor.store().as_ref();
+                unused::note_erased(store, &mut commit, &hash).await?;
+            } else {
+                self.start_again(&mut commit, &hash).await?;
+            }
             commit
                 .guard(RESERVATION, id, rev)
                 .guard(HEADER, &hash, existing.revision)
@@ -472,6 +502,10 @@ impl Service {
                 Err(e) => return Err(e.into()),
                 Ok(_) => {
                     self.changed();
+                    if late {
+                        self.due.at_once();
+                        self.erased.notify_one();
+                    }
                     if spare {
                         // The sweep finds it if this fails.
                         let _ = self.blobs.delete(name).await;
@@ -537,6 +571,7 @@ impl Service {
     /// uses them. Call this before the first erasure. The next pass of the
     /// duties or of [`Service::remove_unused`] then deletes the files.
     pub fn follow_erasures(&self) {
+        self.follows.store(true, SeqCst);
         let watcher = places::Erasures::new(self);
         self.reactor.watch_erasures(Arc::new(watcher));
     }

@@ -370,6 +370,16 @@ impl Reactor {
         self.accept_marker(id, operation, channel, drive, &signer)
             .await
     }
+    /// The documents that this drive has or once had, also the ones that left it.
+    pub async fn ever_below(&self, drive: &str) -> Result<BTreeSet<String>> {
+        let mut found = BTreeSet::new();
+        let branches = self.branches().await?;
+        for (_, head) in self.heads(&[&drive.to_owned()], &branches).await? {
+            let links = self.outgoing(&head.document.key(), head.links).await?;
+            found.extend(links.into_iter().map(|(_, link)| link.target));
+        }
+        Ok(found)
+    }
     /// Take a marker from a store that the operator moves here. The operator
     /// trusts that store, so no authority is pinned. `drives` are the ones that
     /// listed the document, and their peers receive the marker. `hidden` is the
@@ -531,7 +541,10 @@ impl Reactor {
             kept.push(doc.header.branch.clone());
             count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
             let q = self.store().get(QUEUE, &slot).await?;
-            ensure!(q.value.is_none(), "PurgeBusyError: pending writes");
+            ensure!(
+                q.value.is_none(),
+                Fault::PURGE_BUSY.because("pending writes")
+            );
             batch
                 .guard(QUEUE, &slot, q.revision)
                 .guard(HEAD, &slot, revision)
@@ -745,11 +758,11 @@ impl Reactor {
                 let input: Input = serde_json::from_value(row.value)?;
                 ensure!(
                     !input.queues().iter().any(|key| key.document_id == id),
-                    "PurgeBusyError: pending writes"
+                    Fault::PURGE_BUSY.because("pending writes")
                 );
                 ensure!(
                     !input.parents.iter().any(|parent| jobs.contains(parent)),
-                    "PurgeBusyError: pending dependents"
+                    Fault::PURGE_BUSY.because("pending dependents")
                 );
             }
         }
@@ -769,7 +782,7 @@ impl Reactor {
                 let held = doomed.contains(&row.key);
                 ensure!(
                     job.status.finished() || held,
-                    "PurgeBusyError: pending writes"
+                    Fault::PURGE_BUSY.because("pending writes")
                 );
                 let shared = job.meta.batch_job_ids.is_empty();
                 let settled = matches!(job.status, JobStatus::ReadReady | JobStatus::Failed);

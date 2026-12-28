@@ -209,8 +209,7 @@ export class Transfers {
     };
     const receive = async (header, content) => {
       const stored = await verify("receive", { hash, header }, content);
-      await grant();
-      await binary("store", hash, { header: stored, content });
+      await binary("store", hash, { header: stored, content, permit: grant });
       return "ok";
     };
     if (entry.local) {

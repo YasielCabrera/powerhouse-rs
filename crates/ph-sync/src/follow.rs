@@ -38,14 +38,19 @@ impl SyncManager {
         self.recall_created(std::slice::from_mut(ch), &[id.as_str()])
             .await?;
         let known = ch.visible.contains_key(id) || ch.created.contains(id);
+        // The links of the drive go with it, and the erasures of its documents
+        // can come later.
+        let below = match *id == ch.drive {
+            true => self.reactor.ever_below(id).await?,
+            false => Default::default(),
+        };
         let accepted = self
             .reactor
             .follow_marker(id, operation, &channel, &ch.drive, known);
         accepted.await?;
         if *id == ch.drive {
-            // The links of the drive are gone, and the erasures of its
-            // documents can come in a later page.
             ch.created.extend(ch.visible.keys().cloned());
+            ch.created.extend(below);
         }
         Ok(())
     }

@@ -253,6 +253,13 @@ test("a removed file leaves no header and no bytes", async () => {
     assert.equal(await count("ph_binary"), 1);
     for (const hash of ["gone", "earlier"])
       assert.equal(await session.binary({ method: "get", hash }), undefined);
+    // Its document can go while a file waits for its turn.
+    const unwanted = new Error("AttachmentNotFound");
+    const permit = async () => {
+      throw unwanted;
+    };
+    await assert.rejects(session.binary({ ...file("gone"), permit }), unwanted);
+    assert.equal(await count("ph_files"), 2);
     // A search that finds nothing or fails changes nothing.
     assert.deepEqual(await session.removeFiles(async () => []), []);
     const failure = new Error("StorageClosed");

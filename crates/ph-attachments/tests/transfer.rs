@@ -13,7 +13,7 @@ use ph_api::{Host, serve_router};
 use ph_attachments::*;
 use ph_examples::files;
 use ph_identity::{AppKey, Claims};
-use ph_sdk::{Action, Client, Reactor, Registry, Subject};
+use ph_sdk::{Action, Client, Propagation, Reactor, Registry, Subject};
 use serde_json::json;
 use std::{
     sync::Arc,
@@ -305,6 +305,58 @@ async fn a_peer_transfer_ends_when_it_stalls_and_not_when_it_is_slow() -> Result
     let error = unanswered.unwrap_err();
     assert!(error.to_string().contains("stalled"), "{error:#}");
     tokio::time::timeout(limit, cancelled.notified()).await?;
+    Ok(())
+}
+
+/// The document goes while its file is on the way.
+#[tokio::test]
+async fn a_download_for_a_document_that_is_erased_meanwhile_leaves_no_file() -> Result<()> {
+    for follows in [true, false] {
+        let client = app()?;
+        let key = client.create_named(files::ID, "Gone").await?.key();
+        let cache = Service::memory(client.reactor().clone());
+        if follows {
+            cache.follow_erasures();
+        }
+        let digest = hash(b"content");
+        let input = json!({"name":"Note","attachment":reference(&digest)?});
+        client.apply(&key, Action::new("ADD_FILE", input)).await?;
+        let (asked, erased) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let signals = (asked.clone(), erased.clone());
+        let answer = move || {
+            let (asked, erased) = signals.clone();
+            async move {
+                let metadata = json!({"fileName":"a","mimeType":"text/plain","sizeBytes":7,
+                    "createdAtUtc":"2026-01-01T00:00:00.000Z"});
+                let body = stream::once(async move {
+                    asked.notify_one();
+                    erased.notified().await;
+                    Ok::<_, std::io::Error>("content")
+                });
+                let headers = [("attachment-metadata", metadata.to_string())];
+                (headers, Body::from_stream(body))
+            }
+        };
+        let routes = Router::new().route("/attachments/{hash}", get(answer));
+        let server = serve_router(routes, "127.0.0.1:0".parse()?).await?;
+        let remote = Remote::new(&format!("http://{}", server.address))?;
+        let user = Subject::default();
+        let pull = remote.pull(&cache, &user, &key.document_id, &digest);
+        let erase = async {
+            asked.notified().await;
+            client.delete(&key, Propagation::Orphan).await?;
+            client.reactor().purge(&key.document_id).await?;
+            // Nothing is here to remove yet.
+            assert_eq!(cache.remove_unused().await?, Some(0));
+            erased.notify_one();
+            anyhow::Ok(())
+        };
+        let (stored, ended) = tokio::join!(pull, erase);
+        ended?;
+        assert!(matches!(stored?, Fetch::Stored(_)));
+        assert_eq!(cache.remove_unused().await?, Some(usize::from(follows)));
+        assert_eq!(cache.stat(&digest).await.is_ok(), !follows);
+    }
     Ok(())
 }
 
