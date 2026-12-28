@@ -10,6 +10,7 @@ use axum::{
 };
 use ph_api::Api;
 use ph_extensions::Runner;
+use ph_rt::time::{Duration, Instant};
 use ph_sdk::reactor::{JobStatus, Observation, Observer};
 use prometheus_client::{
     encoding::text::encode,
@@ -221,6 +222,8 @@ struct Metrics {
     processors: Vec<Runner>,
     head: Gauge,
     lag: Gauge,
+    /// Until then a scrape gets the last lag again.
+    lag_until: Arc<tokio::sync::Mutex<Option<Instant>>>,
     holds: Gauge,
     current: Current,
     workflows: Option<ph_workflow::Engine>,
@@ -229,7 +232,7 @@ struct Metrics {
     local: bool,
     platform: Arc<serde_json::Value>,
     workers: ph_extensions::Monitor,
-    start: ph_rt::time::Instant,
+    start: Instant,
 }
 pub(crate) struct Sources<'a> {
     pub api: Api,
@@ -336,13 +339,14 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
         attachments,
         platform,
         workers,
-        start: ph_rt::time::Instant::now(),
+        start: Instant::now(),
         api,
         requests,
         errors,
         processors,
         head,
         lag,
+        lag_until: Arc::default(),
         holds,
         current,
         workflows,
@@ -431,22 +435,39 @@ async fn authorize(m: &Metrics, headers: &HeaderMap) -> Result<(), Response> {
 /// The most channels, and the most failed transfers, that the console gets.
 const SHOWN: usize = 100;
 
-/// Set the gauges. Returns the head of the store and what each processor did.
-/// A collector asks for them all the time, so this reads no channel and no job
-/// that waits.
-async fn measure(m: &Metrics) -> Result<(u64, Vec<serde_json::Value>)> {
-    let head = m.api.host.reactor.store().head().await?;
+/// A processor has a record for each drive. With more records than this, a
+/// scrape does not read them every time.
+const FEW_RECORDS: usize = 256;
+/// How long the lag of so many records is good enough for a scrape.
+const KEPT: Duration = Duration::from_secs(60);
+
+/// What each processor did, and the gauge of the slowest one.
+async fn processors(
+    m: &Metrics,
+    head: u64,
+    until: &mut Option<Instant>,
+) -> Result<Vec<serde_json::Value>> {
     let mut processors = vec![];
+    let mut count = 0;
     let mut worst = 0;
     for runner in m.processors.iter().chain(m.managed.runners().iter()) {
         let checkpoint = runner.checkpoint().await?;
         let records = runner.records().await?;
+        count += records.len();
         let ordinal = records.iter().map(|r| r.ordinal).min().unwrap_or_default();
         let errored = records.iter().filter(|r| r.error.is_some()).count();
         let lag = head.saturating_sub(ordinal);
         worst = worst.max(lag);
         processors.push(json!({"name":runner.name(),"ordinal":ordinal,"lag":lag,"processed":checkpoint.processed,"errored":errored}));
     }
+    m.lag.set(worst as i64);
+    *until = (count > FEW_RECORDS).then(|| Instant::now() + KEPT);
+    Ok(processors)
+}
+/// Set the other gauges, and return the head of the store. A collector asks for
+/// them all the time, so this reads no channel and no job that waits.
+async fn measure(m: &Metrics) -> Result<u64> {
+    let head = m.api.host.reactor.store().head().await?;
     let current = &m.current;
     let reactor = &m.api.host.reactor;
     let queue = reactor.queue_page(0).await?;
@@ -471,13 +492,23 @@ async fn measure(m: &Metrics) -> Result<(u64, Vec<serde_json::Value>)> {
     }
     let holds = m.api.host.sync.totals().await?.holds;
     m.head.set(head as i64);
-    m.lag.set(worst as i64);
     m.holds.set(holds as i64);
-    Ok((head, processors))
+    Ok(head)
+}
+/// Set all gauges for a scrape.
+async fn scrape(m: &Metrics) -> Result<()> {
+    let head = measure(m).await?;
+    // Scrapes at the same time wait for one read.
+    let mut until = m.lag_until.lock().await;
+    if until.is_none_or(|until| until <= Instant::now()) {
+        processors(m, head, &mut until).await?;
+    }
+    Ok(())
 }
 /// Everything that the console shows.
 async fn collect(m: &Metrics) -> Result<serde_json::Value> {
-    let (head, processors) = measure(m).await?;
+    let head = measure(m).await?;
+    let processors = processors(m, head, &mut *m.lag_until.lock().await).await?;
     let execution = m.api.host.reactor.worker_stats();
     let sync = &m.api.host.sync;
     let (totals, channels) = sync.overview(SHOWN).await?;
@@ -546,7 +577,7 @@ async fn scrape_route(State(m): State<Metrics>, headers: HeaderMap) -> Response 
     values(&m).await
 }
 async fn values(m: &Metrics) -> Response {
-    if let Err(error) = measure(m).await {
+    if let Err(error) = scrape(m).await {
         tracing::warn!("the metrics could not be read: {error:#}");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
