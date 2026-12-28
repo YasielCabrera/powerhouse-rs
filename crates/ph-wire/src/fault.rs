@@ -13,7 +13,8 @@ macro_rules! faults {
     ($($constant:ident = $name:literal,)*) => {
         impl Fault {
             $(pub const $constant: Self = Self { name: $name, detail: None };)*
-            const ALL: &[Self] = &[$(Self::$constant,)*];
+            /// Every kind of fault.
+            pub const ALL: &[Self] = &[$(Self::$constant,)*];
         }
     };
 }
