@@ -47,7 +47,10 @@ try {
   await host.sync("upstream", ts, drive);
   assert.equal((await equivalent(ts, host, drive)).state.name, "Design");
   assert.deepEqual((await equivalent(ts, host, team)).state.members, ["0xA1"]);
-  await host.apply(team, "ADD_MEMBER", { address: "0xa1" });
+  await assert.rejects(
+    host.apply(team, "ADD_MEMBER", { address: "0xa1" }),
+    /Address is already a member: 0xa1/,
+  );
   await host.apply(team, "ADD_MEMBER", { address: "0xb2" });
   await host.apply(drive, "SET_DRIVE_ICON", { icon: "✴" });
   await host.sync("upstream", ts, drive);

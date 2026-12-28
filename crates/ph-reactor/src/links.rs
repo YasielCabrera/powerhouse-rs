@@ -35,7 +35,9 @@ pub(crate) const TYPES: &str = "reactor.type";
 /// The version of the stored records, beside the replay profile. An earlier
 /// release refuses a version that it does not know.
 pub(crate) const RECORDS: &str = "records";
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
+/// The version before the group model had the rules of TypeScript.
+const WITHOUT_GROUP_RULES: u32 = 7;
 /// The version before a relationship that is added again kept its metadata.
 const WITH_REPLACED: u32 = 6;
 /// The version before the nodes of a document-drive were apart from its state,
@@ -860,7 +862,12 @@ impl Reactor {
         let _only = self.0.upgrading.lock().await;
         loop {
             let (revision, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
-            if let Some(old @ (WITH_LINKS..=WITH_REPLACED)) = version {
+            // A store that moved away takes no change. The replays after this
+            // version change no format, so it answers as before.
+            if version >= Some(WITH_REPLACED) && self.store().moved_to().is_some() {
+                return Ok(());
+            }
+            if let Some(old @ (WITH_LINKS..=WITHOUT_GROUP_RULES)) = version {
                 // First the version, so that an earlier release never reads a
                 // group whose record is gone, and never decides again.
                 let mut batch = Commit::default();
@@ -879,7 +886,10 @@ impl Reactor {
                 if old < WITH_REPLACED {
                     self.begin_nodes(&mut batch);
                 }
-                self.begin_repeated(&mut batch);
+                if old <= WITH_REPLACED {
+                    self.begin_repeated(&mut batch);
+                }
+                self.begin_group_rules(&mut batch);
                 match self.store().commit(batch).await {
                     Err(e) if e.is_conflict() => continue,
                     result => result?,
@@ -897,6 +907,7 @@ impl Reactor {
                 Box::pin(self.prepare_pages()).await?;
                 // Last, because a replay changes the nodes and the pages.
                 self.repeat_links().await?;
+                self.apply_group_rules().await?;
                 self.0.records_checked.store(true, Ordering::Release);
                 return Ok(());
             }

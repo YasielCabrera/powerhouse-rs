@@ -592,7 +592,8 @@ async fn compact_makes_a_store_of_an_earlier_version_smaller() -> anyhow::Result
         .await?;
     drop(store);
     let done = ph(root.path(), &["compact"]);
-    assert_eq!(done["documents"], 5);
+    // The start already wrote the fifth one again, because it is a group.
+    assert_eq!(done["documents"], 4);
     let size = |name: &str| done["bytes"][name].as_u64().unwrap();
     assert!(size("after") < size("before"), "{done}");
     let again = ph(root.path(), &["compact"]);

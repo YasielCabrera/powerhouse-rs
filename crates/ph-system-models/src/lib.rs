@@ -2,9 +2,11 @@
 //! document operations, separate from the Drive model's scoped state.
 pub mod connection;
 pub mod document_drive;
+mod group;
 mod legacy;
 pub mod workflow;
 pub const DRIVE: &str = "powerhouse/reactor-drive";
+pub use group::{group, group_without_rules};
 use ph_model::{Model, ModelBuilder, ModelType, Registry, Result, Transition, Value};
 pub use ph_policy::GROUP_DOCUMENT_TYPE as GROUP;
 use serde::{Deserialize, Serialize};
@@ -92,35 +94,9 @@ fn reduce_drive(state: &Value, action: &Value, _: &Value) -> Result<Transition> 
     }
     Ok(next)
 }
-pub fn group() -> Result<Model> {
-    ModelBuilder::new(GROUP, "ReactorGroup", 1, GroupState::default())
-        .description("Group membership for document authorization")
-        .extension("phrg")
-        .author("Powerhouse")
-        .global::<Name>("group", "setGroupName", |s, i, _| {
-            s.name = i.name;
-            Ok(())
-        })
-        .global::<Description>("group", "setGroupDescription", |s, i, _| {
-            s.description = i.description;
-            Ok(())
-        })
-        .global::<Member>("group", "addMember", |s, i, _| {
-            if !s
-                .members
-                .iter()
-                .any(|value| value.to_lowercase() == i.address.to_lowercase())
-            {
-                s.members.push(i.address)
-            }
-            Ok(())
-        })
-        .global::<Member>("group", "removeMember", |s, i, _| {
-            s.members
-                .retain(|value| value.to_lowercase() != i.address.to_lowercase());
-            Ok(())
-        })
-        .build()
+/// What `trim` of JavaScript removes: U+FEFF too, and not U+0085.
+pub(crate) fn is_js_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
 }
 /// The documents of workflows. They are stored and synchronized as others. A
 /// server runs them only when its settings say so.
@@ -141,17 +117,9 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn documents_are_code_first_and_membership_is_case_insensitive() -> Result<()> {
-        let models = registry()?;
-        let model = models.latest(GROUP).unwrap();
-        let mut state = model.initial("global").clone();
-        for address in ["0xAb", "0xab"] {
-            let action = json!({"scope":"global","type":"ADD_MEMBER","input":{"address":address}});
-            state = model.reduce(&state, &action, &json!({}))?.state;
-        }
-        assert_eq!(state["members"], json!(["0xAb"]));
+    fn a_drive_is_private_and_not_offline_at_first() -> Result<()> {
         assert_eq!(
-            models.latest(DRIVE).unwrap().initial("local"),
+            registry()?.latest(DRIVE).unwrap().initial("local"),
             &json!({"sharingType":"private","availableOffline":false})
         );
         Ok(())

@@ -6,7 +6,7 @@ use crate::{
 use anyhow::Result;
 use futures::future::BoxFuture;
 use ph_store::{Commit, Stream};
-use ph_wire::{AUTH, DOCUMENT};
+use ph_wire::{AUTH, DOCUMENT, GLOBAL};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,6 +18,8 @@ const DECIDED: &str = "upgrades";
 /// The documents that added a relationship again. An earlier version replaced
 /// its metadata.
 const REPEATED: &str = "relationships";
+/// The groups. The model of an earlier version had no rules.
+const RULES: &str = "group-rules";
 
 /// How far the documents of an earlier version are decided again. The record
 /// stays, because the check of a store must know which rows came before it.
@@ -35,6 +37,20 @@ struct Decided {
     left: BTreeSet<String>,
 }
 
+impl Decided {
+    fn from_the_start() -> Self {
+        Self {
+            after: Some(String::new()),
+            ..Default::default()
+        }
+    }
+}
+
+fn is_group(head: &Value) -> bool {
+    let document = &head["document"];
+    document["header"]["documentType"] == ph_policy::GROUP_DOCUMENT_TYPE
+        && document["revisions"][GLOBAL].as_u64() > Some(0)
+}
 /// Whether permissions or a deletion can decide about an operation of this
 /// document, and something follows its creation.
 fn can_differ(head: &Value) -> bool {
@@ -52,8 +68,7 @@ impl Reactor {
     pub(crate) async fn begin_upgrades(&self, batch: &mut Commit) -> Result<()> {
         let decided = Decided {
             through: self.store().head().await?,
-            after: Some(String::new()),
-            ..Default::default()
+            ..Decided::from_the_start()
         };
         batch.put(SETTINGS, DECIDED, json!(decided));
         Ok(())
@@ -66,11 +81,10 @@ impl Reactor {
     }
 
     pub(crate) fn begin_repeated(&self, batch: &mut Commit) {
-        let decided = Decided {
-            after: Some(String::new()),
-            ..Default::default()
-        };
-        batch.put(SETTINGS, REPEATED, json!(decided));
+        batch.put(SETTINGS, REPEATED, json!(Decided::from_the_start()));
+    }
+    pub(crate) fn begin_group_rules(&self, batch: &mut Commit) {
+        batch.put(SETTINGS, RULES, json!(Decided::from_the_start()));
     }
 
     pub(crate) async fn decide_upgrades(&self) -> Result<()> {
@@ -78,6 +92,11 @@ impl Reactor {
     }
     pub(crate) async fn repeat_links(&self) -> Result<()> {
         self.replay_again(REPEATED).await
+    }
+    /// A group whose members change also marks the documents that name it, and
+    /// the background work decides again about them.
+    pub(crate) async fn apply_group_rules(&self) -> Result<()> {
+        self.replay_again(RULES).await
     }
     /// Each document is one commit. A start after a stop continues close to the
     /// last one, and other processes can do the same work.
@@ -105,6 +124,7 @@ impl Reactor {
                         REPEATED if row.value["links"]["count"] != 0 => {
                             self.has_repeated(&row.key).await
                         }
+                        RULES if is_group(&row.value) => Ok(true),
                         _ => continue,
                     };
                     // Without its operations, the replay finds the problem.
@@ -120,7 +140,7 @@ impl Reactor {
             let mut batch = Commit::default();
             batch.guard(SETTINGS, setting, revision);
             // Only the ordinal of the decisions has a later reader.
-            if setting == REPEATED && decided == Decided::default() {
+            if setting != DECIDED && decided == Decided::default() {
                 batch.delete(SETTINGS, setting);
             } else {
                 batch.put(SETTINGS, setting, json!(decided));

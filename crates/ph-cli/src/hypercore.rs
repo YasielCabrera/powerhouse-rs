@@ -92,10 +92,16 @@ async fn verify(reader: &mut Reader, trial: &Runtime) -> Result<usize> {
                     .context("import row did not produce an operation")?,
             )?;
             actual.context.ordinal = seen;
-            ensure!(
-                equivalent(actual, row),
-                "replay differs from source at ordinal {seen}"
-            );
+            let mut same = equivalent(actual.clone(), row.clone());
+            // An earlier version wrote a group without the rules of today.
+            if !same && let Some(earlier) = r.replay_earlier_group(&row.context.key()).await? {
+                let mut rows = earlier.rows.into_iter();
+                if let Some(operation) = rows.find(|op| op.id == row.operation.id) {
+                    actual.operation = operation;
+                    same = equivalent(actual, row);
+                }
+            }
+            ensure!(same, "replay differs from source at ordinal {seen}");
             seen += 1;
         }
         if !page.more {

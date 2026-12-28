@@ -134,7 +134,11 @@ async fn protected_drive_children_and_group_membership_are_independent() -> Resu
     let roster = c.roster(&gk);
     assert!(view.get(&draft.key()).await?.is_none());
     roster.add("0xa2").await?;
-    roster.add("0xA2").await?;
+    let again = roster.add("0xA2").await.unwrap_err().to_string();
+    assert!(
+        again.contains("Address is already a member: 0xA2"),
+        "{again}"
+    );
     assert_eq!(roster.members().await?, ["0xa2"]);
     assert!(view.get(&dk).await?.is_none());
     assert!(view.get(&draft.key()).await?.is_some());

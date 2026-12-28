@@ -10,7 +10,7 @@
 //! Node records belong to the model and do not grant access to any document.
 //! File dispatches are requests to the application, never implicit permission
 //! to create, clone, or erase arbitrary children.
-use super::{Availability, Icon, Name};
+use super::{Availability, Icon, Name, is_js_space};
 use ph_model::{
     DomainError, Model, ModelBuilder, ModelError, ModelType, Result, Signal, Transition, Value,
     json,
@@ -290,9 +290,7 @@ const RANKS: [u8; 128] = {
 };
 
 fn check_name(name: &str) -> Change {
-    // JavaScript trims U+FEFF and keeps U+0085.
-    let space = |c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}');
-    if name.chars().all(space) || name.chars().any(|c| c.is_ascii_control()) {
+    if name.chars().all(is_js_space) || name.chars().any(|c| c.is_ascii_control()) {
         return refuse(format!(
             "Invalid name: '{name}'. Names must not be empty or contain control characters."
         ));
