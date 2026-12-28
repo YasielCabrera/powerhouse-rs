@@ -5,6 +5,7 @@ use crate::{
     jobs::{MAX_RETRY_DELAY, Queue},
     refusal::is_short,
 };
+use ph_rt::time::Instant;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,10 +24,23 @@ const STRIPES: usize = 256;
 /// The first pause of a worker after the store failed. Each one is twice as
 /// long as the one before.
 const RETRY: Duration = Duration::from_millis(100);
+/// How often the log says that such a worker still waits.
+const REPORT: Duration = Duration::from_secs(60);
 fn stripe(key: &str) -> usize {
     let mut h = DefaultHasher::new();
     key.hash(&mut h);
     h.finish() as usize % STRIPES
+}
+
+/// A job whose end the store can have without an answer, or whose publication
+/// failed. The next run of its document looks at it first.
+#[derive(Clone)]
+pub(crate) struct Unsure {
+    pub id: String,
+    /// The documents that this job can hold up.
+    pub others: Vec<DocumentKey>,
+    /// The new document that nobody can see yet.
+    pub created: Option<String>,
 }
 
 pub(crate) struct Scheduler {
@@ -40,8 +54,10 @@ pub(crate) struct Scheduler {
     /// The jobs that run now. The store has them as pending, because a job
     /// that did not end starts again after a crash in both cases.
     running: Mutex<BTreeSet<String>>,
-    /// The jobs whose last commit had no answer, in their order.
-    unsure: Mutex<BTreeMap<DocumentKey, Vec<String>>>,
+    /// See `Unsure`. The jobs of a document are in their order.
+    unsure: Mutex<BTreeMap<DocumentKey, Vec<Unsure>>>,
+    /// The workers that wait for a store that failed.
+    resting: AtomicUsize,
     queues: [Gate<()>; STRIPES],
     jobs: [Gate<()>; STRIPES],
     merged: AtomicUsize,
@@ -85,6 +101,7 @@ impl Scheduler {
             busy: Mutex::default(),
             running: Mutex::default(),
             unsure: Mutex::default(),
+            resting: AtomicUsize::new(0),
             projection: Arc::new(Semaphore::new(1)),
             queues: std::array::from_fn(|_| Gate::new(())),
             jobs: std::array::from_fn(|_| Gate::new(())),
@@ -114,25 +131,23 @@ impl Scheduler {
     fn jobs_now(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn unsure_now(&self) -> std::sync::MutexGuard<'_, BTreeMap<DocumentKey, Vec<String>>> {
+    fn unsure_now(&self) -> std::sync::MutexGuard<'_, BTreeMap<DocumentKey, Vec<Unsure>>> {
         self.unsure.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Nobody knows whether the store has the end of this job, or its
-    /// publication failed. The next run of the document looks at it first.
-    pub fn unsure(&self, key: &DocumentKey, id: &str) {
+    pub fn unsure(&self, key: &DocumentKey, job: Unsure) {
         let mut unsure = self.unsure_now();
         let jobs = unsure.entry(key.clone()).or_default();
-        if !jobs.iter().any(|job| job == id) {
-            jobs.push(id.to_owned());
+        if !jobs.iter().any(|other| other.id == job.id) {
+            jobs.push(job);
         }
     }
-    pub fn next_unsure(&self, key: &DocumentKey) -> Option<String> {
+    pub fn next_unsure(&self, key: &DocumentKey) -> Option<Unsure> {
         self.unsure_now().get(key)?.first().cloned()
     }
     pub fn sure(&self, key: &DocumentKey, id: &str) {
         let mut unsure = self.unsure_now();
         if let Some(jobs) = unsure.get_mut(key) {
-            jobs.retain(|job| job != id);
+            jobs.retain(|job| job.id != id);
             if jobs.is_empty() {
                 unsure.remove(key);
             }
@@ -202,6 +217,19 @@ impl Drop for Running<'_> {
     }
 }
 
+struct Resting(Arc<Scheduler>);
+impl Resting {
+    fn new(pool: &Arc<Scheduler>) -> Self {
+        pool.resting.fetch_add(1, Relaxed);
+        Self(pool.clone())
+    }
+}
+impl Drop for Resting {
+    fn drop(&mut self) {
+        self.0.resting.fetch_sub(1, Relaxed);
+    }
+}
+
 struct Flight {
     pool: Arc<Scheduler>,
     key: DocumentKey,
@@ -236,6 +264,14 @@ impl Reactor {
     pub fn is_busy(&self) -> bool {
         let pending = &self.0.scheduler.pending;
         !pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || self.0.refresh_waits.load(Relaxed)
+            || self.0.refresh_retries.load(Relaxed)
+    }
+    /// The same without the documents that only wait for a store that failed.
+    pub(crate) fn is_working(&self) -> bool {
+        let pool = &self.0.scheduler;
+        let pending = pool.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.len() > pool.resting.load(Relaxed)
             || self.0.refresh_waits.load(Relaxed)
             || self.0.refresh_retries.load(Relaxed)
     }
@@ -318,13 +354,20 @@ impl Reactor {
         ph_rt::spawn(task);
         rx.await?
     }
+    /// Go on with the accepted jobs of a document, after [`Reactor::run`] failed.
+    pub fn resume(&self, key: &DocumentKey) {
+        self.start(key.clone());
+    }
     pub(crate) fn start(&self, key: DocumentKey) {
         let Some(mut flight) = self.0.scheduler.request(&key) else {
             return;
         };
-        let reactor = self.clone();
+        // A pause must not keep a closed Reactor alive.
+        let origin = (Arc::downgrade(&self.0), self.1.clone());
+        let mut reactor = self.clone();
         let worker = async move {
             let mut pause = RETRY;
+            let mut told = Instant::now();
             loop {
                 match reactor.run(&key).await {
                     Ok(_) => pause = RETRY,
@@ -333,11 +376,21 @@ impl Reactor {
                     Err(error) if is_short(&error) && reactor.store().writable() => {
                         let document = &key.document_id;
                         if pause == RETRY {
+                            told = Instant::now();
                             tracing::warn!(%error, document, "the store failed, so the writes of a document wait and run again");
-                        } else {
-                            tracing::debug!(%error, document, "the store still fails");
+                        } else if told.elapsed() >= REPORT {
+                            told = Instant::now();
+                            tracing::error!(%error, document, "the writes of a document still wait, because the store fails each time");
                         }
+                        let (state, answers) = (reactor.2, reactor.3.clone());
+                        drop(reactor);
+                        let resting = Resting::new(&flight.pool);
                         ph_rt::time::sleep(pause).await;
+                        drop(resting);
+                        let Some(inner) = origin.0.upgrade() else {
+                            return;
+                        };
+                        reactor = Self(inner, origin.1.clone(), state, answers);
                         pause = (pause * 2).min(MAX_RETRY_DELAY);
                         continue;
                     }

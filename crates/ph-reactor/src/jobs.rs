@@ -2,8 +2,8 @@ use crate::execution::Head;
 use crate::{
     Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
     Operation, PROJECT, QUEUE, Reactor, State, Subject, admission::Input, conflict, is_outage,
-    news::Told, over_limit, readonly::is_unavailable, receipts::Logged, refusal, states::Kept,
-    wait,
+    news::Told, over_limit, readonly::is_unavailable, receipts::Logged, refusal, scheduler::Unsure,
+    states::Kept, wait,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
@@ -896,8 +896,14 @@ impl Reactor {
                     .await?
             }
             Err(err) => {
-                if is_outage(&err) {
-                    self.0.scheduler.unsure(key, &id);
+                if refusal::is_unknown(&err) {
+                    let others = queues.into_values().chain(input.successors);
+                    let unsure = Unsure {
+                        id,
+                        others: others.filter(|other| other != key).collect(),
+                        created,
+                    };
+                    self.0.scheduler.unsure(key, unsure);
                 }
                 return Err(err);
             }
@@ -934,38 +940,50 @@ impl Reactor {
             return Ok(Turn::Done);
         }
         job.notify(self);
-        if job.status.written() && self.projections_enabled() {
-            if let Err(err) = self.publish_committed(&id, turn).await {
-                if refusal::is_short(&err) {
-                    self.0.scheduler.unsure(key, &id);
-                }
-                return Err(err);
+        if job.status.written()
+            && self.projections_enabled()
+            && let Err(err) = self.publish_committed(&id, turn).await
+        {
+            if refusal::is_short(&err) || refusal::is_unknown(&err) {
+                let unsure = Unsure {
+                    id,
+                    others: vec![],
+                    created: None,
+                };
+                self.0.scheduler.unsure(key, unsure);
             }
+            return Err(err);
         }
         Ok(Turn::Done)
     }
 
-    /// Go on with the jobs of this document whose last commit had no answer.
-    /// They can have left the queue already, so nobody else looks at them.
+    /// Go on with the jobs of this document that are unsure. They can have left
+    /// the queue already, so nobody else looks at them.
     async fn report_unsure(&self, key: &DocumentKey) -> Result<()> {
-        while let Some(id) = self.0.scheduler.next_unsure(key) {
-            let (_, job) = self.record::<Job>(JOB, &id).await?;
-            match job {
-                Some(job) if job.status == JobStatus::WriteReady => {
-                    if self.projections_enabled() {
-                        self.publish_unfinished(&id).await?;
-                    }
+        while !self.queue_paused()
+            && let Some(unsure) = self.0.scheduler.next_unsure(key)
+        {
+            let id = &unsure.id;
+            let (_, job) = self.record::<Job>(JOB, id).await?;
+            if let Some(job) = job.filter(|job| job.status.finished()) {
+                if let Some(document) = &unsure.created {
+                    self.adopt_creation(document).await;
                 }
-                // The commit reached the store, and nobody heard of it.
-                Some(job) if job.status.finished() => {
+                if job.status != JobStatus::WriteReady {
+                    // The commit reached the store, and nobody heard of it.
                     job.notify(self);
                     if job.status == JobStatus::ReadReady {
                         self.emit(Event::Missed);
+                        self.refresh_later().await;
                     }
+                } else if self.projections_enabled() {
+                    self.publish_unfinished(id).await?;
                 }
-                _ => {}
+                for other in unsure.others {
+                    self.start(other);
+                }
             }
-            self.0.scheduler.sure(key, &id);
+            self.0.scheduler.sure(key, id);
         }
         Ok(())
     }

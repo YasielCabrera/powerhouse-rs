@@ -116,6 +116,33 @@ async fn a_new_document_appears_with_its_owner_after_a_lost_answer() -> Result<(
     Ok(())
 }
 
+/// The first request fails, and nobody has to send another one.
+#[tokio::test]
+async fn a_new_document_without_an_owner_appears_after_a_failed_read() -> Result<()> {
+    let store = Outage::new();
+    let host = Host::open(
+        common::builder(ph_examples::registry()?)
+            .store(store.clone())
+            .build()?,
+    );
+    *store.unread.lock().unwrap() = ("reactor.input", 1);
+    let ctx = host.request(Identity::default());
+    let created = ctx.create(ph_examples::SPRINT, sprint());
+    assert!(created.await.is_err());
+    let shown = async {
+        while store
+            .inner
+            .scan("reactor.view", "", None, 1)
+            .await?
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(20), shown).await?
+}
+
 /// The graph of a model on a server that loses its lease after each write.
 struct Fenced(ModelGraph, Arc<Outage>);
 #[async_trait]

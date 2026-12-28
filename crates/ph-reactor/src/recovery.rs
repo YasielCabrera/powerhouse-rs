@@ -132,7 +132,7 @@ impl Reactor {
     pub async fn finish(&self) -> Result<usize> {
         if self.shares() {
             // The others go on with the rest.
-            while self.is_busy() && self.store().writable() {
+            while self.is_working() && self.store().writable() {
                 wait(10).await;
             }
             self.pause_queue();

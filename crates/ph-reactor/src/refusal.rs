@@ -32,6 +32,11 @@ pub(crate) fn is_short(error: &anyhow::Error) -> bool {
         || crate::distant::is_away(error)
         || Fault::REACTOR_BUSY.caused(error)
 }
+/// Whether the store can have the commit that failed like this.
+pub(crate) fn is_unknown(error: &anyhow::Error) -> bool {
+    let store = error.downcast_ref::<StoreError>();
+    store.is_some_and(|error| matches!(error, StoreError::Backend(_) | StoreError::LeaseLost(_)))
+}
 /// Whether the store refused the data itself.
 pub(crate) fn is_refused(error: &anyhow::Error) -> bool {
     error.is::<StoreError>() && !is_outage(error)

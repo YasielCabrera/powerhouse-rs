@@ -251,7 +251,12 @@ impl RequestContext {
                 // The archive of a move has the job already.
                 let moved = |error| handle.moved().unwrap_or(error);
                 if !restricted {
-                    host.reactor.run(&key).await.map_err(moved)?;
+                    let done = host.reactor.run(&key).await;
+                    if done.as_ref().is_err_and(is_outage) {
+                        // The store has the job, so it needs no new request.
+                        host.reactor.resume(&key);
+                    }
+                    done.map_err(moved)?;
                     return Ok(handle);
                 }
                 let done = host.finish_creation(&handle).await;
