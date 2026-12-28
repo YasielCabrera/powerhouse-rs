@@ -141,12 +141,6 @@ jobs:
         with:
           tool: wasm-bindgen@${{ steps.bindgen.outputs.version }}
       - run: npm run verify -- ${{ matrix.profile }} --jobs 4 --keep-going
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: steps-${{ matrix.profile }}
-          path: target/verification
-          retention-days: 1
 
   # The jobs that only some pull requests need. The nightly workflow runs their
   # profiles completely.
