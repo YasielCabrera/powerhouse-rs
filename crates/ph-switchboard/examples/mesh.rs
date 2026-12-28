@@ -254,6 +254,7 @@ async fn main() -> Result<()> {
                 && v != "--lab"
                 && v != "--board"
                 && v != "--intake"
+                && v != "--decimals"
                 && !v.starts_with("--bindings=")
         })
         .collect();
@@ -295,6 +296,11 @@ async fn main() -> Result<()> {
             builder = builder.model(model)?;
         }
         builder.start().await?
+    } else if std::env::args().any(|v| v == "--decimals") {
+        ph_switchboard::Builder::new(cfg)
+            .model(ph_sprint_example::decimals::model()?)?
+            .start()
+            .await?
     } else if std::env::args().any(|v| v == "--intake") {
         ph_switchboard::Builder::new(cfg)
             .model(ph_examples::intake()?)?

@@ -528,6 +528,7 @@ if (profiles.has("interop")) {
     "replaced.ts",
     "processor-reach.mjs",
     "platform.mjs",
+    "decimals.mjs",
     "document-drive.mjs",
     "drive-cases.mjs",
     "model-schema.mjs",

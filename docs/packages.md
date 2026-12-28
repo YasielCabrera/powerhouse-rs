@@ -255,6 +255,8 @@ A binding checks the document type, version and digest of its particular specifi
 
 **In a project, run `ph-rs build`.** It compiles the models, checks the cases in `cases/`, and writes the package to `dist/package`. The rest of this section packages a guest that you compiled yourself. This versioned example includes migrations, a custom scalar, nested records, enum defaults, a union, local state and child signals.
 
+**Build a package with a Rust model again if an earlier version of this port built it.** Its model could change the last digit of a decimal number, such as `0.9999999999999999`, so its state differed from the one of a TypeScript peer or a native model. Give all servers and browsers that share documents the new package.
+
 ```sh
 cargo build --locked -p ph-sprint-example --example board_model \
   --features ph-model/guest --release --target wasm32-unknown-unknown

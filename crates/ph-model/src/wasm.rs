@@ -137,6 +137,9 @@ macro_rules! export_model {
 #[macro_export]
 macro_rules! export_models {
     ($build:expr) => {
+        // A native build of a guest only checks the type.
+        #[cfg(not(target_arch = "wasm32"))]
+        const _: fn() -> $crate::Result<Vec<$crate::Model>> = $build;
         #[cfg(target_arch = "wasm32")]
         const _: () = {
             std::thread_local! {

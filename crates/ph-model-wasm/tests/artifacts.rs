@@ -57,6 +57,64 @@ fn a_guest_refuses_another_text_as_the_native_model() {
     }
 }
 
+/// Numbers whose decimal text a careless parser rounds two times.
+fn decimals() -> Vec<f64> {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut numbers = vec![0.999_999_999_999_999_9, 1.400_000_000_000_000_1];
+    while numbers.len() < 5_002 {
+        numbers.push((next() >> 11) as f64 / 9_007_199_254_740_992. * 1_000.);
+    }
+    while numbers.len() < 10_002 {
+        // Of any size, but small enough for their sum.
+        let number = f64::from_bits(next());
+        if number.abs() < 1e300 {
+            numbers.push(number);
+        }
+    }
+    numbers
+}
+
+/// The guest gets no feature of another crate, as in `ph-rs build`.
+#[test]
+#[ignore = "builds a guest for wasm32-unknown-unknown"]
+fn a_guest_calculates_decimals_as_the_native_model() {
+    let folder = target("PH_GUEST_TARGET");
+    let built = std::process::Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args(["build", "--quiet", "--locked", "-p", "ph-sprint-example"])
+        .args(["--example", "decimals_model", "--no-default-features"])
+        .args(["--features", "ph-model/guest", "--release"])
+        .args(["--target", "wasm32-unknown-unknown", "--target-dir"])
+        .arg(&folder)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let wasm = folder.join("wasm32-unknown-unknown/release/examples/decimals_model.wasm");
+    let guest = load_embedded(&fs::read(wasm).unwrap()).unwrap();
+    let native = ph_sprint_example::decimals::model().unwrap();
+    let mut state = native.initial("global").clone();
+    let mut inputs: Vec<_> = decimals().chunks(500).map(<[f64]>::to_vec).collect();
+    let random = inputs.len();
+    inputs.extend((0..50).map(|_| vec![0.1]));
+    for (step, values) in inputs.into_iter().enumerate() {
+        if step == random {
+            state = native.initial("global").clone();
+        }
+        let action = json!({"type":"ADD","scope":"global","input":{"values":values}});
+        let expected = native.reduce(&state, &action, &Value::Null).unwrap();
+        let next = guest.reduce(&state, &action, &Value::Null).unwrap();
+        // Not the complete states, because a difference would print them.
+        assert!(next == expected, "step {step}");
+        state = next.state;
+    }
+}
+
 #[test]
 #[ignore = "build the ledger guest and its materialized definition first"]
 fn runs_the_existing_ledger_guest_and_approved_definition() {
