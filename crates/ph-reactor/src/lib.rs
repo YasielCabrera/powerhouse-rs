@@ -630,19 +630,39 @@ async fn wait(ms: u32) {
     ph_rt::time::sleep(Duration::from_millis(ms.into())).await;
 }
 
+/// How long a reader waits for an event before it looks into the store. Each
+/// look without an event doubles the time.
+struct Patience(u32);
+impl Default for Patience {
+    fn default() -> Self {
+        Self(8)
+    }
+}
+impl Patience {
+    /// A worker of this process tells about its jobs.
+    const HERE: u32 = 250;
+    const MOST: u32 = 1000;
+}
+
 // Subscribe before the first durable read. A lagged receiver or an event
 // from another process always falls back to the same authoritative lookup.
-// A worker of this process tells about its jobs, so the reader then waits longer.
 async fn wake_on(
     events: &mut broadcast::Receiver<Event>,
+    patience: &mut Patience,
     here: bool,
     matches: impl Fn(Event) -> bool,
 ) {
-    let fallback = wait(if here { 250 } else { 8 });
+    if here {
+        patience.0 = patience.0.max(Patience::HERE);
+    }
+    let fallback = wait(patience.0);
     tokio::pin!(fallback);
     loop {
         tokio::select! { biased;
-            _=&mut fallback=>return,
+            _=&mut fallback=>{
+                patience.0 = (patience.0 * 2).min(Patience::MOST);
+                return;
+            }
             message=events.recv()=>match message{
                 Ok(event)=>if matches(event){return},
                 Err(_)=>return,
