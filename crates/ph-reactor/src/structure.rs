@@ -1,12 +1,15 @@
 //! Which events can change who reads a document or what belongs to a drive.
 //! Most events change neither. A caller that remembers such an answer asks here
 //! whether it still holds, so an ordinary edit costs one read for all callers.
-use crate::{HEAD, Reactor};
+use crate::{Changed, HEAD, Reactor};
 use anyhow::Result;
 use ph_policy::{GROUP_DOCUMENT_TYPE, reads_on_state};
 use ph_store::Event;
 use ph_wire::{AUTH, DocumentKey, GLOBAL, LOCAL};
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 const PAGE: u32 = 256;
 /// Further behind, reading the events costs more than finding the answers again.
@@ -14,94 +17,178 @@ const MAX_BEHIND: u64 = 2048;
 
 #[derive(Default)]
 pub(crate) struct Structure {
+    /// Only one caller looks at new events. The others wait for its result.
+    looking: tokio::sync::Mutex<()>,
+    seen: Mutex<Seen>,
+}
+#[derive(Default)]
+struct Seen {
     /// Every event up to here was looked at. None before the first call.
     scanned: Option<u64>,
+    /// The last event that is not only the edit of a content.
     changed: u64,
+    /// The documents with such an event. A changed group is a doubt, because it
+    /// can change who reads any other document.
+    documents: Changed,
+    /// The documents with any event.
+    edits: Changed,
+}
+impl Seen {
+    /// Every document can have changed.
+    fn doubt(&mut self, at: u64) {
+        self.changed = self.changed.max(at);
+        self.documents.doubt_at(at);
+    }
+    /// The log does not tell what happened up to here.
+    fn miss(&mut self, at: u64) {
+        self.doubt(at);
+        self.edits.doubt_at(at);
+    }
+}
+
+/// See [`Reactor::structure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Looked {
+    /// The end of the log at the time of the look.
+    pub through: u64,
+    /// The last event up to there that can change who reads any document or
+    /// what belongs to any drive.
+    pub changed: u64,
+}
+
+enum Effect {
+    Edit,
+    Document,
+    /// It can change every document.
+    Everything,
 }
 
 /// The content of a document is in two scopes. Any other one can do more.
-fn changes_structure(event: &Event) -> bool {
-    !matches!(event.stream.scope.as_str(), GLOBAL | LOCAL)
-        || event.payload["documentType"] == GROUP_DOCUMENT_TYPE
+fn effect(event: &Event) -> Effect {
+    if event.payload["documentType"] == GROUP_DOCUMENT_TYPE {
+        return Effect::Everything;
+    }
+    match event.stream.scope.as_str() {
+        GLOBAL | LOCAL => Effect::Edit,
+        _ => Effect::Document,
+    }
 }
 
 impl Reactor {
-    /// The position of the last event, up to the current head, that can change
-    /// who reads a document or what belongs to a drive. Call it before you read
-    /// the documents. Doubt counts as such an event. A rebuilt document has no
-    /// event, see `rebuilds`.
-    pub async fn structure(&self) -> Result<u64> {
+    /// Look at the events up to the current head. Call it before you read the
+    /// documents. Afterwards [`Reactor::restructured`] tells whether what you
+    /// read still holds. Doubt counts as a change of all documents. A rebuilt
+    /// document has no event, see `rebuilds`.
+    pub async fn structure(&self) -> Result<Looked> {
         // Read this before the lock. Otherwise all callers wait in one row
         // while each of them asks a busy store. This way one caller looks at
         // the new events, and those that waited for it have their answer.
         let head = self.store().head().await?;
+        if let Some(place) = self.looked(head) {
+            return Ok(place);
+        }
         let reactor = self.clone();
         let look = async move { reactor.look(head).await };
         // A caller can stop in the middle, such as a poll over a slow
         // connection. It must not stop with the lock.
         ph_rt::spawn(look).await?
     }
-    async fn look(&self, head: u64) -> Result<u64> {
+    /// Whether an event after this position can change who reads one of these
+    /// documents or what belongs to it. It knows the events up to the last look.
+    pub fn restructured(&self, since: u64, has: impl Fn(&str) -> bool) -> bool {
+        let seen = self.seen();
+        let changed = seen.documents.since(since);
+        changed.is_none_or(|mut ids| ids.any(has))
+    }
+    /// Whether one of these documents has an event after this position. It knows
+    /// the events up to the last look.
+    pub fn edited(&self, since: u64, has: impl Fn(&str) -> bool) -> bool {
+        let seen = self.seen();
+        let edited = seen.edits.since(since);
+        edited.is_none_or(|mut ids| ids.any(has))
+    }
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        let seen = self.0.structure.seen.lock();
+        seen.unwrap_or_else(PoisonError::into_inner)
+    }
+    fn looked(&self, head: u64) -> Option<Looked> {
+        let seen = self.seen();
+        let through = seen.scanned.filter(|at| *at >= head)?;
+        Some(Looked {
+            through,
+            changed: seen.changed,
+        })
+    }
+    async fn look(&self, head: u64) -> Result<Looked> {
         let store = self.store();
-        let mut known = self.0.structure.lock().await;
-        if known.scanned.is_some_and(|at| at >= head) {
-            return Ok(known.changed);
-        }
-        let mut scanned = match known.scanned {
-            Some(at) if head - at <= MAX_BEHIND => at,
-            _ => {
-                *known = Structure {
-                    scanned: Some(head),
-                    changed: head,
-                };
-                return Ok(head);
+        let _turn = self.0.structure.looking.lock().await;
+        loop {
+            if let Some(place) = self.looked(head) {
+                return Ok(place);
             }
-        };
-        while scanned < head {
-            let page = store.feed(scanned, PAGE).await?;
-            let mut changed = known.changed;
+            let known = self.seen().scanned;
+            let Some(from) = known.filter(|at| head - at <= MAX_BEHIND) else {
+                let mut seen = self.seen();
+                seen.miss(head);
+                seen.scanned = Some(head);
+                continue;
+            };
+            let page = store.feed(from, PAGE).await?;
+            let mut scanned = from;
+            let (mut doubt, mut missing) = (None, None);
             let mut edited = BTreeMap::new();
             for event in &page {
                 // A purge leaves out its own position and the purged events.
-                if event.ordinal != scanned + 1 || changes_structure(event) {
-                    changed = event.ordinal;
-                } else {
-                    let key = DocumentKey::new(&event.stream.document_id, &event.stream.branch);
-                    edited.insert(key.storage_key(), event.ordinal);
+                if event.ordinal != scanned + 1 {
+                    missing = Some(event.ordinal - 1);
                 }
                 scanned = event.ordinal;
+                match effect(event) {
+                    Effect::Edit => {
+                        let key = DocumentKey::new(&event.stream.document_id, &event.stream.branch);
+                        edited.insert(key.storage_key(), event);
+                    }
+                    Effect::Document => {}
+                    Effect::Everything => doubt = Some(scanned),
+                }
             }
             if page.len() < PAGE as usize && scanned < head {
-                (scanned, changed) = (head, head);
+                (scanned, missing) = (head, Some(head));
             }
-            if changed < scanned
-                && let Some(at) = self.last_conditional(edited).await?
-            {
-                changed = changed.max(at);
+            let conditional = self.conditional(&edited).await?;
+            let mut seen = self.seen();
+            if let Some(at) = missing {
+                seen.miss(at);
             }
-            *known = Structure {
-                scanned: Some(scanned),
-                changed,
-            };
+            if let Some(at) = doubt {
+                seen.doubt(at);
+            }
+            for event in &page {
+                let (id, at) = (&event.stream.document_id, event.ordinal);
+                seen.edits.note_at(id, at);
+                if matches!(effect(event), Effect::Document) || conditional.contains(&at) {
+                    seen.documents.note_at(id, at);
+                    seen.changed = seen.changed.max(at);
+                }
+            }
+            seen.scanned = Some(scanned);
         }
-        Ok(known.changed)
     }
-    /// The last of these edits whose document has a grant that depends on the
-    /// content of the document.
-    async fn last_conditional(&self, edited: BTreeMap<String, u64>) -> Result<Option<u64>> {
+    /// The edits of documents with a grant that depends on their content.
+    async fn conditional(&self, edited: &BTreeMap<String, &Event>) -> Result<BTreeSet<u64>> {
         let rules = self.config().replay;
+        let mut found = BTreeSet::new();
         if !rules.auth_enforcement || !rules.auth_conditions {
-            return Ok(None);
+            return Ok(found);
         }
-        let mut last = None;
         for keys in edited.keys().collect::<Vec<_>>().chunks(64) {
             let keys: Vec<_> = keys.iter().map(|key| key.as_str()).collect();
             for entry in self.store().lookup(HEAD, &keys).await? {
                 if reads_on_state(&entry.value["document"]["state"][AUTH]) {
-                    last = last.max(edited.get(&entry.key).copied());
+                    found.extend(edited.get(&entry.key).map(|event| event.ordinal));
                 }
             }
         }
-        Ok(last)
+        Ok(found)
     }
 }

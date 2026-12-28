@@ -5,20 +5,17 @@ use ph_identity::{
     TokenRules,
 };
 use ph_reactor::{
-    Action, Admission, Audience, Document, DocumentKey, PURGED, PurgeRecord, Reactor, Subject,
-    View, Window, WriteHandle,
+    Action, Admission, Audience, Changed, Document, DocumentKey, PURGED, PurgeRecord, Reactor,
+    Subject, View, Window, WriteHandle,
 };
 use ph_rt::time::{SystemTime, UNIX_EPOCH};
 use ph_store::{Commit, StoreError};
-use ph_sync::{Access, SyncManager};
+use ph_sync::{Access, AccessVersion, SyncManager};
 use ph_wire::Fault;
 use serde_json::json;
 use std::net::IpAddr;
 use std::ops::Range;
-use std::sync::{
-    Arc, RwLock, RwLockWriteGuard,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use zeroize::Zeroizing;
 mod caller;
 mod creation;
@@ -144,8 +141,8 @@ pub(crate) struct Permissions(
     Arc<RwLock<Authorization>>,
     Arc<RwLock<Hidden>>,
     Option<ph_reactor::ParentIndex>,
-    /// Moves with each change of the first two.
-    Arc<AtomicU64>,
+    /// The documents that the first two changed for. It moves with each change.
+    Arc<Mutex<Changed>>,
     /// The permissions of the documents, if the first part has only the
     /// settings.
     Option<Arc<rows::Rows>>,
@@ -153,23 +150,38 @@ pub(crate) struct Permissions(
 );
 type Links = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 impl Permissions {
+    fn changed(&self) -> MutexGuard<'_, Changed> {
+        self.3.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn write<T>(lock: &RwLock<T>) -> Result<RwLockWriteGuard<'_, T>> {
+        let guard = lock.write();
+        guard.map_err(|_| anyhow::anyhow!("authorization unavailable"))
+    }
     /// The version moves while the lock is held. A reader that saw the new
     /// version waits for the lock, so it also decides with the new rules.
-    fn edit(&self) -> Result<RwLockWriteGuard<'_, Authorization>> {
-        let guard = self.0.write();
-        let guard = guard.map_err(|_| anyhow::anyhow!("authorization unavailable"))?;
-        self.3.fetch_add(1, Ordering::SeqCst);
+    fn edit(&self, ids: &[&str]) -> Result<RwLockWriteGuard<'_, Authorization>> {
+        let guard = Self::write(&self.0)?;
+        let mut changed = self.changed();
+        ids.iter().for_each(|id| changed.note(id));
         Ok(guard)
     }
-    fn hidden(&self) -> Result<RwLockWriteGuard<'_, Hidden>> {
-        let guard = self.1.write();
-        let guard = guard.map_err(|_| anyhow::anyhow!("unavailable policy gate"))?;
-        self.3.fetch_add(1, Ordering::SeqCst);
+    fn hidden(&self) -> Result<RwLockReadGuard<'_, Hidden>> {
+        let guard = self.1.read();
+        guard.map_err(|_| anyhow::anyhow!("authorization unavailable"))
+    }
+    /// Hide or show these documents.
+    fn edit_hidden<T: AsRef<str>>(
+        &self,
+        ids: impl IntoIterator<Item = T>,
+    ) -> Result<RwLockWriteGuard<'_, Hidden>> {
+        let guard = Self::write(&self.1)?;
+        let mut changed = self.changed();
+        ids.into_iter().for_each(|id| changed.note(id.as_ref()));
         Ok(guard)
     }
     /// The copies of groups changed.
     pub(crate) fn moved(&self) {
-        self.3.fetch_add(1, Ordering::SeqCst);
+        self.changed().doubt();
     }
     fn ready(&self, id: &str) -> bool {
         self.1.read().is_ok_and(|hidden| !hidden.contains(id))
@@ -199,7 +211,8 @@ fn part(auth: &Authorization, links: Option<&Links>, id: &str) -> (Authorization
 impl Permissions {
     /// Replace everything after a read of the store or a change of the settings.
     fn install(&self, next: Authorization) -> Result<()> {
-        let mut live = self.edit()?;
+        let mut live = Self::write(&self.0)?;
+        self.changed().doubt();
         *live = match &self.4 {
             Some(rows) => {
                 rows.clear()?;
@@ -209,9 +222,16 @@ impl Permissions {
         };
         Ok(())
     }
+    /// The administrators or other settings changed, but no document did.
+    fn configure(&self, next: &Authorization) -> Result<()> {
+        let mut live = Self::write(&self.0)?;
+        self.changed().doubt();
+        live.configure(next);
+        Ok(())
+    }
     /// The store has a change of one document.
     fn set(&self, id: &str, row: Option<ph_identity::DocumentPermissions>) -> Result<()> {
-        let mut live = self.edit()?;
+        let mut live = self.edit(&[id])?;
         let row = match &self.4 {
             Some(rows) => {
                 rows.set(id, row)?;
@@ -330,13 +350,26 @@ impl Permissions {
     }
 }
 impl Access for Permissions {
-    fn version(&self) -> Option<u64> {
+    fn versions(&self) -> Option<AccessVersion> {
         let links = match &self.2 {
             Some(index) => index.version().ok()?,
             None => 0,
         };
-        // Neither part ever goes back, so their sum moves with each of them.
-        Some(self.3.load(Ordering::SeqCst) + links)
+        let rules = self.changed().now();
+        Some(AccessVersion { rules, links })
+    }
+    fn changed(&self, since: AccessVersion, has: &dyn Fn(&str) -> bool) -> bool {
+        let rights = {
+            let changed = Permissions::changed(self);
+            let ids = changed.since(since.rules);
+            ids.map(|ids| ids.map(str::to_owned).collect::<Vec<_>>())
+        };
+        match (rights, &self.2) {
+            (None, _) => true,
+            // Without links nobody passes a right on.
+            (Some(rights), None) => rights.iter().any(|id| has(id)),
+            (Some(rights), Some(index)) => index.touches(since.links, &rights, has).unwrap_or(true),
+        }
     }
     fn read(&self, actor: &Subject, id: &str) -> bool {
         if let Some(public) = self.5.is_public(id) {
@@ -745,8 +778,7 @@ impl Host {
                 );
             }
         }
-        self.permissions.edit()?.configure(&next);
-        Ok(())
+        self.permissions.configure(&next)
     }
     pub(crate) async fn admit_graphql(
         &self,

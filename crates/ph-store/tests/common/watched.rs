@@ -19,6 +19,8 @@ pub struct Watched {
     read: AtomicUsize,
     /// How often a caller asked for records or events, also without a result.
     asked: AtomicUsize,
+    /// How often a caller asked for the events of several documents.
+    collections: AtomicUsize,
     /// The number of these records for each namespace.
     namespaces: Mutex<BTreeMap<String, usize>>,
     /// The keys of the documents whose state a read returned.
@@ -91,6 +93,7 @@ impl Watched {
             inner,
             read: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
+            collections: AtomicUsize::new(0),
             namespaces: Mutex::default(),
             documents: Mutex::default(),
             heads: Mutex::default(),
@@ -127,6 +130,10 @@ impl Watched {
     /// The reads since the last call, also those that found nothing.
     pub fn take_reads(&self) -> usize {
         self.asked.swap(0, SeqCst)
+    }
+    /// The searches for the events of several documents since the last call.
+    pub fn take_collections(&self) -> usize {
+        self.collections.swap(0, SeqCst)
     }
     fn ask(&self) {
         self.asked.fetch_add(1, SeqCst);
@@ -301,6 +308,7 @@ impl Store for Watched {
         limit: u32,
     ) -> Result<Vec<Event>> {
         self.ask();
+        self.collections.fetch_add(1, SeqCst);
         if self.slow.load(SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }

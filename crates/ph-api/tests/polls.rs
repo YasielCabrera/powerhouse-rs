@@ -46,7 +46,15 @@ struct Peers {
 }
 impl Peers {
     async fn open(store: Arc<dyn Store>, policy: AuthorizationPolicy) -> Result<Self> {
-        let reactor = common::builder(models()?).store(store).build()?;
+        Self::with(store, policy, common::config()).await
+    }
+    async fn with(
+        store: Arc<dyn Store>,
+        policy: AuthorizationPolicy,
+        config: ph_reactor::Config,
+    ) -> Result<Self> {
+        let builder = common::builder(models()?).config(config);
+        let reactor = builder.store(store).build()?;
         let protect = policy != AuthorizationPolicy::Open;
         let admins = protect.then(|| ADMIN.to_owned());
         let settings = Authorization::new(policy, admins, protect);
@@ -459,5 +467,94 @@ async fn only_a_peer_of_the_drive_and_an_administrator_read_its_agreement() -> R
     }
     refused(Some(READER)).await;
     refused(None).await;
+    Ok(())
+}
+
+/// Somebody else makes documents and edits them all the time.
+#[tokio::test]
+async fn a_new_document_elsewhere_costs_a_channel_no_search() -> Result<()> {
+    let signed = AuthorizationPolicy::DocumentPermissions;
+    for (policy, limit) in [
+        (AuthorizationPolicy::Open, None),
+        (signed, None),
+        (signed, Some(64)),
+    ] {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let config = ph_reactor::Config {
+            access_cache: limit,
+            ..common::config()
+        };
+        let peers = Peers::with(store.clone(), policy, config).await?;
+        let file = peers.file("File").await?;
+        peers.grant(&file).await?;
+        peers.expect("a file", &[&file]).await?;
+        let alice = peers.host.acting_for(Subject {
+            address: Some("0x000000000000000000000000000000000000cccc".into()),
+            key: None,
+        });
+        let other = alice.create(ph_examples::DRIVE, Creation::default());
+        let other = other.await?.key();
+        assert_eq!(peers.polled().await?.len(), 2);
+
+        // A drive with files, a folder that passes its rights on, and an edit.
+        let drive = peers.server.drive(&other);
+        let placed = drive.create(SPRINT, "Placed", None).await?.key();
+        let own = alice.create(SPRINT, Creation::default()).await?.key();
+        let link = Relationship::new(&other, &own.document_id, "child");
+        let link = link.action("ADD_RELATIONSHIP");
+        peers.server.apply(&other, link).await?;
+        let edit = Action::new("SET_GOAL", json!({"goal":"Ship"}));
+        peers.server.apply(&placed, edit).await?;
+        store.take_heads();
+        store.take_collections();
+        peers.poll().await?;
+        let read = store.take_heads();
+        let own = [&peers.drive, &file].map(DocumentKey::storage_key);
+        assert!(!read.iter().any(|key| own.contains(key)), "{read:?}");
+        assert_eq!(store.take_collections(), 0);
+        assert!(peers.delivered(&file, "still in sync").await?);
+    }
+    Ok(())
+}
+
+/// Neither the document nor its parent changes, and the channel knows only the
+/// document.
+#[tokio::test]
+async fn a_right_from_a_distant_ancestor_takes_effect_on_the_next_poll() -> Result<()> {
+    for limit in [None, Some(64)] {
+        let store = Arc::new(MemoryStore::default());
+        let config = ph_reactor::Config {
+            access_cache: limit,
+            ..common::config()
+        };
+        let policy = AuthorizationPolicy::DocumentPermissions;
+        let peers = Peers::with(store, policy, config).await?;
+        let file = peers.file("File").await?;
+        let mut above = vec![];
+        for name in ["Team", "Company"] {
+            above.push(peers.server.create_named(SPRINT, name).await?.key());
+        }
+        let link = async |parent: &DocumentKey, child: &DocumentKey, kind: &str| {
+            let link = Relationship::new(parent, &child.document_id, "child");
+            peers.server.apply(parent, link.action(kind)).await
+        };
+        link(&above[0], &file, "ADD_RELATIONSHIP").await?;
+        peers.expect("nothing is shared", &[]).await?;
+        peers.grant(&above[1]).await?;
+        peers.expect("another document is shared", &[]).await?;
+        link(&above[1], &above[0], "ADD_RELATIONSHIP").await?;
+        peers.expect("a new ancestor", &[&file]).await?;
+        peers.revoke(&above[1]).await?;
+        peers.expect("a revoked ancestor", &[]).await?;
+        assert!(!peers.delivered(&file, "secret").await?);
+        peers.grant(&above[1]).await?;
+        peers.expect("a shared ancestor", &[&file]).await?;
+        link(&above[1], &above[0], "REMOVE_RELATIONSHIP").await?;
+        peers.expect("a removed ancestor", &[]).await?;
+        link(&above[1], &above[0], "ADD_RELATIONSHIP").await?;
+        peers.expect("the ancestor again", &[&file]).await?;
+        peers.server.delete(&above[1], Propagation::Orphan).await?;
+        peers.expect("a deleted ancestor", &[]).await?;
+    }
     Ok(())
 }

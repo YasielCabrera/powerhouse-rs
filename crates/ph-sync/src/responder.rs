@@ -57,7 +57,7 @@ impl SyncManager {
         if changed {
             ch.owner = subject.clone();
             // The new user or key can read other documents.
-            ch.basis = None;
+            ch.memo = Default::default();
         }
         Ok(changed)
     }

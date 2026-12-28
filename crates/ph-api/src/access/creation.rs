@@ -438,7 +438,7 @@ impl Host {
         let id = &handle.key.document_id;
         // Several servers find it in the store.
         let alone = self.reactor.store().shared().is_none();
-        if let Ok(mut hidden) = self.permissions.hidden() {
+        if let Ok(mut hidden) = self.permissions.edit_hidden([id]) {
             hidden.here.remove(id);
             if alone {
                 hidden.left.insert(id.clone());
@@ -463,12 +463,12 @@ impl Host {
     }
     /// The document that no request finished has its owner.
     pub(super) fn show_left(&self, id: &str) -> Result<()> {
-        self.permissions.hidden()?.left.remove(id);
+        self.permissions.edit_hidden([id])?.left.remove(id);
         self.reactor.release(id);
         Ok(())
     }
     fn hide_id(&self, id: &str) -> Result<bool> {
-        let mut hidden = self.permissions.hidden()?;
+        let mut hidden = self.permissions.edit_hidden([id])?;
         let new = !hidden.elsewhere.contains(id) && hidden.here.insert(id.into());
         if new {
             self.reactor.hold(id);
@@ -476,7 +476,7 @@ impl Host {
         Ok(new)
     }
     fn publish_id(&self, id: &str) -> Result<()> {
-        self.permissions.hidden()?.here.remove(id);
+        self.permissions.edit_hidden([id])?.here.remove(id);
         self.reactor.release(id);
         Ok(())
     }
@@ -554,7 +554,10 @@ impl Host {
             let closed = self.reactor.store().moved_to().is_some();
             for row in rows {
                 if closed {
-                    self.permissions.hidden()?.left.insert(row.key);
+                    self.permissions
+                        .edit_hidden([&row.key])?
+                        .left
+                        .insert(row.key);
                     continue;
                 }
                 // The request that creates this document still records it.
@@ -569,7 +572,10 @@ impl Host {
                     return Err(error);
                 }
                 tracing::error!(document = %row.key, "the document stays hidden, because its owner could not be recorded: {error:#}");
-                self.permissions.hidden()?.left.insert(row.key);
+                self.permissions
+                    .edit_hidden([&row.key])?
+                    .left
+                    .insert(row.key);
             }
         }
         Ok(())

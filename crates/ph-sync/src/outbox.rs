@@ -1,11 +1,15 @@
 use crate::{
-    Channel, Envelope, Hold, PAGE_BYTES, Role, Row, SyncManager, page_within, state::Pointer,
-    visible::Visible,
+    Channel, Envelope, Hold, PAGE_BYTES, Role, Row, SyncManager, page_within,
+    state::Pointer,
+    visible::{Visible, Walk},
 };
 use anyhow::{Context, Result, ensure};
 use ph_reactor::{DocumentKey, event_row, is_replay, may_send};
 use ph_wire::HoldReason;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 impl Channel {
     /// Whether this event goes to the peer.
@@ -37,7 +41,7 @@ impl Channel {
     }
 }
 impl SyncManager {
-    async fn visibility(&self, ch: &mut Channel) -> Result<Visible> {
+    async fn visibility(&self, ch: &mut Channel) -> Result<(Visible, Walk)> {
         let mut view = self.reactor.view(ch.owner.clone());
         if ch.role == Role::Serve {
             let permissions = self.access.clone();
@@ -54,6 +58,7 @@ impl SyncManager {
         }
         let mut previous = ch.visible.keys();
         let mut result = BTreeMap::new();
+        let mut groups = false;
         let mut retained = BTreeSet::new();
         // Expand the reachable graph first. Previously visible documents
         // outside that graph can send their final deletion, never a new
@@ -82,12 +87,16 @@ impl SyncManager {
             }
             for (key, doc) in view.replication_bases(&keys).await? {
                 let id = key.document_id;
+                groups |= doc.closed || doc.group;
                 if doc.closed {
                     // Nothing of it is sent now. The peer can still wait for
                     // its deletion, and no other document leads there.
                     if ch.visible.contains_key(&id) && !ch.is_rejected(&id) {
                         result.insert(id, BTreeSet::new());
                     }
+                    continue;
+                }
+                if doc.scopes.is_empty() {
                     continue;
                 }
                 if previous_only {
@@ -137,7 +146,9 @@ impl SyncManager {
             ch.owed.insert(id.clone());
         }
         ch.holds.retain(|key, _| retained.contains(key));
-        Ok(result)
+        let others = visited.into_iter().filter(|id| !result.contains_key(id));
+        let others = others.collect();
+        Ok((result, Walk { others, groups }))
     }
     fn queue_event(&self, ch: &mut Channel, event: ph_store::Event) -> Result<()> {
         if !ch.sends(&event)? {
@@ -177,11 +188,17 @@ impl SyncManager {
         // committed later. An arriving tail is picked up by the next page.
         let head = self.reactor.store().head().await?;
         let basis = self.basis(ch).await?;
-        if basis.is_some() && basis == ch.basis {
+        if basis.is_none() {
+            self.reactor.structure().await?;
+        }
+        if let Some(basis) = basis.as_ref().filter(|basis| self.holds(ch, basis)) {
             // Nothing changed that decides which documents to exchange.
             self.queue_markers(ch).await?;
+            if let Some((known, _)) = &mut ch.memo.documents {
+                known.clone_from(basis);
+            }
         } else {
-            let visible = self.visibility(ch).await?;
+            let (visible, walk) = self.visibility(ch).await?;
             ch.outbox
                 .retain(|p| p.marker || visible.get(&p.id).is_some_and(|s| s.contains(&p.scope)));
             self.queue_markers(ch).await?;
@@ -197,7 +214,7 @@ impl SyncManager {
                 }
             }
             ch.show(visible);
-            ch.basis = basis;
+            ch.memo.documents = basis.map(|basis| (basis, Arc::new(walk)));
         }
         for id in ch.catch_up.keys().cloned().collect::<Vec<_>>() {
             let mut after = ch.catch_up[&id];
@@ -231,6 +248,11 @@ impl SyncManager {
             }
         }
         let visible = ch.visible.clone();
+        let since = ch.progress.scanned;
+        if since < head && !self.reactor.edited(since, |id| visible.contains_key(id)) {
+            ch.progress.scanned = head;
+            return Ok(head);
+        }
         let ids = visible.keys().map(String::as_str).collect::<Vec<_>>();
         while ch.progress.scanned < head && ch.outbox.len() < self.max_buffered {
             let limit = (self.max_buffered - ch.outbox.len()).min(512);

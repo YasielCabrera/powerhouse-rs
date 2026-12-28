@@ -42,6 +42,7 @@ mod slugs;
 mod states;
 mod structure;
 pub use scheduler::WorkerStats;
+pub use structure::Looked;
 pub mod keyframes;
 mod links;
 mod loads;
@@ -50,6 +51,8 @@ mod maintenance;
 mod members;
 mod pages;
 pub use pages::Window;
+mod changed;
+pub use changed::Changed;
 mod last_used;
 mod moves;
 pub use moves::{Entering, Part, Sent, Taken, moving};
@@ -339,7 +342,7 @@ struct Inner {
     refresh_retries: AtomicBool,
     /// How long the upgrades of this start waited for the store.
     upgrade_waits: AtomicU32,
-    structure: tokio::sync::Mutex<structure::Structure>,
+    structure: structure::Structure,
     reads: reads::Reads,
     loads: loads::Loads,
     waiting: distant::Waiting,

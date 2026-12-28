@@ -105,7 +105,7 @@ impl Follower {
             }
             // Before the permissions, so that a document without one is hidden.
             self.permissions
-                .hidden()?
+                .edit_hidden(&elsewhere)?
                 .elsewhere
                 .extend(elsewhere.iter().cloned());
             let current = host.stored_permissions(Reach::All).await?.1;
@@ -123,11 +123,11 @@ impl Follower {
             let created = store.lookup(CREATED, &ids).await?;
             let created: BTreeSet<_> = created.into_iter().map(|row| row.key).collect();
             self.permissions
-                .hidden()?
+                .edit_hidden(&created)?
                 .elsewhere
                 .extend(created.iter().cloned());
             let mut rows = Stored::rows(store, &ids).await?;
-            let mut live = self.permissions.edit()?;
+            let mut live = self.permissions.edit(&ids)?;
             for id in &ids {
                 live.set_permissions(id, rows.remove(*id));
             }
@@ -162,7 +162,8 @@ impl Guardian for Follower {
         if owned.is_empty() {
             return Ok(());
         }
-        let mut hidden = self.permissions.hidden()?;
+        let shown = owned.iter().filter(|(_, since)| **since <= revision);
+        let mut hidden = self.permissions.edit_hidden(shown.map(|(id, _)| id))?;
         owned.retain(|id, since| {
             let waits = *since > revision;
             if !waits {
@@ -173,7 +174,7 @@ impl Guardian for Follower {
         Ok(())
     }
     fn hide(&self, document: &str) -> Result<()> {
-        let mut hidden = self.permissions.hidden()?;
+        let mut hidden = self.permissions.edit_hidden([document])?;
         // The request that makes it here shows it.
         if !hidden.here.contains(document) {
             hidden.left.insert(document.into());

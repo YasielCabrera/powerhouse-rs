@@ -49,15 +49,35 @@ const INBOX: &str = "sync.inbox";
 /// nothing new then neither reads nor writes them.
 const VISIBLE: &str = "sync.visible";
 
+/// See [`Access::versions`]. The two parts move on their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AccessVersion {
+    /// Of the rules and of the rights to single documents.
+    pub rules: u64,
+    /// Of the links from a document to the ones that pass their rights on.
+    pub links: u64,
+}
+
 /// Host ACLs are independent of document policy and signature verification.
 pub trait Access: Send + Sync {
     fn read(&self, actor: &Subject, id: &str) -> bool;
     fn write(&self, actor: &Subject, id: &str, operation: &str) -> bool;
-    /// A number that moves with each change that can affect `read`. A channel
-    /// uses it to skip the checks of documents that nothing changed. Without
-    /// one, every poll checks every document.
+    /// Moves with each change that can affect `read`. A channel uses it to skip
+    /// the checks of documents that nothing changed. Without one, every poll
+    /// checks every document.
     fn version(&self) -> Option<u64> {
         None
+    }
+    /// The version in its parts, for an implementation that knows which
+    /// documents changed.
+    fn versions(&self) -> Option<AccessVersion> {
+        let rules = self.version()?;
+        Some(AccessVersion { rules, links: 0 })
+    }
+    /// Whether `read` can have another answer about one of these documents than
+    /// at this version. True if this cannot be told.
+    fn changed(&self, since: AccessVersion, _has: &dyn Fn(&str) -> bool) -> bool {
+        self.versions() != Some(since)
     }
     fn can_link(&self, actor: &Subject, id: &str, inherits: bool) -> bool {
         if inherits {
