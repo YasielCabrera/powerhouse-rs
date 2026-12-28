@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { list, runWindow } from "./window-run.mjs";
+import { list, plain, runWindow } from "./window-run.mjs";
 
 const suffix = process.platform === "win32" ? ".exe" : "";
 const program = resolve(
@@ -297,9 +297,6 @@ try {
   assert.deepEqual(list(saved.events, "message"), [
     "The download of broken.bin failed",
   ]);
-  // The WebKitGTK of Ubuntu 26.04 suggests a name without spaces.
-  const plain = (name) =>
-    process.platform === "linux" ? name.replaceAll("_", " ") : name;
   const files = Object.fromEntries(
     readdirSync(folder).map((name) => [
       plain(name),

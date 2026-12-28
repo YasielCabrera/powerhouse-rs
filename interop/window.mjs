@@ -17,6 +17,7 @@ import {
   appendFileSync,
   mkdirSync,
   readdirSync,
+  renameSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -24,7 +25,7 @@ import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { SwitchboardClient, buildAndSignCredential } from "@renown/sdk";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { list, runWindow, script } from "./window-run.mjs";
+import { list, plain, runWindow, script } from "./window-run.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "ph-window-"));
 const profile = join(root, "profile");
@@ -90,6 +91,11 @@ const control = [
   "my-project",
 ];
 const packaged = process.argv.includes("--installer");
+// Compile the worker and the models of the site, without the browser profile of
+// scripts/verify.mjs before this script.
+const compile = process.argv.includes("--build");
+const prebuilt = compile ? [] : ["--no-build"];
+const slowly = compile ? { timeout: 30 * 60 * 1000 } : {};
 const flags = ["--data-dir", profile, "--probe"];
 
 async function verifyProfile(program, args) {
@@ -361,8 +367,9 @@ async function verifyConnect(renown, settings) {
     "https://example.org/samples?set=1#first",
   ]);
   assert.deepEqual(list(work.events, "message"), []);
-  const names = readdirSync(files).sort();
-  assert.deepEqual(names, [
+  for (const name of readdirSync(files))
+    renameSync(join(files, name), join(files, plain(name)));
+  assert.deepEqual(readdirSync(files).sort(), [
     "Blue Hill.txt",
     "Expedition.zip",
     "Rainfall log.sprint.phd",
@@ -512,7 +519,7 @@ async function verifyHost() {
     ...control,
     "--port",
     "0",
-    "--no-build",
+    ...prebuilt,
     "--app",
     app,
   ];
@@ -527,7 +534,8 @@ async function verifyHost() {
   writeFileSync(metadata, JSON.stringify({ ...definition, signIn: true }));
   assert.throws(() => ph(...common, "--check"), /desktop sign-in/);
   writeFileSync(metadata, JSON.stringify(definition));
-  const lines = invoke(bin("ph-rs"), [...common, "--probe", ...capture])
+  const start = [...common, "--probe", ...capture];
+  const lines = invoke(bin("ph-rs"), start, slowly)
     .trim()
     .split("\n")
     .map((x) => JSON.parse(x));
@@ -643,8 +651,8 @@ try {
     settings.connect.app = { ...settings.connect.app, basePath: "/notes" };
     const file = join(root, "site.json");
     writeFileSync(file, JSON.stringify(settings));
-    const from = ["--settings", file, "--no-build", "--output", site];
-    ph("connect", "build", app, ...from);
+    const from = ["--settings", file, ...prebuilt, "--output", site];
+    invoke(bin("ph-rs"), ["connect", "build", app, ...from], slowly);
     try {
       await verifyProfile(bin("ph-window"), [
         "--connect",
