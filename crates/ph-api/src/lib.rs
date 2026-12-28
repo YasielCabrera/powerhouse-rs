@@ -64,7 +64,7 @@ pub use async_trait::async_trait;
 pub use behind::{Behind, Lagging, Looking};
 pub use drives::{DriveGraph, is_drive};
 pub use engine::{
-    Api, ApiBuilder, Consequence, Events, FailedJob, FieldRequest, GraphChange, NOT_WRITABLE,
+    Api, ApiBuilder, Consequence, Events, FailedJob, FieldRequest, GraphChange, Kept, NOT_WRITABLE,
     Refusal, STORE_MOVED, STORE_UNAVAILABLE, Subgraph, WeakApi, store_unavailable, undecided,
 };
 pub use headers::Headers;

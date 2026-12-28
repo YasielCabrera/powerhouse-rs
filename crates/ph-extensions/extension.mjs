@@ -240,14 +240,14 @@ async function handle(commit) {
     ...(receipt.nodeId ? { nodeId: receipt.nodeId } : {}),
     written: Promise.resolve(receipt),
     readable: Promise.resolve(receipt),
-    document: (view, signal) =>
+    document: (view) =>
       run(() =>
-        read.get(
-          receipt.documentId,
-          { branch: receipt.branch, ...view },
-          signal,
-          receipt.token,
-        ),
+        call("get", {
+          id: receipt.documentId,
+          view: { branch: receipt.branch, ...view },
+          consistencyToken: receipt.token,
+          after: receipt.jobId,
+        }),
       ),
   };
 }

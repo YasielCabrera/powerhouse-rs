@@ -863,7 +863,10 @@ impl Refusal {
         }
         let Some(fault) = Fault::of(error) else {
             let message = own_text(error).unwrap_or_else(|| "Internal server error".into());
-            let full = format!("{error:#}");
+            // The first text of an error with `Kept` is that of the second.
+            let known = usize::from(error.is::<Kept>());
+            let causes = error.chain().skip(known).map(ToString::to_string);
+            let full = causes.collect::<Vec<_>>().join(": ");
             let hidden = full != message;
             if hidden {
                 tracing::warn!("a request failed: {full}");
@@ -1020,6 +1023,52 @@ impl std::fmt::Display for FailedJob {
     }
 }
 impl std::error::Error for FailedJob {}
+
+/// What this server keeps of a request that failed. The text is that of the
+/// error, so only a caller that looks for this learns it.
+#[derive(Debug, Default)]
+pub struct Kept {
+    /// The documents that the request created.
+    pub created: Vec<String>,
+    /// A job that the server accepted, and whose end the request did not learn.
+    pub job: Option<String>,
+    reason: String,
+}
+impl Kept {
+    pub fn with_created(error: anyhow::Error, ids: &[String]) -> anyhow::Error {
+        if ids.is_empty() {
+            return error;
+        }
+        Self::add(error, |kept| {
+            for id in ids {
+                if !kept.created.contains(id) {
+                    kept.created.push(id.clone());
+                }
+            }
+        })
+    }
+    pub fn with_job(error: anyhow::Error, id: &str) -> anyhow::Error {
+        Self::add(error, |kept| kept.job = Some(id.to_owned()))
+    }
+    fn add(mut error: anyhow::Error, change: impl FnOnce(&mut Self)) -> anyhow::Error {
+        if let Some(kept) = error.downcast_mut::<Self>() {
+            change(kept);
+            return error;
+        }
+        let mut kept = Self {
+            reason: error.to_string(),
+            ..Self::default()
+        };
+        change(&mut kept);
+        error.context(kept)
+    }
+}
+impl std::fmt::Display for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+impl std::error::Error for Kept {}
 
 /// Where a resolver error happened, in the names of the schema.
 struct Place<'a> {

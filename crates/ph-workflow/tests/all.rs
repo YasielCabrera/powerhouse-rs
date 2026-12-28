@@ -6,6 +6,8 @@ mod catalog;
 mod documents;
 mod loops;
 mod network;
+#[path = "../../ph-runtime/tests/common/outage.rs"]
+mod outage;
 mod passes;
 mod pieces;
 #[allow(dead_code)]

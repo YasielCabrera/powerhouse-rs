@@ -11,6 +11,16 @@ use std::sync::{
 /// The lease that lets one process write.
 pub const WRITER: &str = "runtime/writer";
 
+/// What a read of a job gets after its end.
+#[allow(dead_code, reason = "each test file uses its own part")]
+#[derive(Clone, Copy, Default)]
+pub enum Ended {
+    #[default]
+    Stored,
+    Unread,
+    Missing,
+}
+
 /// A database that this process can lose. Another process reads and writes
 /// `inner` directly.
 #[derive(Default)]
@@ -31,6 +41,7 @@ pub struct Outage<S = MemoryStore> {
     pub unwritten: Mutex<(&'static str, usize)>,
     /// So many commits to the namespace find that another one was first.
     pub raced: Mutex<(&'static str, usize)>,
+    pub ended: Mutex<Ended>,
     /// Milliseconds that a commit to the namespace `slow` needs to get there.
     pub delay: AtomicU64,
     /// How many commits this process sent.
@@ -59,6 +70,7 @@ impl<S: Store> Outage<S> {
             unread: Default::default(),
             unwritten: Default::default(),
             raced: Default::default(),
+            ended: Default::default(),
             delay: Default::default(),
             commits: Default::default(),
             reads: Default::default(),
@@ -142,7 +154,17 @@ impl<S: Store> Store for Outage<S> {
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
         self.reads.fetch_add(1, SeqCst);
         Self::fail(&self.unread, [namespace].into_iter())?;
-        self.connect()?.get(namespace, key).await
+        let mut record = self.connect()?.get(namespace, key).await?;
+        let status = record.value.as_ref().map(|value| &value["status"]);
+        let ended = status.is_some_and(|status| status == "READ_READY" || status == "FAILED");
+        if namespace == "reactor.job" && ended {
+            match *self.ended.lock().unwrap() {
+                Ended::Stored => {}
+                Ended::Unread => return Err(StoreError::Backend("connection reset".into())),
+                Ended::Missing => record.value = None,
+            }
+        }
+        Ok(record)
     }
     async fn scan(
         &self,

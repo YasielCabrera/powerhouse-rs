@@ -85,7 +85,18 @@ pub(super) async fn create_in(
         false => ctx.link_drafts(parent, changes, drafts).await?,
     };
     let child = children.pop().context("missing child receipt")?;
-    composite(ctx, args, child, vec![link], None).await
+    created(ctx, args, child, vec![link]).await
+}
+/// The answer about a new document that the store has already.
+async fn created(
+    ctx: &RequestContext,
+    args: &Value,
+    child: WriteHandle,
+    others: Vec<WriteHandle>,
+) -> Result<Value> {
+    let ids = [child.key.document_id.clone()];
+    let done = composite(ctx, args, child, others, None).await;
+    done.map_err(|error| Kept::with_created(error, &ids))
 }
 async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
     let document = match args.get("document") {
@@ -108,7 +119,8 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
         let action = ph_sdk::Relationship::new(&parent, target, "child").action("ADD_RELATIONSHIP");
         create_in(ctx, args, &parent, vec![action], &document).await
     } else {
-        receipt(ctx, args, ctx.create_draft(&document).await?).await
+        let child = ctx.create_draft(&document).await?;
+        created(ctx, args, child, vec![]).await
     }
 }
 

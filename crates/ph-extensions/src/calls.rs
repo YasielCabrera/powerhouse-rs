@@ -97,9 +97,17 @@ impl<'a> Services<'a> {
         };
         // An error can quote the document too.
         let found = value.as_ref().unwrap_or(&Value::Null);
-        let documents = crate::clients::documents(ctx, args, found).await?;
-        host.handed(documents).await?;
-        value
+        let noted = match crate::clients::documents(ctx, args, found).await {
+            Ok(documents) => host.handed(documents).await,
+            Err(error) => Err(error),
+        };
+        match noted {
+            Ok(()) => value,
+            Err(error) if self.of_piece => {
+                Err(crate::clients::pieces::unnoted(method, args, &value, error))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
