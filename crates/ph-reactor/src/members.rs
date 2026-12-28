@@ -15,7 +15,7 @@ use anyhow::{Result, ensure};
 use ph_history::{Checkpoint, GroupMark, MemberChange, Membership};
 use ph_policy::{GROUP_DOCUMENT_TYPE, Groups, referenced_group_ids};
 use ph_store::{Commit, Keys, StoreError};
-use ph_wire::{AUTH, GLOBAL, Operation, parse_millis};
+use ph_wire::{AUTH, Fault, GLOBAL, Operation, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -41,16 +41,26 @@ const MAX_PAUSE: Duration = Duration::from_secs(60);
 
 type Task = futures::future::BoxFuture<'static, ()>;
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 struct Roster {
     #[serde(flatten)]
     mark: GroupMark,
     /// The time of the last change.
     latest: Option<i64>,
-    /// The group of an earlier version has no replay with the rules of today,
-    /// so nobody knows its members.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    closed: bool,
+    /// Whether a replay with the rules of the group model stored it. Without
+    /// one, nobody knows the members, and the group is closed.
+    #[serde(default)]
+    ruled: bool,
+}
+impl Roster {
+    const EMPTY: Self = Self {
+        mark: GroupMark {
+            generation: 0,
+            changes: 0,
+        },
+        latest: None,
+        ruled: true,
+    };
 }
 
 /// The changes of one group that some documents do not know yet.
@@ -76,30 +86,54 @@ fn slot(group: &str, position: usize) -> String {
 impl Reactor {
     /// A group without changes has no record. An earlier one that could not be
     /// converted is still there, and it must not count as an empty group.
-    async fn counted(&self, group: &str) -> Result<(u64, Roster)> {
+    async fn noted(&self, group: &str) -> Result<(u64, Option<Roster>)> {
         let (revision, roster) = self.record::<Roster>(MEMBERS, group).await?;
-        ensure!(
-            roster.is_some() || self.store().get(GROUP, group).await?.value.is_none(),
-            "the members of group {group} cannot be read. A rebuild of the group stores them again"
-        );
-        let roster = roster.unwrap_or_default();
-        ensure!(
-            !roster.closed,
-            "the group {group} cannot be replayed, so it has no members. `ph-rs doctor` names the problem. After a repair, the next start or a rebuild reads the group again"
-        );
+        let unread = roster.is_none() && self.store().get(GROUP, group).await?.value.is_some();
+        Ok((
+            revision,
+            roster.or_else(|| (!unread).then_some(Roster::EMPTY)),
+        ))
+    }
+    async fn counted(&self, group: &str) -> Result<(u64, Roster)> {
+        let (revision, noted) = self.noted(group).await?;
+        // The other handles explain or replace a result of the earlier version.
+        let reads = matches!(self.2, State::Durable | State::Ahead);
+        let roster = match noted {
+            Some(roster) if reads && self.closes(&roster).await? => None,
+            roster => roster,
+        };
+        let Some(roster) = roster else {
+            tracing::debug!(group, "the group is closed");
+            let reason = "A group that this document names cannot be replayed, so nobody knows its members. The server tries again by itself. If this stays, an administrator finds the problem with `ph-rs doctor`";
+            return Err(Fault::GROUP_CLOSED.because(reason).into());
+        };
         Ok((revision, roster))
     }
-    /// Nobody may read the members of this group, until a replay stores them.
-    pub(crate) async fn close_members(&self, group: &str, batch: &mut Commit) -> Result<()> {
-        let (revision, roster) = self.record::<Roster>(MEMBERS, group).await?;
-        let mut roster = roster.unwrap_or_default();
-        if !roster.closed {
-            roster.closed = true;
-            batch
-                .guard(MEMBERS, group, revision)
-                .put(MEMBERS, group, json!(roster));
+    /// A store that moved away keeps its groups as they are.
+    async fn closes(&self, roster: &Roster) -> Result<bool> {
+        Ok(!roster.ruled && !self.keeps_earlier_groups().await?)
+    }
+    /// Whether the replay of this group with the rules of today failed. Nobody
+    /// has a right from it, until another try succeeds.
+    pub async fn is_closed_group(&self, group: &str) -> Result<bool> {
+        match self.noted(group).await?.1 {
+            Some(roster) => self.closes(&roster).await,
+            None => Ok(true),
         }
-        Ok(())
+    }
+    /// Let the background work try this closed group again. False if somebody
+    /// else replayed it meanwhile.
+    pub(crate) async fn try_group_again(&self, group: &str, batch: &mut Commit) -> Result<bool> {
+        let (revision, roster) = self.noted(group).await?;
+        if roster.is_some_and(|roster| roster.ruled) {
+            return Ok(false);
+        }
+        let waiting = self.store().get(GROUP_DIRTY, group).await?;
+        batch
+            .guard(MEMBERS, group, revision)
+            .guard(GROUP_DIRTY, group, waiting.revision)
+            .put(GROUP_DIRTY, group, pending(None));
+        Ok(true)
     }
     /// How much is known about a group, and some of its changes, from one
     /// commit. The first number guards both.
@@ -266,8 +300,9 @@ impl Reactor {
                 batch.delete(GROUP, group);
             }
             let (revision, roster) = self.record::<Roster>(MEMBERS, group).await?;
-            (revision, roster.unwrap_or_default())
+            (revision, roster.unwrap_or(Roster::EMPTY))
         };
+        let ruled = std::mem::replace(&mut roster.ruled, true);
         let stored = roster.mark.changes as usize;
         let mut first = stored;
         let mut new = changes;
@@ -282,8 +317,7 @@ impl Reactor {
                 .count();
             new = &changes[first..];
             from = new.first().map(MemberChange::millis).transpose()?;
-            let sound = old.len() == stored && !roster.closed;
-            roster.closed = false;
+            let sound = old.len() == stored;
             if let Some(row) = old.get(first) {
                 let change = serde_json::from_value::<MemberChange>(row.value.clone());
                 let time = change.ok().and_then(|change| change.millis().ok());
@@ -292,6 +326,11 @@ impl Reactor {
                     None => time,
                 };
             } else if sound && new.is_empty() {
+                if !ruled {
+                    batch
+                        .guard(MEMBERS, group, revision)
+                        .put(MEMBERS, group, json!(roster));
+                }
                 return Ok(false);
             }
             if !sound {
@@ -473,6 +512,13 @@ impl Reactor {
         // The change can still wait for its write.
         self.ahead().settle().await?;
         for group in self.entries(GROUP_DIRTY).await? {
+            if stopped() {
+                return Ok(false);
+            }
+            if self.is_closed_group(&group.key).await? && !self.open_group(&group.key).await? {
+                all = false;
+                continue;
+            }
             let since = since(&group.value);
             let mut complete = true;
             for namespace in [crate::REFERENCES, OTHER_REFERENCES] {
@@ -638,20 +684,18 @@ impl Reactor {
         let mut batch = Commit::default();
         put(&mut batch, earlier, &changes[earlier..]);
         batch.delete(GROUP, group);
-        if let Some(last) = changes.last() {
-            let known = self.store().get(MEMBERS, group).await?;
-            let roster = Roster {
-                mark: GroupMark {
-                    generation: 0,
-                    changes: u32::try_from(changes.len())?,
-                },
-                latest: Some(last.millis()?),
-                closed: false,
-            };
-            batch
-                .guard(MEMBERS, group, known.revision)
-                .put(MEMBERS, group, json!(roster));
-        }
+        let known = self.store().get(MEMBERS, group).await?;
+        let roster = Roster {
+            mark: GroupMark {
+                generation: 0,
+                changes: u32::try_from(changes.len())?,
+            },
+            latest: changes.last().map(MemberChange::millis).transpose()?,
+            ruled: false,
+        };
+        batch
+            .guard(MEMBERS, group, known.revision)
+            .put(MEMBERS, group, json!(roster));
         let key = DocumentKey::main(group).storage_key();
         let (head_revision, head) = self.record::<Head>(HEAD, &key).await?;
         if let Some(mut head) = head {

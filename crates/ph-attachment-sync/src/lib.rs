@@ -3,7 +3,10 @@
 //! remain retryable across restarts, even after the operations have settled.
 use anyhow::{Result, ensure};
 use ph_attachment_core::{Error, applied_references, hash};
-use ph_sdk::{DocumentKey, Reactor, reactor::ModelUnavailable};
+use ph_sdk::{
+    DocumentKey, Reactor,
+    reactor::{ModelUnavailable, unless_closed},
+};
 use ph_store::Commit;
 use ph_sync::{Channel, Role};
 use serde::{Deserialize, Serialize};
@@ -178,7 +181,7 @@ pub async fn reconcile(
     let mut completed = BTreeSet::new();
     for (id, allowed) in channel.candidates() {
         let key = DocumentKey::main(id);
-        let Some(doc) = view.get(&key).await? else {
+        let Some(doc) = unless_closed(view.get(&key).await)?.flatten() else {
             continue;
         };
         if !types.contains(doc.header.document_type.as_str()) {

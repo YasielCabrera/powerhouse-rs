@@ -140,6 +140,10 @@ fn repairable(kind: &str) -> bool {
         "AUTH_TIMESTAMP_NOT_MONOTONIC" | "MISSING_OPERATIONS" | UNSUPPORTED
     )
 }
+/// The background work can also open a closed group at any time.
+fn retries(letter: &DeadLetter) -> bool {
+    repairable(&letter.error_type) || letter.error.contains(&Fault::GROUP_CLOSED.to_string())
+}
 /// What a dead letter of a TypeScript server, which writes the error in this
 /// form, means for its document. The server holds back everything for it until
 /// somebody repairs it there, unless later traffic can repair the failure. A
@@ -294,7 +298,7 @@ impl SyncManager {
         let entry = Quarantine {
             job: letter.job_id.clone(),
             next: 1,
-            retry: repairable(&letter.error_type),
+            retry: retries(&letter),
             full: Fault::STORE_FULL.caused(&failure.error),
         };
         batch.put(QUARANTINE, ch.quarantine_key(&id, 0), pack(&failure.rows)?);
@@ -419,7 +423,7 @@ impl SyncManager {
                     ch.add_letter(letter.clone());
                 }
                 if let Some(entry) = ch.quarantined.get_mut(id) {
-                    entry.retry = repairable(&letter.error_type);
+                    entry.retry = retries(&letter);
                     entry.full = full;
                     entry.job = letter.job_id;
                 }

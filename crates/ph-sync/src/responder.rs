@@ -246,12 +246,12 @@ impl SyncManager {
             let store = self.reactor.store();
             let visible = letter.error_type == "MARKER_REFUSED"
                 || store.document(id, branch, 0, 1).await?.is_empty()
-                || !self
-                    .reactor
-                    .view(subject.clone())
-                    .access(&ph_wire::DocumentKey::new(id, branch))
-                    .await?
-                    .is_empty();
+                || {
+                    let view = self.reactor.view(subject.clone());
+                    let key = ph_wire::DocumentKey::new(id, branch);
+                    let scopes = ph_reactor::unless_closed(view.access(&key).await)?;
+                    scopes.is_some_and(|scopes| !scopes.is_empty())
+                };
             if visible {
                 result.dead_letters.push(json!(letter));
             }

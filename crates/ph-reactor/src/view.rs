@@ -176,6 +176,14 @@ impl Reactor {
     }
 }
 
+/// One closed group must not stop an answer about many documents. It leaves out
+/// those that name the group.
+pub fn unless_closed<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Err(error) if Fault::GROUP_CLOSED.caused(&error) => Ok(None),
+        result => result.map(Some),
+    }
+}
 fn every_scope() -> BTreeSet<String> {
     [GLOBAL, LOCAL, DOCUMENT, AUTH, ph_wire::HEADER]
         .map(str::to_owned)
@@ -249,7 +257,10 @@ impl View {
             {
                 continue;
             }
-            let groups = self.reactor.groups(&head.document.state).await?;
+            let groups = self.reactor.groups(&head.document.state).await;
+            let Some(groups) = unless_closed(groups)? else {
+                continue;
+            };
             if self.gate(&groups).visible(&head.document.state) {
                 return Ok(true);
             }
@@ -382,7 +393,10 @@ impl View {
             };
             let conditions = replay.auth_conditions && reads_on_state(&access.auth);
             let scopes = if !self.unrestricted && replay.auth_enforcement && conditions {
-                Arc::new(self.access(key).await?)
+                match unless_closed(self.access(key).await)? {
+                    Some(scopes) => Arc::new(scopes),
+                    None => continue,
+                }
             } else {
                 // The members of a group can also read it through a document.
                 let group = access.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
@@ -391,8 +405,8 @@ impl View {
                 match decided.get(&rules) {
                     Some(scopes) => Arc::clone(scopes),
                     None => {
-                        let scopes = self.scopes(key, &access.document_type, &state).await?;
-                        let scopes = Arc::new(scopes);
+                        let scopes = self.scopes(key, &access.document_type, &state).await;
+                        let scopes = Arc::new(unless_closed(scopes)?.unwrap_or_default());
                         decided.insert(rules, scopes.clone());
                         scopes
                     }
@@ -465,10 +479,11 @@ impl View {
         if !doc.ready() {
             return Ok(None);
         }
-        let scopes = self.access_head(key, head).await?;
-        if scopes.is_empty() {
+        // It counts as new when the group opens again, so all of it is sent.
+        let scopes = unless_closed(self.access_head(key, head).await)?;
+        let Some(scopes) = scopes.filter(|scopes| !scopes.is_empty()) else {
             return Ok(None);
-        }
+        };
         let mut members = BTreeSet::new();
         if scopes.contains(ph_wire::DOCUMENT) {
             members.extend(
@@ -836,7 +851,9 @@ impl View {
             if !self.permitted(&key.document_id) {
                 continue;
             }
-            let scopes = self.access_head(&key, &head).await?;
+            let Some(scopes) = unless_closed(self.access_head(&key, &head).await)? else {
+                continue;
+            };
             let view = docs.remove(&key).context("unexpected projection key")?;
             let selected = filter.scopes.as_deref();
             let Some((mut doc, links)) = Self::filtered(view, &scopes, selected) else {
@@ -844,11 +861,9 @@ impl View {
             };
             if self.reactor.link(&mut doc, links).await? {
                 result.push(doc.joined()?);
-            } else if let Some(doc) = self
-                .get_scopes(&key, selected, filter.include_deleted)
-                .await?
-            {
-                result.push(doc);
+            } else {
+                let doc = self.get_scopes(&key, selected, filter.include_deleted);
+                result.extend(unless_closed(doc.await)?.flatten());
             }
         }
         Ok(())
@@ -1085,7 +1100,7 @@ impl View {
             return Ok(None);
         };
         let key = job.key();
-        let allowed = self.access(&key).await?;
+        let allowed = unless_closed(self.access(&key).await)?.unwrap_or_default();
         let submitted = job.is_submitted_by(&self.subject);
         if allowed.is_empty() && !submitted && !self.creates(&key).await? {
             return Ok(None);
@@ -1097,8 +1112,8 @@ impl View {
         for coordinate in &job.consistency_token.coordinates {
             let target = DocumentKey::new(&coordinate.document_id, &coordinate.branch);
             if let std::collections::btree_map::Entry::Vacant(slot) = permissions.entry(target) {
-                let accepted = self.access(slot.key()).await?;
-                slot.insert(accepted);
+                let accepted = unless_closed(self.access(slot.key()).await)?;
+                slot.insert(accepted.unwrap_or_default());
             }
         }
         if let Some(result) = &mut job.result {

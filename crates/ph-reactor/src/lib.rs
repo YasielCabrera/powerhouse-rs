@@ -103,11 +103,11 @@ pub use purge::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use std::time::Duration;
 use tokio::sync::broadcast;
-pub use view::{Filter, OperationFilter, ReplicationBasis, View, may_send};
+pub use view::{Filter, OperationFilter, ReplicationBasis, View, may_send, unless_closed};
 
 const HEAD: &str = "reactor.head";
 /// Verified accounts that are not in the log: from the time before it carried
@@ -336,6 +336,8 @@ struct Inner {
     refreshing: tokio::sync::Mutex<()>,
     refresh_waits: AtomicBool,
     refresh_retries: AtomicBool,
+    /// How long the upgrades of this start waited for the store.
+    upgrade_waits: AtomicU32,
     structure: tokio::sync::Mutex<structure::Structure>,
     reads: reads::Reads,
     loads: loads::Loads,
@@ -444,6 +446,7 @@ impl Builder {
                 refreshing: Default::default(),
                 refresh_waits: AtomicBool::new(false),
                 refresh_retries: AtomicBool::new(false),
+                upgrade_waits: AtomicU32::new(0),
                 recovery: Default::default(),
                 guardians: Default::default(),
                 ownerless: Default::default(),
