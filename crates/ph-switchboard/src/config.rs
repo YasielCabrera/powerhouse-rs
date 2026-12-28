@@ -332,8 +332,9 @@ pub struct ServerConfig {
     /// Also serve the inspection calls that change something. They need a
     /// listed administrator.
     pub inspection_admin: bool,
-    /// Integrity checks that one caller may start in a minute. Operators have
-    /// no limit.
+    /// Integrity checks that one caller may start in a minute. They come back
+    /// one after the other, and the error `TOO_MANY_REQUESTS` has the time to
+    /// wait in `retryAfterMs`. Operators have no limit.
     pub inspection_calls_per_minute: u32,
     /// How long a stop waits for requests in progress.
     pub drain_seconds: u64,
