@@ -3,7 +3,9 @@ use crate::error::{Code, Failure, ToolError};
 use anyhow::{Context, Result, bail, ensure};
 use ph_api::{RequestContext, is_drive};
 use ph_drive::Kind;
-use ph_sdk::{Action, Creation, Document, DocumentKey, Fault, Outcome, model::Model};
+use ph_sdk::{
+    Action, Creation, Document, DocumentKey, Fault, Outcome, model::Model, reactor::is_outage,
+};
 use serde_json::{Value, json};
 
 /// Only these actions go through tools of their own.
@@ -22,20 +24,21 @@ pub(crate) async fn new_document(
     model: &str,
     creation: Creation,
 ) -> Result<Document> {
-    ctx.create(model, creation).await.map_err(|error| {
-        if !Fault::FORBIDDEN.caused(&error) {
-            return error;
-        }
-        let message = match ctx.user() {
-            Some(_) => "Forbidden: you may not create documents",
-            None => "Authentication required to create documents",
-        };
-        ToolError::forbidden(message).into()
-    })
+    let created = ctx.create(model, creation).await;
+    created.map_err(|error| no_creation(ctx, error))
+}
+fn no_creation(ctx: &RequestContext, error: anyhow::Error) -> anyhow::Error {
+    if !Fault::FORBIDDEN.caused(&error) {
+        return error;
+    }
+    let message = match ctx.user() {
+        Some(_) => "Forbidden: you may not create documents",
+        None => "Authentication required to create documents",
+    };
+    ToolError::forbidden(message).into()
 }
 
-/// The actions that file a document in a drive. Check them before the
-/// document exists, because the two commit separately.
+/// The actions that file a document in a drive.
 async fn filing(
     ctx: &RequestContext,
     drive: &DocumentKey,
@@ -79,11 +82,6 @@ pub(crate) async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> 
         let doc = ctx.outline(&key).await;
         let doc = doc.map_err(|error| refused(ctx, &key, error))?;
         ensure!(is_drive(&doc.header.document_type), not_a_drive(&doc));
-        filing(ctx, &doc.key(), ("new", "new", ty), folder).await?;
-        ensure!(
-            doc.state["auth"]["version"].as_u64().unwrap_or(0) == 0,
-            Fault::SIGNED_ACTION_REQUIRED
-        );
         Some(doc.key())
     } else {
         ensure!(
@@ -96,28 +94,56 @@ pub(crate) async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> 
         name: name.into(),
         ..Default::default()
     };
-    let doc = new_document(ctx, ty, creation).await?;
-    let id = &doc.header.id;
-    let mut result = json!({"documentId":id,"documentType":ty,"revision":doc.revisions,"name":views::summary(&doc)["name"]});
-    if let Some(key) = drive {
-        // Name the document, so that an interrupted filing can be retried
-        // without a second one.
-        let filed = async {
-            let actions = filing(ctx, &key, (id, name, ty), folder).await?;
-            let job = ctx.submit(&key, actions).await?.readable().await?;
-            job.ensure_applied()
-        };
-        filed.await.map_err(|error| {
-            let mut error = ToolError::of(&error);
-            error.message = format!(
-                "Document {id} was created, but drive {} did not file it: {}",
-                key.document_id, error.message
-            );
-            error
-        })?;
-        result["driveId"] = json!(key.document_id)
+    let doc = match &drive {
+        Some(drive) => file(ctx, drive, ty, creation, folder).await?,
+        None => new_document(ctx, ty, creation).await?,
+    };
+    let mut result = json!({"documentId":doc.header.id,"documentType":ty,"revision":doc.revisions,"name":views::summary(&doc)["name"]});
+    if let Some(drive) = drive {
+        result["driveId"] = json!(drive.document_id)
     }
     Ok(result)
+}
+
+/// Create a document in a drive. If the drive refuses it, delete it again, so
+/// that a new try leaves nothing behind.
+async fn file(
+    ctx: &RequestContext,
+    drive: &DocumentKey,
+    ty: &str,
+    creation: Creation,
+    folder: Option<&str>,
+) -> Result<Document> {
+    let name = creation.name.clone();
+    let draft = ctx.draft(ty, None, creation)?;
+    let id = draft["header"]["id"].as_str().context("draft without ID")?;
+    let actions = filing(ctx, drive, (id, &name, ty), folder).await?;
+    let drafts = std::slice::from_ref(&draft);
+    let Err(error) = ctx.link_drafts(drive, actions, drafts).await else {
+        return ctx.require(&DocumentKey::main(id)).await;
+    };
+    if Fault::JOB_TIMEOUT.caused(&error) || is_outage(&error) {
+        // The drive can still take the document, so it has to stay.
+        let mut error = ToolError::of(&error);
+        error.message = format!(
+            "It is not known whether drive {} has the new document {id}: {}. Look for it before the next try",
+            drive.document_id, error.message
+        );
+        return Err(error.into());
+    }
+    let error = no_creation(ctx, error);
+    let Err(kept) = ctx.delete(vec![id.into()], false).await else {
+        return Err(error);
+    };
+    if Fault::DOCUMENT_NOT_FOUND.caused(&kept) {
+        return Err(error);
+    }
+    let mut error = ToolError::of(&error);
+    error.message = format!(
+        "Document {id} was created but could not be removed after: {}. Delete it before the next try",
+        error.message
+    );
+    Err(error.into())
 }
 
 fn validate(model: &Model, input: &Value, options: &Options) -> Result<(Action, String)> {

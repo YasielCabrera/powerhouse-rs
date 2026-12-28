@@ -19,5 +19,5 @@ pub use error::{Code, ToolError};
 pub use http::router;
 pub use messages::INSTRUCTIONS;
 pub use server::Tools;
-use server::{not_a_drive, read, refused, target, tool};
+use server::{missing, not_a_drive, read, refused, target, tool};
 pub use services::{Options, RemoteDrives, Remotes, Workflows};

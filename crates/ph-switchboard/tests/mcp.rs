@@ -256,7 +256,7 @@ async fn every_refusal_is_a_json_rpc_error() -> Result<()> {
 }
 
 #[tokio::test]
-async fn an_administrator_manages_drives_and_nobody_else() -> Result<()> {
+async fn an_administrator_manages_the_drives_of_everybody() -> Result<()> {
     let (server, admin, guest) = restricted().await?;
     let admin = Some(admin.as_str());
     let input = json!({"name":"Team","icon":"https://example.org/i.png",
@@ -283,19 +283,25 @@ async fn an_administrator_manages_drives_and_nobody_else() -> Result<()> {
     assert_eq!(read["structuredContent"]["drive"]["name"], "Team");
 
     for bearer in [Some(guest.as_str()), None] {
-        for (name, arguments) in [
-            ("addDrive", input.clone()),
-            ("deleteDrive", json!({"documentId":id})),
+        for (name, arguments, why) in [
+            ("deleteDrive", json!({"documentId":id}), "write to"),
             (
                 "addRemoteDrive",
                 json!({"url":"https://example.org/d/team"}),
+                "administrator",
             ),
         ] {
             let refused = call_as(&server, bearer, name, arguments).await?;
             assert_eq!(code(&refused), "FORBIDDEN", "{name}");
-            assert!(message(&refused).contains("administrator"), "{refused}");
+            assert!(message(&refused).contains(why), "{refused}");
         }
     }
+    let refused = call_as(&server, None, "addDrive", input.clone()).await?;
+    assert_eq!(code(&refused), "FORBIDDEN");
+    let own = call_as(&server, Some(&guest), "addDrive", json!({"name":"Own"})).await?;
+    let own = own["structuredContent"]["driveId"].clone();
+    let deleted = call_as(&server, Some(&guest), "deleteDrive", json!({"id":own})).await?;
+    assert_eq!(deleted["structuredContent"], json!({"driveId":own}));
     for arguments in [
         json!({}),
         json!({"name":"A","driveInput":{"name":"B"}}),

@@ -1917,11 +1917,11 @@ These tools change data. Without `allowWrites`, a server does not list them, and
 
 | Tool | Who can use it |
 | --- | --- |
-| `createDocument`, `addActions`, `deleteDocument` | Everybody whom the policy lets do the same over GraphQL |
-| `addDrive`, `deleteDrive` | An administrator. On an `OPEN` server that is everybody |
+| `createDocument`, `addActions`, `deleteDocument`, `addDrive`, `deleteDrive` | Everybody whom the policy lets do the same over GraphQL. A new drive needs the right to create a document, and its deletion the right to write to the drive |
 | `addRemoteDrive` | An administrator, but nobody on an `OPEN` server with a network address, because it would fetch addresses for everybody. Use `peers` there |
 | `checkConnection`, `fireWorkflow` | See [tools for workflows](#mcp-tools-for-workflows) |
 
+- `createDocument` with a `driveId` creates the document together with its place in the drive. If the drive refuses it, the server deletes it again.
 - `addDrive` creates a `powerhouse/reactor-drive`. `deleteDrive` deletes a drive of either type and keeps its documents.
 - `addRemoteDrive` connects a drive of another server by its link, such as `https://example.org/d/team`. The [rules for the address of a peer](#enroll-a-client-and-synchronize-a-private-drive) apply: HTTPS, or plain HTTP on the same computer. The server follows no redirect, and the sync address must have the origin of the link. If the other server has a [second address](#run-on-a-platform-with-small-requests), this server stays at the first one.
 - The connection starts at once and uses no token. For a private drive, use `peers` in the settings. The store keeps the connection, so it continues after a restart, also when MCP is off then. A second call for the same drive changes nothing. To end it, [disconnect the drive](#disconnect-a-remote-drive).

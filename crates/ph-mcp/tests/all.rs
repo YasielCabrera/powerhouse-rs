@@ -2,6 +2,7 @@
 
 mod http;
 mod lists;
+mod rights;
 #[cfg(feature = "native")]
 mod stdio;
 #[path = "../../ph-store/tests/common/watched.rs"]
