@@ -322,6 +322,33 @@ async fn a_slow_list_does_not_take_its_backend_out_of_use() -> Result<()> {
     Ok(())
 }
 
+/// A backend that takes each request and never answers.
+struct Silent;
+#[async_trait]
+impl Endpoint for Silent {
+    async fn call(&self, _: &Request) -> Result<Value> {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_question_to_a_silent_backend_ends_before_a_list_does() -> Result<()> {
+    let silent = Backend::new("a", Silent);
+    let options = Options {
+        probe_timeout: Duration::from_millis(1),
+        list_timeout: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let r = Router::new(vec![silent.clone()], options)?;
+    for _ in 0..3 {
+        assert!(silent.available());
+        let error = r.has(&DocumentKey::main("one")).await.unwrap_err();
+        assert!(format!("{error:?}").contains("no answer in 1ms"));
+    }
+    assert!(!silent.available());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_list_from_a_server_that_is_away_counts() -> Result<()> {
     // Nothing listens there any more.
