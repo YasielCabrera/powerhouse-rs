@@ -386,6 +386,10 @@ async fn perform(ctx: &RequestContext, op: &Value, args: &Value, write: bool) ->
                 let limit = page_size(&paging)?;
                 let page = ctx.find_in_objects(&filter, cursor.unwrap_or_default(), limit);
                 page.await?
+            } else if filter.document_type.is_none() && filter.parent_id.is_none() {
+                let cursor = paging["cursor"].as_str();
+                let cursor = cursor.filter(|cursor| !["", "0"].contains(cursor));
+                ctx.find_here(&filter, cursor, page_size(&paging)?).await?
             } else {
                 let (docs, next) = ctx.find_page(&filter, range(&paging)?).await?;
                 (docs, next.map(|next| next.to_string()))

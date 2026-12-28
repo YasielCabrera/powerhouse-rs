@@ -158,7 +158,7 @@ fn incoming_key(source: &DocumentKey, target: &str, kind: &str) -> String {
 pub(crate) fn type_hash(document_type: &str) -> String {
     hash(&json!(document_type))
 }
-fn type_prefix(branch: &str, document_type: Option<&str>) -> String {
+pub(crate) fn type_prefix(branch: &str, document_type: Option<&str>) -> String {
     // A storage key starts with its branch.
     let mut prefix = DocumentKey::new("", branch).storage_key();
     if let Some(document_type) = document_type {
@@ -166,6 +166,13 @@ fn type_prefix(branch: &str, document_type: Option<&str>) -> String {
         prefix.push(':');
     }
     prefix
+}
+/// Whether a text can be the part of a key after the branch.
+pub(crate) fn is_type_place(place: &str) -> bool {
+    let parts = place.split_once(':');
+    parts.is_some_and(|(hash, id)| {
+        hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !id.is_empty()
+    })
 }
 fn type_key(document: &Document) -> String {
     let key = document.key();

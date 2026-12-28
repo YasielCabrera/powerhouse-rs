@@ -3,12 +3,12 @@
 use crate::{
     Document, DocumentKey, Edge, Filter, Reactor, SLUG, VIEW, View,
     index::{CARD, Card, RECENT, Summary, recent_id, recent_prefix},
-    links::{Linked, Published, is_child},
+    links::{Linked, Published, TYPES, is_child, is_type_place, type_prefix},
     view::pause,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ph_history::EdgeChange;
-use ph_wire::Weight;
+use ph_wire::{Fault, Weight};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -98,10 +98,9 @@ enum Walk {
 
 impl View {
     /// The documents of a type, the last changed one first, or the children of
-    /// a parent, in the order of their relationships. Without both, all
-    /// documents in the order of their creation. They come without their own
-    /// relationships. If more follow, the result has the offset of the next
-    /// page.
+    /// a parent, in the order of their relationships. They come without their
+    /// own relationships. If more follow, the result has the offset of the next
+    /// page. Without a type and a parent, use `find_after`.
     pub async fn find_page(
         &self,
         filter: &Filter,
@@ -129,18 +128,18 @@ impl View {
             let (edges, more) = window.cut(edges);
             let ids = edges.into_iter().map(|edge| edge.target_id);
             (ids.collect(), more)
-        } else if let Some(kind) = kind {
+        } else {
+            let kind = kind.context("No search criteria provided")?;
             let (rows, more) = window.cut(self.latest(branch, kind, None, window).await?);
             let ids = rows.iter().filter_map(|row| recent_id(row));
             (ids.map(str::to_owned).collect(), more)
-        } else {
-            window.cut(self.oldest(branch, window).await?)
         })
     }
 
     /// The documents of a type like `find_page`, but after a place that an
     /// earlier page gave. So a new document moves nothing from one page to the
-    /// next. One that changes meanwhile moves in front of all pages.
+    /// next. One that changes meanwhile moves in front of all pages. Without a
+    /// type these are all documents, and then a change moves none of them.
     pub async fn find_after(
         &self,
         filter: &Filter,
@@ -149,8 +148,9 @@ impl View {
         visible: &(dyn Fn(&str) -> bool + Send + Sync),
     ) -> Result<(Vec<Document>, Option<String>)> {
         let branch = filter.branch.as_deref().unwrap_or("main");
-        let kind = filter.document_type.as_deref();
-        let kind = kind.context("a search after a place needs a type")?;
+        let Some(kind) = filter.document_type.as_deref() else {
+            return self.find_all_after(filter, after, limit, visible).await;
+        };
         let prefix = recent_prefix(branch, Some(kind));
         let window = Window {
             offset: 0,
@@ -168,6 +168,84 @@ impl View {
         Ok((documents, place.map(str::to_owned)))
     }
 
+    /// The documents of every type, in the order of the index of types: first
+    /// the type and then the ID. That index also has the deleted ones.
+    async fn find_all_after(
+        &self,
+        filter: &Filter,
+        after: Option<&str>,
+        limit: usize,
+        visible: &(dyn Fn(&str) -> bool + Send + Sync),
+    ) -> Result<(Vec<Document>, Option<String>)> {
+        let branch = filter.branch.as_deref().unwrap_or("main");
+        let prefix = type_prefix(branch, None);
+        ensure!(
+            after.is_none_or(is_type_place),
+            Fault::BAD_USER_INPUT.because("The cursor does not belong to this search.")
+        );
+        let mut after = after.map(|place| format!("{prefix}{place}"));
+        let mut result = vec![];
+        loop {
+            let left = limit - result.len();
+            let (mut rows, more) = self.typed(&prefix, after.take(), left, visible).await?;
+            let ids: Vec<_> = rows.iter().map(|(_, id)| id.clone()).collect();
+            let scopes = filter.scopes.as_deref();
+            let (documents, read) = self.documents(&ids, branch, scopes).await?;
+            result.extend(documents);
+            let full = read < rows.len();
+            rows.truncate(read);
+            let Some((last, _)) = rows.pop().filter(|_| more || full) else {
+                return Ok((result, None));
+            };
+            // On a small host, one page is all that the caller has room for.
+            let small = self.reactor.config().page_weight.is_some() && !result.is_empty();
+            if full || small || result.len() >= limit {
+                let place = last.strip_prefix(&prefix);
+                return Ok((result, place.map(str::to_owned)));
+            }
+            after = Some(last);
+            pause().await;
+        }
+    }
+    /// The next rows of the index of types that the reader may see, each with
+    /// the ID of its document, and whether more follow.
+    async fn typed(
+        &self,
+        prefix: &str,
+        mut after: Option<String>,
+        limit: usize,
+        visible: &(dyn Fn(&str) -> bool + Send + Sync),
+    ) -> Result<(Vec<(String, String)>, bool)> {
+        self.reactor.verify_profile().await?;
+        let mut found = vec![];
+        while found.len() <= limit {
+            let count = (limit + 1 - found.len()).clamp(16, 1024);
+            let store = self.reactor.store();
+            let rows = store.scan(TYPES, prefix, after.as_deref(), count as u32);
+            let rows = rows.await?;
+            let done = rows.len() < count;
+            after = rows.last().map(|row| row.key.clone()).or(after);
+            let mut shown = vec![];
+            for row in rows {
+                let name = row.value.as_str().context("invalid type index")?;
+                let key = DocumentKey::from_storage_key(name)?;
+                if visible(&key.document_id) {
+                    shown.push((key, row.key));
+                }
+            }
+            let keys: Vec<_> = shown.iter().map(|(key, _)| key.clone()).collect();
+            let readable: BTreeSet<_> = self.may_read(&keys).await?.into_iter().collect();
+            let shown = shown.into_iter().filter(|(key, _)| readable.contains(key));
+            found.extend(shown.map(|(key, row)| (row, key.document_id)));
+            if done {
+                break;
+            }
+        }
+        let more = found.len() > limit;
+        found.truncate(limit);
+        Ok((found, more))
+    }
+
     /// The next documents of a branch without their content, at most 512, in
     /// no special order. `after` is `None` at the start and again at the end.
     /// A document that changes meanwhile can be missing.
@@ -176,15 +254,6 @@ impl View {
         branch: &str,
         after: &mut Option<String>,
     ) -> Result<Vec<Summary>> {
-        Ok(self.summed_up(branch, after).await?.0)
-    }
-    /// The same, with the IDs of all documents that it saw. The reader may not
-    /// know of all of them.
-    async fn summed_up(
-        &self,
-        branch: &str,
-        after: &mut Option<String>,
-    ) -> Result<(Vec<Summary>, Vec<String>)> {
         self.reactor.verify_profile().await?;
         let prefix = recent_prefix(branch, None);
         let store = self.reactor.store();
@@ -192,8 +261,6 @@ impl View {
         *after = (rows.len() == 512)
             .then(|| rows.last().map(|row| row.key.clone()))
             .flatten();
-        let ids = rows.iter().filter_map(|row| recent_id(&row.key));
-        let ids = ids.map(str::to_owned).collect();
         let (mut found, mut unknown) = (vec![], vec![]);
         for row in rows {
             // An earlier version can still write a row without a summary.
@@ -206,7 +273,7 @@ impl View {
         if !unknown.is_empty() {
             found.extend(self.summaries_of(branch, &unknown).await?);
         }
-        Ok((found, ids))
+        Ok(found)
     }
     /// The summaries of the documents with these IDs.
     pub async fn summaries_of(&self, branch: &str, ids: &[String]) -> Result<Vec<Summary>> {
@@ -387,42 +454,6 @@ impl View {
             }
         }
         Ok((result, ids.len()))
-    }
-
-    async fn oldest(&self, branch: &str, window: &Window<'_>) -> Result<Vec<String>> {
-        let (mut all, mut seen, mut after) = (vec![], BTreeSet::new(), None);
-        loop {
-            let (summaries, ids) = self.summed_up(branch, &mut after).await?;
-            // A change during the read can also show a document twice.
-            all.extend(summaries.into_iter().filter(|s| !seen.contains(&s.id)));
-            seen.extend(ids);
-            if after.is_none() {
-                break;
-            }
-            pause().await;
-        }
-        // One that changed during the read moved in front of it. The entries of
-        // the types never move.
-        let mut missing = vec![];
-        loop {
-            let keys = self.reactor.documents(branch, None, &mut after).await?;
-            for key in keys {
-                let id = DocumentKey::from_storage_key(&key)?.document_id;
-                missing.extend((!seen.contains(&id)).then_some(id));
-            }
-            if after.is_none() {
-                break;
-            }
-        }
-        all.extend(self.summaries_of(branch, &missing).await?);
-        let shown = all.into_iter().filter(|s| (window.visible)(&s.id));
-        let mut shown: Vec<_> = shown.map(|s| (s.created_at_utc_iso, s.id)).collect();
-        shown.sort();
-        Ok(shown
-            .into_iter()
-            .take(window.end())
-            .map(|(_, id)| id)
-            .collect())
     }
 
     /// The rows of the documents, whose keys have the order.
