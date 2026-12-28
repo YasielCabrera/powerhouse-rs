@@ -55,6 +55,22 @@ pub(crate) fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("expected nonempty {key}")))
 }
 
+/// The place of a value. Only an error needs it as a text.
+enum Path<'a> {
+    Root(&'a str),
+    Field(&'a Path<'a>, &'a str),
+    Item(&'a Path<'a>, usize),
+}
+impl std::fmt::Display for Path<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Root(name) => f.write_str(name),
+            Self::Field(parent, key) => write!(f, "{parent}.{key}"),
+            Self::Item(parent, place) => write!(f, "{parent}[{place}]"),
+        }
+    }
+}
+
 /// GraphQL has no form for an object with other keys.
 fn literal_names(value: &Value) -> Result<()> {
     let printable = |key: &str| {
@@ -644,7 +660,7 @@ impl Contract {
             let text = (target == "ID" && value.is_i64()).then(|| Value::from(value.to_string()));
             let mut checks = vec![];
             let value = text.as_ref().unwrap_or(value);
-            self.validate_value(ty, value, "value", 0, &mut checks)?;
+            self.validate_value(ty, value, &Path::Root("value"), 0, &mut checks)?;
             return self.validate_package("value", &checks);
         };
         let Some(object) = value.as_object() else {
@@ -721,7 +737,7 @@ impl Contract {
             return Ok(());
         }
         let mut checks = vec![];
-        self.validate_value(root, state, scope, 0, &mut checks)?;
+        self.validate_value(root, state, &Path::Root(scope), 0, &mut checks)?;
         self.validate_package(scope, &checks)
     }
     fn validate_package(&self, path: &str, checks: &[(&str, &Value)]) -> Result<()> {
@@ -743,7 +759,7 @@ impl Contract {
             return Err(invalid("operation takes no input"));
         }
         let mut checks = vec![];
-        let result = self.validate_record(input, value, "input", 0, &mut checks);
+        let result = self.validate_record(input, value, &Path::Root("input"), 0, &mut checks);
         if matches!(result, Err(ModelError::Invalid(_)))
             && let Some(message) = crate::input_issues::message(&self.types, input, value)
         {
@@ -756,7 +772,7 @@ impl Contract {
         &'a self,
         ty: &'a Value,
         value: &'a Value,
-        path: &str,
+        path: &Path,
         depth: u16,
         checks: &mut Checks<'a>,
     ) -> Result<()> {
@@ -794,20 +810,13 @@ impl Contract {
                 return Err(invalid(format!("{path}.{key}: expected a value")));
             }
             let data = given.unwrap_or(&Value::Null);
-            self.validate_value(
-                &f["type"],
-                data,
-                &format!("{path}.{key}"),
-                depth + 1,
-                checks,
-            )?;
+            let path = Path::Field(path, key);
+            self.validate_value(&f["type"], data, &path, depth + 1, checks)?;
             // As in TypeScript, a reducer can write another text into a state.
             if (ty["kind"] == "input" || self.first_state)
                 && let Some(pattern) = equals::refused(f, data)
             {
-                return Err(invalid(format!(
-                    "{path}.{key}: must match pattern /^{pattern}$/"
-                )));
+                return Err(invalid(format!("{path}: must match pattern /^{pattern}$/")));
             }
         }
         Ok(())
@@ -816,7 +825,7 @@ impl Contract {
         &'a self,
         ty: &'a Value,
         v: &'a Value,
-        path: &str,
+        path: &Path,
         depth: u16,
         checks: &mut Checks<'a>,
     ) -> Result<()> {
@@ -831,13 +840,8 @@ impl Contract {
                 .as_array()
                 .ok_or_else(|| invalid(format!("{path}: expected list")))?;
             for (i, entry) in list.iter().enumerate() {
-                self.validate_value(
-                    &ty["item"],
-                    entry,
-                    &format!("{path}[{i}]"),
-                    depth + 1,
-                    checks,
-                )?;
+                let path = Path::Item(path, i);
+                self.validate_value(&ty["item"], entry, &path, depth + 1, checks)?;
             }
             return Ok(());
         }

@@ -28,3 +28,7 @@ uuid = { version = "1", default-features = false, features = ["v5"] }
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[[test]]
+name = "memory"
+path = "tests/memory.rs"

@@ -1,8 +1,25 @@
 use ph_history::{Creation, Evidence, History, Replay};
-use ph_model::{DomainError, Model, Registry, Transition};
+use ph_model::{
+    DomainError, Model, ModelBuilder, ModelType, Registry, Representation, Scalar, Transition,
+};
 use ph_signing::{Identity, verify_for};
 use ph_wire::{Action, DOCUMENT, GLOBAL, Operation, Page};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::Relaxed},
+};
+
+#[derive(Default, Deserialize, Serialize, ModelType)]
+struct Goals {
+    #[ph(scalar = "GoalText")]
+    goal: String,
+}
+#[derive(Deserialize, Serialize, ModelType)]
+struct SetGoal {
+    length: u32,
+}
 
 #[test]
 fn replay_signed_typescript_trace() -> anyhow::Result<()> {
@@ -137,5 +154,57 @@ fn a_javascript_history_keeps_untyped_states_and_messageless_errors() -> anyhow:
     let last = p.rows.last().unwrap();
     assert_eq!((&last.error, &last.error_code), (&None, &None));
     assert_eq!(p.targets[GLOBAL].undo_target.as_ref(), Some(&goal.id));
+    Ok(())
+}
+
+/// Each result is the state before the next row, so nobody checks it twice. A
+/// state from elsewhere can be wrong, so the first row checks it.
+#[test]
+fn a_replay_checks_each_state_once() -> anyhow::Result<()> {
+    const EDITS: usize = 1000;
+    let checks = Arc::new(AtomicUsize::new(0));
+    let count = checks.clone();
+    let code = Scalar::new("GoalText", Representation::String, move |value| {
+        count.fetch_add(1, Relaxed);
+        value.as_str().is_some_and(|text| text.len() < 20)
+    });
+    let model = ModelBuilder::new("rs/goals", "Goals", 1, Goals::default())
+        .scalar(code)
+        .global::<SetGoal>("goals", "setGoal", |goals, input, _| {
+            goals.goal = "x".repeat(input.length as usize);
+            Ok(())
+        })
+        .build()?;
+    let creator = Identity::ephemeral();
+    let created = Creation::default().prepare(&model, &creator)?;
+    let key = created.key;
+    let mut registry = Registry::new();
+    registry.register(model)?;
+    let mut history = History::default();
+    let mut add = |action: Action| -> anyhow::Result<()> {
+        let mut op = Operation::new(&key, action);
+        let revisions = history.revisions();
+        op.index = revisions.get(&op.action.scope).copied().unwrap_or(0);
+        history.push(op)
+    };
+    created.actions.into_iter().try_for_each(&mut add)?;
+    for n in 0..EDITS {
+        add(Action::new("SET_GOAL", json!({"length": n % 10})))?;
+    }
+    let derive = |history: &History| {
+        checks.store(0, Relaxed);
+        let derived = Replay::new(&registry).derive(&key, history, &Evidence::default());
+        (derived, checks.load(Relaxed))
+    };
+    let (derived, count) = derive(&history);
+    assert_eq!(derived?.document.state[GLOBAL]["goal"], "x".repeat(9));
+    assert_eq!(count, 1 + EDITS);
+
+    let mut wrong = Operation::new(&key, Action::new("SET_GOAL", json!({"length": 99})));
+    wrong.index = EDITS as u32;
+    history.push(wrong)?;
+    let error = derive(&history).0.unwrap_err().to_string();
+    let expected = "invalid global reducer output: global.goal: expected GoalText";
+    assert!(error.ends_with(expected), "{error}");
     Ok(())
 }

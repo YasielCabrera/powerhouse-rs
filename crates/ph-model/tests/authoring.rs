@@ -527,3 +527,36 @@ fn preflight_checks_the_same_native_numeric_ranges_as_reduction() {
         );
     }
 }
+
+/// A state from a snapshot or an import can be wrong.
+#[test]
+fn a_state_is_checked_until_the_model_accepts_it() {
+    let model = board(1);
+    let wrong = json!({"assignedTasks":[{"id":"b","priority":"NONE","tags":[]}],"owner":null});
+    let mut checked = false;
+    let reduce = |state: &Value, checked: &mut bool, action: Value| {
+        let result = model.reduce_checked(state, checked, &action, &Value::Null);
+        assert_eq!(
+            result.is_ok(),
+            model.reduce(state, &action, &Value::Null).is_ok()
+        );
+        result
+    };
+    for _ in 0..2 {
+        let error = reduce(&wrong, &mut checked, create()).unwrap_err();
+        let expected = "global.assignedTasks[0].priority: expected Priority";
+        assert_eq!(error, ModelError::Invalid(expected.into()));
+        assert!(!checked);
+    }
+    let right = json!({"assignedTasks":[],"owner":null});
+    let next = reduce(&right, &mut checked, create()).unwrap().state;
+    assert!(checked);
+    // The input and the reducer still refuse the action.
+    let error = reduce(&next, &mut checked, create()).unwrap_err();
+    assert!(matches!(error, ModelError::Domain(_)));
+    let mut input = create();
+    input["input"]["task"]["id"] = json!(null);
+    let error = reduce(&next, &mut checked, input).unwrap_err();
+    assert!(matches!(error, ModelError::Invalid(_)));
+    assert!(checked);
+}

@@ -9,6 +9,7 @@ mod compat;
 mod contract;
 mod equals;
 mod input_issues;
+mod likeness;
 mod naming;
 mod presentation;
 mod registry;
@@ -408,6 +409,21 @@ impl Model {
     /// because the state of a TypeScript reducer has all scopes. No reducer of
     /// [`ModelBuilder`] gets the context.
     pub fn reduce(&self, state: &Value, action: &Value, context: &Value) -> Result<Transition> {
+        self.reduce_checked(state, &mut false, action, context)
+    }
+
+    /// As [`Model::reduce`], for a caller that reduces one action after the
+    /// other. `checked` tells whether this model already accepted the state, so
+    /// that nobody checks it again. After the call, it is true if the model
+    /// accepted `state` and, with a result, the new state. Set it to false when
+    /// the state comes from somewhere else, or for another version of the model.
+    pub fn reduce_checked(
+        &self,
+        state: &Value,
+        checked: &mut bool,
+        action: &Value,
+        context: &Value,
+    ) -> Result<Transition> {
         let scope = contract::field(action, "scope")?;
         let kind = contract::field(action, "type")?;
         if self.raw_dispatch {
@@ -428,7 +444,10 @@ impl Model {
                 object(scope, state)
             }
         };
-        check(state)?;
+        if !*checked {
+            check(state)?;
+            *checked = true;
+        }
         let result = catch_host(|| (self.reducer)(state, action, context))?;
         check(&result.state)
             .map_err(|err| ModelError::Host(format!("invalid {scope} reducer output: {err}")))?;
