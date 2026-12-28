@@ -329,6 +329,33 @@ async fn detached_live_members_and_surviving_drive_remain_outside_the_plan() -> 
     Ok(())
 }
 
+/// It takes no operation, so nobody can delete it first.
+#[tokio::test]
+async fn an_administrator_can_erase_a_closed_group() -> Result<()> {
+    let mut registry = ph_examples::registry()?;
+    registry.register(ph_sdk::system_models::group()?)?;
+    let h = host(Reactor::memory(registry)?);
+    let service = Privacy::new(h.clone(), key(), Options::default())?;
+    let c = Client::new(h.reactor.clone());
+    let group = c.create_named(ph_sdk::system_models::GROUP, "Team").await?;
+    let id = &group.header.id;
+    let ask = async || service.request(vec![id.clone()], ADMIN, None, vec![]).await;
+    assert!(ask().await.is_err());
+    // A record of an earlier version, whose replay did not succeed.
+    let mut batch = ph_store::Commit::default();
+    let members = json!({"generation":0,"changes":0,"latest":null});
+    batch.put("reactor.group-members", id, members);
+    h.reactor.store().commit(batch).await?;
+    let request = ask().await?;
+    for _ in 0..3 {
+        service.tick().await?;
+    }
+    let state = service.status(&request.request_id).await?;
+    assert_eq!(state.items[0].status, ItemStatus::Erased);
+    assert!(h.reactor.store().is_purged(id).await?);
+    Ok(())
+}
+
 /// The permissions have addresses of people. They go with the document, on
 /// this server and on the one that follows it, and the marker still arrives.
 #[tokio::test]
