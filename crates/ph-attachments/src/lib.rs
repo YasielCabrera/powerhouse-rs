@@ -11,7 +11,7 @@ mod folder;
 #[cfg(feature = "routes")]
 mod http;
 mod moves;
-pub use moves::{FilePlace, UPLOADS};
+pub use moves::{FilePlace, Named, UPLOADS};
 mod objects;
 mod orders;
 pub use orders::{Order, Report};

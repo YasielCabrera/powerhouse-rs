@@ -9,7 +9,7 @@ use ph_wire::{DocumentKey, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The name of the door of [`ph_sdk::Reactor::enter`] for the end of an upload.
 /// No document has it.
@@ -32,23 +32,39 @@ impl FilePlace {
     }
 }
 
+/// What [`Service::files_of`] read already. The next call with it reads only
+/// the operations that came later.
+#[derive(Debug, Default)]
+pub struct Named(BTreeMap<DocumentKey, Names>);
+#[derive(Debug, Default)]
+struct Names {
+    /// The place of the last operation in the log.
+    read: u64,
+    hashes: BTreeSet<String>,
+}
+
 impl Service {
     /// The files that any operation of these documents names, and those that
     /// came a moment ago.
-    pub async fn files_of(&self, documents: &[DocumentKey]) -> Result<Vec<FilePlace>> {
+    pub async fn files_of(
+        &self,
+        documents: &[DocumentKey],
+        named: &mut Named,
+    ) -> Result<Vec<FilePlace>> {
         let store = self.reactor.store();
         let mut hashes = BTreeSet::new();
         for key in documents {
-            let mut after = 0;
+            let known = named.0.entry(key.clone()).or_default();
             loop {
                 let (id, branch) = (&key.document_id, &key.branch);
-                let rows = store.document(id, branch, after, 256).await?;
+                let rows = store.document(id, branch, known.read, 256).await?;
                 let Some(last) = rows.last() else { break };
-                after = last.ordinal;
+                known.read = last.ordinal;
                 for row in &rows {
-                    hashes.extend(names(&row.payload));
+                    known.hashes.extend(names(&row.payload));
                 }
             }
+            hashes.extend(known.hashes.iter().cloned());
         }
         let recent = store.now_ms().await? as i64 - RECENT;
         let mut after: Option<String> = None;

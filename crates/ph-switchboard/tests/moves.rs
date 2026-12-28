@@ -1,7 +1,10 @@
 //! A drive moves between two objects that are one server. Each object is here a
 //! server in memory. The test carries the questions between them, loses some of
 //! the answers, and ends the objects.
-use crate::every::{Log, every};
+use crate::{
+    every::{Log, every},
+    watched::Watched,
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     body::{Body, to_bytes},
@@ -17,7 +20,7 @@ use ph_packages::{Artifact, ExtensionEntry, PackageManifest, VerifiedPackage};
 use ph_rt::duty::Budget;
 use ph_runtime::{AppKey, Aside, Claims, Models, Runtime, now};
 use ph_sdk::Action;
-use ph_store::{MemoryStore, Store as _};
+use ph_store::{MemoryStore, Store};
 use ph_switchboard::{Config, Embedded, Objects, Parts, Services};
 use serde_json::{Value, json};
 use std::{
@@ -154,18 +157,22 @@ struct Server {
     wire: Arc<Wire>,
     key: AppKey,
     user: AppKey,
-    stores: [Arc<MemoryStore>; 2],
+    stores: [Arc<dyn Store>; 2],
     files: [Arc<Memory>; 2],
     /// What the processors of both objects got.
     log: Log,
 }
 impl Server {
     async fn open() -> Result<Self> {
+        let store = || -> Arc<dyn Store> { Arc::new(MemoryStore::default()) };
+        Self::over([store(), store()]).await
+    }
+    async fn over(stores: [Arc<dyn Store>; 2]) -> Result<Self> {
         let server = Self {
             wire: Default::default(),
             key: AppKey::generate(),
             user: AppKey::generate(),
-            stores: Default::default(),
+            stores,
             files: Default::default(),
             log: Default::default(),
         };
@@ -570,6 +577,36 @@ async fn lossy(run: usize, end: &str, object: usize) -> Result<()> {
         }
     }
     ensure!(ended > 0, "it did not end");
+    Ok(())
+}
+
+/// The clients wait for everything that a move reads after it closed the drive.
+#[tokio::test]
+async fn a_closed_drive_does_not_wait_until_its_history_is_read_again() -> Result<()> {
+    let watched = Watched::new(Arc::new(MemoryStore::default()));
+    let server = Server::over([Arc::new(MemoryStore::default()), watched.clone()]).await?;
+    let drive = server.drive(1).await?;
+    let id = server.create(SPRINT, Some(&drive)).await?;
+    let order = json!({ "id": drive, "to": 1 });
+    server.ask(ADMIN, MOVE, order).await?;
+    loop {
+        let state = server.state(&drive).await?;
+        ensure!(state["state"] != "FAILED", "{state}");
+        if state["state"] == "COPYING" && state["copied"] == 2 {
+            break;
+        }
+        server.step(1).await?;
+    }
+    // The last search for files asks each document only for later operations.
+    watched.take_logs();
+    server.step(1).await?;
+    let mut read = watched.take_logs();
+    read.sort();
+    let mut documents = [drive.clone(), id];
+    documents.sort();
+    assert_eq!(read, documents);
+    assert_eq!(server.state(&drive).await?["state"], "SWITCHING");
+    assert_eq!(server.finish(&drive).await?["object"], 1);
     Ok(())
 }
 
