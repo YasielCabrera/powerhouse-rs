@@ -254,14 +254,33 @@ async fn a_server_that_freezes_in_a_commit_does_not_stop_the_others() -> anyhow:
     let mut batch = Commit::default();
     batch.put("test", "frozen", json!(1));
     let mut commit = std::pin::pin!(frozen.commit(batch));
-    let holds = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
-        WHERE state='idle in transaction' AND query LIKE '%FOR UPDATE%')";
+    // What the last request of the frozen server for the lock does.
+    let request = async || -> anyhow::Result<Option<String>> {
+        let seen = sqlx::query_scalar(
+            "SELECT CASE WHEN wait_event_type='Lock' THEN 'waits' ELSE state END
+             FROM pg_stat_activity WHERE query LIKE 'SELECT%ph_store_clock%FOR UPDATE'",
+        );
+        Ok(seen.fetch_optional(stays.pool()).await?)
+    };
     loop {
-        // One step, and nothing of it goes on until the next one.
-        let step = std::future::poll_fn(|cx| std::task::Poll::Ready(commit.as_mut().poll(cx)));
-        assert!(step.await.is_pending(), "it never held the lock");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        if sqlx::query_scalar(holds).fetch_one(stays.pool()).await? {
+        // Another commit has the lock first. The step in which this one asks
+        // for it is then easy to see, and it gets the lock without a next step.
+        let mut other = stays.pool().begin().await?;
+        sqlx::query("UPDATE ph_store_clock SET head=head")
+            .execute(&mut *other)
+            .await?;
+        while request().await?.as_deref() != Some("waits") {
+            // One step, and nothing of it goes on until the next one.
+            let step = std::future::poll_fn(|cx| std::task::Poll::Ready(commit.as_mut().poll(cx)));
+            assert!(step.await.is_pending(), "it did not ask for the lock");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        other.rollback().await?;
+        while matches!(request().await?.as_deref(), Some("waits" | "active")) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // It waits for a short time only, and then it asks again.
+        if request().await?.as_deref() == Some("idle in transaction") {
             break;
         }
     }
