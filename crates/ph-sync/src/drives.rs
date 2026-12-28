@@ -28,16 +28,16 @@ impl SyncManager {
     /// Add the channels of an earlier version, page by page. `None` comes after
     /// the last page.
     pub(crate) async fn list_drives(&self, page: Option<&[Channel]>) -> Result<()> {
-        if self.drives_are_complete().await? {
-            return Ok(());
-        }
         let mut batch = Commit::default();
         match page {
+            // An earlier version can have been here again after the last page.
+            // It drops the field.
             Some(channels) => {
                 for channel in channels.iter().filter(|ch| !ch.listed) {
                     batch.put(DRIVES, channel.drive_key(), json!(true));
                 }
             }
+            None if self.drives_are_complete().await? => {}
             None => {
                 batch.put(DRIVES, COMPLETE, json!(true));
             }
