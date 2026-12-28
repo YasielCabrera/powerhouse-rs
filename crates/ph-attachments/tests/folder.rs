@@ -74,3 +74,34 @@ async fn a_file_that_is_missing_or_wrong_is_unusable() -> Result<()> {
     assert!(service.adopt(&header, &file).await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_file_that_lost_its_bytes_can_be_uploaded_again() -> Result<()> {
+    use ph_attachments::{Error, Options, hash};
+    let root = tempfile::tempdir()?;
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let service = Service::filesystem(reactor.clone(), root.path())?;
+    let (user, data) = (reactor.subject(), b"a file");
+    let hash = hash(data);
+    let announce = || Options::new("a.txt", "text/plain").hash_first(&hash, data.len() as u64);
+    let id = service.reserve(&user, announce()).await?.reservation_id;
+    service.put(&user, &id, data.as_slice().into()).await?;
+    let known = service.reserve(&user, announce()).await.unwrap_err();
+    assert!(matches!(
+        known.downcast_ref(),
+        Some(Error::AlreadyExists(_))
+    ));
+
+    let header = service.stat(&hash).await?;
+    let path = service.path_of(&header).await?.expect("a path");
+    fs::File::options()
+        .write(true)
+        .open(root.path().join(path))?
+        .set_len(0)?;
+    let id = service.reserve(&user, announce()).await?.reservation_id;
+    service.put(&user, &id, data.as_slice().into()).await?;
+    let (_, file) = service.get(&hash).await?;
+    assert_eq!(&file.bytes().await?[..], data);
+    assert!(service.reserve(&user, announce()).await.is_err());
+    Ok(())
+}

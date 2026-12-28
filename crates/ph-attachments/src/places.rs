@@ -7,7 +7,7 @@
 //!
 //! A database that goes back to an earlier time knows its earlier names. The
 //! bytes of a removed file therefore stay for `kept_days`.
-use crate::{Error, HEADER, Service, Status, duty::Page, objects::copied};
+use crate::{Error, HEADER, Header, Service, Status, duty::Page, objects::copied};
 use anyhow::{Context, Result};
 use ph_attachment_core::names;
 use ph_rt::duty::{Budget, Duty, Next};
@@ -72,15 +72,22 @@ impl Service {
         }
         Ok(None)
     }
-    /// False if the store came from another server without this file.
-    pub(crate) async fn is_stored(&self, hash: &str) -> Result<bool> {
-        if !self.own_names {
-            return Ok(true);
-        }
-        match self.find_place(hash).await? {
-            Some(name) => self.blobs.exists(&name).await,
+    /// Whether somebody can read the file here.
+    pub(crate) async fn is_available(&self, hash: &str) -> Result<bool> {
+        let header = self.reactor.store().get(HEADER, hash).await?.value;
+        let header = header.map(serde_json::from_value::<Header>).transpose()?;
+        match header.filter(|header| header.status == Status::Available) {
+            Some(header) => self.is_stored(&header).await,
             None => Ok(false),
         }
+    }
+    /// False if the store came from another server without this file, or if the
+    /// disk lost a part of it.
+    pub(crate) async fn is_stored(&self, header: &Header) -> Result<bool> {
+        let Some(name) = self.find_place(&header.hash).await? else {
+            return Ok(false);
+        };
+        Ok(self.blobs.size(&name).await? == Some(header.size_bytes))
     }
     /// Whether these bytes are or were a file.
     pub(crate) async fn is_known(&self, name: &str) -> Result<bool> {

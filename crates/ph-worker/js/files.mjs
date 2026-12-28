@@ -109,8 +109,9 @@ export class Files {
     const range = offset === undefined ? undefined : { offset, length };
     return this.#bucket.get(this.#prefix + name, { range });
   }
-  async has(name) {
-    return (await this.#bucket.head(this.#prefix + name)) !== null;
+  /** In bytes, or nothing if the file is not there. */
+  async size(name) {
+    return (await this.#bucket.head(this.#prefix + name))?.size;
   }
   async remove(name) {
     await this.#bucket.delete(this.#prefix + name);

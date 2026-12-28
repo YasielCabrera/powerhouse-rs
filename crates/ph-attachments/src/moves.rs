@@ -93,11 +93,6 @@ impl Service {
         }
         Ok(lacking)
     }
-    async fn is_available(&self, hash: &str) -> Result<bool> {
-        let header = self.reactor.store().get(HEADER, hash).await?.value;
-        Ok(header.is_some_and(|header| header["status"] == "available")
-            && self.is_stored(hash).await?)
-    }
     /// Copy a file from the storage of another object. The limits of accounts
     /// count it, but do not refuse it.
     pub async fn take_file(&self, file: &FilePlace, from: &dyn Blobs) -> Result<()> {

@@ -27,7 +27,7 @@ extern "C" {
         length: Option<f64>,
     ) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, catch)]
-    async fn has(this: &Files, name: &str) -> Result<JsValue, JsValue>;
+    async fn size(this: &Files, name: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, catch)]
     async fn remove(this: &Files, name: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(method, catch)]
@@ -104,9 +104,9 @@ impl Blobs for Bucket {
         });
         Ok(Some(Opened::new(size, SendWrapper::new(blocks))))
     }
-    async fn exists(&self, name: &str) -> Result<bool> {
-        let found = SendWrapper::new(self.0.has(name)).await;
-        Ok(found.map_err(failed)?.is_truthy())
+    async fn size(&self, name: &str) -> Result<Option<u64>> {
+        let size = SendWrapper::new(self.0.size(name)).await;
+        Ok(size.map_err(failed)?.as_f64().map(|size| size as u64))
     }
     async fn delete(&self, name: &str) -> Result<()> {
         let done = SendWrapper::new(self.0.remove(name)).await;
