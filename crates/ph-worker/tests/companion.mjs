@@ -432,7 +432,7 @@ const clash = renown((url, address, token) =>
           }),
         );
         // The second one does not stop the server.
-        const out = "subgraph audit of @team/clash is left out";
+        const out = "plugin audit of @team/clash is left out";
         await until("the plugin that is left out", async () =>
           (await host.text("/ready").catch(() => "")).includes(out),
         );
