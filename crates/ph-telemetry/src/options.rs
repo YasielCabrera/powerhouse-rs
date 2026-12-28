@@ -29,8 +29,9 @@ impl Default for Options {
             endpoint: "http://127.0.0.1:4318".into(),
             traces_endpoint: None,
             metrics: true,
-            service_name: "powerhouse-rs".into(),
-            interval_ms: 15000,
+            // Both as in TypeScript, so its dashboards show this server.
+            service_name: "switchboard".into(),
+            interval_ms: 5000,
             timeout_ms: 3000,
             sample_ratio: 1.,
             attributes: Default::default(),

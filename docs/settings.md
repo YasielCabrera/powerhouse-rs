@@ -557,8 +557,8 @@ Send metrics and traces to an OpenTelemetry collector. It is off without this ob
 | `telemetry.endpoint` | text | `"http://127.0.0.1:4318"` | Works | Collector base URL. Per-signal OTLP paths are appended here. |
 | `telemetry.tracesEndpoint` | text |  | Works | The full URL for traces, if they go to another collector. |
 | `telemetry.metrics` | `true` or `false` | `true` | Works | False sends traces only. |
-| `telemetry.serviceName` | text | `"powerhouse-rs"` | Works | The name of this server in the exported data. |
-| `telemetry.intervalMs` | number | `15000` | Works | The time between two exports of metrics. |
+| `telemetry.serviceName` | text | `"switchboard"` | Works | The name of this server in the exported data. |
+| `telemetry.intervalMs` | number | `5000` | Works | The time between two exports of metrics. |
 | `telemetry.timeoutMs` | number | `3000` | Works | The time for one export. |
 | `telemetry.sampleRatio` | number | `1.0` | Works | The part of the traces to send, from 0 to 1. |
 | `telemetry.attributes` | text by name |  | Works | Describe this server in all exported data, such as `tenant.id`. |
