@@ -166,6 +166,83 @@ async fn a_transaction_pooler_between_the_store_and_the_server_changes_nothing()
     Ok(())
 }
 
+/// The driver checks a connection when it goes back into the pool, and nobody
+/// waits for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_read_sends_no_message_of_its_own_to_check_the_connection() -> anyhow::Result<()> {
+    let cluster = Cluster::start();
+    let pooler = pooler::Pooler::start(&cluster).await;
+    let limits = ph_store_pg::PoolLimits {
+        max_connections: 1,
+        ..Default::default()
+    };
+    let store = ph_store_pg::Source::parse(pooler.url())?
+        .open(limits)
+        .await?;
+    let returned = async || {
+        while store.pool().num_idle() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    returned().await;
+    let before = pooler.checks();
+    for _ in 0..2 {
+        store.get("test", "value").await?;
+        returned().await;
+    }
+    assert_eq!(pooler.checks() - before, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_request_goes_on_when_every_connection_of_the_pool_ended() -> anyhow::Result<()> {
+    let cluster = Cluster::start();
+    let pooler = pooler::Pooler::start(&cluster).await;
+    let source = ph_store_pg::Source::parse(pooler.url())?;
+    let pooled = source.open(ph_store_pg::PoolLimits::default()).await?;
+    for store in [PgStore::connect(&cluster.url()).await?, pooled] {
+        let end_all = async || -> anyhow::Result<()> {
+            // Several at once, so that the pool has several. It drops those
+            // that ended before.
+            loop {
+                let mut held = vec![];
+                for _ in 0..4 {
+                    held.push(store.pool().acquire().await?);
+                }
+                drop(held);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if store.pool().num_idle() >= 4 {
+                    break;
+                }
+            }
+            cluster.sql(
+                "postgres",
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE pid <> pg_backend_pid() AND backend_type = 'client backend'",
+            );
+            Ok(())
+        };
+        let mut batch = Commit::default();
+        batch.put("test", "value", json!(1));
+        end_all().await?;
+        let revision = store.commit(batch).await?.revisions[0];
+        end_all().await?;
+        assert_eq!(store.get("test", "value").await?.revision, revision);
+        end_all().await?;
+        let mut rows = 0;
+        let range = ph_store::Keys {
+            namespace: "test",
+            start: "a".into(),
+            end: "z".into(),
+        };
+        store.visit(&[range], &mut |_, _| rows += 1).await?;
+        assert_eq!(rows, 1);
+    }
+    Ok(())
+}
+
 /// A platform freezes a server while it holds the lock of all commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]

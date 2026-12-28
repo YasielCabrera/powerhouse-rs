@@ -15,8 +15,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use sqlx::{
-    AssertSqlSafe, ColumnIndex, Database, Decode, Encode, Executor, IntoArguments, Pool, Row,
-    SqlSafeStr, Transaction, Type, pool::PoolConnection, query, raw_sql,
+    AssertSqlSafe, ColumnIndex, Connection, Database, Decode, Encode, Executor, IntoArguments,
+    Pool, Row, SqlSafeStr, Transaction, Type, pool::PoolConnection, query, raw_sql,
 };
 use std::{
     borrow::Cow,
@@ -37,6 +37,8 @@ impl Drop for Waiting<'_> {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
+/// A connection of the pool is not checked before its use, because each read
+/// would then wait twice. So its first statement can find that it ended.
 async fn acquire<B: Backend>(backend: &B) -> Result<PoolConnection<B::Db>> {
     let Some(m) = backend.monitor() else {
         return Ok(backend.pool().acquire().await?);
@@ -58,6 +60,21 @@ async fn acquire<B: Backend>(backend: &B) -> Result<PoolConnection<B::Db>> {
         }));
     }
     Ok(connection)
+}
+/// After one connection ended, the others of the pool often ended too. The pool
+/// drops each one that fails here.
+async fn acquire_checked<B: Backend>(backend: &B) -> Result<PoolConnection<B::Db>> {
+    let mut left = backend.pool().options().get_max_connections();
+    loop {
+        let mut connection = acquire(backend).await?;
+        match connection.ping().await {
+            Err(error) if is_broken(&error) && left > 0 => left -= 1,
+            answer => {
+                answer?;
+                return Ok(connection);
+            }
+        }
+    }
 }
 
 impl Dialect {
@@ -194,22 +211,7 @@ where
     const MIGRATIONS: &'static [Migration] = B::MIGRATIONS;
 
     async fn rows(&mut self, s: Statement<'_>) -> Result<Vec<Self::Row>> {
-        let text = match s.text {
-            Cow::Borrowed(text) => text.into_sql_str(),
-            // Only the engine makes such a text, and every value is a parameter.
-            Cow::Owned(text) => AssertSqlSafe(text).into_sql_str(),
-        };
-        let mut q = query::<DB>(text);
-        for param in s.params {
-            q = match param {
-                Param::Int(n) => q.bind(n),
-                Param::Text(Cow::Borrowed(text)) => q.bind(text),
-                Param::Text(Cow::Owned(text)) => q.bind(text),
-                Param::Null => q.bind(None::<String>),
-            };
-        }
-        let rows = q.fetch_all(&mut *self.0).await?;
-        Ok(rows.into_iter().map(SqlRow).collect())
+        Ok(self.fetch(&s).await?)
     }
     async fn script(&mut self, text: &'static str) -> Result<()> {
         raw_sql(text).execute(&mut *self.0).await?;
@@ -218,6 +220,45 @@ where
     async fn now_ms(&mut self) -> Result<u64> {
         let now = self.first(Statement::new(B::DIALECT.now())).await?;
         now.map_or(Ok(0), |mut row| engine::Row::counter(&mut row, 0))
+    }
+}
+
+impl<B: Backend<Db = DB>, DB: Database> Connected<'_, B>
+where
+    DB::Arguments: IntoArguments<DB>,
+    for<'a> i64: Encode<'a, DB> + Type<DB>,
+    for<'a> Option<String>: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
+{
+    async fn fetch(&mut self, s: &Statement<'_>) -> sqlx::Result<Vec<SqlRow<DB::Row>>> {
+        let text = match &s.text {
+            Cow::Borrowed(text) => text.into_sql_str(),
+            // Only the engine makes such a text, and every value is a parameter.
+            Cow::Owned(text) => AssertSqlSafe(text.clone()).into_sql_str(),
+        };
+        let mut q = query::<DB>(text);
+        for param in &s.params {
+            q = match param {
+                Param::Int(n) => q.bind(*n),
+                Param::Text(text) => q.bind(&**text),
+                Param::Null => q.bind(None::<String>),
+            };
+        }
+        let rows = q.fetch_all(&mut *self.0).await?;
+        Ok(rows.into_iter().map(SqlRow).collect())
+    }
+}
+
+/// Whether the connection ended, and not only the statement. The database also
+/// tells the reason when an operator or a restart ends it.
+fn is_broken(error: &sqlx::Error) -> bool {
+    match error {
+        sqlx::Error::Io(_) | sqlx::Error::Protocol(_) => true,
+        sqlx::Error::Database(error) => error
+            .code()
+            .is_some_and(|code| code.starts_with("57P") || code.starts_with("08")),
+        _ => false,
     }
 }
 
@@ -234,11 +275,18 @@ impl<'a, B: Backend> Pooled<'a, B> {
     fn new(backend: &'a B) -> Self {
         Self(backend, None)
     }
-    async fn connection(&mut self) -> Result<Connected<'_, B>> {
+    /// `checked` asks a new connection first whether it works.
+    async fn connection(&mut self, checked: bool) -> Result<Connected<'_, B>> {
         let held = match &mut self.1 {
             Some(held) => held,
             empty if self.0.pooled() => empty.insert(Held::Transaction(snapshot(self.0).await?)),
-            empty => empty.insert(Held::Connection(acquire(self.0).await?)),
+            empty => {
+                let connection = match checked {
+                    true => acquire_checked(self.0).await?,
+                    false => acquire(self.0).await?,
+                };
+                empty.insert(Held::Connection(connection))
+            }
         };
         Ok(Connected(match held {
             Held::Connection(connection) => &mut **connection,
@@ -261,13 +309,21 @@ where
     const MIGRATIONS: &'static [Migration] = B::MIGRATIONS;
 
     async fn rows(&mut self, s: Statement<'_>) -> Result<Vec<Self::Row>> {
-        self.connection().await?.rows(s).await
+        match self.connection(false).await?.fetch(&s).await {
+            // It only reads, so it can run again on another connection.
+            Err(error) if is_broken(&error) => {
+                self.1 = None;
+                Ok(self.connection(true).await?.fetch(&s).await?)
+            }
+            rows => Ok(rows?),
+        }
     }
     async fn script(&mut self, text: &'static str) -> Result<()> {
-        self.connection().await?.script(text).await
+        self.connection(false).await?.script(text).await
     }
     async fn now_ms(&mut self) -> Result<u64> {
-        self.connection().await?.now_ms().await
+        let now = self.first(Statement::new(B::DIALECT.now())).await?;
+        now.map_or(Ok(0), |mut row| engine::Row::counter(&mut row, 0))
     }
 }
 
@@ -330,6 +386,20 @@ where
     })
 }
 
+/// Nothing happened yet when this fails, so another connection can begin.
+async fn begin_with<B: Backend>(
+    adapter: &B,
+    begin: sqlx::SqlStr,
+) -> Result<Transaction<'static, B::Db>> {
+    match Transaction::begin(acquire(adapter).await?, Some(begin.clone())).await {
+        Err(error) if is_broken(&error) => {
+            let connection = acquire_checked(adapter).await?;
+            Ok(Transaction::begin(connection, Some(begin)).await?)
+        }
+        begun => Ok(begun?),
+    }
+}
+
 async fn writer<B: Backend<Db = DB>, DB: Database>(adapter: &B) -> Result<Writer<'_, DB>>
 where
     DB::Arguments: IntoArguments<DB>,
@@ -346,7 +416,7 @@ where
         None => None,
     };
     let begin = B::DIALECT.write().into_sql_str();
-    let mut tx = Transaction::begin(acquire(adapter).await?, Some(begin)).await?;
+    let mut tx = begin_with(adapter, begin).await?;
     let mut session = Connected::<B>(&mut tx);
     if matches!(B::DIALECT, Dialect::Postgres) {
         // A platform can freeze this process here, and it holds the lock that
@@ -365,7 +435,7 @@ where
 /// A transaction in which every read shows the same commit.
 async fn snapshot<B: Backend>(adapter: &B) -> Result<Transaction<'static, B::Db>> {
     let begin = B::DIALECT.snapshot().into_sql_str();
-    Ok(Transaction::begin(acquire(adapter).await?, Some(begin)).await?)
+    begin_with(adapter, begin).await
 }
 
 #[async_trait]
