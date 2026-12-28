@@ -359,7 +359,10 @@ export const tests = [
         return client.socket.readyState === WebSocket.CLOSED;
       });
       assert.equal(await client.closed, "4403 credential-revoked");
-      assert.equal((await server.ask("{ __typename }")).status, 401);
+      // Another server of a fleet asks the service again a moment later.
+      await until("a refused request", async () => {
+        return (await server.ask("{ __typename }")).status === 401;
+      });
     },
   ],
 ];
