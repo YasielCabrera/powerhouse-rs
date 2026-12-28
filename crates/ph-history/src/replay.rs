@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+/// The reason of an operation after the deletion of its document.
+pub const DOCUMENT_DELETED: &str = "document deleted";
 /// Persist the verified address at admission. A self-asserted address in a
 /// signature is insufficient evidence of the right to act for that account.
 pub type SubjectBindings = BTreeMap<String, String>;
@@ -496,7 +498,7 @@ impl<'a> Replay<'a> {
 
     fn denied(&self, doc: &Document, op: &Operation, evidence: &Evidence) -> Option<String> {
         if self.options.document_decisions && doc.deleted() {
-            return Some("document deleted".into());
+            return Some(DOCUMENT_DELETED.into());
         }
         if !self.options.auth_enforcement {
             return None;

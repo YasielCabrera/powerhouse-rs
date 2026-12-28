@@ -5,7 +5,7 @@ use ph_reactor::{
 };
 use ph_signing::Identity;
 use ph_store_sqlite::SqliteStore;
-use ph_wire::{AUTH, DOCUMENT, GLOBAL, Page};
+use ph_wire::{AUTH, DOCUMENT, Fault, GLOBAL, Page};
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
@@ -242,15 +242,14 @@ async fn revocation_takes_effect_while_projections_are_paused() -> Result<()> {
     let outsider = Identity::ephemeral();
     let mut unsigned = goal("unauthorized");
     outsider.sign(&k.document_id, &mut unsigned, "")?;
+    let revisions = r.local().require(&k).await?.revisions;
     let job = r
         .submit_as(&k, vec![unsigned], Admission::Client(Subject::default()))
-        .await?
-        .readable()
         .await?;
-    assert!(matches!(
-        job.result.unwrap().outcomes.values().next(),
-        Some(Outcome::Denied { .. })
-    ));
+    let refused = job.readable().await.unwrap_err();
+    assert!(Fault::ACTION_DENIED.caused(&refused), "{refused:#}");
+    assert_eq!(job.info().await?.status, JobStatus::Failed);
+    assert_eq!(r.local().require(&k).await?.revisions, revisions);
     assert_eq!(external.require(&k).await?.state[GLOBAL]["goal"], "");
     r.pause_projections();
     let revoke = Action::scoped(AUTH, "REMOVE_GRANT", json!({"id":"read"}));
@@ -678,4 +677,45 @@ async fn messages_of_a_model_stay_only_when_the_host_asks_for_them() -> Result<(
         }
     }
     Ok(())
+}
+
+/// A job with one denied action stores nothing. The operation of a peer stays
+/// in the history with the reason.
+#[tokio::test]
+async fn only_a_peer_can_bring_a_denied_operation() -> Result<()> {
+    let r = reactor()?;
+    let k = sprint(&r).await?;
+    let anyone = json!({"id":"read","effect":"allow","description":"","capability":{"can":"read"},
+        "principal":{"anyone":true}});
+    let auth = json!({"id":"auth","effect":"allow","description":"",
+        "capability":{"can":"execute","scope":AUTH},"principal":{"anyone":true}});
+    let init = json!({"version":1,"grants":[anyone,auth]});
+    let init = Action::scoped(AUTH, "INITIALIZE_AUTH", init);
+    r.execute(&k, vec![init]).await?.ensure_applied()?;
+    let before = json!(r.local().require(&k).await?);
+    let allowed = || Action::scoped(AUTH, "REMOVE_GRANT", json!({"id":"read"}));
+    for actions in [vec![allowed(), goal("no")], vec![goal("no"), allowed()]] {
+        let refused = r.execute(&k, actions).await.unwrap_err();
+        assert!(Fault::ACTION_DENIED.caused(&refused), "{refused:#}");
+        assert!(refused.to_string().contains("SET_GOAL"), "{refused}");
+        assert_eq!(json!(r.local().require(&k).await?), before);
+    }
+
+    let mut action = goal("no");
+    r.identity().sign(&k.document_id, &mut action, "")?;
+    let id = action.operation_id(&k);
+    let peer = Admission::Peer {
+        channel: "peer".into(),
+        document_type: ph_examples::SPRINT.into(),
+    };
+    let job = r.submit_as(&k, vec![action.clone()], peer).await?;
+    let result = job.readable().await?.result.unwrap();
+    assert!(matches!(result.outcomes[&id], Outcome::Denied { .. }));
+    let rows = r.replay(&k).await?.rows;
+    let row = rows.iter().find(|row| row.id == id).unwrap();
+    assert!(row.denied_reason.is_some());
+    // It is no new write for the client that sends it again.
+    let again = r.execute(&k, vec![action]).await?;
+    assert_eq!(again.result.unwrap().duplicates, 1);
+    r.check().await?.passed()
 }

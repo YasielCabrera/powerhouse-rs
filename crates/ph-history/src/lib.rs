@@ -17,7 +17,7 @@ pub use placement::{DriveLayout, declared_node, detach_file, edges, record};
 mod replay;
 mod retraction;
 pub use document::{Created, Creation, Document, Edge, Header, ModelUnavailable, model_at};
-pub use replay::{Evidence, Projection, Replay, ReplayOptions, SubjectBindings};
+pub use replay::{DOCUMENT_DELETED, Evidence, Projection, Replay, ReplayOptions, SubjectBindings};
 mod stream;
 mod upgrades;
 pub use upgrades::is_migration;

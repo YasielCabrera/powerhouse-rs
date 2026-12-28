@@ -25,6 +25,7 @@ faults! {
     CHANNEL_OWNER_MISMATCH = "ChannelOwnerMismatchError",
     CONSISTENCY_TIMEOUT = "ConsistencyTimeoutError",
     DOCUMENT_ALREADY_EXISTS = "DocumentAlreadyExistsError",
+    DOCUMENT_DELETED = "DocumentDeletedError",
     DOCUMENT_NOT_DELETED = "DocumentNotDeletedError",
     DOCUMENT_NOT_FOUND = "DocumentNotFoundError",
     DOCUMENT_PURGED = "DocumentPurgedError",

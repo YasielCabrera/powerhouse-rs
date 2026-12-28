@@ -1,5 +1,5 @@
 use crate::common;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use async_graphql::Variables;
 use futures::{FutureExt, Stream, StreamExt};
 use ph_api::{
@@ -7,7 +7,7 @@ use ph_api::{
     Value, async_trait, json,
 };
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{AUTH, Action, Admission, Client, Creation};
+use ph_sdk::{AUTH, Action, Admission, Client, Creation, DocumentKey};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -583,5 +583,68 @@ async fn a_job_of_a_hidden_document_tells_a_stranger_nothing() -> Result<()> {
         assert_eq!(strange.next().now_or_never(), None);
         tokio::task::yield_now().await;
     }
+    Ok(())
+}
+
+/// The code is the one of a denied action, also for the author of a signature.
+#[tokio::test]
+async fn a_denied_write_fails_and_stores_nothing() -> Result<()> {
+    let api = api()?;
+    let create = r#"mutation{Sprint{createDocument(name:"Any",slug:"a"){id}}}"#;
+    graphql(&api, create, json!({})).await?;
+    let reactor = &api.host.reactor;
+    let key = reactor.resolve(&DocumentKey::main("a")).await?;
+    let read = json!({"id":"read","effect":"allow","description":"",
+        "capability":{"can":"read"},"principal":{"anyone":true}});
+    let mut auth = read.clone();
+    auth["id"] = json!("auth");
+    auth["capability"] = json!({"can":"execute","scope":AUTH});
+    let init = json!({"version":1,"grants":[read,auth]});
+    let init = Action::scoped(AUTH, "INITIALIZE_AUTH", init);
+    reactor.execute(&key, vec![init]).await?.ensure_applied()?;
+
+    let before = json!(reactor.local().require(&key).await?);
+    let author = ph_signing::Identity::ephemeral();
+    let write = |field: &str| {
+        let goal = Action::new("SET_GOAL", json!({"goal":"No"}));
+        // This one alone is permitted.
+        let allowed = Action::scoped(AUTH, "REMOVE_GRANT", json!({"id":"read"}));
+        let mut actions = [allowed, goal];
+        for action in &mut actions {
+            author.sign(&key.document_id, action, "")?;
+        }
+        let query = format!("mutation($a:[JSONObject!]!){{{field}}}");
+        let query = match field.starts_with("execute") {
+            true => query.replace("JSONObject", "ActionInput"),
+            false => query,
+        };
+        let variables = Variables::from_json(json!({"a":actions}));
+        anyhow::Ok(Request::new(query).variables(variables))
+    };
+    for field in [
+        r#"execute(documentIdOrSlug:"a",actions:$a){id}"#,
+        r#"mutateDocument(documentIdentifier:"a",actions:$a){id}"#,
+    ] {
+        let refused = api.execute("", Identity::default(), write(field)?).await?;
+        let error = json!(refused.errors)[0].clone();
+        assert_eq!(error["extensions"]["code"], "FORBIDDEN", "{error}");
+        let text = error["message"].as_str().context("no message")?;
+        assert!(
+            text.contains("SET_GOAL") && text.contains("grant"),
+            "{text}"
+        );
+    }
+    let field = r#"executeAsync(documentIdOrSlug:"a",actions:$a){id}"#;
+    let started = api.execute("", Identity::default(), write(field)?).await?;
+    let started = started.data.into_json()?;
+    let job = started["executeAsync"]["id"].as_str().context("no job")?;
+    let mut events = reactor.subscribe();
+    while !reactor.job(job).await?.context("no job")?.status.finished() {
+        events.recv().await?;
+    }
+    let status = format!(r#"{{jobStatus(jobId:"{job}"){{status error}}}}"#);
+    let ended = graphql(&api, &status, json!({})).await?;
+    assert_eq!(ended["jobStatus"]["status"], "FAILED", "{ended}");
+    assert_eq!(json!(reactor.local().require(&key).await?), before);
     Ok(())
 }
