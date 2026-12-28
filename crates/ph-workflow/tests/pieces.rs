@@ -790,8 +790,8 @@ async fn a_piece_with_client_credentials_is_refused_at_the_start(place: Place) -
         )
         .await?;
         let error = builder.workflow(flow)?.build().err().context("started")?;
-        let reason = "the piece \"@test/piece\" cannot run here: OAuth2 client credentials is not supported yet";
-        assert!(error.to_string().starts_with(reason), "{error}");
+        let reason = "that cannot run: the piece \"@test/piece\" cannot run here: OAuth2 client credentials is not supported yet";
+        assert!(error.to_string().contains(reason), "{error}");
     }
     Ok(())
 }

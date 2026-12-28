@@ -555,10 +555,8 @@ async fn a_step_sends_a_secret_variable_in_a_header() -> Result<()> {
     // A secret in the place of its reference must not get into a definition.
     variables(&mut flow, secret(KEY))?;
     let error = s.engine(&flow).err().context("loaded")?.to_string();
-    assert_eq!(
-        error,
-        "Variable \"key\" is a SECRET, but its value is not a secret reference"
-    );
+    let reason = "Variable \"key\" is a SECRET, but its value is not a secret reference";
+    assert!(error.ends_with(reason) && !error.contains(KEY), "{error}");
     Ok(())
 }
 

@@ -13,7 +13,7 @@ use crate::{
     sealed::missing,
     template::step_input,
 };
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use futures::future::BoxFuture;
 use ph_extensions::{CancellationToken, PieceProcess};
 use ph_rt::{duty::Changes, time::Instant};
@@ -335,8 +335,14 @@ impl Builder {
             if self.0.changing && !self.0.has_blocks(f) {
                 continue;
             }
-            self.0.check(f)?;
-            self.0.warn_unconfirmed(f)?;
+            let checked = self.0.check(f).and_then(|()| self.0.warn_unconfirmed(f));
+            // The server does not start, so its operator has to find the place.
+            checked.map_err(|error| {
+                anyhow!(
+                    "\"workflows\" has a workflow \"{}\" that cannot run: {error:#}",
+                    f.id
+                )
+            })?;
         }
         if let Some(host) = self.1 {
             let documents = Documents::new(host, self.0.flows.keys().cloned().collect());
