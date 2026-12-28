@@ -199,9 +199,16 @@ function requestOf(step, actions, find) {
   return { method, index, action, state: find(state), context };
 }
 
-/** Answer each step through `send`, until the time of the chain is over, or its
+/** From this many characters on, a change is compared with its whole state. The
+ * comparison costs as much as one look at the state. */
+const heavy = 16 * 1024;
+
+/**
+ * Answer each step through `send`, until the time of the chain is over, or its
  * answers have more than `total` bytes. Before that, no state can be too large
- * for the answer to a single call. */
+ * for the answer to a single call. The next message begins with the first step
+ * that has no answer, so that only a first step can be too large.
+ */
 export function chain(
   { id, values, actions, steps, milliseconds, limit, large, total },
   call,
@@ -215,26 +222,35 @@ export function chain(
   // Zero and more is a value of the message, and less is the state after a step.
   const find = (place) => (place < 0 ? results[-1 - place] : values[place]);
   const until = performance.now() + milliseconds;
-  const check = (line) => {
-    const size = Buffer.byteLength(line);
-    if (size < limit) return size;
-    // The next step would begin with a state that the server does not take.
-    over = true;
-    throw new Error(large);
-  };
   const answer = (n, make) => {
-    let line;
-    try {
-      const { single, ...own } = make();
-      line = encode({ id, n, ...own });
-      sent += check(line);
-      over = sent > total;
-      // This step is the first one of the next message, which has its state.
-      if (over && n) return;
-      if (over && single) check(encode({ id, value: single }));
-    } catch (error) {
-      line = encodeError(error, { id, n });
-    }
+    const text = (write) => {
+      try {
+        return write();
+      } catch (error) {
+        return encodeError(error, { id, n });
+      }
+    };
+    let single;
+    let line = text(() => {
+      const { result, ...own } = make();
+      single = result;
+      const line = encode({ id, n, ...own });
+      if (line.length < heavy || !own.change || "=" in own.change) return line;
+      // Many small changes can be longer than the state.
+      const whole = encode({ id, n, ...own, change: { "=": results[n] } });
+      return whole.length < line.length ? whole : line;
+    });
+    const size = Buffer.byteLength(line);
+    sent += size;
+    over = size >= limit || sent > total;
+    if (over && n) return;
+    if (over)
+      line = text(() => {
+        const value = single && encode({ id, value: single });
+        if (size >= limit || (value && Buffer.byteLength(value) >= limit))
+          throw new Error(large);
+        return line;
+      });
     send(line);
   };
   for (const [n, step] of steps.entries()) {
@@ -245,19 +261,19 @@ export function chain(
     if (whole) foreign.add(n);
     answer(n, () => {
       const request = requestOf(step, actions, find);
-      const single = call(request);
-      if (step.method !== "reduce") return { value: single };
-      const { state, dispatches } = single;
+      const result = call(request);
+      if (step.method !== "reduce") return { value: result };
+      const { state, dispatches } = result;
       const some = dispatches.length ? dispatches : undefined;
       foreign.delete(n);
       if (whole || missing(state)) {
         const value = missing(state) ? null : plain(state);
         results[n] = value;
-        return { change: { "=": value }, dispatches: some, single };
+        return { change: { "=": value }, dispatches: some, result };
       }
       const part = compare(state, request.state);
       results[n] = part.value;
-      return { change: part.change, dispatches: some, single };
+      return { change: part.change, dispatches: some, result };
     });
   }
   send(JSON.stringify({ id, end: true }));

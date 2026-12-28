@@ -35,10 +35,7 @@ struct Packet {
 /// No other line of `chain.mjs` ends with it, because each of them has an
 /// object, a list or a text at its end.
 const END: &[u8] = b"\"end\":true}\n";
-/// A chain ends after this time, and the next message has the rest. The edits
-/// of all other documents with a model of this process wait for it.
-const CHAIN_TIME: Duration = Duration::from_millis(100);
-/// The same for the bytes of the answers, which stay in memory.
+/// A chain ends after this many bytes of answers, which stay in memory.
 const CHAIN_ANSWERS: usize = 4 * 1024 * 1024;
 
 fn text(error: impl std::fmt::Display) -> String {
@@ -71,6 +68,7 @@ pub(crate) struct Worker {
     heap_mb: u32,
     startup_timeout: Duration,
     timeout: Duration,
+    batch: Duration,
 }
 
 /// Node aborts when its heap is full. Windows has no signals, so there it ends
@@ -141,6 +139,7 @@ impl Worker {
             heap_mb: options.heap_mb,
             startup_timeout: options.startup_timeout,
             timeout: options.timeout,
+            batch: options.batch,
         };
         let mut input = session
             .child
@@ -308,7 +307,7 @@ impl Engine for Worker {
 
     fn chain(&mut self, chain: &Chain, answers: &mut Vec<Value>) -> std::result::Result<(), Fault> {
         let id = self.next_id;
-        let time = CHAIN_TIME.min(self.timeout);
+        let time = self.batch.min(self.timeout);
         // A state is not larger than the first states and all answers together.
         let room = self.max_frame.saturating_sub(chain.text.len());
         let options = json!({

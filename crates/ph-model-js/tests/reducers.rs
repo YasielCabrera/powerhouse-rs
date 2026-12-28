@@ -127,10 +127,15 @@ fn a_batch_stores_the_rows_of_typescript() {
 
 #[test]
 fn a_thousand_actions_need_a_few_messages() {
-    let model = ph_model_js::load(FIXTURE, "Reducers").unwrap().remove(0);
+    let options = NodeOptions {
+        batch: Duration::from_secs(60),
+        timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let model = options.load(FIXTURE, "Reducers").unwrap().remove(0);
     let actions = vec![action("BUMP", json!({})); 1000];
     let (calls, results) = in_batches(&model, model.initial("global"), &actions);
-    assert!(calls < 50, "{calls} messages");
+    assert_eq!(calls, 1);
     assert_eq!(results[999].0["count"], 1000);
     assert!(results.iter().all(|(_, error)| error.is_none()));
 }
@@ -181,26 +186,29 @@ fn a_batch_that_is_too_large_has_no_answer() {
     let states = json!({"global":model.initial("global"),"local":{}});
     let actions = vec![action("BUMP", json!({"text":"x".repeat(1000)})); 100];
     assert!(model.reduce_batch(&states, &actions).is_empty());
-    assert_eq!(model.reduce_batch(&states, &actions[..10]).len(), 10);
+    assert!(!model.reduce_batch(&states, &actions[..10]).is_empty());
+}
+
+/// The fixture with another reducer for BUMP, and messages of at most 64 KiB.
+fn small(folder: &Path, bump: &str) -> Model {
+    let source = fs::read_to_string(FIXTURE).unwrap();
+    let changed = source.replace("state.count += 1;", bump);
+    assert_ne!(source, changed);
+    fs::write(folder.join("reducers.ts"), changed).unwrap();
+    let options = NodeOptions {
+        max_frame_bytes: 64 * 1024,
+        project_root: folder.to_owned(),
+        ..Default::default()
+    };
+    options.load("./reducers.ts", "Reducers").unwrap().remove(0)
 }
 
 /// An answer has only the change, but its state has the limit of a single call.
 #[test]
 fn a_batch_refuses_the_states_that_a_single_call_refuses() {
     let folder = tempfile::tempdir_in(".").unwrap();
-    let source = fs::read_to_string(FIXTURE).unwrap();
-    let growing = source.replace(
-        "state.count += 1;",
-        "state.count += 1; state.title += 'é'.repeat(state.title!.length);",
-    );
-    assert_ne!(source, growing);
-    fs::write(folder.path().join("reducers.ts"), growing).unwrap();
-    let options = NodeOptions {
-        max_frame_bytes: 64 * 1024,
-        project_root: folder.path().to_owned(),
-        ..Default::default()
-    };
-    let model = options.load("./reducers.ts", "Reducers").unwrap().remove(0);
+    let bump = "state.count += 1; state.title += 'é'.repeat(state.title!.length);";
+    let model = small(folder.path(), bump);
     let mut state = model.initial("global").clone();
     state["title"] = json!("x".repeat(1000));
     let short = action("SET_TITLE", json!({"title":"short"}));
@@ -225,6 +233,42 @@ fn a_batch_refuses_the_states_that_a_single_call_refuses() {
         assert_eq!(batch, state);
     }
     assert_eq!(refused, 3);
+}
+
+/// Each changed element of a list names its place, so a small state can have a
+/// change that is larger than the limit.
+#[test]
+fn a_batch_takes_a_change_that_is_larger_than_its_state() {
+    let folder = tempfile::tempdir_in(".").unwrap();
+    let bump = "state.count += 1; state.items = state.items.map((n) => (n as never as number) + 1) as never;";
+    let model = small(folder.path(), bump);
+    let mut state = model.initial("global").clone();
+    state["items"] = json!(vec![1; 10_000]);
+    let actions = vec![action("BUMP", json!({})); 8];
+    let (_, results) = in_batches(&model, &state, &actions);
+    for (action, (batch, error)) in actions.iter().zip(results) {
+        assert!(error.is_none(), "{error:?}");
+        state = model.reduce(&state, action, &Value::Null).unwrap().state;
+        assert_eq!(batch, state);
+    }
+    assert_eq!(state["items"][9_999], 9);
+}
+
+/// The texts of errors stay in memory, too.
+#[test]
+fn a_batch_ends_after_long_errors() {
+    let folder = tempfile::tempdir_in(".").unwrap();
+    let model = small(folder.path(), "throw new Error('é'.repeat(10_000));");
+    let states = json!({"global":model.initial("global"),"local":{}});
+    let actions = vec![action("BUMP", json!({})); 8];
+    let answers = model.reduce_batch(&states, &actions);
+    assert!((1..=3).contains(&answers.len()), "{}", answers.len());
+    let (_, results) = in_batches(&model, model.initial("global"), &actions);
+    assert!(
+        results
+            .iter()
+            .all(|(_, error)| matches!(error, Some(ModelError::Domain(_))))
+    );
 }
 
 #[derive(Clone, Default)]

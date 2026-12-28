@@ -175,6 +175,26 @@ fn one_message_has_the_rows_of_typescript() {
     );
 }
 
+/// Each changed element of a list names its place, so a small state can have a
+/// change that is larger than the limit of a message.
+#[test]
+fn a_change_that_is_larger_than_its_state_arrives() {
+    let folder = tempfile::tempdir_in(".").unwrap();
+    let source = std::fs::read_to_string(FIXTURE).unwrap();
+    let bump = "state.items = state.items.map((n) => (n as never as number) + 1) as never;";
+    let source = source.replace("state.count += 1;", bump);
+    let path = folder.path().join("reducers.ts");
+    std::fs::write(&path, source).unwrap();
+    let (far, models) = far(path.to_str().unwrap(), "Reducers");
+    let mut first = models[0].initial("global").clone();
+    first["items"] = json!(vec![1; 100_000]);
+    let actions = vec![("BUMP".to_owned(), json!({})); 3];
+    let results = now(Run::complete(|| job(&models[0], &first, &actions))).unwrap();
+    assert_eq!(far.messages.load(Relaxed), 1);
+    assert_eq!(results[2]["error"], json!([]));
+    assert_eq!(results[2]["state"]["items"], json!(vec![4; 100_000]));
+}
+
 /// The work can take another way than with the placeholders of its first run.
 #[test]
 fn an_answer_to_another_call_is_not_used() {
