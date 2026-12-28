@@ -95,7 +95,7 @@ pub(crate) struct Incoming {
 }
 
 /// Whether this relationship makes its target a member of a collection.
-pub(crate) fn is_child(kind: &str) -> bool {
+pub fn is_child(kind: &str) -> bool {
     matches!(kind, "child" | ph_drive::CHILD)
 }
 

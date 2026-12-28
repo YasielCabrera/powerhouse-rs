@@ -1,6 +1,6 @@
 use crate::execution::Head;
 use crate::index::{ACCESS, Access};
-use crate::links::{Linked, Published};
+use crate::links::{Linked, Published, is_child};
 use crate::{
     ConsistencyToken, Document, DocumentKey, Edge, Followed, Job, LinkPosition, MAX_TRIES, Reactor,
     Row, Subject, Targets, VIEW, Window, event_row, over_limit,
@@ -750,7 +750,9 @@ impl View {
             let Some(doc) = self.get(&DocumentKey::new(parent, branch)).await? else {
                 return Ok(());
             };
-            let ids = doc.relationships.iter().map(|e| e.target_id.as_str());
+            let edges = doc.relationships.iter();
+            let children = edges.filter(|edge| is_child(&edge.relationship_type));
+            let ids = children.map(|edge| edge.target_id.as_str());
             self.each_of(ids, filter, each).await?;
         } else {
             let (mut result, store) = (Vec::new(), self.reactor.store());

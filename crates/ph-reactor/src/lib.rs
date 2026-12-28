@@ -41,7 +41,7 @@ pub use scheduler::WorkerStats;
 pub mod keyframes;
 mod links;
 mod loads;
-pub use links::{Followed, LinkPosition, VERSION as RECORDS_VERSION};
+pub use links::{Followed, LinkPosition, VERSION as RECORDS_VERSION, is_child};
 mod maintenance;
 mod members;
 mod pages;
