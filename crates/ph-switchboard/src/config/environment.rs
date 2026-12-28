@@ -390,6 +390,12 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
             .parse()
             .context("PH_JOB_RETENTION_DAYS must be a number of days, or 0")?;
     }
+    if let Some(days) = read("PH_CHANNEL_RETENTION_DAYS") {
+        config.node.channel_retention_days = days
+            .trim()
+            .parse()
+            .context("PH_CHANNEL_RETENTION_DAYS must be a number of days, or 0")?;
+    }
     if let Some(minutes) = read("PH_CHANNEL_CACHE_MINUTES") {
         config.node.channel_cache_minutes = minutes
             .trim()

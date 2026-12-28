@@ -113,6 +113,16 @@ impl SyncManager {
             .collect())
     }
 
+    /// Whether the peer did not confirm an erasure, as in `marker_pending`.
+    pub(crate) async fn awaits_marker(&self, ch: &mut Channel) -> Result<bool> {
+        let looked = self.reactor.structure().await?;
+        let erasures = self.reactor.erasures(looked).await?;
+        self.owe_created(ch, &erasures, looked).await?;
+        Ok(erasures
+            .documents
+            .iter()
+            .any(|record| !ch.marker_acks.contains_key(&*record.id) && self.relevant(ch, record)))
+    }
     /// Find the erased documents that the peer made and maybe cannot read now.
     async fn owe_created(
         &self,

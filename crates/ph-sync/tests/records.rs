@@ -314,6 +314,120 @@ async fn the_documents_that_a_client_made_stay_out_of_the_record() -> Result<()>
     Ok(())
 }
 
+/// Put the last exchange of all channels this number of days back.
+async fn age(store: &Arc<dyn Store>, days: i64) -> Result<()> {
+    let mut batch = Commit::default();
+    for mut entry in store.scan(CHANNEL, "", None, 1000).await? {
+        for time in ["lastExchangeAt", "peerReceivedAt"] {
+            if let Some(at) = entry.value[time].as_i64() {
+                entry.value[time] = (at - days * 24 * 60 * 60 * 1000).into();
+            }
+        }
+        batch.put(CHANNEL, entry.key, entry.value);
+    }
+    store.commit(batch).await?;
+    Ok(())
+}
+/// Look at all channels. Returns the number of the removed ones.
+async fn sweep(server: &SyncManager) -> Result<usize> {
+    let (mut count, mut after) = (0, None);
+    let age = Duration::from_secs(90 * 24 * 60 * 60);
+    while let Some(removed) = server.forget_silent_page(age, &mut after, 2).await? {
+        count += removed;
+    }
+    Ok(count)
+}
+async fn namespaces(store: &Arc<dyn Store>) -> Result<Vec<&'static str>> {
+    let mut found = vec![];
+    for namespace in [CHANNEL, "sync.visible", "sync.created", "sync.drive"] {
+        if !store.scan(namespace, "", None, 1).await?.is_empty() {
+            found.push(namespace);
+        }
+    }
+    Ok(found)
+}
+
+#[tokio::test]
+async fn the_channel_of_a_silent_client_goes_and_the_client_can_return() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let file = add(&host, &drive, "File").await?;
+    let (client, sync) = node(Arc::new(MemoryStore::default()))?;
+    let remote = Remote::drive(ID, &drive.document_id);
+    let peer = server.peer(Subject::default());
+    sync.sync(&remote, &peer, TIME).await?;
+    let own = add(&client, &drive, "Made there").await?;
+    sync.sync(&remote, &peer, TIME).await?;
+    assert_eq!(server.totals().await?.channels, 1);
+
+    age(&store, 89).await?;
+    assert_eq!(sweep(&server).await?, 0);
+    age(&store, 2).await?;
+    let known = namespaces(&store).await?;
+    assert_eq!(known.len(), 4, "{known:?}");
+    assert_eq!(sweep(&server).await?, 1);
+    assert_eq!(namespaces(&store).await?, [""; 0]);
+    assert_eq!(server.totals().await?.channels, 0);
+
+    host.apply(&file, goal(7)).await?;
+    let new = add(&host, &drive, "New").await?;
+    client.apply(&own, goal(8)).await?;
+    sync.sync(&remote, &peer, TIME).await?;
+    let goal_of = async |client: &Client, key: &DocumentKey| {
+        let state = client.read().require(key).await?.state;
+        anyhow::Ok(state[ph_sdk::GLOBAL]["goal"].clone())
+    };
+    assert_eq!(goal_of(&client, &file).await?, "Goal 7");
+    assert_eq!(goal_of(&host, &own).await?, "Goal 8");
+    assert!(client.read().get(&new).await?.is_some());
+    assert_eq!(server.totals().await?.channels, 1);
+
+    // A device that lost its data under the same name.
+    let (fresh, sync) = node(Arc::new(MemoryStore::default()))?;
+    age(&store, 91).await?;
+    assert_eq!(sweep(&server).await?, 1);
+    sync.sync(&remote, &peer, TIME).await?;
+    for key in [&drive, &file, &own, &new] {
+        assert!(fresh.read().get(key).await?.is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_silent_channel_with_something_to_do_stays() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let server = server.with_purge_authorities([host.reactor().identity().did().into()])?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let file = add(&host, &drive, "File").await?;
+    let (_, sync) = node(Arc::new(MemoryStore::default()))?;
+    let peer = server.peer(Subject::default());
+    let remote = Remote::drive(ID, &drive.document_id);
+    sync.sync(&remote, &peer, TIME).await?;
+
+    let set = async |field: &str, value: Value| {
+        let mut channel = record(&store, KEY).await?;
+        channel[field] = value;
+        let mut batch = Commit::default();
+        batch.put(CHANNEL, KEY, channel);
+        store.commit(batch).await?;
+        anyhow::Ok(())
+    };
+    age(&store, 100).await?;
+    set("staged", json!(3)).await?;
+    assert_eq!(sweep(&server).await?, 0);
+    set("staged", json!(0)).await?;
+
+    // The client was gone at the time of the erasure.
+    host.delete(&file, Propagation::Orphan).await?;
+    let all = ph_reactor::PurgeOptions::default();
+    host.reactor().purge_with(&file.document_id, all).await?;
+    assert_eq!(server.marker_pending(&file.document_id).await?.len(), 1);
+    assert_eq!(sweep(&server).await?, 0);
+    Ok(())
+}
+
 /// The question comes with the menu for a new document.
 #[tokio::test]
 async fn the_protocols_of_a_new_document_need_only_the_channels_of_its_drive() -> Result<()> {

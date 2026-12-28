@@ -90,6 +90,39 @@ impl Duty for Channels {
     }
 }
 
+/// Removes the channels of clients that are gone for long.
+pub(crate) struct Silent {
+    pub sync: SyncManager,
+    pub age: Duration,
+    /// The last channel of this round. A new start begins again.
+    pub place: tokio::sync::Mutex<Option<String>>,
+}
+/// The pause between two rounds.
+const ROUND: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[ph_rt::async_trait]
+impl Duty for Silent {
+    fn name(&self) -> &str {
+        "powerhouse/silent-channels"
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let mut place = self.place.lock().await;
+        loop {
+            let rows = budget.page(128);
+            let page = self.sync.forget_silent_page(self.age, &mut place, rows);
+            if page.await?.is_none() {
+                *place = None;
+                return Ok(Next::after(ROUND));
+            }
+            budget.item();
+            budget.rows(rows as usize);
+            if budget.spent() {
+                return Ok(Next::Now);
+            }
+        }
+    }
+}
+
 /// A processor with fewer entries left is not worth a word. It needs less than
 /// a second for them, and on a busy server there are always some.
 const FEW: u64 = 1000;

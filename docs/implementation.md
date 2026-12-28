@@ -90,6 +90,7 @@ The rules are the same code for both. [Generated trees and changes](../crates/ph
 | --- | --- | --- |
 | `powerhouse/jobs` | The queues of 256 documents in a pass. A start runs them itself if there are fewer than 32. The owner of a new document is stored before anybody can see it | [recovery.rs](../crates/ph-reactor/src/recovery.rs) |
 | `powerhouse/models` | The rest of the log, to find missing models. The record `runtime.used-models` has the position | [registry.rs](../crates/ph-sdk/src/registry.rs) |
+| `powerhouse/silent-channels` | The channels of clients that did not synchronize for 90 days | [background.rs](../crates/ph-switchboard/src/background.rs) |
 | `powerhouse/channels` | The channels that stopped inside a page. The first use of a channel does this for itself | [background.rs](../crates/ph-switchboard/src/background.rs) |
 | Each processor | Its part of the log | [processor.rs](../crates/ph-processors/src/processor.rs) |
 

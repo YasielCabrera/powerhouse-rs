@@ -686,6 +686,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
         ("REACTOR_DB_ACQUIRE_TIMEOUT_MS", "5000"),
         ("MAX_SKIP_THRESHOLD", "1000"),
         ("PH_JOB_RETENTION_DAYS", "30"),
+        ("PH_CHANNEL_RETENTION_DAYS", "365"),
         ("PH_CHANNEL_CACHE_MINUTES", "2"),
         ("PH_STATE_CACHE_MB", "8"),
         ("PH_RECORD_CACHE_MB", "16"),
@@ -714,6 +715,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
     assert_eq!(cfg.node.postgres_acquire_timeout_ms, Some(5000));
     assert_eq!(cfg.node.max_rewind, Some(1000));
     assert_eq!(cfg.node.job_retention_days, 30);
+    assert_eq!(cfg.node.channel_retention_days, 365);
     assert_eq!(cfg.node.channel_cache_minutes, 2);
     assert_eq!(cfg.node.state_cache_mb, 8);
     assert_eq!(cfg.node.record_cache_mb, Some(16));
@@ -750,6 +752,7 @@ fn typescript_deployment_settings_reach_their_rust_option() -> Result<()> {
         ("PH_KEYFRAMES", r#"{"default":{"interval":0}}"#),
         ("PH_KEYFRAMES", "often"),
         ("PH_JOB_RETENTION_DAYS", "never"),
+        ("PH_CHANNEL_RETENTION_DAYS", "-1"),
         ("RENOWN_SOURCE", "self"),
         ("PH_WORKFLOWS_POLL_INTERVAL_MS", "5"),
         ("PH_WORKFLOWS_RUN_RETENTION_DAYS", "soon"),

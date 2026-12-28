@@ -111,7 +111,14 @@ impl SyncManager {
                 "ChannelBindingMismatchError"
             );
         }
-        let mut channel = existing.unwrap_or(requested);
+        let mut channel = match existing {
+            Some(channel) => channel,
+            None => {
+                let mut channel = requested;
+                channel.opened_at = self.reactor.store().head().await?;
+                channel
+            }
+        };
         channel.revision = revision;
         channel.negotiate(input.manifest)?;
         self.save_request(&mut channel, before.as_ref()).await?;

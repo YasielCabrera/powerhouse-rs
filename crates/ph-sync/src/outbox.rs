@@ -20,7 +20,9 @@ impl Channel {
         // drop known ids. Without this check one late edit resends the whole
         // tail to every peer. A permission change or a reset scans from zero,
         // so it still meets the first event of each operation.
-        if is_replay(event) || event.source_peer.as_deref() == Some(&self.storage_key()) {
+        let echo = event.source_peer.as_deref() == Some(&self.storage_key())
+            && event.ordinal > self.opened_at;
+        if is_replay(event) || echo {
             return Ok(false);
         }
         let Some(allowed) = self.visible.get(&event.stream.document_id) else {
