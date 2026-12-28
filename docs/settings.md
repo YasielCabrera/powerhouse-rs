@@ -707,8 +707,8 @@ Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and
 | `workflowLimits.maxParallel` | number | `16` | Works | Runs executing at once, over all workflows of the store. One server executes them, so more servers do not add places. |
 | `workflowLimits.maxQueued` | number | `1024` | Works | Runs in the line, over all workflows. A run that waits for a person, a delay or its next attempt is not in the line. |
 | `workflowLimits.maxQueuedPerWorkflow` | number | `100` | Works | More queued runs of one workflow are recorded as cancelled. |
-| `workflowLimits.inputBytes` | number | `1048576` | Works | The largest input of a run. |
-| `workflowLimits.outputBytes` | number | `1048576` | Works | The largest output of a step. |
+| `workflowLimits.inputBytes` | number | `1048576` | Works | The largest input of a run. The input of a step can have this size or that of `outputBytes`, if that is larger. |
+| `workflowLimits.outputBytes` | number | `1048576` | Works | The largest output of a step. A step with a larger one fails with `OutputLimit`. |
 | `workflowLimits.journalBytes` | number | `134217728` | Works | The size of the step records of one run at which its loops stop. The steps outside loops can use as much again. |
 | `workflowLimits.fileBytes` | number | `8388608` | Works | The largest file of a piece. |
 | `workflowLimits.maxSteps` | number | `100000` | Works | The number of step records of one run at which its loops stop. |

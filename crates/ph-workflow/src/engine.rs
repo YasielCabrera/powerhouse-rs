@@ -55,9 +55,11 @@ pub struct Limits {
     pub max_queued: usize,
     /// More queued runs of one workflow are recorded as cancelled.
     pub max_queued_per_workflow: usize,
-    /// The largest input of a run.
+    /// The largest input of a run. The input of a step can have this size or
+    /// that of `outputBytes`, if that is larger.
     pub input_bytes: usize,
-    /// The largest output of a step.
+    /// The largest output of a step. A step with a larger one fails with
+    /// `OutputLimit`.
     pub output_bytes: usize,
     /// The size of the step records of one run at which its loops stop. The
     /// steps outside loops can use as much again.
@@ -124,6 +126,10 @@ impl std::fmt::Display for TooLarge {
 }
 impl std::error::Error for TooLarge {}
 impl Limits {
+    /// What the input of a step can have, so that it can pass on an output.
+    pub(crate) fn resolved(&self) -> usize {
+        self.input_bytes.max(self.output_bytes)
+    }
     pub(crate) fn admits(&self, input: &Value, what: &'static str) -> Result<()> {
         let size = serde_json::to_vec(input)?.len();
         ensure!(size <= self.input_bytes, TooLarge(what));
@@ -858,7 +864,7 @@ impl Engine {
             let mut input = Value::Null;
             let mut refused = None;
             if !skip {
-                match step_input(&state.scope, step) {
+                match step_input(&state.scope, step, self.limits.resolved()) {
                     Ok(value) => {
                         refused = crate::dynamic::check(&value, step.property_settings.as_deref())
                             .and_then(|()| crate::waits::check(step, &value, now))
@@ -1085,6 +1091,8 @@ impl Engine {
                     .retry
                     .as_ref()
                     .or(default.as_ref())
+                    // The action would do its work again for the same output.
+                    .filter(|_| f.name != OUTPUT_LIMIT)
                     .and_then(|r| r.delay(record.attempts, &f.name, &f.message));
                 // As in TypeScript, later steps read the text of the history.
                 let f = job.known.failure(f);
@@ -1120,6 +1128,8 @@ impl Engine {
     }
 }
 
+/// The error of a step whose action returned more than the history can keep.
+const OUTPUT_LIMIT: &str = "OutputLimit";
 /// What a run does after a transition.
 enum Next {
     Step,
@@ -1253,9 +1263,9 @@ impl Engine {
                 }) => serde_json::to_vec(&(value, response))
                     .map(|v| v.len())
                     .unwrap_or(usize::MAX),
-                Err(e) => e.name.len() + e.message.len(),
                 _ => 0,
             };
+            // The action has returned, so nothing about its result is unknown.
             // The journal would refuse the record of the step each time.
             let (value, response) = match &outcome {
                 Ok(Outcome::Output { value, .. } | Outcome::Stop(value)) => (Some(value), None),
@@ -1269,16 +1279,19 @@ impl Engine {
             };
             let mut values = value.into_iter().chain(response.map(|r| &r.body));
             if values.any(|value| !ph_store::fits(value, AROUND_OUTPUT)) {
-                return Err(Failure {
-                    indeterminate: true,
-                    ..Failure::new("OutputLimit", "action returned output with too many levels")
-                });
+                return Err(Failure::new(
+                    OUTPUT_LIMIT,
+                    "action returned output with too many levels",
+                ));
             }
             if size > self.limits.output_bytes {
-                return Err(Failure {
-                    indeterminate: true,
-                    ..Failure::new("OutputLimit", "action returned oversized output")
-                });
+                return Err(Failure::new(
+                    OUTPUT_LIMIT,
+                    format!(
+                        "The action did its work, but its output of {size} bytes is lost. A step can return {} (workflowLimits.outputBytes)",
+                        self.limits.output_bytes
+                    ),
+                ));
             }
             outcome
         };
@@ -1296,6 +1309,12 @@ impl Engine {
         let outcome = done.unwrap_or_else(|| Err(Failure::timeout(timeout)));
         let shortened = cut.is_none() && wanted > timeout;
         Ok(outcome.map_err(|mut failure| {
+            for text in [&mut failure.name, &mut failure.message] {
+                if text.len() > self.limits.output_bytes {
+                    text.truncate(text.floor_char_boundary(self.limits.output_bytes));
+                    text.push('…');
+                }
+            }
             if shortened && failure.name == TIMEOUT {
                 failure.message += &format!(
                     ". The step asks for {} seconds, and this server permits no more than {}",

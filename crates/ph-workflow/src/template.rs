@@ -334,7 +334,7 @@ fn eval(scope: &Value, code: &str) -> Result<Value> {
         None => Ok(found),
     }
 }
-fn template(scope: &Value, text: &str) -> Result<Value> {
+fn template(scope: &Value, text: &str, limit: usize) -> Result<Value> {
     let segments = segments(text);
     let mut shown = segments.iter().filter(|segment| match segment {
         Segment::Text(text) => !ecma::trim(text).is_empty(),
@@ -353,51 +353,62 @@ fn template(scope: &Value, text: &str) -> Result<Value> {
                 value => out.push_str(&ecma::exact_json(&value)),
             },
         }
-        ensure!(out.len() <= 1024 * 1024, "template output too large");
+        ensure!(out.len() <= limit, "resolved input exceeds {limit} bytes");
     }
     Ok(Value::String(out))
 }
-pub fn resolve(scope: &Value, config: &Value) -> Result<Value> {
-    fn walk(scope: &Value, v: &Value, depth: usize, budget: &mut usize) -> Result<Value> {
+/// Fails if the values of the result have more than `limit` bytes.
+pub fn resolve(scope: &Value, config: &Value, limit: usize) -> Result<Value> {
+    fn walk(
+        scope: &Value,
+        v: &Value,
+        depth: usize,
+        limit: usize,
+        budget: &mut usize,
+    ) -> Result<Value> {
         ensure!(depth < 60, "input too deep");
         Ok(match v {
             Value::Object(map) => Value::Object(
                 map.iter()
-                    .map(|(k, v)| Ok((k.clone(), walk(scope, v, depth + 1, budget)?)))
+                    .map(|(k, v)| Ok((k.clone(), walk(scope, v, depth + 1, limit, budget)?)))
                     .collect::<Result<_>>()?,
             ),
             Value::Array(items) => Value::Array(
                 items
                     .iter()
-                    .map(|v| walk(scope, v, depth + 1, budget))
+                    .map(|v| walk(scope, v, depth + 1, limit, budget))
                     .collect::<Result<_>>()?,
             ),
             _ => {
                 let val = if let Some(s) = v.as_str() {
-                    template(scope, s)?
+                    template(scope, s, limit)?
                 } else {
                     v.clone()
                 };
                 *budget = budget
                     .checked_sub(serde_json::to_vec(&val)?.len())
-                    .context("resolved input exceeds 1 MiB")?;
+                    .with_context(|| format!("resolved input exceeds {limit} bytes"))?;
                 val
             }
         })
     }
-    walk(scope, config, 0, &mut 1_048_576)
+    walk(scope, config, 0, limit, &mut { limit })
 }
 /// The configuration of a step with the values of its expressions. In a
 /// condition that asks whether a value exists, that value can be missing.
-pub(crate) fn step_input(scope: &Value, step: &Step) -> std::result::Result<Value, Failure> {
+pub(crate) fn step_input(
+    scope: &Value,
+    step: &Step,
+    limit: usize,
+) -> std::result::Result<Value, Failure> {
     let input = match &step.config {
-        Value::Object(config) if step.is_core("branch") => resolve_condition(scope, config),
+        Value::Object(config) if step.is_core("branch") => resolve_condition(scope, config, limit),
         Value::Object(config)
             if step.is_core("router") && config.get("branches").is_some_and(Value::is_array) =>
         {
-            resolve_router(scope, config)
+            resolve_router(scope, config, limit)
         }
-        config => resolve(scope, config),
+        config => resolve(scope, config, limit),
     };
     input.map_err(|error| {
         // TypeScript has none of the limits, so their error has its own name.
@@ -407,36 +418,38 @@ pub(crate) fn step_input(scope: &Value, step: &Step) -> std::result::Result<Valu
         Failure::new(name, error.to_string())
     })
 }
-fn resolve_router(scope: &Value, config: &Map<String, Value>) -> Result<Value> {
+fn resolve_router(scope: &Value, config: &Map<String, Value>, limit: usize) -> Result<Value> {
     let mut rest = config.clone();
     let branches = rest.remove("branches").unwrap_or_default();
-    let mut input = resolve(scope, &Value::Object(rest))?;
+    let mut input = resolve(scope, &Value::Object(rest), limit)?;
     let branches = branches.as_array().into_iter().flatten();
     input["branches"] = branches
         .map(|branch| match branch {
-            Value::Object(branch) => resolve_condition(scope, branch),
-            branch => resolve(scope, branch),
+            Value::Object(branch) => resolve_condition(scope, branch, limit),
+            branch => resolve(scope, branch, limit),
         })
         .collect::<Result<_>>()?;
     Ok(input)
 }
-fn resolve_condition(scope: &Value, config: &Map<String, Value>) -> Result<Value> {
+fn resolve_condition(scope: &Value, config: &Map<String, Value>, limit: usize) -> Result<Value> {
     let mut rest = config.clone();
-    let operator = resolve(scope, config.get("operator").unwrap_or(&Value::Null))?;
+    let operator = resolve(scope, config.get("operator").unwrap_or(&Value::Null), limit)?;
     let left = rest.remove("left").filter(|_| asks_existence(&operator));
     let Some(left) = left else {
-        return resolve(scope, &Value::Object(config.clone()));
+        return resolve(scope, &Value::Object(config.clone()), limit);
     };
-    let mut input = resolve(scope, &Value::Object(rest))?;
-    match resolve(scope, &left) {
+    let mut input = resolve(scope, &Value::Object(rest), limit)?;
+    match resolve(scope, &left, limit) {
         Ok(value) => input["left"] = value,
         Err(error) if is_unresolved(&error) => {}
         Err(error) => return Err(error),
     }
     Ok(input)
 }
+/// For the text of a condition, which names only small values.
+const LIMIT: usize = 1024 * 1024;
 pub fn condition(scope: &Value, s: &str) -> Result<bool> {
-    let v = template(scope, s)?;
+    let v = template(scope, s, LIMIT)?;
     Ok(!v.is_null()
         && v != false
         && v.as_f64() != Some(0.)
@@ -455,10 +468,10 @@ fn template_rules() -> Result<()> {
         "raw {{variables.n}}"
     ]);
     assert_eq!(
-        resolve(&s, &refs)?,
+        resolve(&s, &refs, LIMIT)?,
         json!([4, "hello {{name}}", false, null, "a||b", "raw "])
     );
-    assert!(resolve(&s, &json!("{{x}}")).is_err());
+    assert!(resolve(&s, &json!("{{x}}"), LIMIT).is_err());
     assert!(!condition(&s, "{{variables.flag}}")?);
     Ok(())
 }
@@ -478,10 +491,10 @@ fn a_text_and_a_path_read_values_as_in_javascript() -> Result<()> {
         ("{{map[0]}} {{map.length}}", json!("zero own")),
     ];
     for (text, value) in cases {
-        assert_eq!(resolve(&scope, &json!(text))?, value, "{text}");
+        assert_eq!(resolve(&scope, &json!(text), LIMIT)?, value, "{text}");
     }
     // Alone, the expression is the value itself.
-    assert_eq!(resolve(&scope, &json!("{{list}}"))?, scope["list"]);
+    assert_eq!(resolve(&scope, &json!("{{list}}"), LIMIT)?, scope["list"]);
     for text in [
         "{{list.00}}",
         "{{list.2}}",
@@ -489,7 +502,7 @@ fn a_text_and_a_path_read_values_as_in_javascript() -> Result<()> {
         "{{text.length}}",
         "{{text[0]}}",
     ] {
-        let error = resolve(&scope, &json!(text)).unwrap_err();
+        let error = resolve(&scope, &json!(text), LIMIT).unwrap_err();
         assert!(is_unresolved(&error), "{text}: {error}");
     }
     Ok(())
@@ -525,7 +538,7 @@ fn quoted_texts_are_read_as_in_typescript() -> Result<()> {
         ("\u{feff}{{n}}\u{a0}", json!(5)),
     ];
     for (text, value) in cases {
-        let found = resolve(&scope, &json!(text));
+        let found = resolve(&scope, &json!(text), LIMIT);
         assert_eq!(found.with_context(|| text.to_owned())?, value, "{text}");
     }
     for text in [
@@ -537,7 +550,9 @@ fn quoted_texts_are_read_as_in_typescript() -> Result<()> {
         "{{o[+1]}}",
         "{{}}",
     ] {
-        let error = resolve(&scope, &json!(text)).unwrap_err().to_string();
+        let error = resolve(&scope, &json!(text), LIMIT)
+            .unwrap_err()
+            .to_string();
         assert!(
             error.starts_with("Invalid expression {{"),
             "{text}: {error}"
