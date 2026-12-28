@@ -22,6 +22,14 @@ pub fn enclosing(folder: &Path) -> Option<&Path> {
     None
 }
 
+/// How a report names a file of the project: relative to its folder, with
+/// forward slashes on every platform.
+pub fn shown(root: &Path, file: &Path) -> String {
+    let path = file.strip_prefix(root).unwrap_or(file).iter();
+    let parts: Vec<_> = path.map(|part| part.to_string_lossy()).collect();
+    parts.join("/")
+}
+
 /// The name of the package. A project with an error in another part of its
 /// Cargo.toml has one too, so that `ps` and `stop` still work.
 pub fn name(root: &Path) -> Result<String> {
