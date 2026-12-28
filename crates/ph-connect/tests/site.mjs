@@ -9,6 +9,7 @@ import {
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
+import { createServer, request as ask } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -178,6 +179,53 @@ async function open(profile = "profile") {
   }
   return page;
 }
+/** Counts what reaches the server when somebody opens the site for the first
+ * time. The routes of `open` turn off the cache of the browser, so this visit
+ * has a browser of its own. */
+async function firstVisit() {
+  const counts = new Map();
+  const front = createServer((request, response) => {
+    const target = new URL(request.url, origin);
+    const { pathname } = target;
+    counts.set(pathname, (counts.get(pathname) ?? 0) + 1);
+    const { method, headers } = request;
+    const forward = ask(target, { method, headers }, (answer) => {
+      response.writeHead(answer.statusCode, answer.headers);
+      answer.pipe(response);
+    });
+    forward.on("error", () => response.destroy());
+    request.pipe(forward);
+  });
+  front.listen(0, "127.0.0.1");
+  await once(front, "listening");
+  const visitor = await launch(browserName, join(temp, "visitor"), {
+    loopbackOnly: true,
+  });
+  try {
+    const page = await visitor.newPage();
+    await page.goto("http://127.0.0.1:" + front.address().port);
+    // The service worker then has all files.
+    await page.waitForFunction(
+      () => !!navigator.serviceWorker.controller,
+      undefined,
+      { timeout: 90000 },
+    );
+    const hashed = [...counts].filter(([path]) =>
+      /^\/(chunk|asset)-[A-Z2-7]{8}\./.test(path),
+    );
+    assert(hashed.length > 0, "the site has no file with a hash");
+    const again = hashed.filter(([, count]) => count > 1);
+    assert.deepEqual(again, [], "the browser asked again for these files");
+    const all = [...counts.values()].reduce((sum, count) => sum + count, 0);
+    console.log(
+      `PASS a first visit makes ${all} requests, and one for each of the ${hashed.length} files with a hash`,
+    );
+  } finally {
+    await visitor.close();
+    front.close();
+    front.closeAllConnections();
+  }
+}
 async function until(check, label) {
   for (let i = 0; i < 160; i++) {
     if (await check()) return;
@@ -321,6 +369,7 @@ async function syncJourney() {
   console.log(
     "PASS public application, drive JSON, GraphiQL and the Reactor share one Rust listener",
   );
+  await firstVisit();
   await open();
   const checkFiles = () =>
     attachments({

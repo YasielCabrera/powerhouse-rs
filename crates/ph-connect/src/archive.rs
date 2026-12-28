@@ -5,14 +5,16 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use axum::http::{HeaderMap, HeaderValue, header};
 use bytes::Bytes;
+use flate2::{Compression, write::GzEncoder};
 use headers::{ETag, HeaderMapExt};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Cursor, Read, Write},
     path::Path,
     sync::Arc,
 };
+use tokio::sync::OnceCell;
 use walkdir::WalkDir;
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
@@ -21,6 +23,8 @@ const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 const MAX_FILE: u64 = 128 * 1024 * 1024;
 pub(crate) const SHELL: &str = "index.html";
 const BASE: &str = "connect.app.basePath";
+/// The files that the build of the site named after a hash of their content.
+const HASHED: &str = "powerhouse.hashed.json";
 /// A path that starts and ends with `/`, as in TypeScript.
 pub(crate) fn normal(text: &str) -> Result<String> {
     let mut path = String::from("/");
@@ -115,6 +119,12 @@ fn validate(name: &str) -> Result<()> {
 fn etag(bytes: &[u8]) -> Result<ETag> {
     published::etag(bytes).parse().context("invalid etag")
 }
+fn gzip(bytes: &[u8]) -> Option<Bytes> {
+    let mut encoder = GzEncoder::new(vec![], Compression::default());
+    encoder.write_all(bytes).ok()?;
+    let packed = encoder.finish().ok()?;
+    (packed.len() < bytes.len()).then(|| packed.into())
+}
 
 #[derive(Clone)]
 pub(crate) struct Asset {
@@ -123,8 +133,35 @@ pub(crate) struct Asset {
     pub(crate) etag: ETag,
     /// The Content-Security-Policy of a page.
     pub(crate) policy: Option<HeaderValue>,
+    /// The same bytes with gzip, from the first request for them on. A server
+    /// without visitors needs neither the time nor the memory.
+    pub(crate) gzip: Arc<OnceCell<Option<Bytes>>>,
 }
 impl Asset {
+    /// Whether the answer can depend on `Accept-Encoding`. Most pictures, all
+    /// sounds, films and web fonts are compressed already.
+    pub(crate) fn compresses(&self) -> bool {
+        let packed = ["image/", "audio/", "video/", "font/woff"];
+        self.mime == "image/svg+xml" || !packed.iter().any(|kind| self.mime.starts_with(kind))
+    }
+    /// The bytes with gzip, if that makes them smaller. Requests that arrive
+    /// together wait for the same result.
+    pub(crate) async fn compressed(&self) -> Option<Bytes> {
+        if let Some(done) = self.gzip.get() {
+            return done.clone();
+        }
+        let (gzipped, bytes) = (self.gzip.clone(), self.bytes.clone());
+        // The task goes on when its client leaves, so the next one needs no
+        // second one.
+        let task = tokio::spawn(async move {
+            let compress = || async move {
+                let task = tokio::task::spawn_blocking(move || gzip(&bytes));
+                task.await.ok().flatten()
+            };
+            gzipped.get_or_init(compress).await.clone()
+        });
+        task.await.ok().flatten()
+    }
     /// A page has a policy, unless the operator turned it off.
     fn is_page(&self) -> bool {
         self.mime.starts_with("text/html")
@@ -149,12 +186,15 @@ impl Asset {
             etag,
             mime,
             policy: None,
+            gzip: Arc::default(),
         })
     }
 }
 #[derive(Clone)]
 pub struct Bundle {
     pub(crate) files: Arc<BTreeMap<String, Asset>>,
+    /// A browser can keep these files for good.
+    pub(crate) hashed: Arc<BTreeSet<String>>,
     pub(crate) base: Arc<str>,
     pub inventory: Inventory,
     pub models: Option<Arc<crate::Catalog>>,
@@ -309,8 +349,15 @@ impl Bundle {
             .map(|asset| crate::Catalog::read(&asset.bytes).map(Arc::new))
             .transpose()
             .context("invalid Connect model inventory")?;
+        let hashed: BTreeSet<String> = files
+            .get(HASHED)
+            .map(|asset| serde_json::from_slice(&asset.bytes))
+            .transpose()
+            .with_context(|| format!("invalid {HASHED}"))?
+            .unwrap_or_default();
         protect(&mut files, &serde_json::Value::Null)?;
         Ok(Self {
+            hashed: Arc::new(hashed),
             base: base.into(),
             models,
             inventory,
@@ -328,6 +375,7 @@ fn protect(files: &mut BTreeMap<String, Asset>, change: &serde_json::Value) -> R
         seen.extend(page.policy.iter().flat_map(|policy| policy.as_bytes()));
         page.etag = etag(&seen)?;
         page.bytes = html.into();
+        page.gzip = Arc::default();
     }
     Ok(())
 }
@@ -450,4 +498,27 @@ pub(crate) fn write(
     let inventory = check(tmp.path())?;
     tmp.persist_noclobber(output)?;
     Ok(inventory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_file_is_compressed_once_also_when_the_first_client_leaves() -> Result<()> {
+        let asset = Asset::new("main.js", b"Connect ".repeat(10_000))?;
+        tokio::select! {
+            biased;
+            _ = asset.compressed() => anyhow::bail!("the first client did not leave"),
+            () = std::future::ready(()) => {}
+        }
+        // Nobody asks again, and the work still ends.
+        while asset.gzip.get().is_none() {
+            tokio::task::yield_now().await;
+        }
+        let first = asset.compressed().await.context("not compressed")?;
+        let second = asset.compressed().await.context("not compressed")?;
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        Ok(())
+    }
 }

@@ -9,13 +9,16 @@ import {
   readdirSync,
   realpathSync,
 } from "node:fs";
-import { basename, dirname, resolve, join } from "node:path";
+import { basename, dirname, relative, resolve, join } from "node:path";
 import { createRequire } from "node:module";
 import { defaultIcons } from "./brand.mjs";
 import { once, pending } from "./changes.mjs";
 import { workflowPackage } from "./workflows.mjs";
 import { record, recordStyles } from "../../ph-connect-worker/js/licenses.mjs";
 const require = createRequire(import.meta.url);
+/** The list of the files that this build named after a hash of their content. A
+ * name alone does not tell, because a project has files of its own. */
+export const HASHED = "powerhouse.hashed.json";
 // What a site changes in the source of Connect. "quiet.mjs" says why the
 // service worker waits.
 // The packages of a site are fixed when it is built. Connect's read-only list
@@ -516,6 +519,21 @@ export async function buildClient({
   if (process.env.PH_DEBUG_BROWSER)
     console.log("Optional imports", [...new Set(imports.map((i) => i.path))]);
   replaces.check();
+  if (production && !capture) {
+    // A shell has the pictures and fonts that its own build named.
+    const names = Object.keys(result.metafile.outputs)
+      .map((path) => relative(out, resolve(path)))
+      .filter((name) => /^(chunk|asset)-/.test(name))
+      .concat(
+        (shell ? readdirSync(shell) : []).filter((name) =>
+          name.startsWith("asset-"),
+        ),
+      );
+    writeFileSync(
+      join(out, HASHED),
+      JSON.stringify([...new Set(names)].sort()),
+    );
+  }
   if (shell) {
     for (const name of readdirSync(shell)) {
       if (

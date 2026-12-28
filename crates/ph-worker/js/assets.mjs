@@ -34,9 +34,31 @@ export const headers = (path) =>
       }
     : SITE;
 
+const LASTING = "public, max-age=31536000, immutable";
+/** The rules for the files that the build of the site named after their content.
+ * A browser keeps them for good. The platform knows only the start of a name, so
+ * a kind gets no rule when another file starts in the same way. */
+function lasting(out, base) {
+  const folder = join(out, base);
+  const list = join(folder, "powerhouse.hashed.json");
+  if (!existsSync(list)) return [];
+  const hashed = JSON.parse(readFileSync(list, "utf8"));
+  const names = readdirSync(folder);
+  return ["chunk-", "asset-"]
+    .filter((kind) => {
+      const same = names.filter((name) => name.startsWith(kind));
+      return same.length && same.every((name) => hashed.includes(name));
+    })
+    .flatMap((kind) => [
+      `${base}${kind}*`,
+      "  ! cache-control",
+      `  cache-control: ${LASTING}`,
+    ]);
+}
+
 /** The same rules for the platform. Two rules for one file would both count, so
  * the second one first removes what the first one set. */
-function rules() {
+function rules(out, base) {
   const lines = (fields) =>
     Object.entries(fields).map(([name, value]) => `  ${name}: ${value}`);
   return [
@@ -45,6 +67,7 @@ function rules() {
     `${EXPLORER}*`,
     ...Object.keys(SITE).map((name) => `  ! ${name}`),
     ...lines(headers(EXPLORER)),
+    ...lasting(out, base),
     "",
   ].join("\n");
 }
@@ -84,7 +107,10 @@ export function collect({ own, site, open, out }) {
     cpSync(open, out, { recursive: true });
   }
   const given = existsSync(more) ? readFileSync(more, "utf8") : "";
-  writeFileSync(more, rules() + given);
+  const about = site && join(site, "__ph/site.json");
+  const { base = "/" } =
+    about && existsSync(about) ? JSON.parse(readFileSync(about, "utf8")) : {};
+  writeFileSync(more, rules(out, base) + given);
 }
 
 // Some package managers install a link to the package.
