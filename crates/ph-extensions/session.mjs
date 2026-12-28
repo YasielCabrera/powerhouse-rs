@@ -41,13 +41,14 @@ const NAMED = new Set([
   "ReactorJobPendingError",
   "DocumentModelUnavailableError",
 ]);
-/** The errors of the services of the server, with their text and code. */
+/** The errors of the services of the server, with their text, their code and the
+ * job that a client has to look for. */
 const fromServer = new WeakMap();
-function serverError(text, code, error = new Error(text)) {
+function serverError(text, code, error = new Error(text), jobId) {
   if (NAMED.has(code)) error.name = code;
   if (code === "ReactorActionsFailedError")
     error.rejected = [{ kind: "reducer-error", message: text }];
-  fromServer.set(error, { text, code });
+  fromServer.set(error, { text, code, jobId });
   return error;
 }
 /** What the server needs to know about an error that ends a request. */
@@ -57,7 +58,7 @@ function describeError(error) {
   const { extensions } = Object(error);
   const own = extensions ? undefined : fromServer.get(Object(error));
   if (own && own.text === error.message)
-    return { error: text, server: own.code ?? true };
+    return { error: text, server: own.code ?? true, jobId: own.jobId };
   const code = extensions?.code;
   const described = {
     error: text,
@@ -189,7 +190,8 @@ function serve(load, end = () => {}) {
       if (!pc || pc.id !== id) throw new Error("Unexpected service response");
       pending.delete(call);
       if (envelope.error) {
-        const error = serverError(envelope.error, envelope.code);
+        const { error: text, code, jobId } = envelope;
+        const error = serverError(text, code, undefined, jobId);
         // The other requests of these kinds share the process.
         const { kind } = active.get(id) ?? pc;
         if (pc.background || SHARED.includes(kind)) inBackground.add(error);

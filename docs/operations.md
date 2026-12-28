@@ -651,6 +651,14 @@ One process at a time writes to a store, unless [several servers share it](#seve
 
 **A server survives an outage of its database.** A GraphQL request that needs the database then gets status 503 and the code `STORE_UNAVAILABLE`, so that sync clients of Rust and TypeScript try again. When the lease ends during the outage, the server refuses every read and write of documents at once in the same way. An MCP tool reports the reason as a tool error. A request that finds a closed connection uses another one. If the database fails for a moment while an accepted write runs, the server tries it again after 0.1 seconds, and then after longer pauses of up to 5 seconds. After the database returns, the server takes the lease again and finishes the jobs that it had accepted. If another process had the lease in between, the server stops with an error and never writes again.
 
+**A write that was running when the connection broke can be done already.** Its answer has the code `WRITE_UNCONFIRMED`, and `jobId` in `extensions` has the ID of its job. If the write had several jobs, this is the first of them. The answer has status 200, because some clients repeat each request that gets 503. An MCP tool has the same code and `jobId` in `_meta.error`. Do not simply send the write again, because the server gives new IDs to actions without an ID, and then the document has the change twice:
+
+1. When the server answers again, ask for `jobStatus(jobId: "…")`. Through MCP, read the document.
+2. If the job is there, wait for its end. The server finishes it without another request.
+3. If there is no such job or if it failed, send the write again.
+
+A write whose actions have an ID and a time of their own can be sent again without a look, because the server recognizes them. Sync clients do this, so their requests get status 503 here too.
+
 **A change of document permissions on one server applies on the next one at once.** Only the server with the lease answers, and it reads the permissions from the store when it takes the lease. A server without the lease refuses to answer from the permissions and the records in its memory, and it forgets them when the lease ends. No restart is necessary. One case takes longer: a computer or container that was suspended for longer than the lease can answer with the earlier permissions after it wakes up, until its next renewal. That usually takes at most a third of `node.leaseMs`, 10 seconds by default. If a renewal gets no answer, it can take the whole lease, 30 seconds by default. A shorter lease makes both times shorter. Open subscriptions of packages end with `STORE_UNAVAILABLE` when the lease ends, so clients must subscribe again. This is a decision of this project, and it can change.
 
 ### Several servers with one store
@@ -2030,6 +2038,7 @@ A failed call reports a code of TypeScript in `_meta.error`. It has no `structur
 | `FORBIDDEN` | The caller has no permission, or the tool or action type is turned off. A caller who is not an administrator also gets this for a document that does not exist |
 | `INVALID_ACTION` | An argument or an action is wrong. `failures` lists each rejected action of the batch |
 | `REDUCER_ERROR` | The document model refused the change, or the server failed |
+| `WRITE_UNCONFIRMED` | Only in Rust. The server lost its store, and the change can be done already. Read the document before you send it again. `jobId` names the [job](#one-writer-for-each-store) |
 | `CONFLICT` | Another change came first, or another server refused the connection |
 
 `addActions` checks the whole batch first. It then returns a result for each action, and `success` is false if the model or the permissions refused one. Some answers [differ from TypeScript](qualification.md#mcp-tools-that-differ).

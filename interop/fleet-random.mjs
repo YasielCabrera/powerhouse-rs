@@ -96,7 +96,8 @@ async function attempt(server, query, variables, init) {
     return lost(error);
   }
   const code = answer.errors?.[0].extensions?.code;
-  if (answer.status >= 500 || code === "STORE_UNAVAILABLE")
+  const unknown = ["STORE_UNAVAILABLE", "WRITE_UNCONFIRMED"];
+  if (answer.status >= 500 || unknown.includes(code))
     return lost(`${answer.status} ${JSON.stringify(answer.errors)}`);
   return { data: answer.data, code, errors: answer.errors };
 }

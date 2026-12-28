@@ -1,3 +1,4 @@
+use crate::Kept;
 use anyhow::{Context, Result, ensure};
 use futures::stream::BoxStream;
 use ph_identity::{
@@ -1697,7 +1698,8 @@ impl RequestContext {
                 Admission::LocalFor(self.subject.clone()),
             )
             .await?;
-        let job = handle.readable().await?;
+        let job = handle.readable().await;
+        let job = job.map_err(|error| Kept::with_lost(error, &handle.id))?;
         job.ensure_applied()?;
         Ok(handle)
     }
@@ -1823,7 +1825,9 @@ impl RequestContext {
         submitted.await.map_err(|error| as_asked(error, key))
     }
     pub async fn execute(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<Document> {
-        self.require(&self.applied(key, actions).await?).await
+        let done = self.applied(key, actions).await?;
+        let written = self.require(&done.key).await;
+        written.map_err(|error| Kept::with_lost(error, &done.id))
     }
     /// Like `execute`, without the relationships and the folders.
     pub(crate) async fn execute_bare(
@@ -1831,13 +1835,16 @@ impl RequestContext {
         key: &DocumentKey,
         actions: Vec<Action>,
     ) -> Result<Document> {
-        self.require_bare(&self.applied(key, actions).await?).await
+        let done = self.applied(key, actions).await?;
+        let written = self.require_bare(&done.key).await;
+        written.map_err(|error| Kept::with_lost(error, &done.id))
     }
-    async fn applied(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<DocumentKey> {
+    async fn applied(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {
         let handle = self.submit(key, actions).await?;
-        let job = handle.readable().await?;
+        let job = handle.readable().await;
+        let job = job.map_err(|error| Kept::with_lost(error, &handle.id))?;
         job.ensure_applied().map_err(|error| as_asked(error, key))?;
-        Ok(handle.key)
+        Ok(handle)
     }
 }
 /// Name a missing document as the caller did. A slug must not tell the ID of a

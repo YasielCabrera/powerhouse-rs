@@ -1,5 +1,5 @@
 use super::*;
-use crate::access::New;
+use crate::{Kept, access::New};
 use anyhow::bail;
 use ph_reactor::{Action, Admission, Creation, Job, Plan};
 use ph_sdk::{Relationship, WriteHandle};
@@ -37,7 +37,7 @@ fn stored(value: Value) -> Result<Action> {
 /// The generic mutation reports a write that cannot run as a failure of the
 /// server, as in TypeScript.
 fn failed(error: anyhow::Error) -> anyhow::Error {
-    if crate::engine::is_temporary(&error) {
+    if crate::engine::is_temporary(&error) || crate::unconfirmed(&error).is_some() {
         return error;
     }
     let refusal = crate::Refusal::of(&error);
@@ -100,14 +100,16 @@ pub(super) async fn resolve(
             }
             // A reducer rejection is a recorded outcome. The generic
             // multi-action mutation reads back the document even then.
-            handle.readable().await.map_err(|error| {
+            let lost = |error| Kept::with_lost(error, &handle.id);
+            handle.readable().await.map_err(lost).map_err(|error| {
                 let own = [Fault::ACTION_DENIED, Fault::DOCUMENT_SLUG_ALREADY_EXISTS];
                 match own.iter().any(|fault| fault.caused(&error)) {
                     true => error,
                     false => failed(error),
                 }
             })?;
-            Ok(gql_document(&ctx.require_bare(&handle.key).await?))
+            let written = ctx.require_bare(&handle.key).await;
+            Ok(gql_document(&written.map_err(lost)?))
         }
         "executeBatch" => batch(ctx, args, selection).await,
         "renameDocument" | "setPreferredEditor" => {
@@ -467,7 +469,7 @@ async fn delete(
     let ended = batch.wait().await.map_err(|error| {
         // One commit took all of the jobs.
         match batch.jobs.first() {
-            Some((_, first)) => crate::Kept::with_job(error, &first.id),
+            Some((_, first)) => Kept::with_job(error, &first.id),
             None => error,
         }
     })?;
@@ -554,7 +556,13 @@ async fn batch(ctx: &RequestContext, args: &Value, selection: &Value) -> Result<
         Fault::BAD_USER_INPUT.because(format!("the requested batchJobIds need {ids_bytes} bytes. The limit node.limits.maxJobBytes is {most}. Omit batchJobIds or use smaller batches"))
     );
     let batch = ctx.submit_batch(plans).await?;
-    let result = batch.wait().await?;
+    let result = batch.wait().await.map_err(|error| {
+        // One commit took all of the jobs.
+        match batch.jobs.first() {
+            Some((_, first)) => Kept::with_lost(error, &first.id),
+            None => error,
+        }
+    })?;
     let mut jobs = vec![];
     for (name, handle) in &batch.jobs {
         let job: &Job = &result[name];

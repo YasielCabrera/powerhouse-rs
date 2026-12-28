@@ -141,6 +141,7 @@ For most errors, the answer says what is wrong. If the server does not start or 
 | `RESTORE_NOT_COMPLETE` | The server waits for the rest of an archive | Run [the same `restore`](worker.md#restore-into-a-worker) or `move` again |
 | `STORE_MOVED` | The store is in another server | Use the address in `movedTo`. See [the move](operations.md#while-the-old-server-is-closed) |
 | `SERVER_RESTARTED` | The object ended before it answered, for example during an update or after an error | Read the document before you repeat an edit. If it comes again and again, look for [work that ends the server](worker.md#work-that-ends-the-server) |
+| `WRITE_UNCONFIRMED` | The database went away during a write, and the write can be done already | Look for the job in `jobId` before you send it again. See [an outage of the database](operations.md#one-writer-for-each-store) |
 | `SERVER_BUSY` or `TOO_MANY_STREAMS` | Too much runs at this moment | Repeat it after some seconds, and send less at once |
 | `PAYLOAD_TOO_LARGE` or `ANSWER_TOO_LARGE` | One request or one answer is above [a limit](worker.md#memory) | Send or ask for less. Put large data into [an attachment](worker.md#attachments) |
 | `WriteRefusedError` for a large document | Its state is above the limit | Make it smaller, or [raise the limit](worker.md#memory) with care |

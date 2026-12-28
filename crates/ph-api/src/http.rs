@@ -553,14 +553,20 @@ fn answered(response: async_graphql::Response) -> Response {
             code.is_some_and(|code| *code == async_graphql::Value::from(name))
         })
     };
-    let busy = has(Fault::SERVER_BUSY.name()) || has(Fault::TRUST_UNAVAILABLE.name());
-    let refused = busy || has(crate::STORE_UNAVAILABLE) || has(Fault::DRIVE_MOVING.name());
-    let moved = has(crate::STORE_MOVED);
     let sync = response.errors.iter().any(|error| {
         let field = error.path.first();
         matches!(field, Some(async_graphql::PathSegment::Field(name)) if SYNC.contains(&&**name))
     });
-    let status = if moved && !sync {
+    // Some clients repeat every request that gets 503. Only a peer may do that
+    // here, because its operations have IDs.
+    let unconfirmed = has(crate::WRITE_UNCONFIRMED);
+    let busy = has(Fault::SERVER_BUSY.name()) || has(Fault::TRUST_UNAVAILABLE.name());
+    let refused =
+        busy || unconfirmed || has(crate::STORE_UNAVAILABLE) || has(Fault::DRIVE_MOVING.name());
+    let moved = has(crate::STORE_MOVED);
+    let status = if unconfirmed && !sync {
+        StatusCode::OK
+    } else if moved && !sync {
         StatusCode::MISDIRECTED_REQUEST
     } else if refused || moved {
         StatusCode::SERVICE_UNAVAILABLE
