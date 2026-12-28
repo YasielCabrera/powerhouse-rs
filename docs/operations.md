@@ -2345,12 +2345,21 @@ The rules are those of TypeScript. The user name of a `BASIC_AUTH` connection is
 
 A webhook delivery for a piece trigger waits in the database as it came, until the trigger has processed it or has failed several times. So the database can have the credentials in its headers in clear text for this time.
 
+**A document in an output is only a reference in the history.** A step such as `document-get` returns a whole document, and the next steps can read all of it. The copies above have this in its place, as in TypeScript:
+
+```json
+{ "$documentRef": { "documentId": "...", "documentType": "...", "branch": "main", "revision": { "global": 4 } } }
+```
+
+`revision` tells which state the step read. In the editor, a block shows the fields of the document model, and its test reads the document again with the access of the person who tests. The sample that a test of a workflow in the settings leaves keeps the document, and only people who may read it see the sample. Runs of earlier versions keep the documents that they stored.
+
 **After a pause or a restart.** While a run is not finished, the server keeps the real values that it still needs, encrypted with the [secrets key](#configuration-and-services). It deletes them when the run ends, and also with a run that `retentionDays` or a purge removes. If a step needs a value that is gone, for example because the database is a copy with another key, the step fails with `... is unavailable: the run journal holds it redacted`. No step, condition, loop or rerun gets the mark as a value. A program that uses `ph-workflow` without a vault keeps the values in memory, so its runs cannot use them after a restart.
 
 A rerun starts from the history, so it cannot repeat what is not there:
 
 - If the trigger payload had such a value, `rerun` is refused. Start the workflow again. Headers with credentials of a webhook are the exception. They have the value `[redacted]` for the steps too, so such a run can be repeated.
 - If a step that the rerun does not repeat had such a value in its output, the rerun fails at this step.
+- A step that read a document reads it again, so the rerun works with the state of now.
 
 ### Erased documents in workflow runs
 

@@ -1,8 +1,9 @@
 //! Which outputs of the run before it a rerun may use again.
 use crate::{
-    Definition, Engine, Journal, Result, Run, Step, StepRecord, StepStatus, Value, dag, digest,
-    json,
+    Definition, Effect, Engine, Journal, Result, Run, Step, StepRecord, StepStatus, Value, dag,
+    digest, json,
     redact::{Known, is_marked, was_marked},
+    references,
 };
 use anyhow::ensure;
 use std::collections::HashMap;
@@ -67,6 +68,11 @@ impl Engine {
             let run = &before.runs[depth];
             let old = journal.repeats(run, step, record, known)?;
             if let Some(old) = old.filter(|old| depth == 0 || old.settled.is_some()) {
+                // The author can say that a read has an effect. It reads the
+                // document again all the same, because the history has no data.
+                if references::has_any(&old.output) && self.block(step)?.effect() == Effect::Read {
+                    return Ok(None);
+                }
                 let (old, items) = (old.clone(), journal.redacted_items(run));
                 let port = old
                     .port

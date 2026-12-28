@@ -7,9 +7,11 @@ use crate::{
     documents::{Draft, uses},
     journal::Test,
     redact::Known,
+    references,
     template::References,
     versions::Fit,
 };
+use ph_sdk::DocumentKey;
 use std::collections::{BTreeSet, VecDeque};
 
 /// How long the answer to a test waits for the note of it on the document.
@@ -58,6 +60,29 @@ fn first(output: Value) -> Option<Value> {
         Value::Array(items) => items.into_iter().next(),
         output => Some(output),
     }
+}
+/// The history of a test only names the documents that it read. The next test
+/// needs their data, and gets what the caller can read now.
+async fn read_again(
+    ctx: &RequestContext,
+    output: Value,
+    block: &str,
+    documents: &mut Option<BTreeSet<String>>,
+) -> std::result::Result<Value, String> {
+    // A payload that a person wrote can name one, too.
+    let ids = references::all(&output).into_iter();
+    let ids = ids.filter_map(|reference| reference["documentId"].as_str().map(str::to_owned));
+    if let Some(documents) = documents {
+        documents.extend(ids);
+    }
+    let read = async |id: String, branch: String| {
+        let key = DocumentKey::new(id, branch);
+        let document = ctx.read_document(&key, None);
+        let mut document = document.await?.as_ph_document();
+        Ok(json!({"header":document["header"].take(),"state":document["state"].take()}))
+    };
+    let output = references::read(output, read).await;
+    output.map_err(|error| format!("The last test of {block} read {error}"))
 }
 /// The steps with a path to this one.
 fn before<'a>(draft: &'a Draft, step: &'a str) -> BTreeSet<&'a str> {
@@ -163,8 +188,15 @@ impl RuntimeGraph {
             let block = trigger_of(t);
             match self.last_test(ctx, draft, &t.id, block, known).await? {
                 Sample::Output {
-                    output, documents, ..
+                    output,
+                    mut documents,
+                    ..
                 } => {
+                    let known = &mut documents;
+                    let output = match read_again(ctx, output, "the trigger", known).await {
+                        Ok(output) => output,
+                        Err(error) => return Ok(Err(error)),
+                    };
                     let Some(item) = first(output) else {
                         let empty = "Test the trigger first: its last test returned no items";
                         return Ok(Err(empty.into()));
@@ -193,8 +225,15 @@ impl RuntimeGraph {
             let error_only = fields.is_some_and(|f| f.iter().all(|field| field == "error"));
             match sample {
                 Sample::Output {
-                    output, documents, ..
+                    output,
+                    mut documents,
+                    ..
                 } => {
+                    let name = format!("\"{}\"", other.key);
+                    let output = match read_again(ctx, output, &name, &mut documents).await {
+                        Ok(output) => output,
+                        Err(error) => return Ok(Err(error)),
+                    };
                     steps[&other.key] = json!({"output":output});
                     join(documents);
                 }

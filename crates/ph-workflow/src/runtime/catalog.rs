@@ -342,6 +342,22 @@ impl RuntimeGraph {
             false => outputs::of_piece(desc),
         })
     }
+    /// The fields that the state of this document type has.
+    fn state_fields(&self, kind: &str) -> Vec<Value> {
+        let Some(docs) = &self.engine.documents else {
+            return vec![];
+        };
+        let registry = docs.registry();
+        let fields = registry.latest(kind).map(|model| {
+            let schema = &model.specification()["state"]["global"]["materialized"]["schema"];
+            let name = model.definition()["model"]["name"].as_str();
+            outputs::state_fields(
+                schema.as_str().unwrap_or_default(),
+                name.unwrap_or_default(),
+            )
+        });
+        fields.unwrap_or_default()
+    }
     /// The options of a piece come from its code, which can use a credential.
     /// Options that it reads from the Reactor have the access of this host.
     async fn may_run_options(&self, ctx: &RequestContext, desc: &Value, a: &Value) -> Result<()> {
@@ -510,7 +526,10 @@ impl RuntimeGraph {
                     return match self.draft_output(ctx, id, step).await? {
                         Ok(mut tested) => {
                             tested["source"] = json!("test");
-                            tested["nodes"] = json!(nodes(&tested["sample"], 0));
+                            let fields = |kind: &str| self.state_fields(kind);
+                            let sample = tested["sample"].take();
+                            tested["nodes"] = json!(outputs::with_documents(&sample, 0, &fields));
+                            tested["sample"] = outputs::shape(sample, &fields);
                             Ok(tested)
                         }
                         Err(block) => self.output_tree(&block, &block["config"]),

@@ -614,6 +614,77 @@ async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
     s.stop().await
 }
 
+/// Later steps have the document, and a rerun reads it again.
+#[tokio::test]
+async fn the_history_only_names_the_documents_of_a_step() -> Result<()> {
+    history_with_documents(false).await?;
+    history_with_documents(true).await
+}
+/// `earlier` if a version from before the encrypted values started the run.
+async fn history_with_documents(earlier: bool) -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let goal = |goal: &str| vec![Edit::new("SET_GOAL", json!({"goal":goal}))];
+    let sprint = s.create(me, "lab/sprint", "Sprint").await?;
+    s.edit(me, &sprint, goal("the first goal")).await?;
+    let connection = local(&s, me).await?;
+    let mut get = step("get", PIECE, "get", json!({"id":sprint.document_id}));
+    get["reactorConnectionId"] = json!(connection.document_id);
+    let key = s.create(me, WORKFLOW, "Gets").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(get));
+    let says =
+        json!({"value":"{{steps.get.output.state.global.goal}}!","rejectValues":"the first goal!"});
+    for (from, step) in [
+        ("get", step("ask", CORE, "approval", json!({}))),
+        ("ask", step("say", CORE, "assert", says)),
+    ] {
+        let edge = json!({"id":format!("from-{from}"),"from":from,"to":step["id"],"port":"next"});
+        edits.extend([Edit::new("ADD_STEP", step), Edit::new("ADD_EDGE", edge)]);
+    }
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+    let run = s.fire(me, &key).await?;
+    let first = run["runId"].as_str().context("run")?.to_owned();
+    let read = s.acts(me)?.require(&sprint).await?.as_ph_document();
+    let revision = &read["header"]["revision"];
+    let marker = json!({"$documentRef":{"documentId":sprint.document_id,
+        "documentType":"lab/sprint","branch":"main","revision":revision}});
+    assert_eq!(run["steps"][0]["output"], marker, "{run}");
+    let waiting = s.engine.get(&first).await?;
+    assert_eq!(waiting.step("get").context("get")?.output, marker);
+
+    // Another server has the state that the step read, and not a later one.
+    s.edit(me, &sprint, goal("another goal")).await?;
+    s.stop().await?;
+    if earlier {
+        const PROGRESS: &str = "workflow.progress";
+        let mut row = w.store.get(PROGRESS, &first).await?.value;
+        let fields = row.as_mut().and_then(Value::as_object_mut);
+        fields.context("progress")?.remove("sealed");
+        let mut change = ph_store::Commit::default();
+        change.put(PROGRESS, &first, row.unwrap_or_default());
+        w.store.commit(change).await?;
+    }
+    let s = w.serve(vec![], true).await?;
+    let said = |run: &Run| run.step("say").map(|step| step.output["value"].clone());
+    let done = s.approve(&first).await?;
+    let error = done.step("say").and_then(|step| step.error.clone());
+    assert!(
+        error.unwrap_or_default().contains("the first goal!"),
+        "{done:?}"
+    );
+    assert_eq!(done.step("get").context("get")?.output, marker);
+    assert!(!json!(done.steps[0]).to_string().contains("the first goal"));
+
+    let again = s.engine.rerun(&first, "again").await?;
+    let done = ended(&s.engine, &again.id).await?;
+    assert_eq!(said(&done), Some(json!("another goal!")), "{done:?}");
+    assert_eq!(done.steps[0].status, StepStatus::Succeeded);
+    s.stop().await
+}
+
 /// The feed goes on with the next event, and the history shows the loss.
 #[tokio::test]
 async fn an_event_that_is_too_large_is_a_failed_run() -> Result<()> {

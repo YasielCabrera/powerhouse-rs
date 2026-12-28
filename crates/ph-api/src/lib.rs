@@ -86,5 +86,5 @@ pub use reactor::ReactorGraph;
 pub use scalars::Scalars;
 pub use serde_json::{Value, json};
 pub use shared::shared_types;
-pub use text::parse_query;
+pub use text::{parse_query, parse_schema};
 pub use trust::{ANY, Address, Trust};

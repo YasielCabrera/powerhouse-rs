@@ -248,6 +248,23 @@ fn a_loop_is_refused_as_in_typescript() {
 }
 
 #[test]
+fn the_history_names_documents_as_in_typescript() {
+    let record = record();
+    for case in record["documents"].as_array().unwrap() {
+        let mut found = case[0].clone();
+        crate::references::shorten(&mut found);
+        assert_eq!(found, case[1], "{}", case[0]);
+        crate::references::shorten(&mut found);
+        assert_eq!(found, case[1], "a second time");
+    }
+    for case in record["states"].as_array().unwrap() {
+        let (model, schema) = (case[0].as_str().unwrap(), case[1].as_str().unwrap());
+        let found = crate::runtime::state_fields(schema, model);
+        assert_eq!(json!(found), case[2], "{schema}");
+    }
+}
+
+#[test]
 fn a_position_is_stored_as_in_typescript() {
     let now = 1_800_000_000_000;
     let record = record();

@@ -189,7 +189,8 @@ async fn every_action_of_the_reactor_piece_runs() -> Result<()> {
         step(
             "find",
             "document-find",
-            json!({"documentType":"lab/sprint","name":"apr","matchPath":"goal","matchValue":"Launched"}),
+            json!({"documentType":"lab/sprint","name":"apr","matchPath":"goal",
+                "matchValue":"{{steps.verify.output.state.global.goal}}"}),
         ),
         step(
             "index",
@@ -272,8 +273,10 @@ async fn every_action_of_the_reactor_piece_runs() -> Result<()> {
         .as_str()
         .context("no document")?;
     assert_eq!(output("document-dispatch")["documentId"], created);
-    let state = &output("document-get")["state"];
-    assert_eq!(state["global"]["goal"], "Launched");
+    // The history only names the document. The next step got its state.
+    let reference = &output("document-get")["$documentRef"];
+    assert_eq!(reference["documentId"], created);
+    assert_eq!(output("document-get").as_object().map(|v| v.len()), Some(1));
     let found = output("document-find")["results"]
         .as_array()
         .context("results")?;
