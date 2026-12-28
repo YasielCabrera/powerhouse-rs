@@ -244,21 +244,31 @@ export async function attachJournal(
   let earlier = (
     await db.query("SELECT to_regclass('ph_binary') IS NOT NULL AS found")
   ).rows[0].found;
+  const foundEarlier = async (tx, hash, columns) =>
+    earlier
+      ? (
+          await tx.query(`SELECT ${columns} FROM ph_binary WHERE hash=$1`, [
+            hash,
+          ])
+        ).rows[0]
+      : undefined;
   const found = async (tx, hash, columns) => {
     const { rows } = await tx.query(
       "SELECT header FROM ph_files WHERE hash=$1",
       [hash],
     );
-    if (rows.length || !earlier) return rows[0];
-    return (
-      await tx.query(`SELECT ${columns} FROM ph_binary WHERE hash=$1`, [hash])
-    ).rows[0];
+    return rows[0] ?? foundEarlier(tx, hash, columns);
   };
   const keep = (tx, hash, header) =>
     tx.query(
       "INSERT INTO ph_files VALUES ($1,$2::jsonb) ON CONFLICT DO NOTHING",
       [hash, JSON.stringify(header)],
     );
+  // Another copy of the file repairs one that the browser cannot read.
+  const read = (hash) =>
+    files.get(hash).catch((error) => {
+      console.warn("The browser cannot read an attached file", error);
+    });
   let detached = false;
   const handle = ++next;
   const session = {
@@ -284,7 +294,8 @@ export async function attachJournal(
     // The table goes away when the bytes of all its rows are safe. After a
     // stop, the next worker continues with the rows that are left.
     async moveFiles() {
-      if (!earlier) return;
+      // Without a database for the bytes they stay where they are.
+      if (!earlier || files.volatile) return;
       const { rows } = await db.query(
         "SELECT hash FROM ph_binary WHERE hash NOT IN (SELECT hash FROM ph_files)",
       );
@@ -340,9 +351,10 @@ export async function attachJournal(
       if (method === "get") {
         const file = await owned((tx) => found(tx, hash, "header,content"));
         if (!file || file.content) return file;
-        const kept = await files.get(hash);
+        const content = await read(hash);
         check();
-        return kept && { header: file.header, content: kept };
+        if (content) return { header: file.header, content };
+        return owned((tx) => foundEarlier(tx, hash, "header,content"));
       }
       assert(method === "store", "UnknownBinaryCommand");
       assert(
@@ -350,7 +362,12 @@ export async function attachJournal(
         "InvalidAttachment",
       );
       const held = await owned((tx) => found(tx, hash, "header"));
-      if (held) return held;
+      if (
+        held &&
+        ((await owned((tx) => foundEarlier(tx, hash, "header"))) ||
+          (await read(hash)))
+      )
+        return held;
       await files.put(hash, content);
       return owned(async (tx) => {
         await keep(tx, hash, header);
