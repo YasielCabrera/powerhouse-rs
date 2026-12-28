@@ -41,7 +41,8 @@ const names = [
   "worker",
 ];
 // The parts of some profiles. They let several machines share the work. A pull
-// request runs `peers`, `stores` and `databases` only for some changes.
+// request runs `peers`, `stores`, `databases` and `instances` only for some
+// changes.
 const parts = {
   core: ["rust", "hosts"],
   rust: ["servers", "apps", "crates"],
@@ -50,6 +51,7 @@ const parts = {
   cell: ["cell-alone", "cell-native"],
   interop: ["peers", "programs"],
   postgres: ["stores", "databases", "fleet"],
+  databases: ["instances"],
 };
 const partial = Object.values(parts).flat();
 if (values.help) {
@@ -201,6 +203,7 @@ const onlyRust = [...profiles].every((name) =>
     ...parts.cell,
     "stores",
     "databases",
+    "instances",
   ].includes(name),
 );
 if (!values["no-build"]) {
@@ -464,7 +467,7 @@ if (hosts) {
   // Not beside the other steps, because some of them build the server again.
   play("Behavior of a Switchboard", "switchboards.mjs", "--kind", "native");
 }
-if (profiles.has("stores") && !ignored) {
+if (profiles.has("stores") && !ignored)
   cargo(
     "PostgreSQL recovery and failover",
     "test",
@@ -473,6 +476,7 @@ if (profiles.has("stores") && !ignored) {
     "--",
     "--include-ignored",
   );
+if (profiles.has("instances") && !ignored) {
   cargo(
     "Several servers with one store",
     "test",
@@ -486,10 +490,8 @@ if (profiles.has("stores") && !ignored) {
     "--include-ignored",
     "fleet::",
   );
-}
-if (profiles.has("databases") && !ignored)
   cargo(
-    "Extension databases",
+    profiles.has("databases") ? "Extension databases" : "Several servers",
     "test",
     "-p",
     "ph-switchboard",
@@ -497,15 +499,20 @@ if (profiles.has("databases") && !ignored)
     "all",
     "--",
     "--include-ignored",
-    "relational::",
-    "package_access::",
-    "package_database::",
-    "package_updates::",
-    "startup_postgres::",
+    ...(profiles.has("databases")
+      ? [
+          "relational::",
+          "package_access::",
+          "package_database::",
+          "package_updates::",
+          "startup_postgres::",
+          "platform::",
+        ]
+      : []),
     "identity_store::",
     "fleet::",
-    "platform::",
   );
+}
 if (profiles.has("fleet")) {
   if (!ignored)
     cargo(

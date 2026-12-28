@@ -34,7 +34,8 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | Build and test on Windows x64 | `npm run verify -- ph-cli`, `ph-switchboard`, `apps` and `crates`, each on its own machine |
 | TypeScript peers, for a change of the wire format, models, drives, sync, signatures, identity, policy, history, the Reactor, the API, `contracts/` or `interop/` | `npm run verify -- peers` |
 | PostgreSQL (stores), for a change of `ph-store`, `ph-store-pg` or `ph-runtime` | `npm run verify -- stores` |
-| PostgreSQL (databases), for the same crates, `ph-extensions` and `ph-switchboard` | `npm run verify -- databases` |
+| PostgreSQL (databases), for the same crates, `ph-extensions`, `ph-switchboard`, `ph-policy`, `ph-api`, `ph-secrets`, `ph-packages` and `ph-processors` | `npm run verify -- databases` |
+| PostgreSQL (instances), the tests with several servers, for a change of only `ph-identity`, `ph-reactor` or `ph-workflow`. `databases` has them too | `npm run verify -- instances` |
 
 Every pull request has some real TypeScript peers: a Switchboard, a Connect Reactor and the online client exchange documents with the native server in the job for the model hosts, and with the Worker in the job for the Durable Object. A change of the workflow, of `scripts/verify.mjs`, or of the `Cargo.toml` or a lockfile in the root folder starts all jobs.
 
