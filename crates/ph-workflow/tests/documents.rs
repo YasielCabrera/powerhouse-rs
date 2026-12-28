@@ -123,7 +123,12 @@ impl World {
         }
         let host = Host::new(reactor, permissions, credentials);
         host.recover().await?;
-        let access = Access::new(Default::default(), || anyhow::bail!("no identity"));
+        // The workflows of the settings act for the editor.
+        let grants = configured
+            .iter()
+            .map(|flow| (flow.id.clone(), pieces::Grant::default()));
+        let bearer = self.editor.bearer.clone();
+        let access = Access::new(grants.collect(), move || Ok(bearer.clone()));
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let options = NodeOptions {
             project_root: root.join("../..").canonicalize()?,
@@ -606,6 +611,48 @@ async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
     s.api.host.reactor.purge(&key.document_id).await?;
     s.feed().await?;
     assert!(s.engine.get(run).await.is_err());
+    s.stop().await
+}
+
+/// The feed goes on with the next event, and the history shows the loss.
+#[tokio::test]
+async fn an_event_that_is_too_large_is_a_failed_run() -> Result<()> {
+    let w = World::new().await?;
+    let start = json!({"id":"start","pieceName":REACTOR,"pieceVersion":"1.0.0",
+        "triggerName":"document-event","config":{"actionType":"SET_GOAL"}});
+    let s = w.serve(vec![flow("daily", start, vec![])?], true).await?;
+    let me = &w.editor;
+    let sprint = s.create(me, "lab/sprint", "Sprint").await?;
+    let connection = local(&s, me).await?;
+    let mut on = trigger(REACTOR, "document-event", json!({"actionType":"SET_GOAL"}));
+    on.input["reactorConnectionId"] = json!(connection.document_id);
+    let key = s.create(me, WORKFLOW, "Follows").await?;
+    let goes_on = Edit::new("SET_POLICY", json!({"onFailure":"IGNORE"}));
+    s.edit(me, &key, vec![on, goes_on, publish(), status("ENABLED")])
+        .await?;
+    s.feed().await?;
+    for goal in ["x".repeat(2 * 1024 * 1024), "small".into()] {
+        let goal = Edit::new("SET_GOAL", json!({"goal":goal}));
+        s.edit(me, &sprint, vec![goal]).await?;
+    }
+    s.feed().await?;
+    for id in ["daily", &key.document_id] {
+        let mut runs = s.engine.list(None, 10).await?;
+        runs.retain(|run| run.workflow_id == id);
+        runs.sort_by_key(|run| run.id.clone());
+        let [lost, kept] = &runs[..] else {
+            anyhow::bail!("{id}: {runs:?}");
+        };
+        let name = lost.error_name.as_deref();
+        assert_eq!(
+            (lost.status, name),
+            (Status::Failed, Some("TriggerItemTooLarge"))
+        );
+        assert!(lost.trigger.to_string().len() < 200, "{}", lost.trigger);
+        let kept = ended(&s.engine, &kept.id).await?;
+        assert_eq!(kept.trigger["action"]["input"]["goal"], "small");
+        assert_eq!(kept.status, Status::Succeeded);
+    }
     s.stop().await
 }
 

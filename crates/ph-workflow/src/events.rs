@@ -232,8 +232,10 @@ impl Feed {
         let documents = named(&payload).map(str::to_owned).collect();
         // A repetition of this delivery has to look for a purge as well.
         if !self.engine.delivered(&self.flow, &key).await? {
-            self.engine.fire(&self.flow, &key, payload.clone()).await?;
-            if !self.engine.forget_erased(&documents).await? {
+            let given = self.engine.item(&self.flow, payload.clone().into())?;
+            let fits = given.too_large.is_none();
+            self.engine.fire_with(&self.flow, &key, given).await?;
+            if !self.engine.forget_erased(&documents).await? && fits {
                 self.engine.previews.deliver(&self.flow, payload);
             }
             return Ok(());
