@@ -59,6 +59,13 @@ impl Refused {
     }
 }
 
+/// Whether the time for the answer ended.
+pub fn is_late(error: &anyhow::Error) -> bool {
+    let late = |error: &ph_http::Error| matches!(error, ph_http::Error::Timeout(_));
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref().is_some_and(late))
+}
 /// Whether the server gave no usable answer: the network failed, the time ran
 /// out, or the status is 500 or more. A write can still have happened.
 pub fn is_outage(error: &anyhow::Error) -> bool {
@@ -69,6 +76,9 @@ pub fn is_outage(error: &anyhow::Error) -> bool {
             .is_some_and(|refused| refused.status >= 500)
     })
 }
+
+/// The longest time until there is a connection.
+const CONNECT: Duration = Duration::from_secs(10);
 
 /// Cloudflare answers so in place of a Worker that another Worker asked.
 const ZONE_ERROR: &[u8] = b"error code: 1042";
@@ -106,6 +116,7 @@ pub struct Graphql {
     url: Url,
     authorization: Option<Credentials>,
     drive_id: Option<String>,
+    timeout: Option<Duration>,
 }
 
 impl Graphql {
@@ -165,6 +176,9 @@ impl Graphql {
         let options = Options {
             // A proxy from the environment would get the token in plain text.
             direct: is_loopback(&url),
+            // A server that is away is not one that needs long for an answer.
+            // `fetch` cannot tell them apart.
+            connect_timeout: cfg!(not(target_family = "wasm")).then_some(CONNECT),
             ..Options::within(timeout)
         };
         Ok(Self {
@@ -172,6 +186,7 @@ impl Graphql {
             url,
             authorization: None,
             drive_id: None,
+            timeout: None,
         })
     }
     /// The provider is invoked per request so short-lived bearer tokens can
@@ -183,6 +198,11 @@ impl Graphql {
         self.authorization = Some(Arc::new(provider));
         self
     }
+    /// Wait this long for each answer, in place of the time of this client.
+    pub fn within(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
     async fn fetch(
         &self,
         body: Option<Value>,
@@ -192,6 +212,7 @@ impl Graphql {
             Some(body) => Request::post(self.url.clone()).json(&body)?,
             None => Request::get(self.url.clone()),
         };
+        request.timeout = self.timeout;
         if let Some(auth) = &self.authorization {
             request = request.header(header::AUTHORIZATION, &auth()?)?;
         }

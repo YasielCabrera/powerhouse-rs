@@ -3,7 +3,7 @@ use async_graphql::{Variables, parser::types::OperationType};
 use async_trait::async_trait;
 use lru::LruCache;
 use ph_api::{Api, Identity};
-use ph_sync_graphql::{Changes, Graphql, WrongBackend, is_outage};
+use ph_sync_graphql::{Changes, Graphql, WrongBackend, is_late, is_outage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -33,10 +33,13 @@ pub trait Endpoint: Send + Sync + 'static {
 #[async_trait]
 impl Endpoint for Graphql {
     async fn call(&self, r: &Request) -> Result<Value> {
-        let g = match &r.drive {
+        let mut g = match &r.drive {
             Some(id) => self.for_drive(id)?,
             None => self.clone(),
         };
+        if let Some(timeout) = r.timeout {
+            g = g.within(timeout);
+        }
         match g.request(&r.query, r.variables.clone(), &r.field).await {
             Err(e) if e.is::<WrongBackend>() => Err(Refused::default().into()),
             result => result,
@@ -388,7 +391,11 @@ impl Backend {
     pub async fn execute(&self, request: &Request) -> Result<Value> {
         self.admit()?;
         let result = self.endpoint.call(request).await;
-        self.note(&result);
+        // A list can take long on a server that answers all the rest.
+        let late = result.as_ref().is_err_and(is_late);
+        if !(late && request.timeout.is_some()) {
+            self.note(&result);
+        }
         result
     }
 

@@ -40,6 +40,9 @@ pub struct Request {
     /// The drive that the request is about, for a balancer in front of the
     /// backend.
     pub drive: Option<String>,
+    /// How long the answer can take, in place of the limit of the connection.
+    /// A late answer then does not count as a failure of the backend.
+    pub timeout: Option<Duration>,
 }
 impl Request {
     /// A request that names no drive.
@@ -49,6 +52,7 @@ impl Request {
             query: query.into(),
             variables,
             drive: None,
+            timeout: None,
         }
     }
 }
@@ -133,6 +137,10 @@ pub struct Options {
     pub default_requirements: Requirements,
     /// How long to wait for a backend that is asked whether it has a document.
     pub probe_timeout: Duration,
+    /// How long to wait for a page of [`Router::find`] or [`Router::models`]
+    /// from each backend. A late page fails the call, but the backend stays in
+    /// use.
+    pub list_timeout: Duration,
     /// How many backends to try in total, when one refuses.
     pub attempts: usize,
     /// How many documents the router remembers.
@@ -159,6 +167,7 @@ impl Default for Options {
             requirements: BTreeMap::new(),
             default_requirements: Requirements::default(),
             probe_timeout: Duration::from_secs(3),
+            list_timeout: Duration::from_secs(30),
             attempts: 3,
             document_capacity: 10_000,
             job_capacity: 2000,
@@ -215,7 +224,10 @@ impl Router {
     /// is an error.
     pub fn new(backends: Vec<Backend>, options: Options) -> Result<Self> {
         ensure!(
-            !backends.is_empty() && options.attempts > 0 && !options.probe_timeout.is_zero(),
+            !backends.is_empty()
+                && options.attempts > 0
+                && !options.probe_timeout.is_zero()
+                && !options.list_timeout.is_zero(),
             "invalid routing configuration"
         );
         let mut names = BTreeSet::new();

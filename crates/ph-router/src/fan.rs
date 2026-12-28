@@ -100,9 +100,10 @@ impl Router {
         let b = self.backend(&c.backend)?;
         let mut query = query.clone();
         query.variables["paging"] = json!({"cursor":c.cursor,"limit":limit});
-        let call = self.call(b);
-        let reply = b.within(self.options.probe_timeout, call.send(query));
-        let reply = reply.await?;
+        let limit = self.options.list_timeout;
+        query.timeout = Some(limit);
+        let reply = tokio::time::timeout(limit, self.call(b).send(query)).await;
+        let reply = reply.with_context(|| format!("no list in {limit:?}"))??;
         let page: BackendPage = serde_json::from_value(reply)?;
         ensure!(
             !page.has_next_page
