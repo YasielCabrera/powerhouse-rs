@@ -49,6 +49,13 @@ export async function runWindow(
 export const list = (events, kind) =>
   events.filter((event) => kind in event).map((event) => event[kind]);
 
+/**
+ * The name that the page gave to a saved file. The WebKitGTK of Ubuntu 26.04
+ * suggests it with `_` for each space.
+ */
+export const plain = (name) =>
+  process.platform === "linux" ? name.replaceAll("_", " ") : name;
+
 // Everything below runs in the page of the window.
 function tools() {
   const events = [];
