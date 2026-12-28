@@ -1,9 +1,13 @@
 //! What code outside of this program needs to know about the field that it
 //! resolves: the types of the result, and the operation of the client.
-use crate::arguments::{Inputs, named};
-use async_graphql::{Name, SelectionField, dynamic::ResolverContext, indexmap::IndexMap};
+use crate::{
+    Subgraph,
+    arguments::{Inputs, named, substitute},
+};
+use async_graphql::{Name, dynamic::ResolverContext, indexmap::IndexMap};
 use async_graphql_parser::types::{
-    InputValueDefinition, OperationType, Type, TypeDefinition, TypeKind,
+    Field, InputValueDefinition, OperationType, Selection, SelectionSet, Type, TypeDefinition,
+    TypeKind,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -115,6 +119,16 @@ impl Drop for State {
 struct Shape {
     ty: Type,
     arguments: Vec<InputValueDefinition>,
+    /// Whether a resolver gives the value.
+    custom: bool,
+}
+/// A part of a selection, and the object types that it is for.
+type Part<'a> = (&'a Field, BTreeSet<&'a str>);
+/// What the parts of one field need.
+struct Around<'a, 'c> {
+    ctx: &'a ResolverContext<'c>,
+    inputs: &'a Inputs,
+    converts: &'a dyn Fn(&str) -> bool,
 }
 /// The object types of a schema, and those of each interface and union.
 #[derive(Default)]
@@ -123,7 +137,7 @@ pub(crate) struct Types {
     possible: BTreeMap<String, BTreeSet<String>>,
 }
 impl Types {
-    pub fn insert(&mut self, definition: &TypeDefinition) {
+    pub fn insert(&mut self, definition: &TypeDefinition, graph: &dyn Subgraph) {
         let name = definition.name.node.to_string();
         match &definition.kind {
             TypeKind::Object(object) => {
@@ -132,10 +146,12 @@ impl Types {
                     let possible = self.possible.entry(interface).or_default();
                     possible.insert(name.clone());
                 }
-                let fields = self.fields.entry(name).or_default();
+                let fields = self.fields.entry(name.clone()).or_default();
                 fields.extend(object.fields.iter().map(|field| {
                     let field = &field.node;
+                    let custom = graph.custom_field(&name, &field.name.node);
                     let shape = Shape {
+                        custom,
                         ty: field.ty.node.clone(),
                         arguments: field.arguments.iter().map(|a| a.node.clone()).collect(),
                     };
@@ -161,23 +177,66 @@ impl Types {
             None => BTreeSet::new(),
         }
     }
-    /// The parts of a field that the client asks for, and the types that they
-    /// can have: `{"Pet":["Cat"],"Cat":{"name":"String!"}}`.
+    /// The parts of this field that the client asks for, and the types that
+    /// they can have: `{"Pet":["Cat"],"Cat":{"name":"String!"}}`.
     pub fn selection(
         &self,
+        ctx: &ResolverContext<'_>,
         ty: &Type,
-        field: SelectionField<'_>,
         inputs: &Inputs,
+        converts: &dyn Fn(&str) -> bool,
     ) -> (Value, Map<String, Value>) {
-        let mut types = Map::new();
-        let selection = self.select(&[named(ty)].into(), field, inputs, &mut types);
+        let around = Around {
+            ctx,
+            inputs,
+            converts,
+        };
+        let (mut types, field) = (Map::new(), &ctx.item.node);
+        let selection = self.select(&[named(ty)].into(), field, &around, &mut types);
         (selection, types)
+    }
+    /// The fields of a selection without its fragments.
+    fn parts<'a>(
+        &'a self,
+        set: &'a SelectionSet,
+        parents: &BTreeSet<&'a str>,
+        ctx: &'a ResolverContext<'_>,
+        parts: &mut Vec<Part<'a>>,
+    ) {
+        for item in &set.items {
+            let (condition, set) = match &item.node {
+                Selection::Field(field) => {
+                    parts.push((&field.node, parents.clone()));
+                    continue;
+                }
+                Selection::InlineFragment(fragment) => {
+                    let fragment = &fragment.node;
+                    (fragment.type_condition.as_ref(), &fragment.selection_set)
+                }
+                Selection::FragmentSpread(spread) => {
+                    let fragments = &ctx.query_env.fragments;
+                    let Some(fragment) = fragments.get(&spread.node.fragment_name.node) else {
+                        continue;
+                    };
+                    let fragment = &fragment.node;
+                    (Some(&fragment.type_condition), &fragment.selection_set)
+                }
+            };
+            let parents = match condition {
+                Some(condition) => {
+                    let objects = self.objects(&condition.node.on.node);
+                    parents.intersection(&objects).copied().collect()
+                }
+                None => parents.clone(),
+            };
+            self.parts(&set.node, &parents, ctx, parts);
+        }
     }
     fn select(
         &self,
         names: &BTreeSet<&str>,
-        field: SelectionField<'_>,
-        inputs: &Inputs,
+        field: &Field,
+        around: &Around<'_, '_>,
         types: &mut Map<String, Value>,
     ) -> Value {
         let mut parents = BTreeSet::new();
@@ -191,29 +250,48 @@ impl Types {
             }
             parents.extend(objects);
         }
-        let parts = field.selection_set().map(|part| {
+        let mut parts = vec![];
+        let ctx = around.ctx;
+        self.parts(&field.selection_set.node, &parents, ctx, &mut parts);
+        let parts = parts.into_iter().map(|(part, on)| {
+            let name = part.name.node.as_str();
             let mut next = BTreeSet::new();
+            let mut custom = false;
             let mut declared = None;
-            for parent in &parents {
+            for parent in &on {
                 let shapes = self.fields.get(*parent);
-                if let Some(shape) = shapes.and_then(|shapes| shapes.get(part.name())) {
-                    types[*parent][part.name()] = json!(shape.ty.to_string());
+                if let Some(shape) = shapes.and_then(|shapes| shapes.get(name)) {
+                    types[*parent][name] = json!(shape.ty.to_string());
                     next.insert(named(&shape.ty));
+                    custom |= shape.custom;
                     declared.get_or_insert(&shape.arguments);
                 }
             }
-            let given: IndexMap<Name, _> =
-                part.arguments().unwrap_or_default().into_iter().collect();
-            let arguments = match declared {
-                Some(declared) => inputs.object(declared, given.clone()).unwrap_or(given),
-                None => given,
+            let given = part.arguments.iter();
+            let given = given.filter_map(|(name, value)| {
+                Some((name.node.clone(), substitute(ctx, &value.node)?))
+            });
+            let given: IndexMap<Name, _> = given.collect();
+            let mut result = json!({
+                "name": name,
+                "alias": part.alias.as_ref().map(|alias| &alias.node),
+                "selection": self.select(&next, part, around, types),
+            });
+            let inputs = around.inputs;
+            result["arguments"] = match declared {
+                Some(declared) => {
+                    result["inputs"] = inputs.conversions(declared, around.converts);
+                    json!(inputs.object(declared, given.clone()).unwrap_or(given))
+                }
+                None => json!(given),
             };
-            json!({
-                "name": part.name(),
-                "alias": part.alias(),
-                "arguments": arguments,
-                "selection": self.select(&next, part, inputs, types),
-            })
+            if custom {
+                result["resolver"] = json!(true);
+            }
+            if on != parents {
+                result["on"] = json!(on);
+            }
+            result
         });
         parts.collect()
     }

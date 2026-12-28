@@ -244,7 +244,7 @@ class Reading {
     if (!isObject(value) && typeof value !== "function") return value;
     if (!Array.isArray(known))
       return this.object(type.name, value, field, path);
-    const info = resolveInfo(this, parentType, field, type, path);
+    const info = () => resolveInfo(this, parentType, field, type, path);
     const name = await this.typeName(type.name, known, value, info);
     if (!name) return value;
     const object = await this.object(name, value, field, path);
@@ -252,8 +252,8 @@ class Reading {
   }
   /** Whether this value of a scalar can go into the answer as it is. */
   isDone(type, value) {
-    if (value === undefined || isObject(value) || typeof value === "function")
-      return false;
+    if (value === null || value === undefined) return true;
+    if (isObject(value) || typeof value === "function") return false;
     while (type.ofType) type = type.ofType;
     return !this.resolvers[type.name];
   }
@@ -268,63 +268,69 @@ class Reading {
   async typeName(type, possible, value, info) {
     const { __resolveType: resolve } = this.resolvers[type] ?? {};
     if (resolve) {
-      const name = await resolve(value, this.context, info);
+      const facts = info();
+      const name = await resolve(value, this.context, facts);
       if (possible.includes(name)) return name;
       throw new Error(
-        `The __resolveType of ${type} gave ${typeof name === "string" ? name : typeof name} for the field ${info.parentType}.${info.fieldName}. Return the name of one of its types: ${possible.join(", ")}`,
+        `The __resolveType of ${type} gave ${typeof name === "string" ? name : typeof name} for the field ${facts.parentType}.${facts.fieldName}. Return the name of one of its types: ${possible.join(", ")}`,
       );
     }
     if (typeof value.__typename === "string") return value.__typename;
     for (const name of possible)
-      if (await this.resolvers[name]?.__isTypeOf?.(value, this.context, info))
+      if (await this.resolvers[name]?.__isTypeOf?.(value, this.context, info()))
         return name;
     return undefined;
   }
   async object(name, value, { selection = [] }, path) {
     const types = this.facts.types[name] ?? {};
-    const object = {
-      ...(typeof value.toJSON === "function" ? value.toJSON() : value),
-    };
-    // One field can have several aliases and come from several fragments.
-    const fields = new Map();
-    let resolvers = false;
+    // The parts of several fragments can be for the same field of the answer.
+    const answers = new Map();
+    let whole = false;
     for (const field of selection) {
-      if (!types[field.name]) continue;
-      if (this.resolvers[name]?.[field.name]) resolvers = true;
-      else {
-        const same = fields.get(field.name);
-        same ? same.push(field) : fields.set(field.name, [field]);
-      }
+      if (!types[field.name] || (field.on && !field.on.includes(name)))
+        continue;
+      whole ||= field.resolver;
+      if (this.resolvers[name]?.[field.name]) continue;
+      const key = field.alias ?? field.name;
+      const same = answers.get(key);
+      if (same) same.selection = [...same.selection, ...field.selection];
+      else answers.set(key, { ...field });
     }
-    const read = async (key, content, field) => {
-      const type = typeOf(types[field.name]);
-      const below = { prev: path, key: field.alias ?? field.name };
+    // Resolvers of other fields get the object as their parent. Without one,
+    // the rest of it stays here, and it can even contain itself.
+    const object = whole
+      ? { ...(typeof value.toJSON === "function" ? value.toJSON() : value) }
+      : {};
+    const work = [];
+    const read = async (content, field, key, type, below) => {
       if (typeof content === "function") {
         const info = resolveInfo(this, name, field, type, below);
-        content = value[field.name](field.arguments, this.context, info);
+        const args = convertArguments(this.resolvers, field, field.arguments);
+        content = value[field.name](args, this.context, info);
       }
       object[key] = await this.value(type, content, field, name, below);
     };
-    const work = [...fields].flatMap(([key, same]) => {
-      const content = value[key];
-      if (typeof content !== "function") {
-        if (this.isDone(typeOf(types[key]), content)) {
-          // It can come from a getter of a class.
-          object[key] = content;
-          return [];
-        }
-        const selection = same.flatMap((field) => field.selection ?? []);
-        return [read(key, content, { ...same[0], selection })];
+    for (const [answer, field] of answers) {
+      const type = typeOf(types[field.name]);
+      let content;
+      try {
+        content = value[field.name];
+      } catch (error) {
+        // The others have begun already, so all of them end together.
+        work.push(Promise.reject(error));
+        continue;
       }
-      return same.map((field) =>
-        // The server looks for the result of an alias first.
-        read(field.alias ? `${field.alias}:${key}` : key, content, field),
-      );
-    });
-    // The resolvers of other fields get what is left of the object.
-    if (resolvers)
+      if (this.isDone(type, content)) object[field.name] = content ?? null;
+      else {
+        // The server looks for the value of an alias first.
+        const key = field.alias ? `${field.alias}:${field.name}` : field.name;
+        const below = { prev: path, key: answer };
+        work.push(read(content, field, key, type, below));
+      }
+    }
+    if (whole)
       for (const [key, content] of Object.entries(object))
-        if (!fields.has(key) && typeof content?.then === "function")
+        if (!answers.has(key) && typeof content?.then === "function")
           work.push(
             Promise.resolve(content).then(
               (content) => (object[key] = content),

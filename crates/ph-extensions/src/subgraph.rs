@@ -129,8 +129,11 @@ impl Subgraph for NodeGraph {
     }
     async fn subscribe(&self, ctx: RequestContext, field: FieldRequest) -> Result<Events> {
         let place = ctx.package_subscription()?;
-        let request = self.request(&ctx, field);
+        let mut request = self.request(&ctx, field);
+        let told = Told::new(&self.ended);
+        request["ended"] = json!(told.operations);
         let events = self.worker.subscribe(request, ctx, place).await;
+        told.done(events.is_ok());
         let events = events.map_err(shown)?;
         Ok(events.map(|event| event.map_err(shown)).boxed())
     }

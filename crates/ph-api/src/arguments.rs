@@ -198,7 +198,7 @@ impl Inputs {
 }
 
 /// The value of an argument, or `None` if it is a variable without a value.
-fn substitute(ctx: &Context<'_>, value: &Literal) -> Option<Value> {
+pub(crate) fn substitute(ctx: &Context<'_>, value: &Literal) -> Option<Value> {
     Some(match value {
         Literal::Variable(name) => {
             let env = ctx.query_env;

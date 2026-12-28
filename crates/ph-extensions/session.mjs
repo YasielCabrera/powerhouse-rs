@@ -21,7 +21,9 @@ class RequestEnded extends Error {
 }
 /** The most text that the extensions of one error may have. */
 const MAX_EXTENSIONS = 16384;
-/** Errors that a listener got. They do not end the process, if it ignores them. */
+/** The kinds of parts that run several requests of clients at once. */
+const SHARED = ["subgraph", "plugin"];
+/** Errors that the code may ignore. They do not end the process then. */
 const inBackground = new WeakSet();
 /** The errors of the services of the server, with their text and code. */
 const fromServer = new WeakMap();
@@ -149,7 +151,7 @@ function serve(load, end = () => {}) {
         // One slow request must not end the others, and a plugin never starts
         // again. For other kinds the host ends the process, because the old call
         // could still work while its next try runs.
-        if (["subgraph", "plugin"].includes(scope.kind))
+        if (SHARED.includes(scope.kind))
           setTimeout(() => finish(scope, { error: "Request cancelled" }), 250);
         else send({ id: 0, part: scope.part, method: "kept", request: id });
       }
@@ -163,7 +165,9 @@ function serve(load, end = () => {}) {
       pending.delete(call);
       if (envelope.error) {
         const error = serverError(envelope.error, envelope.code);
-        if (pc.background) inBackground.add(error);
+        // The other requests of these kinds share the process.
+        const { kind } = active.get(id) ?? pc;
+        if (pc.background || SHARED.includes(kind)) inBackground.add(error);
         pc.reject(error);
       } else pc.resolve(envelope.value);
       return;

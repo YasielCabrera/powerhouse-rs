@@ -707,7 +707,9 @@ fn context(
     }
     let (selection, info) = match catalog.types.as_ref().filter(|_| owner.graph.needs_info()) {
         Some(types) => {
-            let (selection, types) = types.selection(&field.ty, ctx.field(), &catalog.inputs);
+            let (selection, types) = types.selection(ctx, &field.ty, &catalog.inputs, &|leaf| {
+                owner.graph.converts(leaf)
+            });
             let info = info::describe(ctx, &context.operation, &field.ty, types, &owner.inputs);
             (selection, info)
         }
@@ -1263,7 +1265,8 @@ fn field(
                     }
                     let result = graph.resolve(&session, request).await;
                     // A read without the lease can miss what the caller may
-                    // see. A write that is done stays done, wherever its field is.
+                    // see. A write that is done stays done, wherever its field is,
+                    // and nobody repeats it because of a field below it.
                     let sure = result.is_ok() && mutation;
                     if !sure && !session.host.reactor.store().writable() {
                         let refusal = Refusal::new(STORE_UNAVAILABLE, NOT_WRITABLE.into());
@@ -1284,7 +1287,7 @@ fn field(
                     }
                     let held = match hold(ctx.data_opt(), &value) {
                         // The parts that the client asked for can be small.
-                        Err(_) if mutation => None,
+                        Err(_) if parent == "Mutation" => None,
                         held => held?,
                     };
                     let graph = graph.clone();
@@ -1305,7 +1308,7 @@ fn field(
                 }
             } else {
                 let item = ctx.parent_value.try_downcast_ref::<Item>()?;
-                // Code outside of this program runs a method once for each alias.
+                // Code outside of this program gives each alias its own value.
                 let own = ctx.field().alias().map(|alias| format!("{alias}:{step}"));
                 match own.filter(|own| item.value().get(own).is_some()) {
                     Some(own) => item.at(Step::Field(own.into())),
@@ -1590,7 +1593,7 @@ fn compile(
             let def = ty.node;
             let name = def.name.node.to_string();
             if let Some(types) = &mut catalog.types {
-                types.insert(&def);
+                types.insert(&def, graph.as_ref());
             }
             match &def.kind {
                 TypeKind::Object(_) => {

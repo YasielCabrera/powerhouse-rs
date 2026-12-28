@@ -481,6 +481,8 @@ async function dispatch({ request: q, user, write }) {
     case "webhook":
       return runWebhook(q);
     case "close":
+      // The next server of an isolate counts its operations from one again.
+      operations.clear();
       listeners.clear();
       await Promise.all([...subscriptions.keys()].map(closeSubscription));
       await closePlugin();
