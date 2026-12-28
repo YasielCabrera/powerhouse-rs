@@ -27,11 +27,7 @@ impl Writer {
             .and_then(|n| u32::try_from(n).ok())
             .context("missing document version")?;
         let model = ph_history::model_at(&self.models, &doc.document_type, version)?;
-        let mut revision = doc
-            .revisions_list
-            .iter()
-            .find(|r| r.scope == scope)
-            .map_or(0, |r| r.revision);
+        // It only checks the actions that change it.
         let mut header = Header {
             id: doc.id.clone(),
             slug: doc.slug.clone().unwrap_or_default(),
@@ -48,7 +44,6 @@ impl Writer {
             sig: json!({"publicKey":{},"nonce":""}),
             protocol_versions: doc.protocol_versions.clone(),
         };
-        let initial = doc.state.clone();
         for action in actions {
             ensure!(action.scope == scope, "cannot sign a push spanning scopes");
             ensure!(
@@ -73,18 +68,12 @@ impl Writer {
                 header.apply(action)?;
             } else {
                 let scoped = doc.state.get(&scope).context("missing scope state")?;
-                let mut op = Operation::new(key, action.clone());
-                op.index = revision;
-                let context = json!({"header":header,"state":doc.state,"operation":op,"initialState":initial});
+                let context = json!({"state": doc.state});
                 let next = model
                     .reduce(scoped, &json!(action), &context)
                     .with_context(|| format!("cannot predict {}", action.kind))?;
                 doc.state[&scope] = next.state;
             }
-            revision = revision.checked_add(1).context("scope revision overflow")?;
-            header
-                .last_modified_at_utc_iso
-                .clone_from(&action.timestamp_utc_ms);
         }
         Ok(())
     }
