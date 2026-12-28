@@ -279,5 +279,19 @@ async fn a_pong_tells_that_the_subscriptions_listen() -> Result<()> {
     say(&mut socket, &[FEED, PING, stop]).await?;
     ensure!(hear(&mut socket).await?.contains("complete"));
     assert_eq!(hear(&mut socket).await?, PONG);
+    // A client can send any number of pings meanwhile.
+    say(&mut socket, &[FEED]).await?;
+    say(&mut socket, &[PING; 150]).await?;
+    say(&mut socket, &[plain]).await?;
+    ensure!(hear(&mut socket).await?.contains("next"));
+    ensure!(hear(&mut socket).await?.contains("complete"));
+    gate.add_permits(1);
+    assert_eq!(hear(&mut socket).await?, PONG);
+    say(&mut socket, &[plain]).await?;
+    let mut pongs = 1;
+    while hear(&mut socket).await? == PONG {
+        pongs += 1;
+    }
+    assert_eq!(pongs, 100);
     server.stop().await
 }

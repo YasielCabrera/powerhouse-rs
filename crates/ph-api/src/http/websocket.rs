@@ -30,6 +30,9 @@ const SEND: Duration = Duration::from_secs(10);
 /// How long queries and mutations can go on after the time of the connection.
 /// A client sends an operation without an answer again, also a mutation.
 const FINISH: Duration = Duration::from_secs(20);
+/// The most answers to pings that wait. The last one also answers the pings
+/// after it.
+const PONGS: usize = 100;
 
 /// The operations of a connection that somebody waits for.
 #[derive(Default)]
@@ -38,10 +41,10 @@ struct Awaited {
     once: HashSet<u64>,
     /// Subscriptions that do not listen yet.
     starting: HashMap<u64, Listening>,
-    /// Messages that answer pings. A client learns from the answer that the
+    /// The number of answers to pings. A client learns from the answer that the
     /// subscriptions before its ping listen, so that a read after it misses
     /// nothing.
-    pongs: Vec<Message>,
+    pongs: usize,
 }
 impl Awaited {
     fn end(&mut self, key: u64) {
@@ -52,8 +55,11 @@ impl Awaited {
     async fn pongs(&mut self) -> Vec<Message> {
         poll_fn(|_| {
             self.starting.retain(|_, listening| !listening.all());
-            match self.starting.is_empty() && !self.pongs.is_empty() {
-                true => Poll::Ready(std::mem::take(&mut self.pongs)),
+            match self.starting.is_empty() && self.pongs > 0 {
+                true => {
+                    let pongs = std::mem::take(&mut self.pongs);
+                    Poll::Ready(vec![Message::text(PONG); pongs])
+                }
                 // The operations run in the same task, so each step of a
                 // subscription leads here again.
                 false => Poll::Pending,
@@ -152,7 +158,7 @@ async fn serve(socket: WebSocket, connection: Connection) {
         for item in outputs {
             match item {
                 Output::Text(text) if text == PONG && !awaited.starting.is_empty() => {
-                    awaited.pongs.push(Message::text(text));
+                    awaited.pongs = PONGS.min(awaited.pongs + 1);
                 }
                 Output::Text(text) => frames.push(Message::text(text)),
                 Output::Verify(params) => {

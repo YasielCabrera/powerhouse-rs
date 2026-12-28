@@ -18,7 +18,7 @@ use ph_identity::Claims;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, VecDeque},
     future::poll_fn,
     pin::pin,
     sync::Arc,
@@ -167,16 +167,18 @@ pub struct Saved {
 /// The operations of a connection that run, by their keys in the [`Session`].
 #[derive(Default)]
 pub struct Running {
-    operations: HashMap<u64, BoxStream<'static, crate::Response>>,
+    /// The one that answered last is at the end, so a busy one does not hold
+    /// up the others.
+    operations: VecDeque<(u64, BoxStream<'static, crate::Response>)>,
     /// The answers that came during other work, at most one of each operation.
     ready: VecDeque<(u64, Option<crate::Response>)>,
 }
 impl Running {
     pub fn begin(&mut self, key: u64, answers: BoxStream<'static, crate::Response>) {
-        self.operations.insert(key, answers);
+        self.operations.push_back((key, answers));
     }
     pub fn end(&mut self, key: u64) {
-        self.operations.remove(&key);
+        self.operations.retain(|(running, _)| *running != key);
         self.ready.retain(|(ready, _)| *ready != key);
     }
     /// The next answer of any operation. None at the end of the operation.
@@ -212,10 +214,12 @@ impl Running {
         cx: &mut Context<'_>,
         answered: Option<u64>,
     ) -> Poll<(u64, Option<crate::Response>)> {
-        for (key, answers) in &mut self.operations {
-            let waits = Some(*key) == answered || self.ready.iter().any(|(ready, _)| ready == key);
+        for (place, (key, answers)) in self.operations.iter_mut().enumerate() {
+            let key = *key;
+            let waits = Some(key) == answered || self.ready.iter().any(|(ready, _)| *ready == key);
             if !waits && let Poll::Ready(answer) = answers.poll_next_unpin(cx) {
-                return Poll::Ready((*key, answer));
+                self.operations.rotate_left(place + 1);
+                return Poll::Ready((key, answer));
             }
         }
         Poll::Pending
@@ -348,5 +352,34 @@ impl Connection {
         request: Request,
     ) -> BoxStream<'static, crate::Response> {
         stream::again(self, identity.clone(), request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream;
+
+    #[tokio::test]
+    async fn a_busy_operation_does_not_hold_up_the_others() {
+        let mut running = Running::default();
+        let busy = || stream::repeat_with(crate::Response::default).boxed();
+        for key in 0..3 {
+            running.begin(key, busy());
+        }
+        running.begin(3, stream::pending().boxed());
+        let mut served = vec![];
+        for _ in 0..6 {
+            served.push(running.next().await.0);
+        }
+        assert_eq!(served, [0, 1, 2, 0, 1, 2]);
+        // Each one has at most one answer from the time of other work.
+        running.during(Some(0), tokio::task::yield_now()).await;
+        running.end(1);
+        served.clear();
+        for _ in 0..4 {
+            served.push(running.next().await.0);
+        }
+        assert_eq!(served, [2, 0, 2, 0]);
     }
 }
