@@ -4,13 +4,14 @@ use crate::{
     Projection, Reactor, ResultSet, Targets, admission::Input, links::Linked,
     members::OTHER_REFERENCES,
 };
-use anyhow::{Context, Result, ensure};
-use ph_history::{Evidence, Replay, SubjectBindings};
+use anyhow::{Context, Result, bail, ensure};
+use ph_history::{DOCUMENT_DELETED, Evidence, Replay, SubjectBindings};
 use ph_policy::{GROUP_DOCUMENT_TYPE, mentioned_group_ids, referenced_group_ids};
 use ph_store::{Append, Commit, Event as Stored, Stream};
 use ph_wire::Fault;
 use ph_wire::{
-    AUTH, Coordinate, Coordinates, DOCUMENT, GLOBAL, LOCAL, Row, Weight, parse_millis, timestamp,
+    AUTH, Action, Coordinate, Coordinates, DOCUMENT, GLOBAL, LOCAL, Operation, Row, Weight,
+    parse_millis, timestamp,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -163,6 +164,23 @@ fn state_weight(document: &Document) -> Result<usize> {
     scopes
         .map(|state| Ok(Weight::measure(state)?.total()))
         .sum()
+}
+
+/// The error of a new write that the document does not permit.
+fn refuse_denied(key: &DocumentKey, op: &Operation, bindings: &SubjectBindings) -> Result<()> {
+    let Some(reason) = &op.denied_reason else {
+        return Ok(());
+    };
+    let id = &key.document_id;
+    ensure!(
+        reason != DOCUMENT_DELETED,
+        Fault::DOCUMENT_DELETED.because(format!("Document {id} has been deleted"))
+    );
+    let author = bindings.get(&op.id).map_or("anonymous", String::as_str);
+    let Action { kind, scope, .. } = &op.action;
+    bail!(Fault::ACTION_DENIED.because(format!(
+        "Authorization denied: {author} may not execute {kind} in scope \"{scope}\" of document {id}: {reason}. Nothing was stored. An account that can change the permissions of the document can add a grant"
+    )))
 }
 
 impl Reactor {
@@ -863,15 +881,17 @@ impl Reactor {
             touched.entry(row.action.scope.clone()).or_insert(row.index);
         }
         if input.source_peer.is_none() {
+            // Only history that a peer accepted keeps a denied operation.
+            let new = |op: &&Operation| delta.incoming.contains(&op.id);
+            for op in projection.rows.iter().filter(new) {
+                refuse_denied(key, op, &input.bindings)?;
+            }
             // A local RETRACT is a conditional write. Reject a stale target
             // before committing even one action of its job. Peer rows are
             // history and may arrive before the operations they reference.
             if actions.iter().any(|action| action.kind == "RETRACT") {
                 for (index, row) in projection.rows.iter().enumerate() {
-                    if row.action.kind != "RETRACT"
-                        || row.denied_reason.is_some()
-                        || !delta.incoming.contains(&row.id)
-                    {
+                    if row.action.kind != "RETRACT" || !delta.incoming.contains(&row.id) {
                         continue;
                     }
                     let rows: Vec<_> = projection

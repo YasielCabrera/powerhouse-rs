@@ -8,7 +8,7 @@ use ph_identity::{
 };
 use ph_reactor::{Action, Config, DocumentKey, MemoryStore, Reactor, Store};
 use ph_sdk::Creation;
-use ph_wire::{DOCUMENT, Relationship, millis_iso, parse_millis, timestamp};
+use ph_wire::{DOCUMENT, Fault, Relationship, millis_iso, parse_millis, timestamp};
 use serde_json::json;
 use std::{
     collections::BTreeSet,
@@ -188,7 +188,11 @@ impl Change {
             // A document can be deleted already, or have the relationship.
             Self::Write(key, action) => {
                 if let Ok(handle) = host.reactor.submit(&key, vec![action]).await {
-                    handle.readable().await?;
+                    match handle.readable().await {
+                        // The parent can be deleted already.
+                        Err(error) if Fault::DOCUMENT_DELETED.caused(&error) => (),
+                        job => drop(job?),
+                    }
                 }
             }
             Self::Grant(id, user, level) => admin.grant(&id, &user, level).await?,

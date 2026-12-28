@@ -1837,6 +1837,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 
 - **A new write is checked before it is accepted.** The request fails with `BAD_USER_INPUT` and the path of the field, such as `input.items[2].name`. The input and the context can have up to 115 levels, because the finished job needs five more. The check refuses the character U+0000, a group in a grant that is no possible document ID, and a relationship without a source, a target or a type.
 - **A job can still fail later**, for example when a model nests its state deeper with each edit. The job ends as `FAILED` with the name `WriteRefusedError`, and later writes of the document continue. The error names the limit and not the data. The log has one error with the document and the job.
+- **A write that the permissions of its document deny fails too**, and nothing of its job is stored. `execute` answers `FORBIDDEN`, and the job of `executeAsync` ends as `FAILED` with the name `ActionDeniedError`. The text names the account, the action and the reason. Give the account a grant, and send a new action. An operation that arrives from a peer stays in the history with its `deniedReason` and changes nothing, because all peers must have the same history.
 - **An operation from a peer** that cannot be stored waits as a [dead letter](#repair-one-document-of-a-channel) of its document. The other documents of the channel go on.
 - **An outage is different.** After a lost connection, a conflict, a lost lease or with a store of a newer version, accepted writes wait and run later.
 

@@ -1,7 +1,7 @@
 use anyhow::Result;
 use futures::StreamExt;
 use ph_sdk::{
-    AUTH, Action, Archive, CancellationToken, Client, DocumentKey, GLOBAL, Reactor, Subject,
+    AUTH, Action, Archive, CancellationToken, Client, DocumentKey, Fault, GLOBAL, Reactor, Subject,
     Update, system_models,
 };
 use serde_json::json;
@@ -170,8 +170,8 @@ async fn membership_revocation_removes_current_access_without_rewriting_the_past
         )
         .await?
         .readable()
-        .await?;
-    assert!(denied.ensure_applied().is_err());
+        .await;
+    assert!(Fault::ACTION_DENIED.caused(&denied.unwrap_err()));
     assert_eq!(
         c.reactor().rebuild(&key).await?.state[GLOBAL],
         first.state[GLOBAL]

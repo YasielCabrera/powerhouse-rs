@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_policy::GROUP_DOCUMENT_TYPE;
 use ph_reactor::{
-    Action, Builder, Config, Creation, DocumentKey, Ending, Event, Job, JobStatus, MemoryStore,
-    Reactor, Restarts, Store, Subject,
+    Action, Admission, Builder, Config, Creation, DocumentKey, Ending, Event, Job, JobStatus,
+    MemoryStore, Reactor, Restarts, Store, Subject,
 };
 use ph_signing::{Identity, User};
 use ph_store::{
@@ -527,10 +527,12 @@ async fn a_late_removal_decides_again_and_ends_access_at_once() -> Result<()> {
         lab.send(&group, vec![leave]).await?;
         assert!(lab.r.view(subject(&guest)).access(&key).await?.is_empty());
         let edit = lab.fold(9)?;
-        let refused = as_author(&lab.r, &guest).execute(&key, vec![edit]).await?;
-        assert!(refused.ensure_applied().is_err());
-        // That write replayed the document, so its decisions are new already.
-        assert_eq!(lab.denied(&key).await?, 4);
+        let refused = as_author(&lab.r, &guest).execute(&key, vec![edit]).await;
+        assert!(ph_wire::Fault::ACTION_DENIED.caused(&refused.unwrap_err()));
+        lab.store.failures.store(0, SeqCst);
+        lab.r.refresh_groups().await?;
+        // The refused edit is not one of them.
+        assert_eq!(lab.denied(&key).await?, 3);
     }
     Ok(())
 }
@@ -636,6 +638,7 @@ async fn a_failed_check_of_the_documents_keeps_the_events() -> Result<()> {
 }
 
 /// Submit to `r`, and to a copy without checkpoints, which replays all.
+/// An edit of the content comes from a peer, so a denied one is stored too.
 async fn both(lab: &Lab, author: &Identity, keys: [&DocumentKey; 2], action: Action) -> Result<()> {
     let copy = MemoryStore::resume(lab.store.export().await?)?;
     let mut stripped = Commit::default();
@@ -651,14 +654,23 @@ async fn both(lab: &Lab, author: &Identity, keys: [&DocumentKey; 2], action: Act
         Ok(job) => json!(job.result.map(|result| result.outcomes)),
         Err(error) => json!(format!("{error:#}")),
     };
-    let copied = as_author(&full, author);
-    let expected = outcome(copied.execute(keys[0], vec![action.clone()]).await);
+    let mut signed = action.clone();
+    author.sign(&keys[0].document_id, &mut signed, "")?;
+    let write = async |r: &Reactor| {
+        if action.kind != "FOLD" {
+            let r = as_author(r, author);
+            return r.execute(keys[0], vec![action.clone()]).await;
+        }
+        let peer = Admission::Peer {
+            channel: "peer".into(),
+            document_type: KIND.into(),
+        };
+        let job = r.submit_as(keys[0], vec![signed.clone()], peer).await?;
+        job.readable().await
+    };
+    let expected = outcome(write(&full).await);
     // The document can still wait for its group. A write decides right anyway.
-    let result = outcome(
-        as_author(&lab.r, author)
-            .execute(keys[0], vec![action])
-            .await,
-    );
+    let result = outcome(write(&lab.r).await);
     assert_eq!(result, expected);
     lab.r.refresh_groups().await?;
     for key in keys {

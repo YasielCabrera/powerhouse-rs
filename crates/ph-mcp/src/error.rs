@@ -104,6 +104,7 @@ impl ToolError {
             Some(fault) => {
                 let is = |known: &[Fault]| known.iter().any(|k| k.name() == fault.name());
                 if is(&[
+                    Fault::DOCUMENT_DELETED,
                     Fault::DOCUMENT_NOT_FOUND,
                     Fault::DOCUMENT_PURGED,
                     Fault::MODEL_UNAVAILABLE,

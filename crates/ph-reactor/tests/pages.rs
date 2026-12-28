@@ -7,7 +7,7 @@ use ph_reactor::{
     Action, Config, Creation, DocumentKey, DriveLayout, DrivePages, Filter, MemoryStore, Page,
     Place, Reactor, Store, Subject, View, Window,
 };
-use ph_wire::{AUTH, DOCUMENT, GLOBAL, Relationship, millis_iso, parse_millis, timestamp};
+use ph_wire::{AUTH, DOCUMENT, Fault, GLOBAL, Relationship, millis_iso, parse_millis, timestamp};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -213,9 +213,14 @@ impl Editor {
         }
         // An edit of a node that is gone is refused, and changes nothing.
         let undo = actions[0].kind == "RETRACT";
-        let job = r.submit(&key, actions).await?.readable().await;
-        // An edit can be undone only once.
-        ensure!(undo || job.is_ok(), "{:?}", job.err());
+        match r.submit(&key, actions).await?.readable().await {
+            // A file can be deleted already.
+            Err(error) if !Fault::DOCUMENT_DELETED.caused(&error) => {
+                // An edit can be undone only once.
+                ensure!(undo, error);
+            }
+            _ => (),
+        }
         Ok(())
     }
 }

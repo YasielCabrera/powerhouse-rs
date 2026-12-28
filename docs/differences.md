@@ -319,6 +319,7 @@ For invalid requests, reads of missing documents and errors that a model declare
 | `addRelationship` from a document to itself | `INTERNAL` | `OPERATION_REJECTED` | The document refuses it, not the server. |
 | An action with an unknown scope | Stored | `INTERNAL`, `Failed to execute actions: unknown scope` | No reducer and no permission rule covers such a scope. |
 | An action with an unknown type | Stored without an error | Stored with the error `undeclared operation <type>` | The history shows that the action did nothing. |
+| `execute` or `mutateDocument` with an action that the permissions of the document deny | `INTERNAL`, `Failed to execute actions: Authorization denied: …` | `FORBIDDEN`, `Authorization denied: …` with the reason | The client can tell it from a failure of the server. Both store nothing, and `executeAsync` gives a failed job. |
 | An action with an invalid signature | `INTERNAL`, `Failed to execute actions: Invalid signature …` | `InvalidSignatureError` with the same reason | Peers and clients can tell it from a failure of the server. |
 | `createDocument` with an unsigned document whose state has no default `auth` part | Creates the document | `SIGNED_ACTION_REQUIRED` | Only a signed action may choose the permissions of a document. |
 | `createDocument` with an operation that is not valid | Ignores it | `BAD_USER_INPUT` | A part of the import would be lost without a message. |

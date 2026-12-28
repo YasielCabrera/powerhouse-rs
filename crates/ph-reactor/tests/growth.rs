@@ -658,7 +658,12 @@ async fn changing_members_equal_a_full_replay() -> Result<()> {
         ("ADD_MEMBER", me.as_str()),
     ] {
         both(&r, &[&group, &guarded], clock.stamp(member(kind, who))?).await?;
-        both(&r, &[&guarded, &group], clock.fold(3)?).await?;
+        // Only a peer can bring an edit that the members do not permit.
+        let edit = [from_peer(&r, &guarded, clock.fold(3)?)?];
+        compare(&r, &[&guarded, &group], async |r| {
+            r.ingest("peer", &edit).await
+        })
+        .await?;
     }
     let row = clock.stamp(Action::new("SET_NAME", json!({"name":"Team"})));
     both(&r, &[&group], row?).await?;
