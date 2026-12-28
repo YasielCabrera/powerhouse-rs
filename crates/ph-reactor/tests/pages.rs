@@ -775,39 +775,94 @@ async fn a_large_drive_of_an_earlier_version_is_prepared_in_steps() -> Result<()
     Ok(())
 }
 
-/// A change moves a document to the front of the rows that the list reads.
-#[tokio::test]
-async fn a_change_during_a_list_of_all_documents_loses_none() -> Result<()> {
-    let store = Watched::new(Arc::new(MemoryStore::default()));
-    let r = open(store.clone())?;
-    // The first document is not in the first 512 rows.
-    let first = create(&r, FILE, "Notes").await?;
-    for n in 0..515 {
-        create(&r, FILE, &format!("Notes {n}")).await?;
+/// Read all documents in pages. `between` runs after each of them.
+async fn all_pages(
+    view: &View,
+    limit: usize,
+    visible: &(dyn Fn(&str) -> bool + Send + Sync),
+    mut between: impl AsyncFnMut(usize) -> Result<()>,
+) -> Result<Vec<Vec<String>>> {
+    let (mut pages, mut after) = (vec![], None);
+    loop {
+        let filter = Filter::default();
+        let page = view.find_after(&filter, after.as_deref(), limit, visible);
+        let (found, next) = page.await?;
+        pages.push(found.into_iter().map(|doc| doc.header.id).collect());
+        between(pages.len()).await?;
+        after = next;
+        if after.is_none() {
+            return Ok(pages);
+        }
     }
-    let (view, filter) = (r.local(), Filter::default());
-    let window = Window {
-        offset: 0,
-        limit: 3,
-        visible: &|_| true,
-    };
-    let expected = view.find_ids(&filter, &window).await?;
-    assert_eq!(expected.0[0], first.document_id);
-    let pause = Pause {
-        namespace: "reactor.recent",
-        read: Arc::default(),
-        resume: Arc::default(),
-    };
-    *store.pause.lock().unwrap() = Some(pause.clone());
-    let edit = async {
-        pause.read.notified().await;
-        let goal = Action::new("SET_GOAL", json!({"goal":"Plan"}));
-        send(&r, &first, vec![goal]).await?;
-        pause.resume.notify_one();
+}
+
+#[tokio::test]
+async fn a_page_of_all_documents_reads_as_much_as_it_returns() -> Result<()> {
+    let mut reads = vec![];
+    for count in [60, 600] {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let r = open(store.clone())?;
+        for n in 0..count {
+            create(&r, FILE, &format!("Notes {n}")).await?;
+        }
+        store.take();
+        let mut read = vec![];
+        let (view, all) = (r.local(), |_: &str| true);
+        let pages = all_pages(&view, 20, &all, async |_| {
+            read.push(store.take().read);
+            Ok(())
+        });
+        let pages = pages.await?;
+        assert_eq!(pages.len(), count / 20);
+        assert!(pages.iter().all(|page| page.len() == 20));
+        let most = read.iter().max().copied().unwrap_or_default();
+        assert!(most <= 5 * 21, "{read:?}");
+        reads.push(read[0]);
+    }
+    assert_eq!(reads[0], reads[1]);
+    Ok(())
+}
+
+/// A change moves a document in the list of its type, and not in this one.
+#[tokio::test]
+async fn the_pages_of_all_documents_have_each_one_once() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let mut ids = vec![];
+    for n in 0..40 {
+        let kind = if n % 4 == 0 { DRIVE } else { FILE };
+        ids.push(
+            create(&r, kind, &format!("Document {n}"))
+                .await?
+                .document_id,
+        );
+    }
+    // More than a page of deleted ones, which stay in the index.
+    for id in ids.drain(5..25) {
+        let delete = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", json!({"documentId":id}));
+        send(&r, &DocumentKey::main(&id), vec![delete]).await?;
+    }
+    let hidden = ids.remove(3);
+    let visible = |id: &str| id != hidden;
+    let view = r.local();
+    let pages = all_pages(&view, 6, &visible, async |page| {
+        for id in [&ids[page], &ids[ids.len() - page]] {
+            let name = json!({"name":format!("Changed {page}")});
+            let name = Action::new("SET_NAME", name);
+            send(&r, &DocumentKey::main(id), vec![name]).await?;
+        }
         Ok(())
-    };
-    let (found, ()) = tokio::try_join!(view.find_ids(&filter, &window), edit)?;
-    assert_eq!(found, expected);
+    });
+    let mut found = pages.await?.concat();
+    found.sort();
+    ids.sort();
+    assert_eq!(found, ids);
+
+    let filter = Filter::default();
+    for cursor in ["6", "0123456789abcdef:id", ":", "x"] {
+        let page = view.find_after(&filter, Some(cursor), 6, &visible).await;
+        let error = page.expect_err("a cursor of another search");
+        assert!(error.to_string().contains("does not belong"), "{error}");
+    }
     Ok(())
 }
 

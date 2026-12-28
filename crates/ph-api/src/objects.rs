@@ -777,7 +777,9 @@ fn fitting<'a>(documents: impl IntoIterator<Item = &'a Document>) -> Result<Opti
 }
 
 impl crate::RequestContext {
-    async fn find_here(
+    /// The documents of a type in this object after a place that an earlier
+    /// page gave. Without a type, all documents.
+    pub async fn find_here(
         &self,
         filter: &Filter,
         after: Option<&str>,
