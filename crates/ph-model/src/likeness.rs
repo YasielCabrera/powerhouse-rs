@@ -24,15 +24,17 @@ pub(crate) fn likeness(typed: &impl Serialize, raw: &Value) -> Likeness {
     }
 }
 
-/// Whether these are one number, such as `5` and `5.0`. Two integers are never
-/// compared as floats, which have the same value for many large integers.
-pub(crate) fn one_number(a: &Number, b: &Number) -> bool {
-    a == b || ((a.is_f64() || b.is_f64()) && a.as_f64() == b.as_f64())
+/// Whether a number of a typed value is the one of the JSON, such as the float
+/// `5.0` for `5`. An integer is compared as an integer, because many large ones
+/// are the same float.
+pub(crate) fn one_number(raw: &Number, typed: &Number) -> bool {
+    raw == typed || (typed.is_f64() && raw.as_f64() == typed.as_f64())
 }
 
-/// Whether these are equal apart from the form of their numbers.
-pub(crate) fn alike(a: &Value, b: &Value) -> bool {
-    match (a, b) {
+/// Whether a typed value is equal to the JSON apart from the form of its
+/// numbers.
+pub(crate) fn alike(raw: &Value, typed: &Value) -> bool {
+    match (raw, typed) {
         (Value::Number(a), Value::Number(b)) => one_number(a, b),
         (Value::Array(a), Value::Array(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b))
@@ -42,7 +44,7 @@ pub(crate) fn alike(a: &Value, b: &Value) -> bool {
                 && a.iter()
                     .all(|(key, a)| b.get(key).is_some_and(|b| alike(a, b)))
         }
-        _ => a == b,
+        _ => raw == typed,
     }
 }
 
@@ -352,7 +354,7 @@ mod tests {
         let check = |typed: &Item, raw: &Value| {
             let copy = serde_json::to_value(typed).unwrap();
             let found = likeness(typed, raw);
-            let expected = match (&copy == raw, alike(&copy, raw)) {
+            let expected = match (&copy == raw, alike(raw, &copy)) {
                 (true, _) => Likeness::Same,
                 (false, true) => Likeness::Numbers,
                 (false, false) => Likeness::Different,
