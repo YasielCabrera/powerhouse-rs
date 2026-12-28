@@ -151,9 +151,9 @@ impl PeerSession {
         };
         Some(holds.into_iter().map(describe).collect())
     }
-    /// Exchange operations, then files. `timeout` is for the operations, and
-    /// then for a file that stands still. One that moves can take any time,
-    /// because the end of this session would end it.
+    /// Exchange operations, then files. `timeout` is for the operations. The
+    /// files can take any time, because the end of this session would end them.
+    /// One that stands still fails after the limit of its transfer.
     pub async fn sync(&self, timeout: Duration) -> Result<SyncReport> {
         self.exchange(timeout, None, &Budget::unlimited()).await
     }
@@ -206,8 +206,6 @@ impl PeerSession {
                 None => files.map(|files| timeout.saturating_sub(started.elapsed()).min(files)),
                 Some(_) => Some(Duration::ZERO),
             };
-            let progress = service.progress();
-            progress.moved();
             let running = transfers.get_or_insert_with(|| {
                 let service = service.clone();
                 let stop = CancellationToken::new();
@@ -224,7 +222,7 @@ impl PeerSession {
             let ended = async {
                 match wait {
                     Some(wait) => ended_within(wait, &mut running.ended).await.ok(),
-                    None => progress.watch(timeout, &mut running.ended).await,
+                    None => Some((&mut running.ended).await),
                 }
             };
             match budget.stop().run_until_cancelled(ended).await {

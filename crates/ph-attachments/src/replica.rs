@@ -1,7 +1,7 @@
 //! Replicate bytes only after the signed operation stream is acknowledged.
 //! Transfer receipts never count as channel acknowledgements. Missing bytes
 //! remain retryable across restarts, even after the operations have settled.
-use crate::{Error, Fetch, Progress, Remote, Service, Status};
+use crate::{Error, Fetch, Remote, Service, Status};
 use anyhow::Result;
 use ph_attachment_sync::{Outcome, Rest, Transport};
 pub use ph_attachment_sync::{TransferMode, TransferReport};
@@ -37,10 +37,6 @@ impl Replica {
     pub fn with_budget(mut self, max_requests: usize) -> Self {
         self.budget = max_requests.clamp(1, 1024);
         self
-    }
-    /// Tells when a byte of a file moved last.
-    pub fn progress(&self) -> &Progress {
-        &self.remote.progress
     }
     pub async fn reconcile(&self, channel: &Channel) -> Result<TransferReport> {
         let report = ph_attachment_sync::reconcile(

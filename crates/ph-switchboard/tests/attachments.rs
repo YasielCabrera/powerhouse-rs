@@ -397,7 +397,8 @@ async fn a_long_transfer_does_not_end_or_delay_the_exchange_of_operations() -> R
     let local = desktop.attachment_cache()?;
     let manager = SyncManager::new(desktop.reactor().clone());
     let session = peer.session(&desktop, &manager, Some(&local))?;
-    let first = session.sync(Duration::from_secs(5)).await?;
+    let limit = Duration::from_secs(5);
+    let first = session.sync_beside_files(limit, limit).await?;
     assert_eq!((first.attachments.pending, first.applied > 0), (1, true));
     let note = drive.create(ph_examples::files::ID, "Note", None).await?;
     let second = session.sync(DEADLINE).await?;
@@ -415,7 +416,8 @@ async fn a_long_transfer_does_not_end_or_delay_the_exchange_of_operations() -> R
     assert_eq!(local.get(&film.hash).await?.0.size_bytes, 4 * 1024 * 1024);
     desktop.close().await?;
 
-    // A command has only one exchange. Its file moves for longer than the limit.
+    // A command has only one exchange. Its file stands still for longer than
+    // the limit of the operations.
     let dir = tempfile::tempdir()?;
     let command = Runtime::open(Local::at(dir.path())).await?;
     let local = command.attachment_cache()?;
@@ -423,19 +425,14 @@ async fn a_long_transfer_does_not_end_or_delay_the_exchange_of_operations() -> R
     let peer = Peer::new("command", &url, &root.header.id);
     let session = peer.session(&command, &manager, Some(&local))?;
     open.send(1 << 20)?;
-    let limit = Duration::from_secs(5);
-    let drip = async {
-        let started = tokio::time::Instant::now();
-        while started.elapsed() < limit + Duration::from_secs(1) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            open.send_modify(|allowed| *allowed += 1024);
-        }
+    let later = async {
+        tokio::time::sleep(limit * 2).await;
         open.send_replace(u64::MAX);
         std::future::pending::<()>().await
     };
     let report = tokio::select! {
         report = session.sync(limit) => report?,
-        () = drip => unreachable!(),
+        () = later => unreachable!(),
     };
     assert_eq!(report.attachments.downloaded, 1);
     assert_eq!(local.get(&film.hash).await?.0.size_bytes, 4 * 1024 * 1024);

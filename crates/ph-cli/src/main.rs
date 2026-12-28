@@ -296,8 +296,8 @@ enum Command {
         /// network can read the documents and the token.
         #[arg(long)]
         allow_insecure_http: bool,
-        /// Seconds for the operations, and then for a file that stands still.
-        /// One that moves can take any time.
+        /// Seconds for the operations. Attached files can take any time, and
+        /// one that stands still fails after a minute.
         #[arg(long, default_value_t = 30)]
         timeout: u64,
         #[arg(long)]
