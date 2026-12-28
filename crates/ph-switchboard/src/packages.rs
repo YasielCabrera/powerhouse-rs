@@ -580,10 +580,37 @@ impl Packages {
         };
         let count = change.new.as_ref().map(|p| p.models().count());
         let info = self.apply(change, authorize).await?;
+        if let Err(error) = crate::objects::tell(&self.0.host).await {
+            tracing::warn!("the change of the package {name} is not in each object: {error:#}");
+            let message = format!(
+                "The change of {name} is done, but another object of this server did not take it yet. It tries again by itself. Until then it has the packages from before."
+            );
+            return Err(Fault::TRUST_UNAVAILABLE.because(message).into());
+        }
         Ok(match count {
             Some(count) => json!({"package":info,"documentModelsLoaded":count}),
             None => json!(true),
         })
+    }
+    /// Install and remove packages until this server has the ones of the first
+    /// object, which `records` lists.
+    pub async fn follow_home(&self, records: Value) -> Result<()> {
+        let packages = self.clone();
+        self.exclusive(async move {
+            loop {
+                packages.open()?;
+                let reactor = &packages.0.reactor;
+                let change = packages.manager().take(reactor, &records).await?;
+                let Some(change) = change else {
+                    return Ok(());
+                };
+                let package = change.info.name.clone();
+                let installed = change.new.is_some();
+                packages.apply(change, || packages.open()).await?;
+                tracing::info!(package, installed, "followed the first object");
+            }
+        })
+        .await
     }
     /// Serve the packages that other servers with this store installed, and end
     /// those that they removed.

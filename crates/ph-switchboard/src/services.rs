@@ -6,7 +6,9 @@ use crate::{
     config::AccessMode,
     exports::{self, Export, Started},
     failures::Failures,
-    fleet, inspection, maintenance, metrics, moving, package_http, packages,
+    fleet, inspection, maintenance, metrics, moving,
+    objects::{Following, Objects},
+    package_http, packages,
     pieces::Pieces,
     place::{Code, Parts, Place, Site},
     plugins::{Hook, Pipeline, Plugin},
@@ -94,6 +96,7 @@ impl Services<'_> {
             output,
             other_key,
             changes: slow,
+            objects,
             setup,
         } = parts;
         ensure!(
@@ -135,7 +138,8 @@ impl Services<'_> {
             platform,
             other_key,
             changes: slow,
-            connects: true,
+            connects: objects.as_ref().is_none_or(Objects::is_home),
+            objects,
             sleeps: true,
             #[cfg(feature = "native")]
             files: false,
@@ -194,6 +198,8 @@ pub struct Embedded {
     pub(crate) scrape_router: Option<Router>,
     /// Absent in a desktop app.
     remotes: Option<Arc<remotes::RemoteDrives>>,
+    /// Takes the packages of the first object, if this is another one.
+    pub(crate) following: Option<Following>,
     pub(crate) workers: Supervisor,
     /// For [`Embedded::own_tasks`].
     own_workers: Supervisor,
@@ -352,6 +358,10 @@ impl Installation {
         };
         host.limits = Arc::new(limits);
         host.request_timeout = Some(Duration::from_secs(config.server.request_seconds));
+        if let Some(objects) = place.objects.take() {
+            let Objects { own, count, peers } = objects;
+            host.join_objects(own, count, peers).await?;
+        }
         let hooks = package_http::WebhookStore::new(&host);
         host.provide("webhooks", hooks.clone())?;
         host.restore().await?;
@@ -790,6 +800,12 @@ impl Installation {
             };
             tasks.push(Arc::new(Duties::one(repair, changes)));
         }
+        let following = host
+            .has_home()
+            .then(|| Following::new(host.clone(), managed.clone()));
+        if let Some(following) = following.clone() {
+            tasks.push(Arc::new(Duties::one(following, changes)));
+        }
         builder.mount(Arc::new(managed.clone()))?;
         let kinds: Vec<Box<dyn maintenance::Kind>> = vec![
             Box::new(maintenance::Check {
@@ -1133,6 +1149,7 @@ impl Installation {
             remotes,
             workers,
             managed,
+            following,
             attachments,
             graphs,
             nodes,

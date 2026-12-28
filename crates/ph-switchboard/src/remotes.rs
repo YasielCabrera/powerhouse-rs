@@ -399,6 +399,18 @@ impl ph_mcp::RemoteDrives for RemoteDrives {
             )
             .into());
         }
+        let new = ph_sdk::reactor::NewNames {
+            ids: [drive.clone()].into(),
+            ..Default::default()
+        };
+        let taken = self.client.reactor().taken_elsewhere(new);
+        if local.is_none() && taken.await?.is_some() {
+            return Err(ToolError::new(
+                Code::Conflict,
+                format!("Another object of this server already has the drive {drive}"),
+            )
+            .into());
+        }
         let ended = self.store.get(ENDED, &drive).await?;
         let before = ended.value.is_some_and(|before| before["url"] == endpoint);
         if !before && local.is_some() {

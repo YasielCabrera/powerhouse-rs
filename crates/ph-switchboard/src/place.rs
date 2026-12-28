@@ -125,6 +125,9 @@ pub struct Parts<'a> {
     /// Does the slow changes of the form of the store beside the requests. Only
     /// a test has others than [`crate::maintenance::changes`].
     pub changes: Option<Vec<Arc<dyn crate::maintenance::Kind>>>,
+    /// The other objects, if several are one server. The settings went through
+    /// [`Config::for_object`].
+    pub objects: Option<crate::Objects>,
     pub(crate) setup: Vec<Setup>,
 }
 impl<'a> Parts<'a> {
@@ -148,6 +151,7 @@ impl<'a> Parts<'a> {
             output: Output::default(),
             other_key: None,
             changes: None,
+            objects: None,
             setup: vec![],
         }
     }
@@ -187,6 +191,7 @@ pub(crate) struct Place {
     pub platform: Option<crate::archive::Platform>,
     pub other_key: Option<ph_runtime::OtherKey>,
     pub changes: Option<Vec<Arc<dyn crate::maintenance::Kind>>>,
+    pub objects: Option<crate::Objects>,
     /// Whether the server connects the drives on other servers. A desktop app
     /// has its own way.
     pub connects: bool,
@@ -224,6 +229,7 @@ impl Place {
             other_key: None,
             changes: None,
             connects: true,
+            objects: None,
             sleeps: false,
             files: true,
         }

@@ -57,7 +57,7 @@ mod writer;
 use anyhow::{Result, ensure};
 pub use management::{
     Approval, Approved, Available, Development, Installed, PACKAGES, PackageChange, PackageInUse,
-    PackageManager,
+    PackageManager, first_packages, knows_packages,
 };
 pub use network::{Peer, PeerSession, SyncReport};
 pub use ph_attachment_sync::TransferMode;
