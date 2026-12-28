@@ -673,7 +673,7 @@ A block with `requireReactor: "write"` gets `ctx.reactor` with the access of the
 | `ReactorActionsFailedError` | The document did not accept an action. The text has the type of each such action and its reason, and `error.rejected` has their outcomes |
 | `ReactorAccessDeniedError` | The person may not make this change. The text ends with the places of the actions, such as `denied action indexes: [0,2]`, which `deniedActionIndexes(error)` reads |
 | `ReactorJobFailedError` | The job failed |
-| `ReactorJobPendingError` | The server accepted the write, but cannot say how it ends or read the document after it. For example, its store failed for a moment, or moved to another server. The change can exist, so the step is not tried again. The step is [`INDETERMINATE`](operations.md#settle-a-step-whose-outcome-is-unknown) |
+| `ReactorJobPendingError` | The server accepted the write, but cannot say how it ends or read the document after it. For example, its store failed for a moment or moved to another server, or the document is too large for one message. The change can exist, so the step is not tried again. The step is [`INDETERMINATE`](operations.md#settle-a-step-whose-outcome-is-unknown) |
 | `ReactorRequestClosedError` | The code used `ctx.reactor` after its step ended |
 | `DocumentModelUnavailableError` | The server does not have the model of the document |
 

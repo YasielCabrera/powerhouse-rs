@@ -48,6 +48,10 @@ struct Setup {
 }
 impl Setup {
     async fn start(place: Place) -> Result<Self> {
+        Self::with_limit(place, NodeOptions::default().max_frame_bytes).await
+    }
+    /// `limit` is the size of one message to the code of the piece.
+    async fn with_limit(place: Place, limit: usize) -> Result<Self> {
         let credentials = Credentials::default();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
         let bearer = |address: &str| -> Result<String> {
@@ -75,6 +79,7 @@ impl Setup {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let options = NodeOptions {
             project_root: root.join("../..").canonicalize()?,
+            max_frame_bytes: limit,
             ..Default::default()
         };
         let path = root.join("tests/fixtures/writes.mjs");
@@ -247,6 +252,28 @@ async fn a_write_whose_end_nobody_knows_has_no_second_try() -> Result<()> {
             assert_eq!(doc.revision("global"), 1, "{how}");
         }
     }
+    Ok(())
+}
+
+/// The step only learns that the document is too large to read it.
+#[tokio::test]
+async fn a_write_to_a_large_document_has_no_second_try() -> Result<()> {
+    let s = Setup::with_limit(Place::Node, 64 * 1024).await?;
+    let key = DocumentKey::new(s.sprint(&s.editor).await?, "main");
+    let goal = json!({"goal":"x".repeat(100 * 1024)});
+    let goal = ph_sdk::Action::new("SET_GOAL", goal);
+    s.editor.execute(&key, vec![goal]).await?;
+    let rename = json!([action("RENAME_SPRINT", json!({"name":"Once"}))]);
+    let run = s.run("always", "execute", &key.document_id, rename).await?;
+    let step = &run.steps[0];
+    assert_eq!(step.status, StepStatus::Indeterminate, "{step:?}");
+    let name = step.error_name.as_deref();
+    assert_eq!(name, Some("ReactorJobPendingError"));
+    let error = step.error.as_deref().context("no error")?;
+    assert!(error.contains("too large for one message"), "{error}");
+    assert_eq!(step.attempts, 1);
+    let doc = s.editor.require(&key).await?;
+    assert_eq!(doc.revision("global"), 2);
     Ok(())
 }
 

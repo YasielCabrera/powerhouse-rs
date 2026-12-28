@@ -102,11 +102,7 @@ pub(crate) fn unnoted(
     error: anyhow::Error,
 ) -> anyhow::Error {
     let (wrote, created) = match done {
-        Ok(value) => {
-            let id = value["documentId"].as_str().map(str::to_owned);
-            let created = id.filter(|_| matches!(op, "create" | "drive.addFile"));
-            (WRITES.contains(&op), Vec::from_iter(created))
-        }
+        Ok(value) => (WRITES.contains(&op), created_by(op, value)),
         Err(error) => {
             let known = error.downcast_ref::<ReactorError>();
             let pending = known.is_some_and(|known| known.name == JOB_PENDING);
@@ -122,6 +118,24 @@ pub(crate) fn unnoted(
         "The server accepted the change, but it could not note in the run which documents have it";
     let pending = ReactorError::pending(&created, reason);
     error.context(pending)
+}
+/// The document that this answer of a call is about, if the call made it.
+fn created_by(op: &str, answer: &Value) -> Vec<String> {
+    let id = answer["documentId"].as_str().map(str::to_owned);
+    let created = id.filter(|_| matches!(op, "create" | "drive.addFile"));
+    Vec::from_iter(created)
+}
+/// The error of a call whose answer does not fit in one message, if it belongs
+/// to a write. None for a plain read.
+pub(crate) fn oversized(op: &str, args: &Value, answer: &Value) -> Option<ReactorError> {
+    let message = if let Some(id) = args[AFTER].as_str() {
+        format!("Reactor job {id} is done, but the answer about it is too large for one message")
+    } else if WRITES.contains(&op) {
+        "The server accepted the change, but its answer is too large for one message".to_owned()
+    } else {
+        return None;
+    };
+    Some(ReactorError::pending(&created_by(op, answer), message))
 }
 /// A piece changes documents only with the operations of their models.
 fn check(op: &str, args: &Value) -> Result<(), ReactorError> {
@@ -344,6 +358,21 @@ mod tests {
         assert!(
             error.to_string().starts_with("Document new was created"),
             "{error}"
+        );
+        let large = |op: &str, args: &Value| {
+            let error = oversized(op, args, &json!({"documentId":"new"}))?;
+            Some((error.name == JOB_PENDING, error.to_string()))
+        };
+        assert_eq!(large("get", &plain), None);
+        let (pending, text) = large("get", &after).context("a read after a write")?;
+        assert!(
+            pending && text.starts_with("Reactor job job is done"),
+            "{text}"
+        );
+        let (pending, text) = large("create", &plain).context("a write")?;
+        assert!(
+            pending && text.starts_with("Document new was created"),
+            "{text}"
         );
         // Another try could get a new sign-in.
         let ended = || Fault::UNAUTHENTICATED.into();
