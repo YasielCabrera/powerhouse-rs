@@ -6037,10 +6037,13 @@ dependencies = [
 name = "ph-model-wasm"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "ph-model",
+ "ph-reactor",
  "ph-sprint-example",
  "serde",
  "serde_json",
+ "tokio",
  "wasmi",
  "wat",
 ]

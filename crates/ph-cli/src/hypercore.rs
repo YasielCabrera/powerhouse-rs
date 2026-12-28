@@ -125,7 +125,11 @@ fn equivalent(mut actual: Row, mut source: Row) -> bool {
     if source.operation.error_code.is_none() {
         actual.operation.error_code = None;
     }
-    if source.operation.error_name.is_none() {
+    // An earlier version of this port stored the message as the name.
+    if source.operation.error_name.is_none()
+        || source.operation.error_name == source.operation.error
+    {
+        source.operation.error_name = None;
         actual.operation.error_name = None;
     }
     if source.operation.lacks_hash() {

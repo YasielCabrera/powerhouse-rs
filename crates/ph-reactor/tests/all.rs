@@ -6,6 +6,7 @@ mod crashes;
 mod decided;
 mod distant;
 mod erasures;
+mod error_names;
 mod group_rules;
 mod groups;
 mod growth;
