@@ -7,3 +7,5 @@ The export adds the shared `Unknown` scalar declaration, removes descriptions an
 `core-blocks.json` holds the descriptor of the core piece at the same revision, as `describeBuiltinPiece` in `packages/reactor-workflow/src/pieces/builtin.ts` returns it. The editor reads the form of each core block from it. To write the file again, set `PH_TS_SOURCE` to the TypeScript checkout and run `node interop/block-forms.mjs --record`. Without `--record`, the script fails when TypeScript exports other descriptors. It also compares the answers of a Rust server with TypeScript.
 
 `core-outputs.json` holds what each core block gives to later steps, as `blockOutputTree` in `packages/reactor-workflow/src/reactor/service.ts` answers at the same revision. TypeScript does not export most of it, so it is a copy by hand. The script compares only `schedule` and `webhook`.
+
+`reactor-outputs.json` holds the same for the actions and triggers of the Reactor piece, without the fields that depend on a document type. The server adds these from the model. `--record` writes the file from `packages/reactor-workflow/src/reactor/output-tree.ts`.

@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     CORE,
+    events::REACTOR,
     installed::Installed,
     redact::Known,
     versions::{Fit, is_host_bound},
@@ -330,6 +331,24 @@ impl RuntimeGraph {
             let source = if fields.is_empty() { "none" } else { "static" };
             return Ok(json!({"source":source,"nodes":fields}));
         }
+        if block["pieceName"] == REACTOR {
+            let (kind, name) = (or(&block["kind"], ""), or(&block["name"], ""));
+            // An expression gets its value only in a run.
+            let fixed = |field: &str| {
+                let value = config[field].as_str().map(str::trim);
+                value.filter(|value| !value.is_empty() && !value.contains("{{"))
+            };
+            let fields = match (name, fixed("documentType"), fixed("actionType")) {
+                ("document-get", Some(document), _) => self.state_fields(document),
+                ("document-event", Some(document), Some(action)) => {
+                    self.input_fields(document, action)
+                }
+                _ => vec![],
+            };
+            if let Some(tree) = outputs::reactor(kind, name, fields) {
+                return Ok(tree);
+            }
+        }
         let known = self.known();
         let desc = self
             .block(&known, block)?
@@ -355,6 +374,25 @@ impl RuntimeGraph {
                 schema.as_str().unwrap_or_default(),
                 name.unwrap_or_default(),
             )
+        });
+        fields.unwrap_or_default()
+    }
+    /// The fields that the input of this action has.
+    fn input_fields(&self, kind: &str, action: &str) -> Vec<Value> {
+        let Some(docs) = &self.engine.documents else {
+            return vec![];
+        };
+        let registry = docs.registry();
+        let fields = registry.latest(kind).and_then(|model| {
+            let operation = model.operation(action)?;
+            let specification = model.api_specification();
+            let modules = list(&specification["modules"]).iter();
+            let mut all = modules.flat_map(|module| list(&module["operations"]));
+            let shown = all.find(|shown| shown["id"] == operation["id"])?;
+            Some(outputs::input_fields(
+                shown["schema"].as_str()?,
+                shown["name"].as_str()?,
+            ))
         });
         fields.unwrap_or_default()
     }
