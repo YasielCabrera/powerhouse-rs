@@ -414,12 +414,7 @@ impl SyncManager {
                 let Some(last) = parts.last() else { break };
                 after = Some(last.key.clone());
                 for part in parts {
-                    let mut stored: crate::inbox::Part = unpack(part.value)?;
-                    if scrub(&mut stored.envelopes, id) {
-                        let mut batch = ph_store::Commit::default();
-                        batch.put(crate::INBOX, &part.key, pack(&stored)?);
-                        store.commit(batch).await?;
-                    }
+                    self.scrub_part(part, id).await?;
                 }
             }
             current.outbox.retain(|p| p.id != id || p.marker);
@@ -432,6 +427,27 @@ impl SyncManager {
             current.unconfirmed.forget(id);
             self.discard(&current, id).await?;
             self.save(&mut current, commit).await?;
+        }
+        Ok(())
+    }
+    /// Another server can process the part at the same time, and removes it.
+    async fn scrub_part(&self, part: ph_store::Entry, id: &str) -> Result<()> {
+        let store = self.reactor.store();
+        let (key, mut revision, mut value) = (part.key, part.revision, Some(part.value));
+        while let Some(found) = value {
+            let mut stored: crate::inbox::Part = unpack(found)?;
+            if !scrub(&mut stored.envelopes, id) {
+                break;
+            }
+            let mut batch = ph_store::Commit::default();
+            batch.guard(crate::INBOX, &key, revision);
+            batch.put(crate::INBOX, &key, pack(&stored)?);
+            match store.commit(batch).await {
+                Err(error) if error.is_conflict() => {}
+                result => return result.map(drop).map_err(Into::into),
+            }
+            let record = store.get(crate::INBOX, &key).await?;
+            (revision, value) = (record.revision, record.value);
         }
         Ok(())
     }
