@@ -44,7 +44,7 @@ impl Transport for Touches {
     async fn poll(&self, input: Poll) -> Result<Page> {
         self.0.poll(input).await
     }
-    async fn push(&self, page: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, page: &[Envelope], revision: Option<String>) -> Result<bool> {
         self.0.push(page, revision).await
     }
 }

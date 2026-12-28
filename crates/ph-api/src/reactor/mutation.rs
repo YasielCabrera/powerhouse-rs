@@ -44,6 +44,19 @@ fn failed(error: anyhow::Error) -> anyhow::Error {
     let text = format!("Failed to execute actions: {refusal}");
     refusal.wrapped(text).into()
 }
+/// A push can be large, so its arguments end when the operations are there.
+pub(super) async fn push(ctx: &RequestContext, mut args: Value) -> Result<Value> {
+    let envelopes = args["envelopes"].take();
+    let envelopes: Vec<ph_wire::Envelope> = owned_input(envelopes, "envelopes")?;
+    if let Some(handover) = &ctx.handover {
+        return handover.meet(envelopes).map(Value::Bool);
+    }
+    let revision = args["peerManifestRevision"].as_str();
+    let sync = &ctx.host.sync;
+    sync.push(&ctx.subject, envelopes, revision)
+        .await
+        .map(Value::Bool)
+}
 pub(super) async fn resolve(
     ctx: &RequestContext,
     field: &str,
@@ -57,22 +70,6 @@ pub(super) async fn resolve(
                 .touch(&ctx.subject, input(&args["input"], "input")?)
                 .await?
         )),
-        "pushSyncEnvelopes" => {
-            let envelopes: Vec<ph_wire::Envelope> = input(&args["envelopes"], "envelopes")?;
-            if let Some(handover) = &ctx.handover {
-                return handover.meet(envelopes).map(Value::Bool);
-            }
-            Ok(json!(
-                ctx.host
-                    .sync
-                    .push(
-                        &ctx.subject,
-                        &envelopes,
-                        args["peerManifestRevision"].as_str()
-                    )
-                    .await?
-            ))
-        }
         "createDocument" | "createEmptyDocument" => create(ctx, args).await,
         "execute" | "executeAsync" | "mutateDocument" | "mutateDocumentAsync" => {
             let key = key(args, &["documentIdOrSlug", "documentIdentifier"])?;

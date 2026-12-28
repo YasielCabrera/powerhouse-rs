@@ -21,7 +21,7 @@ pub trait Transport: Send + Sync {
     async fn poll(&self, input: Poll) -> Result<Page>;
     async fn push(
         &self,
-        envelopes: Vec<Envelope>,
+        envelopes: &[Envelope],
         peer_manifest_revision: Option<String>,
     ) -> Result<bool>;
 }
@@ -212,7 +212,7 @@ impl Transport for Stoppable<'_> {
     }
     async fn push(
         &self,
-        envelopes: Vec<Envelope>,
+        envelopes: &[Envelope],
         peer_manifest_revision: Option<String>,
     ) -> Result<bool> {
         let push = self.transport.push(envelopes, peer_manifest_revision);
@@ -222,7 +222,7 @@ impl Transport for Stoppable<'_> {
 
 async fn push(
     transport: &dyn Transport,
-    envelopes: Vec<Envelope>,
+    envelopes: &[Envelope],
     revision: &Option<String>,
 ) -> Result<()> {
     let taken = transport.push(envelopes, revision.clone()).await;
@@ -354,25 +354,25 @@ impl SyncManager {
         &self,
         ch: &mut Channel,
         transport: &dyn Transport,
-        envelopes: Vec<Envelope>,
+        envelopes: &[Envelope],
         revision: &Option<String>,
         result: &mut Exchange,
     ) -> Result<u64> {
         let mut highest = 0;
         for envelope in envelopes {
-            let rows = envelope.rows().to_vec();
+            let rows = envelope.rows();
             let Some(last) = rows.last() else { continue };
             if ch.is_rejected(&last.context.document_id) {
                 continue;
             }
             let position = last.context.ordinal;
-            match push(transport, vec![envelope], revision).await {
+            match push(transport, std::slice::from_ref(envelope), revision).await {
                 Ok(()) => {
                     self.push_ended(&ch.id, true);
                     result.pushed += rows.len();
                     highest = position;
                 }
-                Err(error) if is_refusal(&error) => self.reject(ch, &rows, &error).await?,
+                Err(error) if is_refusal(&error) => self.reject(ch, rows, &error).await?,
                 Err(error) => {
                     self.push_ended(&ch.id, false);
                     return Err(error);
@@ -613,7 +613,7 @@ impl SyncManager {
             let count: usize = page.envelopes.iter().map(|e| e.rows().len()).sum();
             budget.rows(count);
             if count > 0 {
-                let receipt = self.accept_page(&mut ch, &page.envelopes).await?;
+                let receipt = self.accept_page(&mut ch, page.envelopes.into()).await?;
                 result.received += count;
                 result.applied += receipt.applied;
                 result.rejected += receipt.rejected;
@@ -671,7 +671,7 @@ impl SyncManager {
                     .map(|r| r.context.ordinal)
                     .max()
                     .unwrap_or(0);
-                match push(transport, envelopes.clone(), &announced).await {
+                match push(transport, &envelopes, &announced).await {
                     Ok(()) => {
                         self.push_ended(&ch.id, true);
                         result.pushed += pushed;
@@ -688,7 +688,7 @@ impl SyncManager {
                             self.push_documents(
                                 &mut ch,
                                 transport,
-                                envelopes,
+                                &envelopes,
                                 &announced,
                                 &mut result,
                             )

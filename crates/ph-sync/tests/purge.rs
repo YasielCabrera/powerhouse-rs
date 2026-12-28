@@ -161,7 +161,7 @@ impl ph_sync::Transport for Polls {
     async fn touch(&self, input: ph_sync::Touch) -> Result<ph_sync::Touched> {
         self.0.touch(input).await
     }
-    async fn push(&self, page: Vec<ph_sync::Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, page: &[ph_sync::Envelope], revision: Option<String>) -> Result<bool> {
         self.0.push(page, revision).await
     }
     async fn poll(&self, input: ph_sync::Poll) -> Result<ph_sync::Page> {

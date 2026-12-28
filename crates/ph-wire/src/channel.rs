@@ -1,6 +1,6 @@
 use crate::{DocumentKey, Operation, digest, validate_name};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -211,14 +211,51 @@ pub struct Envelope {
     pub depends_on: Option<Vec<String>>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Transported<'a> {
+    #[serde(rename = "type")]
+    kind: &'a EnvelopeType,
+    channel_meta: &'a ChannelMeta,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "transported_rows"
+    )]
+    operations: Option<&'a [Row]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depends_on: Option<&'a [String]>,
+}
+#[derive(Serialize)]
+struct TransportedRow<'a> {
+    context: &'a Coordinates,
+    operation: Value,
+}
+fn transported_rows<S: Serializer>(rows: &Option<&[Row]>, to: S) -> Result<S::Ok, S::Error> {
+    to.collect_seq(rows.iter().copied().flatten().map(|row| TransportedRow {
+        context: &row.context,
+        operation: crate::graphql_operation(&row.operation),
+    }))
+}
+
 impl Envelope {
-    /// Wire projection shared by GraphQL and structured-clone channels.
-    pub fn transport_value(&self) -> Value {
-        let mut value = serde_json::json!(self);
-        for (index, row) in self.rows().iter().enumerate() {
-            value["operations"][index]["operation"] = crate::graphql_operation(&row.operation);
+    /// Wire projection shared by GraphQL and structured-clone channels. It
+    /// copies one operation at a time.
+    pub fn transport(&self) -> impl Serialize {
+        Transported {
+            kind: &self.kind,
+            channel_meta: &self.channel_meta,
+            operations: self.operations.as_deref(),
+            cursor: self.cursor.as_ref(),
+            key: self.key.as_deref(),
+            depends_on: self.depends_on.as_deref(),
         }
-        value
+    }
+    pub fn transport_value(&self) -> Value {
+        json!(self.transport())
     }
     pub fn rows(&self) -> &[Row] {
         self.operations.as_deref().unwrap_or_default()
@@ -283,6 +320,41 @@ pub fn bucket(key: &str, size: usize) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_gets_the_envelope_without_the_context_of_an_action() {
+        let row = |context: Value| {
+            let operation = json!({"id":"o","index":0,"skip":0,"timestampUtcMs":"0","hash":"h",
+                "error":"failed","errorCode":"CODE","errorName":"Name","action":{
+                "id":"a","type":"T","scope":"global","timestampUtcMs":"0","input":{},"context":context}});
+            json!({"operation":operation,"context":{"documentId":"d","documentType":"t",
+                "scope":"global","branch":"main","ordinal":3}})
+        };
+        let signer = json!({"user":{"address":"0x","networkId":"eip155","chainId":1},
+            "app":{"name":"n","key":"k"},"signatures":[]});
+        let sent = json!([
+            row(json!({"signer":signer,"prevOpHash":"p"})),
+            row(json!({}))
+        ]);
+        let mut expected = sent.clone();
+        for row in expected.as_array_mut().unwrap() {
+            let operation = row["operation"].as_object_mut().unwrap();
+            operation.remove("errorCode");
+            operation.remove("errorName");
+        }
+        let context = &mut expected[0]["operation"]["action"]["context"];
+        context.as_object_mut().unwrap().remove("prevOpHash");
+        let rows = serde_json::from_value(sent).unwrap();
+        let mut envelope = Envelope::operations("c", "k".into(), vec!["j".into()], rows);
+        let mut value = json!({"type":"OPERATIONS","channelMeta":{"id":"c"},
+            "operations":expected,"key":"k","dependsOn":["j"]});
+        assert_eq!(envelope.transport_value(), value);
+        assert_eq!(json!(envelope.transport()), value);
+        envelope.operations = None;
+        value.as_object_mut().unwrap().remove("operations");
+        assert_eq!(envelope.transport_value(), value);
+    }
+
     #[test]
     fn pins_capabilities_not_display_key() {
         let mut m = Manifest::new(1, None);

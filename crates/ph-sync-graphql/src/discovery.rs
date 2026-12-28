@@ -37,7 +37,9 @@ impl Graphql {
             Self::is_drive_link(self.url.as_str()),
             "expected a /d/ drive link"
         );
-        let (status, bytes) = self.fetch(None, 1024 * 1024).await?;
+        let (status, bytes) = self
+            .fetch(Request::get(self.url.clone()), 1024 * 1024)
+            .await?;
         ensure!(
             status.is_success(),
             Refused {

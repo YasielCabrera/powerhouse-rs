@@ -188,7 +188,7 @@ impl<T: Transport> Transport for LostReply<T> {
     async fn poll(&self, input: Poll) -> Result<Page> {
         self.0.poll(input).await
     }
-    async fn push(&self, envelopes: Vec<Envelope>, rev: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], rev: Option<String>) -> Result<bool> {
         self.0.push(envelopes, rev).await?;
         bail!("simulated connection drop")
     }
@@ -645,7 +645,7 @@ impl Transport for WithKey {
     async fn poll(&self, input: Poll) -> Result<Page> {
         self.0.poll(input).await
     }
-    async fn push(&self, page: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, page: &[Envelope], revision: Option<String>) -> Result<bool> {
         self.0.push(page, revision).await
     }
 }
@@ -774,7 +774,7 @@ impl Transport for InvalidAck<'_> {
     async fn poll(&self, _: Poll) -> Result<Page> {
         panic!("unexpected poll on an unconfirmed replacement")
     }
-    async fn push(&self, _: Vec<Envelope>, _: Option<String>) -> Result<bool> {
+    async fn push(&self, _: &[Envelope], _: Option<String>) -> Result<bool> {
         panic!("unexpected write to an unconfirmed replacement")
     }
 }
@@ -912,7 +912,7 @@ async fn refused_calls_tell_a_peer_that_access_is_missing() -> Result<()> {
         "{letters:?}"
     );
     // As in TypeScript, there is nothing to refuse.
-    assert!(open.push(&user(), &[], None).await?);
+    assert!(open.push(&user(), vec![], None).await?);
     Ok(())
 }
 
@@ -1034,17 +1034,13 @@ async fn one_large_push_is_applied_in_parts() -> Result<()> {
     let push = vec![envelope(rows)];
 
     let small = server.clone().with_max_push(1_000);
-    let error = small
-        .peer(user())
-        .push(push.clone(), None)
-        .await
-        .unwrap_err();
+    let error = small.peer(user()).push(&push, None).await.unwrap_err();
     let error = error.to_string();
     assert!(
         error.contains("1000 (server.limits.maxPushOperations)"),
         "{error}"
     );
-    assert!(server.peer(user()).push(push, None).await?);
+    assert!(server.peer(user()).push(&push, None).await?);
     let channel = server.load(Role::Serve, "offline").await?;
     assert_eq!(channel.progress.processed, total as u64);
     assert!(channel.dead_letters.is_empty());
@@ -1077,7 +1073,7 @@ async fn the_next_poll_continues_an_interrupted_push() -> Result<()> {
     let total = rows.len() as u64;
     let page = vec![Envelope::operations("offline", "a".into(), vec![], rows)];
     let peer = server.peer(user());
-    let push = tokio::spawn(async move { peer.push(page, None).await });
+    let push = tokio::spawn(async move { peer.push(&page, None).await });
     loop {
         let progress = server.load(Role::Serve, "offline").await?.progress;
         if progress.processed > 0 {
@@ -1119,7 +1115,7 @@ impl<T: Transport> Transport for Busy<'_, T> {
         self.host.apply(&self.key, edit).await?;
         self.peer.poll(input).await
     }
-    async fn push(&self, envelopes: Vec<Envelope>, rev: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], rev: Option<String>) -> Result<bool> {
         self.peer.push(envelopes, rev).await
     }
 }

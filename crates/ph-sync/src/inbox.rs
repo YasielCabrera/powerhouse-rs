@@ -10,6 +10,7 @@ use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, Weight, protocols, validate_name};
 use std::{
+    borrow::{Borrow, Cow},
     collections::{BTreeMap, BTreeSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
 };
@@ -67,25 +68,26 @@ pub fn ordered(envelopes: &[Envelope]) -> Result<Vec<usize>> {
     Ok(result)
 }
 
-fn group_page(envelopes: &[Envelope]) -> Result<Vec<Vec<Row>>> {
-    let mut groups = Vec::<Vec<Row>>::new();
+/// The rows of each document. `rows` has the ones of each envelope.
+fn group_page<T: Borrow<Row>>(order: &[usize], mut rows: Vec<Vec<T>>) -> Vec<Vec<T>> {
+    let mut groups = Vec::<Vec<T>>::new();
     let mut index = BTreeMap::<DocumentKey, usize>::new();
-    for idx in ordered(envelopes)? {
-        for row in envelopes[idx].rows() {
-            let key = row.context.key();
+    for &envelope in order {
+        for row in std::mem::take(&mut rows[envelope]) {
+            let key = row.borrow().context.key();
             let i = *index.entry(key).or_insert_with(|| {
                 groups.push(vec![]);
                 groups.len() - 1
             });
-            groups[i].push(row.clone());
+            groups[i].push(row);
         }
     }
     // A referenced group's time line can affect decisions even when it
     // appears later in the transport. Group commits also invalidate old views.
     for rows in &mut groups {
-        rows.sort_by_key(|a| a.context.ordinal);
+        rows.sort_by_key(|row| row.borrow().context.ordinal);
     }
-    Ok(groups)
+    groups
 }
 
 /// One internal page is one durable step. A larger push takes several, so that
@@ -106,12 +108,12 @@ pub(crate) trait Weighed {
     /// The bytes of its JSON.
     fn size(&self) -> Result<usize>;
 }
-impl Weighed for Row {
+impl<T: Borrow<Row>> Weighed for T {
     fn ordinal(&self) -> u64 {
-        self.context.ordinal
+        self.borrow().context.ordinal
     }
     fn size(&self) -> Result<usize> {
-        Ok(serde_json::to_vec(self)?.len())
+        Ok(Weight::measure(self.borrow())?.bytes())
     }
 }
 /// The rows of a step by document, and its last processed position.
@@ -165,6 +167,61 @@ impl Part {
             envelopes,
             processed,
         }
+    }
+}
+/// A part whose rows still belong to the received page.
+#[derive(serde::Serialize)]
+struct PartView<'a> {
+    envelopes: Vec<EnvelopeView<'a>>,
+    processed: u64,
+}
+/// An envelope as [`Part::new`] makes it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnvelopeView<'a> {
+    #[serde(rename = "type")]
+    kind: EnvelopeType,
+    channel_meta: ph_wire::ChannelMeta,
+    operations: Vec<&'a Row>,
+    key: String,
+    depends_on: [&'a str; 0],
+}
+impl<'a> PartView<'a> {
+    fn new(channel: &str, (documents, processed): Step<&'a Row>) -> Self {
+        let envelope = |(key, operations): (usize, _)| EnvelopeView {
+            kind: EnvelopeType::Operations,
+            channel_meta: ph_wire::ChannelMeta { id: channel.into() },
+            operations,
+            key: key.to_string(),
+            depends_on: [],
+        };
+        Self {
+            envelopes: documents.into_iter().enumerate().map(envelope).collect(),
+            processed,
+        }
+    }
+}
+/// What [`SyncManager::stage`] stored.
+pub(crate) struct Staged {
+    /// For each row of each envelope, whether it was accepted.
+    kept: Vec<Vec<bool>>,
+    order: Vec<usize>,
+    /// The number of the refused rows.
+    refused: usize,
+    high: u64,
+}
+impl Staged {
+    /// The rows of a page that needed only one part.
+    fn part(self, channel: &str, envelopes: Vec<Envelope>) -> Part {
+        let rows = envelopes
+            .into_iter()
+            .zip(self.kept)
+            .map(|(envelope, kept)| {
+                let rows = envelope.operations.into_iter().flatten().zip(kept);
+                rows.filter_map(|(row, kept)| kept.then_some(row)).collect()
+            });
+        let groups = group_page(&self.order, rows.collect());
+        Part::new(channel, (groups, self.high))
     }
 }
 impl Channel {
@@ -331,148 +388,145 @@ impl SyncManager {
     /// Check a page before anything of it is stored. An error refuses the whole
     /// page. A server answers it with that error, so the sender knows. What
     /// fails later concerns one document.
-    async fn admit_page(
-        &self,
-        state: &mut Channel,
-        envelopes: &[Envelope],
-    ) -> Result<(u64, Vec<Envelope>, usize)> {
+    async fn admit_page(&self, state: &mut Channel, envelopes: &[Envelope]) -> Result<Staged> {
         let total: usize = envelopes.iter().map(|e| e.rows().len()).sum();
         self.check_count(total, envelopes.len())?;
-        ordered(envelopes)?;
-        let rows = envelopes.iter().flat_map(Envelope::rows);
-        self.reactor.check_page(rows).await?;
+        let order = ordered(envelopes)?;
+        let rows: Vec<_> = envelopes.iter().flat_map(Envelope::rows).collect();
+        self.reactor.check_page(&rows).await?;
         let mut admission = Admission::new(state);
-        let mut admitted = Vec::with_capacity(envelopes.len());
+        let mut kept = Vec::with_capacity(envelopes.len());
         for envelope in envelopes {
-            admitted.push(self.admit(state, &mut admission, envelope).await?);
+            kept.push(self.admit(state, &mut admission, envelope).await?);
         }
-        Ok((admission.high, admitted, admission.end(state)))
+        Ok(Staged {
+            kept,
+            order,
+            refused: admission.end(state),
+            high: admission.high,
+        })
     }
-    /// Check one envelope of a page, or a part of its rows. The result has the
-    /// rows without the refused ones.
+    /// Check one envelope of a page, or a part of its rows. The result tells
+    /// for each row whether it was accepted.
     pub(crate) async fn admit(
         &self,
         state: &mut Channel,
         seen: &mut Admission,
         envelope: &Envelope,
-    ) -> Result<Envelope> {
+    ) -> Result<Vec<bool>> {
         ensure!(
             envelope.channel_meta.id == state.transport_id(),
             "channel mismatch"
         );
         if envelope.kind == EnvelopeType::Ack {
             ensure!(envelope.rows().is_empty(), "ACK cannot contain operations");
-            return Ok(envelope.clone());
+            return Ok(vec![]);
         }
         ensure!(!envelope.rows().is_empty(), "empty operation envelope");
-        let mut valid = Vec::with_capacity(envelope.rows().len());
+        let mut kept = Vec::with_capacity(envelope.rows().len());
         for row in envelope.rows() {
-            seen.checked += 1;
-            if seen.checked.is_multiple_of(32) {
-                pause().await;
-            }
-            let key = row.context.key();
-            // A server answers with the error. A client cannot, and without its
-            // confirmation the server would send the same page for ever.
-            let readable = match row.check_target() {
-                Err(error) if state.role == Role::Serve => return Err(error),
-                result => result.is_ok(),
-            };
-            // The position of a row and what the filter reads must be right.
-            key.validate()?;
-            validate_name(&row.context.scope)?;
-            ensure!(
-                row.context.scope == row.operation.action.scope,
-                "operation scope mismatch"
-            );
-            ensure!(
-                row.context.ordinal <= i32::MAX as u64,
-                "ordinal exceeds GraphQL Int"
-            );
-            ensure!(
-                row.context.branch == state.filter.branch,
-                "branch outside channel filter"
-            );
-            ensure!(row.context.ordinal > 0, "invalid operation ordinal");
-            let operation = digest(&row.operation.id);
-            if let Some(prior) = seen.positions.insert(row.context.ordinal, operation) {
-                ensure!(prior == operation, "conflicting ordinal in page");
-            }
-            let action = &row.operation.action;
-            if action.kind == ph_reactor::PURGE_ACTION {
-                let supported = self.manifest.supports("document-purge", 1);
-                ensure!(
-                    supported || state.role == Role::Request,
-                    Fault::PEER_PROTOCOL_UNSUPPORTED
-                );
-                ensure!(
-                    state.role != Role::Serve
-                        || self.access.read(&state.owner, &key.document_id)
-                        || self.reactor.store().is_purged(&key.document_id).await?,
-                    crate::responder::hidden()
-                );
-                seen.high = seen.high.max(row.context.ordinal);
-                if !supported
-                    || key.branch != "main"
-                    || action.input["documentType"] != row.context.document_type
-                    || ph_reactor::validate_marker(&key.document_id, &row.operation).is_err()
-                    || !action
-                        .signer_key()
-                        .is_some_and(|s| self.purge_authorities.contains(s))
-                {
-                    self.refuse_marker(state, &key.document_id, &row.operation.id);
-                    seen.signatures += 1;
-                    continue;
-                }
-                valid.push(row.clone());
-                continue;
-            }
-            if !state.filter.matches(&key, &row.context.scope) {
-                ensure!(state.role == Role::Request, OUTSIDE_FILTER);
-                seen.high = seen.high.max(row.context.ordinal);
-                state.report_unrequested(row);
-                seen.unrequested += 1;
-                continue;
-            }
-            if let Err(error) = self.check_access(state, row) {
-                // The permissions are gone with an erased document. These rows
-                // are refused later, without the rest of the page.
-                ensure!(
-                    self.reactor.store().is_purged(&key.document_id).await?,
-                    error.context(
-                        Fault::FORBIDDEN.because(
-                            "Forbidden: insufficient permissions to write to this document"
-                        )
-                    )
-                );
-            }
-            seen.high = seen.high.max(row.context.ordinal);
-            if !readable || check_created_protocol(row).is_err() {
-                seen.foreign.insert(key.clone());
-            }
-            if seen.foreign.contains(&key) {
-                // `apply` checks the signatures again.
-                valid.push(row.clone());
-                continue;
-            }
-            if let Err(error) = self.reactor.verify_received(row) {
-                state.report_signature(row, &error);
-                seen.signatures += 1;
-                continue;
-            }
-            state.forget_signature(&row.operation.id);
-            valid.push(row.clone());
+            kept.push(self.admit_row(state, seen, row).await?);
         }
-        // Preserve dependency keys even if every row in a batch was refused.
-        Ok(Envelope {
-            kind: if valid.is_empty() {
-                EnvelopeType::Ack
-            } else {
-                EnvelopeType::Operations
-            },
-            operations: Some(valid),
-            ..envelope.clone()
-        })
+        Ok(kept)
+    }
+    async fn admit_row(
+        &self,
+        state: &mut Channel,
+        seen: &mut Admission,
+        row: &Row,
+    ) -> Result<bool> {
+        seen.checked += 1;
+        if seen.checked.is_multiple_of(32) {
+            pause().await;
+        }
+        let key = row.context.key();
+        // A server answers with the error. A client cannot, and without its
+        // confirmation the server would send the same page for ever.
+        let readable = match row.check_target() {
+            Err(error) if state.role == Role::Serve => return Err(error),
+            result => result.is_ok(),
+        };
+        // The position of a row and what the filter reads must be right.
+        key.validate()?;
+        validate_name(&row.context.scope)?;
+        ensure!(
+            row.context.scope == row.operation.action.scope,
+            "operation scope mismatch"
+        );
+        ensure!(
+            row.context.ordinal <= i32::MAX as u64,
+            "ordinal exceeds GraphQL Int"
+        );
+        ensure!(
+            row.context.branch == state.filter.branch,
+            "branch outside channel filter"
+        );
+        ensure!(row.context.ordinal > 0, "invalid operation ordinal");
+        let operation = digest(&row.operation.id);
+        if let Some(prior) = seen.positions.insert(row.context.ordinal, operation) {
+            ensure!(prior == operation, "conflicting ordinal in page");
+        }
+        let action = &row.operation.action;
+        if action.kind == ph_reactor::PURGE_ACTION {
+            let supported = self.manifest.supports("document-purge", 1);
+            ensure!(
+                supported || state.role == Role::Request,
+                Fault::PEER_PROTOCOL_UNSUPPORTED
+            );
+            ensure!(
+                state.role != Role::Serve
+                    || self.access.read(&state.owner, &key.document_id)
+                    || self.reactor.store().is_purged(&key.document_id).await?,
+                crate::responder::hidden()
+            );
+            seen.high = seen.high.max(row.context.ordinal);
+            if !supported
+                || key.branch != "main"
+                || action.input["documentType"] != row.context.document_type
+                || ph_reactor::validate_marker(&key.document_id, &row.operation).is_err()
+                || !action
+                    .signer_key()
+                    .is_some_and(|s| self.purge_authorities.contains(s))
+            {
+                self.refuse_marker(state, &key.document_id, &row.operation.id);
+                seen.signatures += 1;
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        if !state.filter.matches(&key, &row.context.scope) {
+            ensure!(state.role == Role::Request, OUTSIDE_FILTER);
+            seen.high = seen.high.max(row.context.ordinal);
+            state.report_unrequested(row);
+            seen.unrequested += 1;
+            return Ok(false);
+        }
+        if let Err(error) = self.check_access(state, row) {
+            // The permissions are gone with an erased document. These rows
+            // are refused later, without the rest of the page.
+            ensure!(
+                self.reactor.store().is_purged(&key.document_id).await?,
+                error.context(
+                    Fault::FORBIDDEN
+                        .because("Forbidden: insufficient permissions to write to this document")
+                )
+            );
+        }
+        seen.high = seen.high.max(row.context.ordinal);
+        if !readable || check_created_protocol(row).is_err() {
+            seen.foreign.insert(key.clone());
+        }
+        if seen.foreign.contains(&key) {
+            // `apply` checks the signatures again.
+            return Ok(true);
+        }
+        if let Err(error) = self.reactor.verify_received(row) {
+            state.report_signature(row, &error);
+            seen.signatures += 1;
+            return Ok(false);
+        }
+        state.forget_signature(&row.operation.id);
+        Ok(true)
     }
     fn check_access(&self, state: &Channel, row: &Row) -> Result<()> {
         let key = row.context.key();
@@ -500,22 +554,17 @@ impl SyncManager {
     ) -> Result<ProgressReceipt> {
         let _guard = self.lock(&role.key(id)).await;
         let mut state = self.load(role, id).await?;
-        self.accept_page(&mut state, envelopes).await
+        self.accept_page(&mut state, envelopes.into()).await
     }
     pub(crate) async fn accept_page(
         &self,
         state: &mut Channel,
-        envelopes: &[Envelope],
+        envelopes: Cow<'_, [Envelope]>,
     ) -> Result<ProgressReceipt> {
         self.settle(state, false).await?;
         self.settled(state)?;
-        let (parts, refused) = self.stage(state, envelopes).await?;
-        let mut receipt = ProgressReceipt {
-            rejected: refused,
-            ..Default::default()
-        };
-        self.finish_parts(state, parts, &mut receipt).await?;
-        Ok(receipt)
+        let staged = self.stage(state, &envelopes).await?;
+        self.finish(state, envelopes, staged).await
     }
     /// Check a page and store all of it, one part in each commit. The commit of
     /// the channel comes last, so a crash before it leaves nothing to resume.
@@ -523,43 +572,56 @@ impl SyncManager {
         &self,
         state: &mut Channel,
         envelopes: &[Envelope],
-    ) -> Result<(Vec<Part>, usize)> {
+    ) -> Result<Staged> {
+        let staged = self.admit_page(state, envelopes).await?;
         if envelopes.is_empty() {
-            return Ok((vec![], 0));
+            return Ok(staged);
         }
-        let (high, admitted, refused) = self.admit_page(state, envelopes).await?;
-        let groups = group_page(&admitted)?;
-        drop(admitted);
-        let steps = steps(groups, high, PAGE)?.into_iter();
-        let parts: Vec<_> = steps
-            .map(|step| Part::new(state.transport_id(), step))
-            .collect();
+        let rows = envelopes.iter().zip(&staged.kept).map(|(envelope, kept)| {
+            let rows = envelope.rows().iter().zip(kept);
+            rows.filter_map(|(row, kept)| kept.then_some(row)).collect()
+        });
+        let groups = group_page(&staged.order, rows.collect());
         self.clear(INBOX, &state.inbox_prefix(), 8).await?;
         let mut batch = Commit::default();
-        for (n, part) in parts.iter().enumerate() {
-            if n > 0 {
+        (state.parts, state.staged) = (0, 0);
+        for step in steps(groups, staged.high, PAGE)? {
+            if state.parts > 0 {
                 let batch = std::mem::take(&mut batch);
                 self.reactor.store().commit(batch).await?;
             }
-            batch.put(INBOX, state.inbox_key(n as u64), pack(part)?);
+            let part = PartView::new(state.transport_id(), step);
+            batch.put(INBOX, state.inbox_key(state.parts), pack(&part)?);
+            state.parts += 1;
+            state.staged += part.envelopes.len();
         }
-        state.parts = parts.len() as u64;
-        state.staged = parts.iter().map(|p| p.envelopes.len()).sum();
-        state.progress.seen = state.progress.seen.max(high);
+        state.progress.seen = state.progress.seen.max(staged.high);
         self.save(state, batch).await?;
-        Ok((parts, refused))
+        Ok(staged)
     }
-    pub(crate) async fn finish_parts(
+    /// Apply what `stage` stored of these envelopes. More than one part comes
+    /// from the store again, one after the other, so that the memory has either
+    /// the page or a part of it.
+    pub(crate) async fn finish(
         &self,
         state: &mut Channel,
-        parts: Vec<Part>,
-        receipt: &mut ProgressReceipt,
-    ) -> Result<()> {
-        for (n, part) in parts.into_iter().enumerate() {
-            let key = state.inbox_key(n as u64);
-            self.finish_page(state, part, key, true, receipt).await?;
+        envelopes: Cow<'_, [Envelope]>,
+        staged: Staged,
+    ) -> Result<ProgressReceipt> {
+        let mut receipt = ProgressReceipt {
+            rejected: staged.refused,
+            ..Default::default()
+        };
+        if state.parts == 1 {
+            let part = staged.part(state.transport_id(), envelopes.into_owned());
+            let key = state.inbox_key(0);
+            self.finish_page(state, part, key, true, &mut receipt)
+                .await?;
+            return Ok(receipt);
         }
-        Ok(())
+        drop(envelopes);
+        while self.resume_step(state, true, &mut receipt).await?.is_some() {}
+        Ok(receipt)
     }
     pub(crate) async fn resume_inbox(&self, state: &mut Channel, fresh: bool) -> Result<bool> {
         // An earlier version stored a page as a whole.
@@ -571,10 +633,12 @@ impl SyncManager {
                 envelopes,
                 processed: state.progress.seen,
             });
-            self.resume_page(state, page, key, false).await?;
+            let receipt = &mut Default::default();
+            self.resume_page(state, page, key, false, receipt).await?;
             resumed = true;
         }
-        while self.resume_step(state, fresh).await?.is_some() {
+        let receipt = &mut Default::default();
+        while self.resume_step(state, fresh, receipt).await?.is_some() {
             resumed = true;
         }
         Ok(resumed)
@@ -585,6 +649,7 @@ impl SyncManager {
         &self,
         state: &mut Channel,
         fresh: bool,
+        receipt: &mut ProgressReceipt,
     ) -> Result<Option<usize>> {
         if state.parts == 0 {
             return Ok(None);
@@ -598,7 +663,8 @@ impl SyncManager {
         let page: serde_json::Result<Part> = unpack(entry.value);
         let envelopes = page.iter().flat_map(|part| &part.envelopes);
         let rows = envelopes.map(|envelope| envelope.rows().len()).sum();
-        self.resume_page(state, page, entry.key, fresh).await?;
+        self.resume_page(state, page, entry.key, fresh, receipt)
+            .await?;
         Ok(Some(rows))
     }
     async fn resume_page(
@@ -607,6 +673,7 @@ impl SyncManager {
         page: serde_json::Result<Part>,
         key: String,
         fresh: bool,
+        receipt: &mut ProgressReceipt,
     ) -> Result<()> {
         let page = page
             .map_err(anyhow::Error::from)
@@ -620,8 +687,7 @@ impl SyncManager {
             }
         };
         state.dead_letters.retain(|d| d.job_id != UNREADABLE);
-        self.finish_page(state, part, key, fresh, &mut Default::default())
-            .await
+        self.finish_page(state, part, key, fresh, receipt).await
     }
     /// A stored page that cannot be read stays in the inbox and stops its
     /// channel, because nothing tells which documents it holds.
@@ -655,7 +721,11 @@ impl SyncManager {
         let mut failures = vec![];
         // The page of an earlier session is checked in its order.
         let mut ready = vec![];
-        for rows in group_page(&part.envelopes)? {
+        let order = ordered(&part.envelopes)?;
+        let staged = part.envelopes.len();
+        let rows = part.envelopes.into_iter();
+        let rows = rows.map(|envelope| envelope.operations.unwrap_or_default());
+        for rows in group_page(&order, rows.collect()) {
             let context = &rows[0].context;
             let id = context.document_id.clone();
             // The rules for other documents can depend on these two.
@@ -692,7 +762,7 @@ impl SyncManager {
         state.staged = if state.parts == 0 {
             0
         } else {
-            state.staged.saturating_sub(part.envelopes.len())
+            state.staged.saturating_sub(staged)
         };
         let mut batch = Commit::default();
         for failure in failures {

@@ -382,7 +382,7 @@ impl SyncManager {
             && known.len() + rows.len() <= PART_ROWS
         {
             known.extend(rows.iter().cloned());
-            if serde_json::to_vec(&known)?.len() <= PART_BYTES {
+            if ph_wire::Weight::measure(&known)?.bytes() <= PART_BYTES {
                 (key, rows) = (Some(name), known);
             }
         }

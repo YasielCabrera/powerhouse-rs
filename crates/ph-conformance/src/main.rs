@@ -50,7 +50,7 @@ impl Transport for Peer {
         wire.polls.push(input);
         Ok(page)
     }
-    async fn push(&self, envelopes: Vec<Envelope>, _: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], _: Option<String>) -> Result<bool> {
         self.0.lock().unwrap().pushed += envelopes.iter().map(|e| e.rows().len()).sum::<usize>();
         bail!("fixture peer saw an unexpected write")
     }

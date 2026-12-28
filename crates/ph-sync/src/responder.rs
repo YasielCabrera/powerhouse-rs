@@ -8,7 +8,7 @@ use ph_rt::async_trait;
 use ph_store::Commit;
 use ph_wire::Fault;
 use serde_json::json;
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 #[derive(Clone)]
 pub struct LocalPeer {
@@ -20,9 +20,9 @@ impl Transport for LocalPeer {
     async fn touch(&self, input: Touch) -> Result<Touched> {
         self.manager.touch(&self.subject, input).await
     }
-    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], _: Option<String>) -> Result<bool> {
         self.manager
-            .push(&self.subject, &envelopes, revision.as_deref())
+            .push_from(&self.subject, envelopes.into())
             .await
     }
     async fn poll(&self, input: Poll) -> Result<Page> {
@@ -136,34 +136,49 @@ impl SyncManager {
     pub async fn push(
         &self,
         subject: &Subject,
-        envelopes: &[Envelope],
+        envelopes: Vec<Envelope>,
         // As in TypeScript, a client can send before it hears of a new manifest.
         // Every operation is checked on its own.
         _peer_manifest_revision: Option<&str>,
     ) -> Result<bool> {
-        let mut tries = 0;
+        self.push_from(subject, envelopes.into()).await
+    }
+    async fn push_from(&self, subject: &Subject, envelopes: Cow<'_, [Envelope]>) -> Result<bool> {
+        let Some(first) = envelopes.first() else {
+            return Ok(true);
+        };
+        let id = first.channel_meta.id.clone();
+        let (mut tries, mut envelopes) = (0, Some(envelopes));
         loop {
-            match self.push_once(subject, envelopes).await {
+            match self.push_once(subject, &id, &mut envelopes).await {
                 Err(error) if self.raced(&error, &mut tries).await => {}
                 result => return result,
             }
         }
     }
-    async fn push_once(&self, subject: &Subject, envelopes: &[Envelope]) -> Result<bool> {
-        let Some(first) = envelopes.first() else {
-            return Ok(true);
-        };
-        let id = &first.channel_meta.id;
+    /// The envelopes are gone when all of them are stored. Another try then
+    /// only applies them.
+    async fn push_once(
+        &self,
+        subject: &Subject,
+        id: &str,
+        given: &mut Option<Cow<'_, [Envelope]>>,
+    ) -> Result<bool> {
         let _guard = self.lock(&Role::Serve.key(id)).await;
         let mut channel = self.served(id, subject).await?;
-        self.settle(&mut channel, false).await?;
-        self.settled(&channel)?;
-        let _entering = self.reactor.enter([door(&channel.drive)])?;
-        let parts = self.stage(&mut channel, envelopes).await?.0;
-        match self
-            .finish_parts(&mut channel, parts, &mut Default::default())
-            .await
-        {
+        let settled = self.settle(&mut channel, false).await;
+        let applied = if let Some(envelopes) = given.as_deref() {
+            settled?;
+            self.settled(&channel)?;
+            let _entering = self.reactor.enter([door(&channel.drive)])?;
+            let staged = self.stage(&mut channel, envelopes).await?;
+            let envelopes = given.take().unwrap_or_default();
+            let finished = self.finish(&mut channel, envelopes, staged);
+            finished.await.map(drop)
+        } else {
+            settled.map(drop)
+        };
+        match applied {
             // The operations are stored, and the next poll continues. A
             // TypeScript client gives them up when it gets an error.
             Err(error) if temporary(&error) => tracing::warn!(

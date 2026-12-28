@@ -82,7 +82,7 @@ impl<T: Transport> Transport for Pages<T> {
         self.operations.lock().unwrap().push(count.sum());
         Ok(page)
     }
-    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
         self.peer.push(envelopes, revision).await
     }
 }

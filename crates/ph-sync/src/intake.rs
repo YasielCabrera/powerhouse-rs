@@ -176,7 +176,8 @@ impl SyncManager {
         let (_, Some(mut state)) = self.maybe(turn.role, &turn.id).await? else {
             return Ok((0, false));
         };
-        let rows = self.resume_step(&mut state, turn.fresh).await?;
+        let receipt = &mut Default::default();
+        let rows = self.resume_step(&mut state, turn.fresh, receipt).await?;
         Ok((rows.unwrap_or_default(), state.parts > 0))
     }
 
@@ -232,15 +233,9 @@ impl Intake {
     }
     async fn rows(&mut self, (number, first): Place, envelope: &Envelope) -> Result<()> {
         let (manager, state) = (&self.manager, &mut self.channel);
-        let admitted = manager.admit(state, &mut self.admission, envelope).await?;
-        let mut kept = admitted.rows().iter().peekable();
-        for (row, given) in (first..).zip(envelope.rows()) {
-            // The result does not have the refused rows.
-            let ordinal = given.context.ordinal;
-            let same = |kept: &&Row| {
-                kept.context.ordinal == ordinal && kept.operation.id == given.operation.id
-            };
-            if kept.next_if(same).is_none() {
+        let kept = manager.admit(state, &mut self.admission, envelope).await?;
+        for ((row, given), kept) in (first..).zip(envelope.rows()).zip(kept) {
+            if !kept {
                 continue;
             }
             let next = u32::try_from(self.documents.len())?;
@@ -248,7 +243,7 @@ impl Intake {
             self.notes.push(Note {
                 document: *self.documents.entry(key).or_insert(next),
                 size: u32::try_from(given.size()?)?,
-                ordinal,
+                ordinal: given.context.ordinal,
                 place: (number, row),
             });
         }

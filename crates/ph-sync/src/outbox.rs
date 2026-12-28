@@ -393,7 +393,7 @@ impl SyncManager {
                     row.context.ordinal = pointer.ordinal;
                     row
                 };
-                let size = serde_json::to_vec(&row)?.len();
+                let size = ph_wire::Weight::measure(&row)?.bytes();
                 let full = !result.is_empty() && bytes + size > limit;
                 if full || !filling.takes(&row)? {
                     break 'page;

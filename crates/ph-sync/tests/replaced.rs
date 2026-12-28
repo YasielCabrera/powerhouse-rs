@@ -101,7 +101,7 @@ async fn a_push_that_crosses_a_restart_is_accepted() -> Result<()> {
     let revision = server.manifest().revision.clone();
     assert_ne!(revision, restarted.manifest().revision);
     // A TypeScript client gives up such operations if they are refused.
-    assert!(peer(&restarted).push(vec![page], Some(revision)).await?);
+    assert!(peer(&restarted).push(&[page], Some(revision)).await?);
     assert_eq!(current(&host, &key).await?, "sent early");
     Ok(())
 }

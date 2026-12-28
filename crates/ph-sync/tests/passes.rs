@@ -86,7 +86,7 @@ impl Transport for Silent {
     async fn poll(&self, _: Poll) -> Result<Page> {
         std::future::pending().await
     }
-    async fn push(&self, _: Vec<Envelope>, _: Option<String>) -> Result<bool> {
+    async fn push(&self, _: &[Envelope], _: Option<String>) -> Result<bool> {
         std::future::pending().await
     }
 }
@@ -129,7 +129,7 @@ impl Transport for Restless {
             dead_letters: vec![],
         })
     }
-    async fn push(&self, _: Vec<Envelope>, _: Option<String>) -> Result<bool> {
+    async fn push(&self, _: &[Envelope], _: Option<String>) -> Result<bool> {
         Ok(true)
     }
 }
@@ -161,7 +161,7 @@ impl Transport for Narrow {
         assert!(size <= self.most, "an answer of {size} bytes");
         Ok(page)
     }
-    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
         if json!(envelopes).to_string().len() > self.most {
             self.refused.fetch_add(1, SeqCst);
             anyhow::bail!("GraphQL HTTP 413 Payload Too Large");

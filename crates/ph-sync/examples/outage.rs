@@ -70,7 +70,7 @@ impl Transport for Unreliable<'_> {
     async fn poll(&self, input: Poll) -> Result<Page> {
         self.call(&self.traffic.poll, self.peer.poll(input)).await
     }
-    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
         self.call(&self.traffic.push, self.peer.push(envelopes, revision))
             .await
     }

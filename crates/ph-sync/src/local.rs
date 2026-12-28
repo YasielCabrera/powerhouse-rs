@@ -187,7 +187,7 @@ impl LocalChannel {
                     ensure!(envelope.channel_meta.id == channel_id, "LocalPeerMismatch");
                     envelope.channel_meta.id.clone_from(&ch.id);
                 }
-                self.manager.accept_page(&mut ch, &envelopes).await?;
+                self.manager.accept_page(&mut ch, envelopes.into()).await?;
                 replies.push(LocalMessage::Ack {
                     channel_id: self.id.clone(),
                     ack_ordinal: ch.progress.processed,

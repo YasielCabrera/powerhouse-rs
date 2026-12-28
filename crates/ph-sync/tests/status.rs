@@ -56,7 +56,7 @@ impl Transport for Unconfirmed {
         }
         self.0.poll(input).await
     }
-    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
         self.1.store(true, SeqCst);
         self.0.push(envelopes, revision).await
     }
