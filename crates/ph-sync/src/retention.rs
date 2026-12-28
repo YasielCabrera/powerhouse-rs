@@ -33,6 +33,9 @@ struct Pass {
     at: i64,
     /// No channel goes before.
     from: i64,
+    /// The last channel that a round looked at which did not end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<String>,
 }
 
 /// Which channels go.
@@ -54,8 +57,15 @@ const DELETION: u32 = 4;
 pub struct Round {
     /// The clock can jump during a round, so all pages use the first time.
     now: i64,
+    from: i64,
     /// The last channel.
-    after: String,
+    after: Option<String>,
+}
+impl Round {
+    fn pass(&self, after: Option<String>) -> Pass {
+        let (at, from) = (self.now, self.from);
+        Pass { at, from, after }
+    }
 }
 /// What one page of a round did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,25 +97,29 @@ impl SyncManager {
     /// document. The page ends early when it read `limit` heads or operations
     /// of the documents of these clients. Returns `None` after the last
     /// channel. It is also `None` while clients can still return after a time
-    /// without this server. The next round begins without a place.
+    /// without this server. The next round begins without a place. If a program
+    /// ends in the middle of a round, that round goes on after the channel at
+    /// which it ended, because this one can be more than the program can do.
     pub async fn forget_silent_page(
         &self,
         silence: &Silence,
         place: &mut Option<Round>,
         limit: u32,
     ) -> Result<Option<Swept>> {
-        let (now, mut after) = match place.clone() {
-            Some(round) => (round.now, Some(round.after)),
+        let round = match place.clone() {
+            Some(round) => round,
             None => {
                 let now = ph_wire::parse_millis(&ph_wire::timestamp())?;
                 self.finish_removals().await?;
-                if !self.begin_pass(now).await? {
-                    return Ok(None);
+                match self.begin_pass(now).await? {
+                    Some(round) => round,
+                    None => return Ok(None),
                 }
-                (now, None)
             }
         };
+        let (now, mut after) = (round.now, round.after.clone());
         let Some(page) = self.states_page(&mut after, limit).await? else {
+            self.note_pass(&round.pass(None)).await?;
             *place = None;
             return Ok(None);
         };
@@ -117,6 +131,7 @@ impl SyncManager {
                 break;
             }
             last = Some(channel.storage_key());
+            self.note_pass(&round.pass(last.clone())).await?;
             match self.forget_silent(channel, now, silence, &mut rows).await {
                 Ok(gone) => removed += usize::from(gone),
                 // The client came back on another server.
@@ -130,21 +145,26 @@ impl SyncManager {
                 ),
             }
         }
-        *place = after.map(|after| Round { now, after });
+        *place = Some(Round { after, ..round });
         let rows = rows + page.len();
         Ok(Some(Swept { removed, rows }))
     }
-    /// Note this pass. False if no channel may go now.
-    async fn begin_pass(&self, now: i64) -> Result<bool> {
+    /// Note this pass. `None` if no channel may go now.
+    async fn begin_pass(&self, now: i64) -> Result<Option<Round>> {
         let store = self.reactor.store();
         let known = store.get(SWEEP, PASS).await?.value;
         let known: Option<Pass> = known.map(serde_json::from_value).transpose()?;
         let known = known.filter(|last| (0..=GAP).contains(&(now - last.at)));
-        let from = known.map_or(now + RETURN, |last| last.from);
+        let (from, after) = known.map_or((now + RETURN, None), |last| (last.from, last.after));
+        let round = Round { now, from, after };
+        self.note_pass(&round.pass(round.after.clone())).await?;
+        Ok((now >= from).then_some(round))
+    }
+    async fn note_pass(&self, pass: &Pass) -> Result<()> {
         let mut batch = Commit::default();
-        batch.put(SWEEP, PASS, json!(Pass { at: now, from }));
-        store.commit(batch).await?;
-        Ok(now >= from)
+        batch.put(SWEEP, PASS, json!(pass));
+        self.reactor.store().commit(batch).await?;
+        Ok(())
     }
     /// Finish the removals that a crash interrupted.
     pub(crate) async fn finish_removals(&self) -> Result<()> {
@@ -215,8 +235,10 @@ impl SyncManager {
         let ended = before(now, silence.grace);
         if waits
             || !channel.is_silent(now, silence.age)
-            || self.awaits_marker(&mut channel, ended).await?
-            || self.awaits_erasure(&mut channel, &silence.erasing).await?
+            || self.awaits_marker(&mut channel, ended, rows).await?
+            || self
+                .awaits_erasure(&mut channel, &silence.erasing, rows)
+                .await?
             || !channel.is_silent(now, silence.age.saturating_mul(DELETION))
                 && self.awaits_deletion(&channel, rows).await?
         {

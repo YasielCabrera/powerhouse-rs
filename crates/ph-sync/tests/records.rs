@@ -528,6 +528,70 @@ async fn a_page_ends_after_enough_documents() -> Result<()> {
     Ok(())
 }
 
+/// The search for the documents that a client made reads a record for each
+/// erasure, also if there is none.
+#[tokio::test]
+async fn a_page_counts_the_erasures_that_it_looks_for() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    for n in 0..4 {
+        let (_, sync) = node(Arc::new(MemoryStore::default()))?;
+        let remote = Remote::drive(&format!("laptop-{n}"), &drive.document_id);
+        let peer = server.peer(Subject::default());
+        sync.sync(&remote, &peer, TIME).await?;
+    }
+    age(&store, 361).await?;
+    yesterday(&server).await?;
+    let mut silence = silence();
+    let erasing = (0..30).map(|n| format!("erased-{n}"));
+    silence.erasing.extend(erasing);
+    let page = server.forget_silent_page(&silence, &mut None, 20).await?;
+    assert_eq!(
+        page.map(|page| (page.removed, page.rows)),
+        Some((1, 30 + 4))
+    );
+    Ok(())
+}
+
+/// One channel can be more than a Worker can do before it ends.
+#[tokio::test]
+async fn a_next_start_goes_on_after_the_channel_that_ended_it() -> Result<()> {
+    let watched = Watched::new(Arc::new(MemoryStore::default()));
+    let store: Arc<dyn Store> = watched.clone();
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    for n in 0..3 {
+        let (_, sync) = node(Arc::new(MemoryStore::default()))?;
+        let remote = Remote::drive(&format!("laptop-{n}"), &drive.document_id);
+        let peer = server.peer(Subject::default());
+        sync.sync(&remote, &peer, TIME).await?;
+    }
+    age(&store, 100).await?;
+    yesterday(&server).await?;
+    // The program ends while it looks at the second channel.
+    let left = async || {
+        let left = store.scan(CHANNEL, "", None, 9).await?;
+        let left = left.into_iter().map(|entry| entry.key);
+        anyhow::Ok(left.collect::<Vec<_>>())
+    };
+    assert_eq!(left().await?.len(), 3);
+    let (mut place, silence) = (None, silence());
+    server.forget_silent_page(&silence, &mut place, 1).await?;
+    assert_eq!(left().await?.len(), 2);
+    watched.commits.store(1, SeqCst);
+    let ended = server.forget_silent_page(&silence, &mut place, 1).await;
+    assert!(ended.is_err());
+    watched.commits.store(usize::MAX, SeqCst);
+    let next = restart(&store, &server)?;
+    assert_eq!(pass(&next, &silence).await?, 1);
+    assert_eq!(left().await?, ["serve:laptop-1"]);
+    // The next round looks at all of them.
+    assert_eq!(pass(&next, &silence).await?, 1);
+    assert!(left().await?.is_empty());
+    Ok(())
+}
+
 /// The clock jumps after the first page.
 #[tokio::test]
 async fn a_round_keeps_its_time() -> Result<()> {
