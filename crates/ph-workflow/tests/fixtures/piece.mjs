@@ -1,6 +1,9 @@
 // A workflow piece in the shape Activepieces publishes. Each block exercises
 // one part of the context that the host provides.
+import { createSocket } from "node:dgram";
+import dns, { resolve4 } from "node:dns";
 import { appendFile, readFile } from "node:fs/promises";
+import { createServer } from "node:net";
 
 const exists = (path) =>
   readFile(path).then(
@@ -167,6 +170,53 @@ const actions = {
     async () => {
       throw new Error("not today");
     },
+  // What each way to the network gives. Its own DNS server knows no name.
+  network: block("network", { url: text(true) }, async ({ propsValue }) => {
+    const outcome = (start) =>
+      new Promise(start).then(
+        () => "works",
+        ({ code, name }) => (code === "ENOTFOUND" ? "works" : name),
+      );
+    const answer = (start) =>
+      outcome((done, fail) => start((error) => (error ? fail(error) : done())));
+    const named = resolve4 === dns.resolve4;
+    const udp = createSocket("udp4");
+    const server = createServer();
+    const found = {
+      named,
+      fetch: (await fetch(propsValue.url)).status,
+      listen: await outcome((done, fail) =>
+        server.once("error", fail).listen(0, "127.0.0.1", done),
+      ),
+      bind: await outcome((done, fail) =>
+        udp.once("error", fail).bind(0, "127.0.0.1", done),
+      ),
+      send: await answer((done) => udp.send("text", 9, "127.0.0.1", done)),
+    };
+    const resolvers = [new dns.Resolver(), new dns.promises.Resolver()];
+    if (found.bind === "works") {
+      const { port } = udp.address();
+      for (const resolver of [dns, ...resolvers])
+        resolver.setServers([`127.0.0.1:${port}`]);
+      udp.on("message", (query, from) => {
+        query.set([0x81, 0x83], 2);
+        udp.send(query, from.port, from.address);
+      });
+    }
+    const [resolver, promised] = resolvers;
+    const name = "piece.invalid";
+    found.resolve4 = await answer((done) => dns.resolve4(name, done));
+    found.reverse = await outcome((done, fail) =>
+      dns.promises.reverse("192.0.2.7").then(done, fail),
+    );
+    found.resolver = await answer((done) => resolver.resolveTxt(name, done));
+    found.promised = await outcome((done, fail) =>
+      promised.resolve(name).then(done, fail),
+    );
+    udp.close();
+    server.close();
+    return found;
+  }),
     { defaultRetry: { maxAttempts: 3, initialDelaySeconds: 0 } },
   ),
   sluggish: block(

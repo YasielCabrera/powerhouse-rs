@@ -1,7 +1,8 @@
 // What the code of a package can reach from a process.
-import { isIP, BlockList } from "node:net";
+import net, { isIP, BlockList } from "node:net";
 import dns from "node:dns";
 import dgram from "node:dgram";
+import nodeModule from "node:module";
 import tls from "node:tls";
 
 const denied = (host, why) =>
@@ -167,7 +168,48 @@ function guardNetwork(allowed) {
     delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
     return secure(...args);
   });
-  seal(dgram.Socket.prototype, "send", function () {
-    throw denied("", "UDP is not permitted");
+  // The work of a piece is HTTP, and its deliveries come through the server.
+  // Each refusal arrives as Node reports such a failure.
+  const later = (emitter, error, callback) =>
+    process.nextTick(() => {
+      if (typeof callback === "function") callback(error);
+      else emitter.emit("error", error);
+    });
+  seal(dgram.Socket.prototype, "send", function (...args) {
+    const host = args.slice(1).find((arg) => typeof arg === "string") ?? "";
+    const to = host || "the requested address";
+    later(this, denied(host, `UDP to "${to}" is not permitted`), args.at(-1));
   });
+  seal(dgram.Socket.prototype, "bind", function () {
+    later(this, denied("", "binding a UDP socket is not permitted"));
+    return this;
+  });
+  seal(net.Server.prototype, "listen", function () {
+    later(this, denied("", "listening for connections is not permitted"));
+    return this;
+  });
+  // These ask a DNS server themselves. `dns.lookup` asks the system, and each
+  // connection checks its answer.
+  for (const [target, promised] of [
+    [dns, false],
+    [dns.Resolver.prototype, false],
+    [dns.promises, true],
+    [dns.promises.Resolver.prototype, true],
+  ])
+    for (const method of Object.keys(target).filter((name) =>
+      /^(resolve|reverse)/.test(name),
+    ))
+      seal(target, method, (...args) => {
+        const name = typeof args[0] === "string" ? args[0] : "";
+        const error = denied(
+          name,
+          `DNS ${method}("${name}") is not permitted; use a hostname in a request instead`,
+        );
+        if (promised) return Promise.reject(error);
+        const callback = args.at(-1);
+        if (typeof callback !== "function") throw error;
+        process.nextTick(callback, error);
+      });
+  // Modules that import these functions by name get them, too.
+  nodeModule.syncBuiltinESMExports();
 }
