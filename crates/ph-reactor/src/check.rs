@@ -681,7 +681,12 @@ impl Reactor {
             });
         }
         let saved = SavedRows::read(&log);
-        let derived = self.derive(key, log, &mut Commit::default()).await;
+        let is_group = document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
+        let this = match is_group && self.keeps_earlier_groups().await? {
+            true => self.with_earlier_groups(),
+            false => self.clone(),
+        };
+        let derived = this.derive(key, log, &mut Commit::default()).await;
         let (replayed, next) = match self.readable(derived).await? {
             Ok(derived) => derived,
             Err(error) => {
@@ -709,7 +714,7 @@ impl Reactor {
             }
             check.add(key, "the head differs from the replay");
         }
-        if document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE && key.branch == "main" {
+        if is_group && key.branch == "main" {
             let members = self.member_changes(&key.document_id).await;
             match self.readable(members).await? {
                 Ok(members) if members == replayed.membership => (),

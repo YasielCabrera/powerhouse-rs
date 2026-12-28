@@ -50,6 +50,8 @@ pub struct Watched {
     pub lost: AtomicU64,
     /// The ordinal of an event whose text is damaged.
     pub unreadable: AtomicU64,
+    /// How many reads of that event still fail.
+    pub failures: AtomicUsize,
     /// The namespace and key of a row that another task changes just before the
     /// next commit that guards it.
     pub rival: Mutex<Option<(String, String)>>,
@@ -105,6 +107,7 @@ impl Watched {
             late: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             unreadable: AtomicU64::new(0),
+            failures: AtomicUsize::new(usize::MAX),
             rival: Mutex::new(None),
             archive: AtomicU32::new(0),
             appended: AtomicU32::new(0),
@@ -158,7 +161,10 @@ impl Watched {
     }
     fn events(&self, mut rows: Vec<Event>) -> Result<Vec<Event>> {
         let broken = self.unreadable.load(SeqCst);
-        if rows.iter().any(|event| event.ordinal == broken) {
+        let left = |left: usize| left.checked_sub(1);
+        if rows.iter().any(|event| event.ordinal == broken)
+            && self.failures.try_update(SeqCst, SeqCst, left).is_ok()
+        {
             return Err(StoreError::Backend("invalid stored JSON".into()));
         }
         let lost = self.lost.load(SeqCst);

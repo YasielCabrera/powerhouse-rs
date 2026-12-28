@@ -850,6 +850,12 @@ impl Reactor {
         Ok(known)
     }
 
+    /// Whether this store moved away before its groups got their rules. It takes
+    /// no change, so they never get them here.
+    pub(crate) async fn keeps_earlier_groups(&self) -> Result<bool> {
+        let (_, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
+        Ok(version <= Some(WITHOUT_GROUP_RULES) && self.store().moved_to().is_some())
+    }
     /// Convert the records of a version that kept every link inside its
     /// document, then those of its groups and the nodes of its drives, and then
     /// add the entries for pages. Each commit converts complete documents or
@@ -864,7 +870,8 @@ impl Reactor {
             let (revision, version) = self.record::<u32>(SETTINGS, RECORDS).await?;
             // A store that moved away takes no change. The replays after this
             // version change no format, so it answers as before.
-            if version >= Some(WITH_REPLACED) && self.store().moved_to().is_some() {
+            let known = version.is_some_and(|v| (WITH_REPLACED..=VERSION).contains(&v));
+            if known && self.store().moved_to().is_some() {
                 return Ok(());
             }
             if let Some(old @ (WITH_LINKS..=WITHOUT_GROUP_RULES)) = version {
