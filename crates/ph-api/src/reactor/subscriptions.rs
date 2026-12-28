@@ -35,14 +35,19 @@ fn job_changes(ctx: RequestContext, job_id: String) -> Events {
     // Another server can run the job, and it tells nobody about a job that
     // waits or fails. So this looks at the receipt.
     const LOOK: Duration = Duration::from_millis(250);
-    // A new document can become readable after the last event of its job.
+    // A new document can become readable after the last event of its job. But
+    // most jobs that nobody sees for a while do not exist or stay hidden, so
+    // each pause is longer than the one before.
     const UNSEEN: Duration = Duration::from_secs(1);
+    const LONGEST: Duration = Duration::from_secs(5);
     let shared = ctx.host.reactor.store().shared().is_some();
+    let first = if shared { LOOK } else { UNSEEN };
     // Before the job is read, so that no change between both is lost.
     let mut changes = ctx.host.reactor.subscribe();
     Box::pin(async_stream::try_stream! {
         let mut last: Option<JobStatus> = None;
         let mut change = None;
+        let mut pause = first;
         loop {
             ctx.valid()?;
             let job = ctx.view.job(&job_id).await?;
@@ -58,14 +63,22 @@ fn job_changes(ctx: RequestContext, job_id: String) -> Events {
                     }
                 }
             }
-            if shared {
-                ph_rt::time::sleep(LOOK).await;
-                continue;
-            }
             let next = next_status(&mut changes, &job_id);
             change = match last {
+                Some(_) if shared => {
+                    ph_rt::time::sleep(LOOK).await;
+                    None
+                }
                 Some(_) => next.await?,
-                None => ph_rt::time::timeout(UNSEEN, next).await.unwrap_or(Ok(None))?,
+                None => {
+                    let next = ph_rt::time::timeout(pause, next).await;
+                    let next = next.unwrap_or(Ok(None))?;
+                    pause = match next {
+                        Some(_) => first,
+                        None => LONGEST.min(pause * 2),
+                    };
+                    next
+                }
             };
         }
     })
