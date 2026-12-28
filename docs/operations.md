@@ -363,7 +363,7 @@ A restricted policy protects documents. It does not hide which software runs, be
 | The GraphQL schema of every graph | Yes | Yes | Yes | No |
 | The document models with their definitions | Yes | Yes | Yes | No |
 | Installed packages: name, version, document types, registry and time | Yes | Yes | Yes | No |
-| Version and Git commit, storage engine, number of sync channels, and defaults for new documents | Yes | Yes | Yes | No |
+| Version and Git commit, storage engine, number of sync channels, and defaults for a new document without a parent | Yes | Yes | Yes | No |
 | Whether workflows run | Yes | Yes | Yes | No |
 | The names and descriptions of the [MCP tools](#mcp-tools) | Yes | Yes | Yes | No |
 | The address and key that sign for workflows | No | No | No | No |

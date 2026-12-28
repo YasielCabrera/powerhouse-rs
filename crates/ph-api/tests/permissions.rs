@@ -1,7 +1,7 @@
 //! How the store keeps who may use each document.
 use crate::common;
 use anyhow::Result;
-use ph_api::{Host, Identity};
+use ph_api::{Api, Host, Identity, Request};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel,
 };
@@ -19,6 +19,7 @@ use watched::Watched;
 
 const OWNER: &str = "0x000000000000000000000000000000000000aaaa";
 const GUEST: &str = "0x000000000000000000000000000000000000bbbb";
+const ADMIN: &str = "0x000000000000000000000000000000000000cccc";
 const SETTINGS: &str = "switchboard.authorization";
 const DOCUMENTS: &str = "switchboard.permissions";
 
@@ -41,6 +42,91 @@ fn login_with(host: &Host, app: &AppKey) -> Result<Identity> {
     };
     host.credentials.grant(&claims, None)?;
     host.authenticate(Some(&app.bearer(OWNER, "eip155", 1, now, 3600, None)?))
+}
+
+fn login_as(host: &Host, address: &str) -> Result<Identity> {
+    let app = AppKey::generate();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let claims = Claims {
+        address: address.into(),
+        app_key: app.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    host.credentials.grant(&claims, None)?;
+    host.authenticate(Some(&app.bearer(address, "eip155", 1, now, 3600, None)?))
+}
+
+/// The code of the error, or the answer.
+async fn ask(api: &Api, who: &Identity, query: &str) -> Result<Value> {
+    let answer = json!(api.execute("r", who.clone(), Request::new(query)).await?);
+    Ok(match answer["errors"][0]["extensions"].get("code") {
+        Some(code) => code.clone(),
+        None => answer["data"].clone(),
+    })
+}
+
+#[tokio::test]
+async fn a_caller_lists_the_sync_holds_of_a_channel_of_its_own() -> Result<()> {
+    let reactor = common::memory(ph_examples::registry()?)?;
+    let policy = AuthorizationPolicy::DocumentPermissions;
+    let auth = Authorization::new(policy, [ADMIN.into()], false);
+    let host = Host::new(reactor, auth, Credentials::default());
+    let [owner, guest, admin] = [OWNER, GUEST, ADMIN].map(|who| login_as(&host, who));
+    let (owner, guest, admin) = (owner?, guest?, admin?);
+    let drive = host.request(owner.clone());
+    let drive = drive.create(ph_examples::DRIVE, Creation::default());
+    let drive = drive.await?.header.id;
+    let nobody = Identity::default();
+    for (name, who) in [("own", &owner), ("other", &guest), ("open", &nobody)] {
+        let touch = serde_json::from_value(json!({
+            "id":name,"name":name,"collectionId":format!("drive.main.{drive}"),
+            "filter":{"documentId":[],"scope":[],"branch":"main"},
+            "sinceTimestampUtcMs":"0","manifest":null
+        }))?;
+        host.sync.touch(&who.subject(), touch).await?;
+    }
+    let api = Api::new(host)?;
+    let all = "{syncHolds{documentId}}";
+    let of = |name: &str| format!(r#"{{syncHolds(remoteName:"{name}"){{documentId}}}}"#);
+    let none = json!({"syncHolds":[]});
+    assert_eq!(ask(&api, &owner, &of("own")).await?, none);
+    assert_eq!(ask(&api, &guest, &of("other")).await?, none);
+    for query in [all.to_owned(), of("own"), of("open"), of("missing")] {
+        assert_eq!(ask(&api, &admin, &query).await?, none, "{query}");
+        assert_eq!(ask(&api, &guest, &query).await?, "FORBIDDEN", "{query}");
+        assert_eq!(ask(&api, &nobody, &query).await?, "FORBIDDEN", "{query}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_defaults_for_a_new_document_need_a_parent_that_the_caller_can_read() -> Result<()> {
+    let host = open(&(Arc::new(MemoryStore::default()) as Arc<dyn Store>))?;
+    host.recover().await?;
+    let owner = login(&host)?;
+    let drive = host.request(owner.clone());
+    let drive = drive.create(ph_examples::DRIVE, Creation::default());
+    let drive = drive.await?.header.id;
+    host.edit_permissions(|all| all.set_protected(&drive, true))
+        .await?;
+    let api = Api::new(host)?;
+    let below =
+        |id: &str| format!(r#"{{createDefaults(parentIdOrSlug:"{id}"){{signaturePolicy}}}}"#);
+    let given = json!({"createDefaults":{"signaturePolicy":"v2-required"}});
+    let nobody = Identity::default();
+    let whole = "{createDefaults{signaturePolicy}}";
+    assert_eq!(ask(&api, &nobody, whole).await?, given);
+    assert_eq!(ask(&api, &owner, &below(&drive)).await?, given);
+    for (who, id) in [
+        (&nobody, &*drive),
+        (&nobody, "missing"),
+        (&owner, "missing"),
+    ] {
+        assert_eq!(ask(&api, who, &below(id)).await?, "FORBIDDEN", "{id}");
+    }
+    Ok(())
 }
 
 #[tokio::test]

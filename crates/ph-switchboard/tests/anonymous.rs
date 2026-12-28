@@ -296,8 +296,6 @@ const PUBLIC: &[&str] = &[
     "inspection.inspection.info.syncChannels",
     "inspection.inspection.info.workflows",
     "inspection.inspection.loadsModelsOnDemand",
-    "r.createDefaults.protocolVersions.base-reducer",
-    "r.createDefaults.signaturePolicy",
     "sync-admin._ready",
     "system.system.gitHash",
     "system.system.version",
@@ -342,7 +340,6 @@ const UNUSED: &[&str] = &[
     "r.driveDescendants",
     "r.driveNode",
     "r.driveNodes",
-    "r.syncHolds",
     "reactor-drive-nodes.reactorDrive",
     "reactor-drive-nodes.reactorDriveDescendants",
     "reactor-drive-nodes.reactorDriveNode",
@@ -370,6 +367,12 @@ async fn a_restricted_server_tells_everybody_only_these_fields() -> Result<()> {
         let mut other = anonymous.errors.clone();
         other.retain(|_, code| !refusals.contains(&code.as_str()));
         assert_eq!(list(other.keys()), OTHER_ERRORS);
+
+        // The query above names a parent that is hidden.
+        let defaults = "{createDefaults{signaturePolicy}}";
+        let defaults = ask(&server.server, "/r", defaults, None).await?;
+        let policy_of = &defaults["data"]["createDefaults"]["signaturePolicy"];
+        assert!(policy_of.is_string(), "{defaults}");
 
         // The same queries do return the document to somebody who may read it.
         let admin = read(&server, Some(&server.admin)).await?;
