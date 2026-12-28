@@ -45,7 +45,7 @@ async function run(script, env, passes, person) {
 const undo = [];
 /** A service on this computer. `answer` returns a status and a body. */
 async function service(answer) {
-  const server = createServer(async (req, res) => {
+  const server = createServer({ keepAliveTimeout: 0 }, async (req, res) => {
     let body = "";
     for await (const part of req) body += part;
     const url = new URL(req.url, "http://service");

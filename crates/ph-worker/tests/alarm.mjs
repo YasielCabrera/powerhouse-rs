@@ -206,24 +206,27 @@ const hook = renown(async (url, address, authorization) => {
 /** A peer whose requests reach the server slowly. */
 async function behind(target, before, run) {
   const seen = [];
-  const server = createServer(async (asked, answer) => {
-    const body = Buffer.concat(await asked.toArray());
-    const push = body.includes("pushSyncEnvelopes");
-    const sent = request(target() + asked.url, {
-      method: asked.method,
-      headers: { ...asked.headers, host: new URL(target()).host },
-    });
-    sent.on("error", () => answer.destroy());
-    sent.on("response", (got) => {
-      if (push) seen.push(got.statusCode);
-      answer.writeHead(got.statusCode, got.headers);
-      got.pipe(answer);
-    });
-    sent.write(body.subarray(0, body.length / 2));
-    if (push) await delay(SLOW);
-    if (push) before();
-    sent.end(body.subarray(body.length / 2));
-  });
+  const server = createServer(
+    { keepAliveTimeout: 0 },
+    async (asked, answer) => {
+      const body = Buffer.concat(await asked.toArray());
+      const push = body.includes("pushSyncEnvelopes");
+      const sent = request(target() + asked.url, {
+        method: asked.method,
+        headers: { ...asked.headers, host: new URL(target()).host },
+      });
+      sent.on("error", () => answer.destroy());
+      sent.on("response", (got) => {
+        if (push) seen.push(got.statusCode);
+        answer.writeHead(got.statusCode, got.headers);
+        got.pipe(answer);
+      });
+      sent.write(body.subarray(0, body.length / 2));
+      if (push) await delay(SLOW);
+      if (push) before();
+      sent.end(body.subarray(body.length / 2));
+    },
+  );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   try {

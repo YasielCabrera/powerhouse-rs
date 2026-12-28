@@ -17,18 +17,21 @@ async function provider() {
   const seen = [];
   let release;
   const released = new Promise((done) => (release = done));
-  const server = createServer(async (request, answer) => {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(chunk);
-    const known = request.headers.authorization === `Bearer ${KEY}`;
-    if (request.url !== "/chat/completions")
-      return answer.writeHead(known ? 200 : 401).end("{}");
-    seen.push({ known, body: JSON.parse(Buffer.concat(chunks)) });
-    answer.writeHead(200, { "content-type": "text/event-stream" });
-    answer.write(PIECES[0]);
-    await released;
-    answer.end(PIECES[1]);
-  });
+  const server = createServer(
+    { keepAliveTimeout: 0 },
+    async (request, answer) => {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const known = request.headers.authorization === `Bearer ${KEY}`;
+      if (request.url !== "/chat/completions")
+        return answer.writeHead(known ? 200 : 401).end("{}");
+      seen.push({ known, body: JSON.parse(Buffer.concat(chunks)) });
+      answer.writeHead(200, { "content-type": "text/event-stream" });
+      answer.write(PIECES[0]);
+      await released;
+      answer.end(PIECES[1]);
+    },
+  );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return {

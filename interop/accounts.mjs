@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { parentPort, workerData } from "node:worker_threads";
 
 const { first, second, flags } = workerData;
-const server = createServer((request, answer) => {
+const server = createServer({ keepAliveTimeout: 0 }, (request, answer) => {
   const asked = new URL(request.url, "http://x").searchParams.get("address");
   const found =
     second.address.toLowerCase() === asked?.toLowerCase() ? second : first;

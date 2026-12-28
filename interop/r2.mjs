@@ -197,30 +197,35 @@ const METHODS = [
 export async function bucket(folder, name) {
   const objects = new Objects(folder);
   const word = randomUUID();
-  const server = createServer(async (request, response) => {
-    try {
-      if (request.headers["x-bucket-word"] !== word)
-        throw new Refusal(403, 10003, "This bucket is not for you.");
-      const [order, body] = await read(request);
-      if (!METHODS.includes(order.method))
-        throw new Refusal(501, 10001, `Unknown method ${order.method}.`);
-      const [answer, bytes] = await objects[order.method](order, body);
-      const text = Buffer.from(JSON.stringify(answer));
-      response.setHeader("cf-r2-metadata-size", text.length);
-      response.setHeader(
-        "content-length",
-        text.length + Number((bytes && answer.range.length) ?? 0),
-      );
-      response.write(text);
-      if (bytes) await pipeline(bytes, response);
-      else response.end();
-    } catch (error) {
-      if (response.headersSent) return void response.destroy();
-      const { status = 500, code: v4code = 10001, message } = error;
-      const failure = JSON.stringify({ version: 1, v4code, message });
-      response.writeHead(status, { "cf-r2-error": failure }).end();
-    }
-  });
+  // workerd keeps an idle connection, so a server that closes it can break the
+  // next request.
+  const server = createServer(
+    { keepAliveTimeout: 0 },
+    async (request, response) => {
+      try {
+        if (request.headers["x-bucket-word"] !== word)
+          throw new Refusal(403, 10003, "This bucket is not for you.");
+        const [order, body] = await read(request);
+        if (!METHODS.includes(order.method))
+          throw new Refusal(501, 10001, `Unknown method ${order.method}.`);
+        const [answer, bytes] = await objects[order.method](order, body);
+        const text = Buffer.from(JSON.stringify(answer));
+        response.setHeader("cf-r2-metadata-size", text.length);
+        response.setHeader(
+          "content-length",
+          text.length + Number((bytes && answer.range.length) ?? 0),
+        );
+        response.write(text);
+        if (bytes) await pipeline(bytes, response);
+        else response.end();
+      } catch (error) {
+        if (response.headersSent) return void response.destroy();
+        const { status = 500, code: v4code = 10001, message } = error;
+        const failure = JSON.stringify({ version: 1, v4code, message });
+        response.writeHead(status, { "cf-r2-error": failure }).end();
+      }
+    },
+  );
   server.requestTimeout = 0;
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   const address = `127.0.0.1:${server.address().port}`;
