@@ -1,12 +1,12 @@
 # Run a Switchboard in a Durable Object
 
-[ph-worker](../crates/ph-worker) is a Switchboard for Cloudflare Workers. One Durable Object is one server, and [several can be one too](#several-objects): the program runs as WebAssembly in the object, and its documents are in the SQLite database of the object. This guide first runs it on your own computer in `workerd`, the open source runtime of Cloudflare Workers, without an account. Then it [deploys it](#deploy-it).
+[ph-worker](../crates/ph-worker) is a Switchboard for Cloudflare Workers. One Durable Object is one server, and [several can be one too](#several-objects): the program runs as WebAssembly in the object, and its documents are in the SQLite database of the object. **Begin with [Choose where a server runs](serverless.md).** That page compares the Worker with the other servers, leads you through the first deployment, and lists the daily tasks and the errors. This guide has the details of each part.
 
-**It is not ready for production yet.** It was only tested in `workerd` on one computer and never on a real account. [Some work does not run yet](#what-does-not-work-yet), and the settings and the data can still change without a way to move them.
+**It is not ready for production yet**, and it has [never run on a real account](serverless.md#what-nobody-has-tried-yet). [Some work does not run yet](#what-does-not-work-yet), and the settings and the data can still change without a way to move them.
 
 ## Start it
 
-Install the tools of the [qualification guide](qualification.md#reproduce-the-checks). `wasm-bindgen` must have the version in `Cargo.lock`. The build also compiles C, so it needs a `clang` that can write WebAssembly. The one of Linux distributions and of Homebrew (`brew install llvm`) can, and the one of Xcode cannot. The build looks for it, and `CC_wasm32_unknown_unknown` names another one. Then run this from the root of the repository:
+This runs the server from a checkout, in `workerd`, the open source runtime of Cloudflare Workers. It needs no account and no project. Install the tools of the [qualification guide](qualification.md#reproduce-the-checks). `wasm-bindgen` must have the version in `Cargo.lock`. The build also compiles C, so it needs a `clang` that can write WebAssembly. The one of Linux distributions and of Homebrew (`brew install llvm`) can, and the one of Xcode cannot. The build looks for it, and `CC_wasm32_unknown_unknown` names another one. Then run this from the root of the repository:
 
 ```sh
 npm ci --ignore-scripts
@@ -30,18 +30,9 @@ The first start creates a signing key in `key.json` in the folder of the data. I
 
 ## Deploy it
 
-`ph-rs cloud` makes a small project for a deployment, runs it on your computer, and deploys it to your Cloudflare account. The project has settings and no code of the server, which comes from an npm package. So it needs Node 24 and [`ph-rs`](install.md), but no Rust.
+`ph-rs cloud` makes a small project for a deployment, runs it on your computer, and deploys it to your Cloudflare account. The project has settings and no code of the server, which comes from an npm package. So it needs Node 24 and [`ph-rs`](install.md), but no Rust. [The first deployment](serverless.md#the-first-deployment) has the commands in their order. This part describes what each of them does.
 
-**The npm package is not published yet**, and so there is no public template and no button either. Until then, build the package in a checkout of this repository, with the tools of [Start it](#start-it), and name the file with `--server`:
-
-```sh
-npm run build:worker
-npm run pack:worker        # prints the path of the .tgz file
-
-ph-rs cloud init notes --server powerhousedao-ph-worker-0.1.0.tgz
-ph-rs cloud dev notes
-ph-rs cloud deploy notes
-```
+**The npm package is not published yet**, and so there is no public template and no button either. Until then, you build the package yourself and name the file with `--server`.
 
 **No command was tested on a real account.** The tests use the real `wrangler`, the tool of Cloudflare, only without an account, and a false one that records its calls.
 
@@ -102,7 +93,7 @@ ph-rs cloud rollback notes
 `rollback` deploys the version before the present one again, with the settings that it had. `--to VERSION` takes an earlier one from `deployments.json`. What happens to the store depends on the change:
 
 - **The version before can read the store.** Then the store stays as it is, and nobody loses an edit.
-- **It cannot read the store.** With [several objects](#several-objects), the command stops here, because they cannot go back to one moment. With one, the whole store goes back to the moment before the upload, with the [point-in-time recovery](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api) of the platform. **Everything that people changed since then is lost.** The command names the moment and asks. `--yes` does not agree to that, only `--lose-newer-edits` does. The platform keeps 30 days. The server is closed until the earlier version is ready.
+- **It cannot read the store.** [Several objects](#several-objects) cannot go back to one moment. The server is then closed and the command says so, and `ph-rs cloud deploy` opens it again. With one object, the whole store goes back to the moment before the upload, with the [point-in-time recovery](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api) of the platform. **Everything that people changed since then is lost.** The command names the moment and asks. `--yes` does not agree to that, only `--lose-newer-edits` does. The platform keeps 30 days. The server is closed until the earlier version is ready.
 
 For the second case, the command first deploys the present version with the variable `PH_RETURN_TO`. The object then starts no server. It tells the platform the moment, and answers every request with status 503 and the code `SERVER_RETURNS`. Only then the command deploys the earlier version. If it stops in between, run it again. As soon as the earlier version runs, a second run does not take the store back again. A server whose store [moved away](operations.md#move-a-server-to-a-worker-or-back) does not go back: another server has the store now, and both would take changes. Then run `ph-rs cloud deploy`, which opens it as it was. The log has the bookmark of the store before the return, for a person who has to undo it.
 
@@ -342,7 +333,7 @@ A request can also get one of these answers:
 
 **Each object checks each request itself**, with the credential of the caller, also if another object sent it. The objects ask each other only over a method that the platform gives to no client.
 
-- An object reads a [group](permissions.md) from the first one when a decision needs it, and asks again after 2 seconds. **So a member that you remove loses access everywhere within about 2 seconds.** The same holds for a credential that you revoke.
+- An object reads a [group](operations.md#change-a-group) from the first one when a decision needs it, and asks again after 2 seconds. **So a member that you remove loses access everywhere within about 2 seconds.** The same holds for a credential that you revoke.
 - Without an answer of the first object, the others refuse everything that needs a group or a stored credential. The rest goes on.
 - You change a group only without a drive in the request. The other objects have a hidden copy.
 - Objects without requests ask nothing, and can sleep.

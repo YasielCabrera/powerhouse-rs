@@ -236,4 +236,31 @@ Each link opens the implementation. Internal database keys, service handles, sch
 - **Network changes** need both peer roles and an old peer. Keep tests for missing replies, stale acknowledgements, denial and replay. A change to a wire rule needs a reviewed new contract release.
 - **Application capabilities** belong behind a public client or service boundary. A resolver, processor, editor or assistant tool has only the capabilities its host exposes. Test with denied data as well as an administrator.
 
+## Rules for code that runs in a Worker
+
+[A Switchboard in a Durable Object](worker.md) has the same crates as a native server, but other rules. They hold for everything that `ph-worker` compiles.
+
+- **The clock stands still while code runs.** It moves only when the code waits for something outside, such as a request to another server. So measure nothing with it, and never write a loop that ends at a time.
+- **Give a turn to others by amount, not by time.** Count items or bytes, and call `ph_rt::yield_now` after some of them. A [duty](../crates/ph-rt/src/duty.rs) counts its work with its `Budget`.
+- **A panic ends the object, and not only its request.** All other requests of this moment end too. Return an error for everything that data or a client can cause.
+- **There are no files, no threads and no processes.** Everything runs on one thread, so a long calculation stops all others. What needs a disk or a process belongs behind the feature `native`.
+- **Read pages, not lists.** The object has 128 MB of memory, and WebAssembly never gives memory back. A store can have millions of rows, so read some of them, use them, and drop them before the next ones. Limit a page by its bytes if a row can be large.
+- **The object can end at each `await`.** Put what belongs together into one commit. Everything else has to begin again without harm.
+
+### Lists to keep up to date
+
+The compiler does not see that one of these lists misses an entry. Read this table when you add something of its first column.
+
+| You add | Change this list | Without it |
+| --- | --- | --- |
+| A record in a new namespace that a start writes into an empty store | `START` in [`restore.rs`](../crates/ph-worker/src/restore.rs) | A new server refuses a restore, because its store does not look empty |
+| Something that keeps its place in the log of operations | `READERS` in [`segments.rs`](../crates/ph-switchboard/src/segments.rs). Its comment names the readers that need no entry | Operations move into files before the reader had them. It still gets them, but slower |
+| A record that the program writes about itself, and that is no data of a user | `PROGRAM` in [`moved.rs`](../crates/ph-store/src/moved.rs) | A server on a store that moved away fails when it writes the record |
+| A record that is only right for this one store | `stays` in the same file | A backup or a move takes it to another server |
+| Something that belongs to a document or a drive, and is stored outside of its history | `Moves::list` in [`moves.rs`](../crates/ph-switchboard/src/moves.rs). Copy it with the drive, or refuse the move | It stays in the old object when the drive moves, and is lost |
+| A file that the server gives to a browser | `files()` in [`build.mjs`](../crates/ph-worker/js/build.mjs), and `OWN` in [`site.mjs`](../crates/ph-worker/js/site.mjs) for a server with a prefix | The Worker answers 404 for it |
+| A migration of the SQLite store | `store` in the [`package.json`](../crates/ph-worker/npm/package.json) of the Worker: the name, `slow` for one that converts records, and `reads` if older versions cannot read the result. A test of `ph-cli` compares them | `ph-rs cloud` says that an update does not change the store |
+| Another header or order between the Worker in front and the object | `VERSION` of `ph-calls` in [`worker.mjs`](../crates/ph-worker/js/worker.mjs). Each side has to understand this version and the one before. A method has no version, so keep its arguments and its result, and add another method instead | During an update, both versions run at the same time, and requests between them fail |
+| An argument in GraphQL with the ID or the slug of a document | `DOCUMENTS` in [`names.rs`](../crates/ph-api/src/objects/names.rs). The lists after it are for content, graphs and fields that need the first object or all of them | With several objects, the request goes to an object that does not have the document |
+
 Continue with [building an application](applications.md), [running a package across languages](packages.md) or [operating a deployment](operations.md).

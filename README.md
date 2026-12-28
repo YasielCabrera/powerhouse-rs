@@ -70,7 +70,7 @@ Add to the project later with `ph-rs generate document-model`, `editor`, `web-ed
 | Find a setting or an environment variable | [Settings](docs/settings.md) |
 | Find the cause of a problem | [Troubleshooting](docs/troubleshooting.md) |
 | Run a server in a container | [Deployment guide](docs/deployment.md) and [compose file](docker/compose.yml) |
-| Try a server in a Cloudflare Durable Object, on your computer or in your account | [Worker guide](docs/worker.md) |
+| Choose where a server runs, or start one in a Cloudflare Worker | [Hosts of a server](docs/serverless.md) and [Worker guide](docs/worker.md) |
 | Add a runtime or database | [Implementation map](docs/implementation.md) and [portable contracts](contracts/README.md) |
 | Run the compatibility suite | [Qualification guide](docs/qualification.md) and [runner](scripts/verify.mjs) |
 

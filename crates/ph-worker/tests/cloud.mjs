@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { pack } from "../js/pack.mjs";
@@ -117,6 +117,19 @@ async function got(url) {
   const { status, headers } = answer;
   return { status, headers, text: await answer.text() };
 }
+/** The commands of the first deployment in the guide, without `ph-rs`. */
+function guide() {
+  const text = readFileSync(join(root, "docs/serverless.md"), "utf8");
+  const [, part] = text.split(/^## The first deployment$/m);
+  const lines = part
+    .split(/^## /m)[0]
+    .replace(/\\\r?\n/g, " ")
+    .split("\n");
+  const words = lines.map((line) => line.trim().split(/\s+/));
+  return words
+    .filter(([first]) => first === "ph-rs")
+    .map((all) => all.slice(1));
+}
 async function step(name, run) {
   const start = Date.now();
   await run();
@@ -127,24 +140,34 @@ try {
   let file;
   const notes = join(work, "notes");
   const template = join(work, "template");
+  // A person types these, so the test runs them as they are in the guide.
+  const [init, dev, dryRun] = guide();
+  assert.deepEqual(
+    [init, dev, dryRun].map((all) => [...all.slice(0, 3), all.at(-1)]),
+    [
+      ["cloud", "init", "notes", `0x${"1".repeat(40)}`],
+      ["cloud", "dev", "notes", "notes"],
+      ["cloud", "deploy", "notes", "--dry-run"],
+    ],
+  );
   await step("The package", () => (file = pack(true)));
+  assert.equal(basename(init[4]), basename(file), "the guide has another name");
 
   await step("init, and dev with the packages that it installs", async () => {
     await run(
       work,
       command,
-      ...["cloud", "init", notes, "--server", file],
-      ...["--url", "https://notes.example.org"],
-      ...["--admin", `0x${"1".repeat(40)}`],
+      ...init.map((word) => (word.endsWith(".tgz") ? file : word)),
     );
     await connect(notes);
     const port = await freePort();
-    const args = ["cloud", "dev", notes, "--port", port];
+    const args = [...dev, "--port", port];
     const code = await serve(work, port, command, args, async (url) => {
       const ready = await fetch(url + "/ready");
       assert.equal(ready.status, 200, await ready.text());
       const page = await fetch(url, { headers: { accept: "text/html" } });
       assert.match(await page.text(), /main\.js/);
+      assert.equal((await got(url + "/explorer")).status, 200);
       const policy = page.headers.get("content-security-policy");
       assert.match(policy, /script-src 'self'/);
       // The platform answers these. The rules of its headers are ours.
@@ -187,9 +210,7 @@ try {
   await step("deploy --dry-run", async () => {
     // This environment would be another Worker, and wrangler does not know it.
     writeFileSync(join(notes, ".env"), "CLOUDFLARE_ENV=other\n");
-    const plan = JSON.parse(
-      await run(work, command, "cloud", "deploy", notes, "--dry-run"),
-    );
+    const plan = JSON.parse(await run(work, command, ...dryRun));
     assert.equal(plan.domain, "notes.example.org");
     assert.equal(plan.connect.files, 2);
     // wrangler without `ph-rs` must not upload the files of an older ZIP.
