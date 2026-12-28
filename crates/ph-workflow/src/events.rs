@@ -11,7 +11,7 @@ use anyhow::{Context, ensure};
 use ph_api::RequestContext;
 use ph_extensions::{Delivery, Processor};
 use ph_sdk::{
-    DOCUMENT, Document, DocumentKey, Filter, GLOBAL,
+    DOCUMENT, DocumentKey, GLOBAL,
     reactor::{event_row, is_outage},
 };
 use ph_store::Commit;
@@ -200,19 +200,10 @@ impl Processor for DocumentFeed {
     }
 }
 
-/// The folder of a node that the state of this drive names.
-async fn declared(
-    ctx: &RequestContext,
-    drive: &DocumentKey,
-    id: &str,
-) -> Result<Option<Option<String>>> {
-    let Some(pages) = ctx.drive_pages(drive).await? else {
-        return Ok(None);
-    };
-    Ok(pages.declared(id).await?.map(|node| node.parent_folder))
-}
-
 const DOCUMENT_DRIVE: &str = ph_sdk::system_models::document_drive::ID;
+/// How far from the creation or the deletion of a document its drive can name
+/// it. The operations of one command are next to each other in the log.
+const NEAR: u32 = 32;
 
 impl Feed {
     async fn context(&self) -> Result<RequestContext> {
@@ -251,6 +242,7 @@ impl Feed {
         &self,
         ctx: &RequestContext,
         key: &DocumentKey,
+        ordinal: u64,
     ) -> Result<(Option<String>, Option<String>)> {
         let mut linked = None;
         for link in ctx.sources(key).await? {
@@ -273,41 +265,31 @@ impl Feed {
         if let Some(parent) = linked {
             return Ok(parent);
         }
-        // The state of this model can name a file without a relationship.
-        let filter = Filter {
-            branch: Some(key.branch.clone()),
-            document_type: Some(DOCUMENT_DRIVE.into()),
-            scopes: Some(vec![DOCUMENT.into()]),
-            ..Default::default()
-        };
-        let (mut first, mut start) = (None, 0);
-        loop {
-            let page = Box::pin(ctx.find_page(&filter, start..start + 64));
-            let (drives, next) = page.await?;
-            for Document { header, .. } in drives {
-                let folder = match Box::pin(declared(ctx, &header.key(), &key.document_id)).await {
-                    Err(error) if is_outage(&error) => return Err(error),
-                    // One damaged node does not hide the others.
-                    Err(_) => {
-                        let drive = ctx.get_bare(&header.key()).await?;
-                        drive.and_then(|drive| {
-                            let mut nodes = drive.state[GLOBAL]["nodes"].as_array()?.iter();
-                            let node = nodes.find(|node| node["id"] == key.document_id)?;
-                            Some(node["parentFolder"].as_str().map(str::to_owned))
-                        })
-                    }
-                    Ok(folder) => folder,
-                };
-                if let Some(folder) = folder {
-                    // The oldest drive, if several of them name the file.
-                    let found = (header.created_at_utc_iso, header.id, folder);
-                    first = Some(first.map_or(found.clone(), |old| found.min(old)));
-                }
+        // This model can name a file without a relationship. As in TypeScript,
+        // only the operations next to this one tell it, and no drive is read.
+        let start = ordinal.saturating_sub(u64::from(NEAR) + 1);
+        let near = self.engine.store.feed(start, 2 * NEAR).await?;
+        for event in near.iter().rev() {
+            if event.stream.branch != key.branch
+                || event.stream.scope != GLOBAL
+                || event.payload["documentType"] != DOCUMENT_DRIVE
+            {
+                continue;
             }
-            let Some(next) = next else { break };
-            start = next;
+            let row = event_row(event)?;
+            let op = &row.operation;
+            let names = matches!(op.action.kind.as_str(), "ADD_FILE" | "DELETE_NODE")
+                && op.action.input["id"] == key.document_id;
+            if names
+                && op.error.is_none()
+                && op.denied_reason.is_none()
+                && ctx.may_deliver(&row).await?
+            {
+                let folder = op.action.input["parentFolder"].as_str().map(str::to_owned);
+                return Ok((Some(event.stream.document_id.clone()), folder));
+            }
         }
-        Ok(first.map_or((None, None), |(_, id, folder)| (Some(id), folder)))
+        Ok((None, None))
     }
 }
 #[ph_rt::async_trait]
@@ -412,7 +394,7 @@ impl Processor for Feed {
         }
         let mut name = input["name"].as_str().map(str::to_owned);
         let (document_type, drive_id, parent) = if on_document {
-            let (drive, parent) = self.parent(&ctx, key).await?;
+            let (drive, parent) = self.parent(&ctx, key, event.ordinal).await?;
             (Some(ty.to_owned()), drive, parent)
         } else {
             let target = DocumentKey::new(id, &key.branch);
