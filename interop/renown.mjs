@@ -149,9 +149,14 @@ try {
       );
       // A local grant cannot override the configured external authority.
       await host.call("enroll", { credential });
-      for (mode of ["outage", "invalid"]) {
+      // Nobody can say during an outage that the bearer is wrong.
+      for (const [state, status] of [
+        ["outage", 503],
+        ["invalid", 401],
+      ]) {
+        mode = state;
         await invalidate();
-        assert.equal((await query()).status, 401);
+        assert.equal((await query()).status, status);
       }
       mode = "normal";
       await invalidate();
