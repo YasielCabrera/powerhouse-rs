@@ -1,7 +1,7 @@
 //! Which documents name which files. The index follows the log, so nobody
 //! replays a document to find its files.
 //!
-//! It has every operation that was stored without an error, also after an undo,
+//! It has every operation that was accepted without an error, also after an undo,
 //! as in TypeScript. It keeps where the name is in the input, and the models
 //! decide at each read whether that place is an `AttachmentRef`. So a model can
 //! come or change later. `ph_reactor::files` has the names of its records, and
@@ -221,7 +221,8 @@ fn collect(events: &[Event], found: &mut Found) {
         let action = &operation["action"];
         let mut places = BTreeMap::new();
         // The addresses of files only know the main branch.
-        if event.stream.branch == MAIN && operation["error"].is_null() {
+        let accepted = operation["error"].is_null() && operation["deniedReason"].is_null();
+        if event.stream.branch == MAIN && accepted {
             references(&action["input"], &mut vec![], &mut places);
         }
         let signer = &action["context"]["signer"];

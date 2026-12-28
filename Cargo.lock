@@ -5525,6 +5525,7 @@ dependencies = [
  "ph-identity",
  "ph-rt",
  "ph-sdk",
+ "ph-signing",
  "ph-store",
  "ph-sync",
  "ph-wire",
