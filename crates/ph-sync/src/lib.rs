@@ -2,7 +2,7 @@
 //! local events. An incoming page is durably staged before invoking Reactor.
 //! Acknowledgements are advanced only after durable job completion.
 mod health;
-pub use health::Health;
+pub use health::{Health, connection};
 mod inbox;
 mod intake;
 pub use intake::{Intake, Place, Rows};
@@ -13,6 +13,7 @@ pub use moves::{Peers, door};
 mod outbox;
 mod purge;
 mod quarantine;
+pub use purge::Unconfirmed;
 pub use quarantine::Remedy;
 mod received;
 mod repair;

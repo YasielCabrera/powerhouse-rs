@@ -1,5 +1,5 @@
 //! How the exchanges with each remote went since this process started.
-use crate::SyncManager;
+use crate::{Role, SyncManager};
 use std::sync::MutexGuard;
 
 /// Times are in milliseconds since 1970.
@@ -15,6 +15,19 @@ pub struct Health {
     pub requires_auth: bool,
     /// Pushes that failed after the last one that arrived.
     pub push_failures: u64,
+}
+
+/// The state of the connection in the words of TypeScript. `exchanged` is
+/// whether the channel ever had an exchange.
+pub fn connection(role: Role, exchanged: bool, health: Option<&Health>) -> &'static str {
+    match (role, health) {
+        (Role::Serve, _) if exchanged => "connected",
+        (Role::Serve, _) => "connecting",
+        (Role::Request, None) => "disconnected",
+        (Role::Request, Some(h)) if h.failures > 0 => "error",
+        (Role::Request, Some(h)) if h.last_success_at.is_some() => "connected",
+        (Role::Request, Some(_)) => "connecting",
+    }
 }
 
 type All = std::collections::BTreeMap<String, Health>;

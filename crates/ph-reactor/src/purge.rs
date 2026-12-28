@@ -57,6 +57,10 @@ pub struct PurgeRecord {
     /// Historical collection membership, including a node removed before
     /// the logical delete. No old state, operations or attachment bytes.
     pub collections: BTreeSet<String>,
+    /// How many operations this store deleted. An earlier version did not
+    /// count them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operations: Option<u64>,
 }
 impl PurgeRecord {
     pub fn document_id(&self) -> &str {
@@ -248,6 +252,7 @@ impl Reactor {
             marker: operation.clone(),
             source_peer: Some(channel.to_owned()),
             collections: BTreeSet::from([drive.to_owned()]),
+            operations: None,
         };
         self.erase(id, &PurgeOptions::default(), Some(record)).await
     }
@@ -266,6 +271,7 @@ impl Reactor {
             marker: operation.clone(),
             source_peer: None,
             collections: drives,
+            operations: None,
         };
         let options = PurgeOptions::default();
         let record = self.erase(id, &options, Some(record)).await?;
@@ -509,8 +515,10 @@ impl Reactor {
                 marker,
                 collections,
                 source_peer: None,
+                operations: None,
             }
         };
+        record.operations = Some(count);
         if let Some(watcher) = self.0.erasure.get() {
             watcher.erase(id, &branches, &mut batch).await?;
         }

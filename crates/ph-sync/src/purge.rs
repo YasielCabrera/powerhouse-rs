@@ -4,7 +4,38 @@ use ph_reactor::PurgeRecord;
 use ph_wire::{DOCUMENT, HoldReason, Refusal};
 use std::{collections::BTreeSet, sync::Arc};
 
+/// A peer that did not confirm the deletion or the erasure of a document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unconfirmed {
+    /// The key of the channel in the store.
+    pub channel: String,
+    pub id: String,
+    pub name: String,
+    /// The state of the connection, or `held` if this peer cannot take the
+    /// change.
+    pub state: &'static str,
+    /// In milliseconds since 1970.
+    pub last_exchange_at: Option<i64>,
+    /// It refused the marker of the erasure.
+    pub refused: bool,
+}
+
 impl SyncManager {
+    fn unconfirmed(&self, ch: &Channel, id: &str) -> Unconfirmed {
+        let health = self.health(&ch.id);
+        let exchanged = ch.last_exchange_at.is_some();
+        Unconfirmed {
+            channel: ch.storage_key(),
+            id: ch.id.clone(),
+            name: ch.name.clone(),
+            state: match ch.holds.contains_key(id) {
+                true => "held",
+                false => crate::connection(ch.role, exchanged, health.as_ref()),
+            },
+            last_exchange_at: ch.last_exchange_at,
+            refused: ch.marker_refusals.contains(id),
+        }
+    }
     /// Accept network erasure only under an explicit app-key trust policy.
     /// A normal app key or authenticated API request alone is insufficient.
     pub fn with_purge_authorities(
@@ -54,7 +85,7 @@ impl SyncManager {
 
     /// Used by the erasure scheduler to retain the channel and permission
     /// rows until each eligible peer confirms, or a host grace period ends.
-    pub async fn marker_pending(&self, id: &str) -> Result<Vec<String>> {
+    pub async fn marker_pending(&self, id: &str) -> Result<Vec<Unconfirmed>> {
         let Some(record) = self.reactor.marker(id).await? else {
             anyhow::bail!("PurgeMarkerNotFoundError")
         };
@@ -63,7 +94,7 @@ impl SyncManager {
             .await?
             .iter()
             .filter(|ch| self.relevant(ch, &record) && !ch.marker_acks.contains_key(id))
-            .map(Channel::storage_key)
+            .map(|ch| self.unconfirmed(ch, id))
             .collect())
     }
 
@@ -176,7 +207,7 @@ impl SyncManager {
 impl SyncManager {
     /// Has every previously-bound peer had a chance to consume this delete?
     /// Never substitute the feed high-water mark for the peer's own ack.
-    pub async fn delete_pending(&self, id: &str) -> Result<Vec<String>> {
+    pub async fn delete_pending(&self, id: &str) -> Result<Vec<Unconfirmed>> {
         let mut pending = Vec::new();
         for ch in self.channels().await? {
             if ch.drive != id
@@ -215,7 +246,7 @@ impl SyncManager {
                 || ch.catch_up.contains_key(id)
                 || ch.unconfirmed.holds(id)
             {
-                pending.push(ch.storage_key());
+                pending.push(self.unconfirmed(&ch, id));
             }
         }
         Ok(pending)
