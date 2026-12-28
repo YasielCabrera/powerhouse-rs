@@ -1,9 +1,9 @@
 //! A rejected v3 row can persist the original validator's issue text. Render
 //! common shape failures in Zod's property and GraphQL field order. Validation
 //! itself remains in Contract. Unknown refinements keep their own diagnostics.
-use crate::{Value, types::runs};
+use crate::{Value, equals, types::runs};
 use serde::Serialize;
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap};
 
 /// The pattern that Zod reports with a value that is not a date and time.
 const DATE_TIME: &str = r"/^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))T(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z))$/";
@@ -23,7 +23,7 @@ struct Issue {
     #[serde(skip_serializing_if = "Option::is_none")]
     format: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pattern: Option<&'static str>,
+    pattern: Option<Cow<'static, str>>,
     path: Vec<Value>,
     message: String,
 }
@@ -109,7 +109,21 @@ impl Issues<'_> {
             self.path.push(key.into());
             let fallback = field.get("defaultValue");
             let fallback = fallback.filter(|v| runs(field["type"]["kind"] == "list", v));
-            self.field(&field["type"], obj.get(key).or(fallback))?;
+            let value = obj.get(key).or(fallback);
+            self.field(&field["type"], value)?;
+            let text = value.filter(|value| value.is_string());
+            if let Some(pattern) = text.and_then(|text| equals::refused(field, text)) {
+                let pattern = format!("/^{pattern}$/");
+                self.issues.push(Issue {
+                    origin: Some("string"),
+                    code: "invalid_format",
+                    format: Some("regex"),
+                    path: self.path.clone(),
+                    message: format!("Invalid string: must match pattern {pattern}"),
+                    pattern: Some(pattern.into()),
+                    ..Issue::default()
+                });
+            }
             self.path.pop();
         }
         Some(())
@@ -158,7 +172,7 @@ impl Issues<'_> {
                         origin: Some("string"),
                         code: "invalid_format",
                         format: Some("datetime"),
-                        pattern: Some(DATE_TIME),
+                        pattern: Some(DATE_TIME.into()),
                         path: self.path.clone(),
                         message: "Invalid ISO datetime".into(),
                         ..Issue::default()

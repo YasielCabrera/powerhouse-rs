@@ -40,6 +40,23 @@ fn native_and_wasm_dispatch_are_interchangeable() {
     assert!(load(&wasm, wrong).is_err());
 }
 
+/// `ph-sprint-example` compares the native model with the one of TypeScript.
+#[test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+fn a_guest_refuses_another_text_as_the_native_model() {
+    let wasm = "wasm32-unknown-unknown/release/examples/options_model.wasm";
+    let guest = load_embedded(&fs::read(target("PH_GUEST_TARGET").join(wasm)).unwrap()).unwrap();
+    let native = ph_sprint_example::options::model().unwrap();
+    assert_eq!(guest.definition(), native.definition());
+    let state = native.initial("global");
+    for (format, accepted) in [("v1.0", true), ("v1x0", false)] {
+        let action = json!({"type":"AGREE","scope":"global","input":{"format":format}});
+        let result = guest.reduce(state, &action, &Value::Null);
+        assert_eq!(result, native.reduce(state, &action, &Value::Null));
+        assert_eq!(result.is_ok(), accepted, "{format}");
+    }
+}
+
 #[test]
 #[ignore = "build the ledger guest and its materialized definition first"]
 fn runs_the_existing_ledger_guest_and_approved_definition() {

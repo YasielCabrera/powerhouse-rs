@@ -13,6 +13,14 @@ name = "board_model"
 path = "examples/board.rs"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "options_model"
+path = "examples/options.rs"
+crate-type = ["cdylib"]
+
 [dependencies]
 ph-model = { path = "../ph-model" }
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

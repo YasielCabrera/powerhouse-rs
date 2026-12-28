@@ -7,6 +7,7 @@ mod binding;
 pub mod cases;
 mod compat;
 mod contract;
+mod equals;
 mod input_issues;
 mod naming;
 mod presentation;

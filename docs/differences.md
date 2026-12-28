@@ -49,6 +49,7 @@ This page lists the known differences between this port and Powerhouse `6.3.0-de
 | Workflow and connection documents do not keep the order of keys in JSON | A change of only this order does not set `updatedAt`. An error can name another unknown key first | Nothing |
 | [A job runs again](operations.md#temporary-failures) only when its model process ended or ran out of time. TypeScript repeats each error that it does not know as final | Some errors arrive at once, and not after four attempts | Repeat the request if the cause is temporary |
 | The receipt of a finished job stays for [7 days](operations.md#storage-growth-and-cleanup), also after a restart. TypeScript keeps it until the process ends | `jobStatus` answers `Job not found` after that time | Set `node.jobRetentionDays` |
+| The `equals` of a field in a Rust model is one plain text. TypeScript accepts any regular expression | `ModelBuilder::build` refuses any other pattern. A TypeScript model with one works on a Rust server | Check the text in the reducer |
 | Jobs and models have [limits](operations.md#job-and-model-limits) for size, time and memory | A very large document or a slow reducer can fail | Raise `node.limits` or `node.modelLimits` |
 
 [Drive cases](../interop/drive-cases.json), [workflow documents](../interop/workflow-documents.json), [reducer results](../interop/reducer-cases.json) and [signatures](../interop/signature-cases.mjs) are recorded from TypeScript and compared in the tests.

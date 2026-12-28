@@ -1,0 +1,462 @@
+{
+  "definition": {
+    "kind": "powerhouse.document-model",
+    "formatVersion": 1,
+    "compatibility": {
+      "identity": "derived-v1",
+      "scalarCoercion": "catalog-v1",
+      "serialization": "canonical-v1"
+    },
+    "model": {
+      "documentType": "lab/field-options",
+      "graphQLName": "FieldOptions",
+      "name": "FieldOptions",
+      "description": "Fields with one text",
+      "extension": "field-options",
+      "author": {
+        "name": "Powerhouse Rust Lab",
+        "website": null
+      }
+    },
+    "specifications": [
+      {
+        "version": 1,
+        "scalars": [
+          {
+            "name": "DateTime",
+            "implementation": "powerhouse.catalog#DateTime",
+            "coercionProfile": "catalog-v1"
+          },
+          {
+            "name": "PHID",
+            "implementation": "powerhouse.catalog#PHID",
+            "coercionProfile": "catalog-v1"
+          }
+        ],
+        "graphQLCompatibility": null,
+        "types": [
+          {
+            "kind": "object",
+            "name": "FieldOptionsState",
+            "description": null,
+            "fields": [
+              {
+                "key": "format",
+                "name": "format",
+                "description": null,
+                "deprecated": null,
+                "type": {
+                  "kind": "scalar",
+                  "name": "String",
+                  "required": true
+                },
+                "directives": [
+                  {
+                    "name": "equals",
+                    "arguments": [
+                      {
+                        "name": "value",
+                        "value": "v1\\.0"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "key": "agreed",
+                "name": "agreed",
+                "description": null,
+                "deprecated": null,
+                "type": {
+                  "kind": "scalar",
+                  "name": "String",
+                  "required": false
+                },
+                "directives": [
+                  {
+                    "name": "equals",
+                    "arguments": [
+                      {
+                        "name": "value",
+                        "value": "yes"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "input",
+            "name": "ProofInput",
+            "description": null,
+            "unknownKeys": "preserve",
+            "fields": [
+              {
+                "key": "place",
+                "name": "place",
+                "description": "Where it is",
+                "deprecated": null,
+                "type": {
+                  "kind": "scalar",
+                  "name": "String",
+                  "required": true
+                },
+                "directives": [
+                  {
+                    "name": "equals",
+                    "arguments": [
+                      {
+                        "name": "value",
+                        "value": "a\\/b"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "state": {
+          "global": {
+            "root": {
+              "kind": "named",
+              "name": "FieldOptionsState",
+              "required": true
+            },
+            "initialValue": {
+              "format": "v1.0",
+              "agreed": null
+            },
+            "examples": [],
+            "unknownKeys": "preserve",
+            "materialized": {
+              "schema": "type FieldOptionsState {\n  format: String! @equals(value: \"v1\\\\.0\")\n  agreed: String @equals(value: \"yes\")\n}\n",
+              "initialValue": "{\"format\":\"v1.0\",\"agreed\":null}",
+              "examples": []
+            }
+          },
+          "local": {
+            "root": null,
+            "initialValue": {},
+            "examples": [],
+            "unknownKeys": "preserve",
+            "materialized": {
+              "schema": "",
+              "initialValue": "{}",
+              "examples": []
+            }
+          }
+        },
+        "modules": [
+          {
+            "id": "1e338af2-77ea-51dc-bd84-fc724a93f034",
+            "key": "answers",
+            "name": "answers",
+            "description": null,
+            "operations": [
+              {
+                "id": "9c58c7e5-26e4-5fd8-8305-c69ed970fe17",
+                "key": "agree",
+                "name": "AGREE",
+                "description": null,
+                "actionType": "AGREE",
+                "creatorKey": "agree",
+                "scope": "global",
+                "input": {
+                  "kind": "input",
+                  "name": "AgreeInput",
+                  "description": null,
+                  "unknownKeys": "preserve",
+                  "fields": [
+                    {
+                      "key": "format",
+                      "name": "format",
+                      "description": null,
+                      "deprecated": null,
+                      "type": {
+                        "kind": "scalar",
+                        "name": "String",
+                        "required": true
+                      },
+                      "directives": [
+                        {
+                          "name": "equals",
+                          "arguments": [
+                            {
+                              "name": "value",
+                              "value": "v1\\.0"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "key": "answer",
+                      "name": "answer",
+                      "description": null,
+                      "deprecated": null,
+                      "type": {
+                        "kind": "scalar",
+                        "name": "String",
+                        "required": false
+                      },
+                      "defaultValue": "yes",
+                      "directives": [
+                        {
+                          "name": "equals",
+                          "arguments": [
+                            {
+                              "name": "value",
+                              "value": "yes"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "key": "at",
+                      "name": "at",
+                      "description": null,
+                      "deprecated": null,
+                      "type": {
+                        "kind": "scalar",
+                        "name": "DateTime",
+                        "required": false
+                      },
+                      "directives": [
+                        {
+                          "name": "equals",
+                          "arguments": [
+                            {
+                              "name": "value",
+                              "value": "2026-01-01T00:00:00\\.000Z"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "key": "by",
+                      "name": "by",
+                      "description": null,
+                      "deprecated": "Nobody reads it",
+                      "type": {
+                        "kind": "scalar",
+                        "name": "PHID",
+                        "required": false
+                      },
+                      "directives": [
+                        {
+                          "name": "equals",
+                          "arguments": [
+                            {
+                              "name": "value",
+                              "value": "me"
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "key": "proofs",
+                      "name": "proofs",
+                      "description": null,
+                      "deprecated": null,
+                      "type": {
+                        "kind": "list",
+                        "required": false,
+                        "item": {
+                          "kind": "named",
+                          "name": "ProofInput",
+                          "required": true
+                        }
+                      }
+                    }
+                  ]
+                },
+                "errors": [
+                  {
+                    "id": "29cbbc0e-f237-530a-9147-2a27ca86a660",
+                    "key": "AlreadyAgreed",
+                    "code": "ALREADY_AGREED",
+                    "name": "AlreadyAgreed",
+                    "description": "Only once",
+                    "template": "{format} has an answer"
+                  }
+                ],
+                "examples": [],
+                "template": null,
+                "reducer": null
+              }
+            ]
+          }
+        ],
+        "changeLog": []
+      }
+    ]
+  },
+  "specification": {
+    "version": 1,
+    "state": {
+      "global": {
+        "schema": "type FieldOptionsState {\n  format: String! @equals(value: \"v1\\\\.0\")\n  agreed: String @equals(value: \"yes\")\n}\n",
+        "initialValue": "{\"format\":\"v1.0\",\"agreed\":null}",
+        "examples": []
+      },
+      "local": {
+        "schema": "",
+        "initialValue": "{}",
+        "examples": []
+      }
+    },
+    "modules": [
+      {
+        "id": "1e338af2-77ea-51dc-bd84-fc724a93f034",
+        "name": "answers",
+        "description": null,
+        "operations": [
+          {
+            "id": "9c58c7e5-26e4-5fd8-8305-c69ed970fe17",
+            "name": "AGREE",
+            "description": null,
+            "schema": "input AgreeInput {\n  format: String! @equals(value: \"v1\\\\.0\")\n  answer: String = \"yes\" @equals(value: \"yes\")\n  at: DateTime @equals(value: \"2026-01-01T00:00:00\\\\.000Z\")\n  by: PHID @deprecated(reason: \"Nobody reads it\") @equals(value: \"me\")\n  proofs: [ProofInput!]\n}\n\ninput ProofInput {\n  \"Where it is\"\n  place: String! @equals(value: \"a\\\\/b\")\n}\n",
+            "template": null,
+            "reducer": null,
+            "errors": [
+              {
+                "id": "29cbbc0e-f237-530a-9147-2a27ca86a660",
+                "code": "ALREADY_AGREED",
+                "name": "AlreadyAgreed",
+                "description": "Only once",
+                "template": "{format} has an answer"
+              }
+            ],
+            "examples": [],
+            "scope": "global"
+          }
+        ]
+      }
+    ],
+    "changeLog": []
+  },
+  "cases": [
+    {
+      "input": {
+        "format": "v1.0"
+      },
+      "state": {
+        "format": "v1.0",
+        "agreed": "yes"
+      }
+    },
+    {
+      "input": {
+        "format": "v1.0",
+        "answer": "yes",
+        "at": "2026-01-01T00:00:00.000Z",
+        "by": "me",
+        "proofs": [
+          {
+            "place": "a/b"
+          }
+        ]
+      },
+      "state": {
+        "format": "v1.0",
+        "agreed": "yes"
+      }
+    },
+    {
+      "input": {
+        "format": "v1.0",
+        "answer": null,
+        "at": null,
+        "by": null,
+        "proofs": null
+      },
+      "state": {
+        "format": "v1.0",
+        "agreed": "yes"
+      }
+    },
+    {
+      "input": {},
+      "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"format\"\n    ],\n    \"message\": \"Invalid input: expected string, received undefined\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": "v1x0"
+      },
+      "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^v1\\\\.0$/\",\n    \"path\": [\n      \"format\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^v1\\\\.0$/\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": "v1.0\n"
+      },
+      "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^v1\\\\.0$/\",\n    \"path\": [\n      \"format\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^v1\\\\.0$/\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": " v1.0"
+      },
+      "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^v1\\\\.0$/\",\n    \"path\": [\n      \"format\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^v1\\\\.0$/\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": 1
+      },
+      "error": "[\n  {\n    \"expected\": \"string\",\n    \"code\": \"invalid_type\",\n    \"path\": [\n      \"format\"\n    ],\n    \"message\": \"Invalid input: expected string, received number\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": "v1.0",
+        "answer": "no"
+      },
+      "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^yes$/\",\n    \"path\": [\n      \"answer\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^yes$/\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": "v1.0",
+        "answer": ""
+      },
+      "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^yes$/\",\n    \"path\": [\n      \"answer\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^yes$/\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": "v1.0",
+        "at": "2026-01-02T00:00:00.000Z"
+      },
+      "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^2026-01-01T00:00:00\\\\.000Z$/\",\n    \"path\": [\n      \"at\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^2026-01-01T00:00:00\\\\.000Z$/\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": "v1.0",
+        "at": "tomorrow"
+      },
+      "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"datetime\",\n    \"pattern\": \"/^(?:(?:\\\\d\\\\d[2468][048]|\\\\d\\\\d[13579][26]|\\\\d\\\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\\\d|30)|(?:02)-(?:0[1-9]|1\\\\d|2[0-8])))T(?:(?:[01]\\\\d|2[0-3]):[0-5]\\\\d:[0-5]\\\\d(?:\\\\.\\\\d+)?(?:Z))$/\",\n    \"path\": [\n      \"at\"\n    ],\n    \"message\": \"Invalid ISO datetime\"\n  },\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^2026-01-01T00:00:00\\\\.000Z$/\",\n    \"path\": [\n      \"at\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^2026-01-01T00:00:00\\\\.000Z$/\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": "v1.0",
+        "by": "you",
+        "answer": "YES"
+      },
+      "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^yes$/\",\n    \"path\": [\n      \"answer\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^yes$/\"\n  },\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^me$/\",\n    \"path\": [\n      \"by\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^me$/\"\n  }\n]"
+    },
+    {
+      "input": {
+        "format": "v1.0",
+        "proofs": [
+          {
+            "place": "a/b"
+          },
+          {
+            "place": "a\\/b"
+          }
+        ]
+      },
+      "error": "[\n  {\n    \"origin\": \"string\",\n    \"code\": \"invalid_format\",\n    \"format\": \"regex\",\n    \"pattern\": \"/^a\\\\/b$/\",\n    \"path\": [\n      \"proofs\",\n      1,\n      \"place\"\n    ],\n    \"message\": \"Invalid string: must match pattern /^a\\\\/b$/\"\n  }\n]"
+    }
+  ]
+}

@@ -6382,6 +6382,7 @@ version = "0.1.0"
 dependencies = [
  "ph-model",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

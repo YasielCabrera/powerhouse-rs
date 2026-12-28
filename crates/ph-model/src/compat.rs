@@ -1,7 +1,7 @@
 //! Tell a harmless edit of a released model version from one that can change
 //! what stored operations replay to. A definition cannot describe its reducer,
 //! so an edit of the code alone stays the author's responsibility.
-use crate::{Model, Value, json};
+use crate::{Model, Value, equals, json};
 use std::collections::BTreeMap;
 
 fn items<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
@@ -18,6 +18,9 @@ fn record(ty: &Value) -> Value {
             let mut kept = json!({"key": field["key"], "type": field["type"]});
             if let Some(default) = field.get("defaultValue") {
                 kept["defaultValue"] = default.clone();
+            }
+            if let Some(pattern) = equals::pattern(field) {
+                kept["equals"] = json!(pattern);
             }
             kept
         })
@@ -61,6 +64,9 @@ fn compare_records(old: &Value, new: &Value, path: &str, changes: &mut Vec<Strin
         compare_types(&field["type"], &next["type"], &path, changes);
         if field.get("defaultValue") != next.get("defaultValue") {
             changes.push(format!("{path} has another default"));
+        }
+        if field["equals"] != next["equals"] {
+            changes.push(format!("{path} has another equals"));
         }
     }
     for (key, field) in &after {
