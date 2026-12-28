@@ -1,7 +1,6 @@
 //! Reservations belong to one port and one worker session. Bytes are kept in
 //! PGlite outside the JSON journal so opening the Reactor never loads files.
 use super::*;
-use crate::erasures::Promised;
 use ph_attachment_core::{
     Files, Header, Options, Reservation, Status, Upload, hash, parse_ref, reference,
 };
@@ -12,26 +11,12 @@ pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_PENDING: usize = 128;
 const RESERVATION_MS: i64 = 15 * 60 * 1000;
 
-struct Pending {
-    session: String,
-    reservation: Reservation,
-    /// The end of the log before anybody could name the file.
-    head: u64,
-}
-impl Pending {
-    fn is_open(&self, now: i64) -> bool {
-        parse_millis(&self.reservation.expires_at_utc).is_ok_and(|end| end > now)
-    }
-}
 #[derive(Default)]
-pub(crate) struct Reservations {
-    pending: Mutex<BTreeMap<String, Pending>>,
-    pub promised: Arc<Promised>,
-}
+pub(crate) struct Reservations(Mutex<BTreeMap<String, (String, Reservation)>>);
 impl Reservations {
     pub fn forget(&self, session: &str) {
-        if let Ok(mut all) = self.pending.lock() {
-            all.retain(|_, pending| pending.session != session);
+        if let Ok(mut all) = self.0.lock() {
+            all.retain(|_, (s, _)| s != session);
         }
     }
 }
@@ -136,23 +121,21 @@ impl Service {
                     expires_at_utc: millis_iso(now + RESERVATION_MS)?,
                     options: opts,
                 };
-                let head = reactor.store().head().await?;
                 let mut pending = self
                     .files
-                    .pending
+                    .0
                     .lock()
                     .map_err(|_| anyhow::anyhow!("StorageClosed"))?;
-                pending.retain(|_, pending| pending.is_open(now));
+                pending
+                    .retain(|_, (_, r)| parse_millis(&r.expires_at_utc).is_ok_and(|end| end > now));
                 ensure!(pending.len() < MAX_PENDING, "TooManyPendingAttachments");
+                pending.insert(
+                    reservation.reservation_id.clone(),
+                    (session.into(), reservation.clone()),
+                );
                 if let Some(hash) = &reservation.options.client_hash {
-                    self.files.promised.add(hash, head, now);
+                    self.promised.add(hash, now);
                 }
-                let one = Pending {
-                    session: session.into(),
-                    reservation: reservation.clone(),
-                    head,
-                };
-                pending.insert(reservation.reservation_id.clone(), one);
                 return Ok(json!(reservation));
             }
             "verify" => {
@@ -162,76 +145,62 @@ impl Service {
             "send" | "finish" | "renew" => {}
             _ => anyhow::bail!("UnknownAttachmentMethod"),
         }
-        let (digest, answer) = {
-            let mut pending = self
-                .files
-                .pending
-                .lock()
-                .map_err(|_| anyhow::anyhow!("StorageClosed"))?;
-            pending.retain(|_, pending| pending.is_open(now));
-            if let Some(digest) = requested {
-                let active = pending
-                    .values()
-                    .map(|pending| &pending.reservation)
-                    .find(|r| r.options.client_hash.as_ref() == Some(&digest));
-                return Ok(json!({"hash":digest,"reservation":active}));
-            }
-            let id = text(&args["reservationId"])?;
-            let Pending {
-                reservation: r,
-                head,
-                ..
-            } = pending
-                .get_mut(id)
-                .filter(|pending| pending.session == session)
-                .context("ReservationNotFound")?;
-            let head = *head;
-            if method == "renew" {
-                r.expires_at_utc = millis_iso(now + RESERVATION_MS)?;
-                return Ok(Value::Null);
-            }
-            if method == "finish" {
-                // Without the bytes, because this worker has them already.
-                let digest = r.options.client_hash.clone();
-                pending.remove(id);
-                (digest, Value::Null)
-            } else {
-                let opts = &r.options;
-                let size = data.len() as u64;
-                if let Some(declared) = opts.size_bytes
-                    && declared != size
-                {
-                    return Ok(json!({"error":"SizeMismatch","declared":declared,"actual":size}));
-                }
-                let digest = hash(data);
-                if let Some(claimed) = &opts.client_hash
-                    && digest != *claimed
-                {
-                    return Ok(json!({"error":"HashMismatch","claimed":claimed,"actual":digest}));
-                }
-                let header = Header {
-                    hash: digest.clone(),
-                    file_name: opts.file_name.clone(),
-                    mime_type: opts.mime_type.clone(),
-                    size_bytes: size,
-                    extension: opts.extension.clone(),
-                    source: "local".into(),
-                    status: Status::Available,
-                    created_at_utc: r.created_at_utc.clone(),
-                    last_accessed_at_utc: time,
-                    expires_at_utc: None,
-                };
-                self.files.promised.add(&digest, head, now);
-                let upload = Upload {
-                    hash: digest.clone(),
-                    reference: reference(&digest)?,
-                    header,
-                };
-                (Some(digest), json!(upload))
-            }
+        let mut pending = self
+            .files
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("StorageClosed"))?;
+        pending.retain(|_, (_, r)| parse_millis(&r.expires_at_utc).is_ok_and(|end| end > now));
+        if let Some(digest) = requested {
+            let active = pending
+                .values()
+                .map(|(_, r)| r)
+                .find(|r| r.options.client_hash.as_ref() == Some(&digest));
+            return Ok(json!({"hash":digest,"reservation":active}));
+        }
+        let id = text(&args["reservationId"])?;
+        let (_, r) = pending
+            .get_mut(id)
+            .filter(|(s, _)| s == session)
+            .context("ReservationNotFound")?;
+        if method == "finish" {
+            pending.remove(id);
+            return Ok(Value::Null);
+        }
+        if method == "renew" {
+            r.expires_at_utc = millis_iso(now + RESERVATION_MS)?;
+            return Ok(Value::Null);
+        }
+        let opts = &r.options;
+        let size = data.len() as u64;
+        if let Some(declared) = opts.size_bytes
+            && declared != size
+        {
+            return Ok(json!({"error":"SizeMismatch","declared":declared,"actual":size}));
+        }
+        let digest = hash(data);
+        if let Some(claimed) = &opts.client_hash
+            && digest != *claimed
+        {
+            return Ok(json!({"error":"HashMismatch","claimed":claimed,"actual":digest}));
+        }
+        let header = Header {
+            hash: digest.clone(),
+            file_name: opts.file_name.clone(),
+            mime_type: opts.mime_type.clone(),
+            size_bytes: size,
+            extension: opts.extension.clone(),
+            source: "local".into(),
+            status: Status::Available,
+            created_at_utc: r.created_at_utc.clone(),
+            last_accessed_at_utc: time,
+            expires_at_utc: None,
         };
-        // The document that named it before is erased, and its successor comes.
-        self.forget_erased(digest.as_slice()).await?;
-        Ok(answer)
+        self.promised.add(&digest, now);
+        Ok(json!(Upload {
+            hash: digest.clone(),
+            reference: reference(&digest)?,
+            header
+        }))
     }
 }

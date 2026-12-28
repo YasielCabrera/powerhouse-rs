@@ -430,7 +430,7 @@ async fn a_refusal_ends_when_that_server_erases_the_document_too() -> Result<()>
 }
 
 #[tokio::test]
-async fn a_server_that_begins_to_take_erasures_hears_of_the_earlier_ones() -> Result<()> {
+async fn a_server_that_gets_an_erased_document_later_hears_of_the_erasure() -> Result<()> {
     let (server, hub) = node()?;
     let (second, other) = node()?;
     let (_, sync) = node()?;
@@ -455,7 +455,13 @@ async fn a_server_that_begins_to_take_erasures_hears_of_the_earlier_ones() -> Re
     // Then it gets the document from somebody else, and later a list of keys.
     let job = second.reactor().ingest("backup", &history).await?;
     job.ensure_success()?;
-    assert!(second.read().get(&gone).await?.is_some());
+    let doc = second.read().require(&gone).await?;
+    second.drive(&drive).add(&doc, None).await?;
+    for _ in 0..2 {
+        sync.sync(&two, &other.peer(Subject::default()), LIMIT)
+            .await?;
+        assert_eq!(sync.load(Role::Request, "two").await?.held(), 1);
+    }
     let key = server.reactor().identity().did().to_owned();
     let other = other.with_purge_authorities([key])?;
     for _ in 0..2 {
@@ -464,6 +470,49 @@ async fn a_server_that_begins_to_take_erasures_hears_of_the_earlier_ones() -> Re
     }
     assert!(is_erased(&second, &gone).await?);
     is_settled(&sync, "two").await
+}
+
+#[tokio::test]
+async fn a_server_refuses_nothing_about_documents_that_it_never_had() -> Result<()> {
+    let (server, hub) = node()?;
+    let (second, other) = node()?;
+    let (client, sync) = node()?;
+    let sync = sync.follow_erasures();
+    let peer = hub.peer(Subject::default());
+    let drive = server.create_named(ph_examples::DRIVE, "Team").await?.key();
+    let copy = Remote::drive("copy", &drive.document_id);
+    other.sync(&copy, &peer, LIMIT).await?;
+    let remotes = ["one", "two", "three"].map(|id| Remote::drive(id, &drive.document_id));
+    let [one, two, _] = &remotes;
+    sync.sync(two, &other.peer(Subject::default()), LIMIT)
+        .await?;
+    let mut gone = vec![];
+    for name in ["One", "Two", "Three"] {
+        gone.push(sprint(&server, &drive, name).await?);
+    }
+    sync.sync(one, &peer, LIMIT).await?;
+    for key in &gone {
+        erase(&server, key).await?;
+    }
+    sync.sync(one, &peer, LIMIT).await?;
+    for key in &gone {
+        assert!(is_erased(&client, key).await?);
+    }
+
+    // It begins to take erasures, but not those of the first server. The last
+    // channel meets it only now.
+    let key = second.reactor().identity().did().to_owned();
+    let other = other.with_purge_authorities([key])?;
+    let others = other.peer(Subject::default());
+    for remote in &remotes[1..] {
+        for _ in 0..2 {
+            sync.sync(remote, &others, LIMIT).await?;
+            is_settled(&sync, &remote.id).await?;
+            let state = other.load(Role::Serve, &remote.id).await?;
+            assert_eq!(state.dead_letters, []);
+        }
+    }
+    Ok(())
 }
 
 /// The permissions of the erased documents are gone.
