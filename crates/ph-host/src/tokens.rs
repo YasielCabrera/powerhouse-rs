@@ -98,17 +98,38 @@ struct Frame {
 }
 
 fn path<'a>(mut value: &'a Value, at: &Value) -> Result<&'a Value> {
+    let mut place = String::new();
     for part in at.as_array().context("expected a path array")? {
-        value = if let Some(name) = part.as_str() {
-            value.get(name)
+        let (next, name) = if let Some(name) = part.as_str() {
+            (value.get(name), name.to_owned())
         } else if let Some(index) = part.as_u64() {
-            value.get(usize::try_from(index)?)
+            (value.get(usize::try_from(index)?), index.to_string())
         } else {
             bail!("invalid output path")
+        };
+        if !place.is_empty() {
+            place.push('.');
         }
-        .with_context(|| format!("missing output field {part}"))?;
+        place.push_str(&name);
+        value = next.with_context(|| {
+            let has = match value {
+                Value::Object(fields) => fields.keys().cloned().collect::<Vec<_>>().join(", "),
+                Value::Array(items) => format!("{} items", items.len()),
+                _ => "no fields".into(),
+            };
+            format!("there is no field {place}. At this level is: {has}")
+        })?;
     }
     Ok(value)
+}
+
+/// The only optional output is the MCP endpoint of a Switchboard. Without the
+/// plugin, a property that reads it is left out, as in TypeScript.
+fn left_out(outputs: &Value, at: &Value) -> bool {
+    let endpoints = &outputs["endpoints"];
+    *at == json!(["endpoints", "mcp"])
+        && endpoints["graphql"].is_string()
+        && endpoints.get("mcp").is_none()
 }
 
 fn field<'a>(object: &'a Value, name: &str) -> Result<&'a str> {
@@ -168,6 +189,24 @@ impl Resolver<'_> {
             .find(|frame| name.is_none() || frame.name.as_deref() == name)
             .context("unbound map element")
     }
+    /// What the host in this folder tells to others.
+    fn outputs(&self, host: &str, member: Option<&str>) -> Result<&Value> {
+        let mut given = self
+            .sources
+            .outputs
+            .iter()
+            .filter(|((folder, key), _)| folder == host && member.is_none_or(|m| key == m));
+        let (_, outputs) = given.next().with_context(|| {
+            format!(
+                "the outputs of the host {host:?} are not known here. Add them to the JSON file of --outputs"
+            )
+        })?;
+        ensure!(
+            given.next().is_none(),
+            "ambiguous output from {host}, select a member"
+        );
+        Ok(outputs)
+    }
     fn render(&mut self, input: &Value, depth: u32) -> Result<Option<Value>> {
         ensure!(
             depth < 80 && self.remaining > 0,
@@ -184,9 +223,11 @@ impl Resolver<'_> {
             Value::Array(items) => {
                 let mut values = Vec::new();
                 for item in items {
-                    if let Some(value) = self.render(item, next)? {
-                        values.push(value);
-                    }
+                    values.push(
+                        self.render(item, next)?.context(
+                            "an optional value that is absent cannot be an item of a list",
+                        )?,
+                    );
                 }
                 Value::Array(values)
             }
@@ -231,18 +272,21 @@ impl Resolver<'_> {
                             .get("member")
                             .map(|_| field(value, "member"))
                             .transpose()?;
-                        let mut candidates = sources
-                            .outputs
-                            .iter()
-                            .filter(|((h, k), _)| h == host && member.is_none_or(|m| k == m));
-                        let (_, outputs) = candidates
-                            .next()
-                            .with_context(|| format!("host output for {host} is unavailable"))?;
-                        ensure!(
-                            candidates.next().is_none(),
-                            "ambiguous output from {host}, select a member"
-                        );
-                        path(outputs, &value["path"])?.clone()
+                        let outputs = self.outputs(host, member)?;
+                        let at = &value["path"];
+                        if left_out(outputs, at) {
+                            return Ok(None);
+                        }
+                        let found = path(outputs, at).with_context(|| {
+                            let early = outputs["origin"] == "${origin}" && at[0] == "drives";
+                            let hint = if early {
+                                ". A drive with a remote has no outputs. The drive of a package plugin is not known before the start, so declare it in reactor.drives of that host"
+                            } else {
+                                ""
+                            };
+                            format!("reading the outputs of the host {host:?}{hint}")
+                        });
+                        found?.clone()
                     }
                     "$concat" => {
                         let mut text = String::new();
@@ -309,6 +353,7 @@ impl Resolver<'_> {
                                 });
                                 items.into_iter().map(|(key, v)| (json!(key), v)).collect()
                             }
+                            None => return Ok(None),
                             _ => bail!("expected a record or array for $map"),
                         };
                         ensure!(items.len() <= self.remaining, "host map exceeds limits");
@@ -322,17 +367,18 @@ impl Resolver<'_> {
                             });
                             let item = self.render(template, next)?;
                             self.stack.pop();
-                            if let Some(item) = item {
-                                if record {
-                                    map.insert(
-                                        key.as_str()
-                                            .context("record maps need record keys")?
-                                            .to_owned(),
-                                        item,
-                                    );
-                                } else {
-                                    list.push(item);
-                                }
+                            let item = item.context(
+                                "an optional value that is absent cannot be the whole $map template",
+                            )?;
+                            if record {
+                                map.insert(
+                                    key.as_str()
+                                        .context("record maps need record keys")?
+                                        .to_owned(),
+                                    item,
+                                );
+                            } else {
+                                list.push(item);
                             }
                         }
                         if record {
