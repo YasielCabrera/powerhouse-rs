@@ -57,6 +57,7 @@ mod restart;
 mod rotation;
 mod server;
 mod settings;
+mod sign_in_outages;
 #[path = "support/socket.rs"]
 mod socket;
 mod start;

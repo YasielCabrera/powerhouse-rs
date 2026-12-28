@@ -83,10 +83,11 @@ fn can_open(error: &anyhow::Error) -> bool {
 /// The same after a subscription that was open. It gets a new token, if there
 /// is one.
 fn can_return(error: &anyhow::Error) -> bool {
-    const PASSING: [&str; 5] = [
+    const PASSING: [&str; 6] = [
         "SUBSCRIPTION_LAGGED",
         "SERVER_SHUTDOWN",
         "STORE_UNAVAILABLE",
+        "TRUST_UNAVAILABLE",
         "credential-revoked",
         "UNAUTHENTICATED",
     ];

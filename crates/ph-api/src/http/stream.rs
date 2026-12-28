@@ -80,12 +80,7 @@ fn problem(message: &'static str) -> Payload {
 }
 /// Why the caller of a running operation gets no more events.
 fn ended(error: &anyhow::Error) -> Payload {
-    let unknown = ph_wire::Fault::TRUST_UNAVAILABLE;
-    problem(match crate::store_unavailable(error) {
-        Some(_) => crate::STORE_UNAVAILABLE,
-        None if unknown.caused(error) => unknown.name(),
-        None => "UNAUTHENTICATED",
-    })
+    problem(crate::undecided(error).map_or("UNAUTHENTICATED", |(code, _)| code))
 }
 impl Api {
     /// Subscribe inside the application. Preserve the network host's

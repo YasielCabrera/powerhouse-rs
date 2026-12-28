@@ -176,9 +176,10 @@ pub fn router(config: Routes) -> Router {
         .route("/attachments/{hash}/download-target", get(target))
         .with_state(config)
 }
-/// Without the store, nobody can tell whether the caller is valid.
+/// Without the store and the sign-in service, nobody can tell whether the
+/// caller is valid.
 fn refused(error: anyhow::Error) -> anyhow::Error {
-    match ph_api::store_unavailable(&error) {
+    match ph_api::undecided(&error) {
         Some(_) => error,
         None => Error::Unauthenticated.into(),
     }
@@ -234,6 +235,12 @@ impl IntoResponse for Failure {
             ),
             None if ph_api::store_unavailable(&self.0).is_some() => {
                 (503, json!({"error":"The store is not available"}))
+            }
+            None if let Some((code, text)) = ph_api::undecided(&self.0) => {
+                let answer = Json(json!({"error":text,"code":code}));
+                let headers = [(header::CACHE_CONTROL, "no-store")];
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                return ph_api::later((status, headers, answer).into_response());
             }
             None => (500, json!({"error":"Internal error"})),
         };

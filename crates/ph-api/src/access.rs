@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use futures::stream::BoxStream;
 use ph_identity::{
-    Authorization, AuthorizationPolicy, Claims, Credentials, PermissionLevel, TokenRules,
+    Authorization, AuthorizationPolicy, Claims, Credentials, IdentityError, PermissionLevel,
+    TokenRules,
 };
 use ph_reactor::{
     Action, Admission, Document, DocumentKey, Reactor, Subject, View, Window, WriteHandle,
@@ -54,6 +55,13 @@ pub enum Change {
     },
     /// There were more changes than the reader could take.
     Missed,
+}
+/// Without an answer of the sign-in service, a credential is not wrong.
+fn unanswered(error: IdentityError) -> anyhow::Error {
+    match error {
+        IdentityError::Unavailable => anyhow::Error::from(error).context(Fault::TRUST_UNAVAILABLE),
+        error => error.into(),
+    }
 }
 fn seconds() -> i64 {
     SystemTime::now()
@@ -513,9 +521,8 @@ impl Host {
     }
     async fn identify(&self, header: Option<&str>) -> Result<Identity> {
         if let (Some(authority), Some(header)) = (&self.authority, header) {
-            let (claims, remote) = authority
-                .authenticate(header, seconds(), &self.tokens)
-                .await?;
+            let known = authority.authenticate(header, seconds(), &self.tokens);
+            let (claims, remote) = known.await.map_err(unanswered)?;
             Ok(Identity {
                 claims: Some(claims),
                 remote: Some(remote),
@@ -534,7 +541,7 @@ impl Host {
     /// client gets anything.
     pub(crate) fn resumed(&self, claims: Option<Claims>) -> Result<Identity> {
         let remote = match (&self.authority, &claims) {
-            (Some(authority), Some(claims)) => Some(authority.resume(claims)?),
+            (Some(authority), Some(claims)) => Some(authority.resume(claims).map_err(unanswered)?),
             _ => None,
         };
         Ok(Identity {
@@ -570,7 +577,10 @@ impl Host {
             return Ok(true);
         };
         match (&self.authority, &identity.remote) {
-            (Some(authority), Some(grant)) => Ok(grant.is_current(authority, claims, seconds())),
+            (Some(authority), Some(grant)) => {
+                ensure!(!grant.is_unknown(), Fault::TRUST_UNAVAILABLE);
+                Ok(grant.is_current(authority, claims, seconds()))
+            }
             (None, None) => Ok(self.credentials.is_authorized(claims, seconds())?),
             _ => Ok(false),
         }
@@ -608,7 +618,8 @@ impl Host {
             return Ok(());
         };
         if let (Some(authority), Some(grant)) = (&self.authority, &identity.remote) {
-            grant.refresh(authority, c, seconds()).await?;
+            let known = grant.refresh(authority, c, seconds()).await;
+            known.map_err(unanswered)?;
         }
         ensure!(self.current(identity)?, Fault::UNAUTHENTICATED);
         if let Some(gate) = &self.access_gate {
@@ -1365,7 +1376,7 @@ impl RequestContext {
     pub async fn sources(&self, key: &DocumentKey) -> Result<Vec<ph_sdk::reactor::Edge>> {
         self.valid()?;
         let mut edges = self.view.sources(key, None).await?;
-        self.leased()?;
+        self.valid()?;
         let readable = self.reader();
         edges.retain(|edge| readable(&edge.source_id) && readable(&edge.target_id));
         Ok(edges)
@@ -1381,7 +1392,7 @@ impl RequestContext {
         }
         let work = self.view.find(filter);
         let mut docs = self.host.reactor.in_turn(work).await?;
-        self.leased()?;
+        self.valid()?;
         let readable = self.reader();
         docs.retain(|doc| readable(&doc.header.id));
         for doc in &mut docs {
@@ -1410,7 +1421,7 @@ impl RequestContext {
             self.host.reactor.in_turn(work).await?
         };
         self.valid()?;
-        self.leased()?;
+        self.valid()?;
         Ok(page)
     }
     /// The same for the relationships of a document. An incoming one can come
@@ -1432,7 +1443,7 @@ impl RequestContext {
             self.host.reactor.in_turn(work).await?
         };
         self.valid()?;
-        self.leased()?;
+        self.valid()?;
         Ok(page)
     }
     /// The documents at the other end of these relationships.

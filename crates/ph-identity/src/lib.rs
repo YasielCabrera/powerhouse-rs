@@ -88,6 +88,10 @@ pub enum IdentityError {
     Permissions(std::path::PathBuf),
     #[error("credential store unavailable")]
     Unavailable,
+    /// The authority answered that it has none. The credential of a new login
+    /// can still arrive, so the next request asks again.
+    #[error("the sign-in service has no credential for this identity")]
+    Missing,
     /// The database that holds the credentials did not answer or refused.
     #[error("credential store unavailable")]
     Store(#[source] ph_store::StoreError),

@@ -343,8 +343,8 @@ pub(super) fn router(
             async move {
                 let (ctx, _) = match context(&host, req.headers(), auth).await {
                     Ok(found) => found,
-                    Err(error) if ph_api::store_unavailable(&error).is_some() => {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    Err(error) if ph_api::undecided(&error).is_some() => {
+                        return ph_api::later(StatusCode::SERVICE_UNAVAILABLE.into_response());
                     }
                     Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
                 };
@@ -413,11 +413,12 @@ async fn route(
     let (ctx, enabled) = match context(&web.host, &parts.headers, spec.auth).await {
         Ok(found) => found,
         Err(error) => {
-            let (status, text) = match ph_api::store_unavailable(&error) {
-                Some(reason) => (StatusCode::SERVICE_UNAVAILABLE, reason),
-                None => (StatusCode::UNAUTHORIZED, "Authentication required"),
+            let answer =
+                |status, text: &str| (status, axum::Json(json!({ "error": text }))).into_response();
+            return match ph_api::undecided(&error) {
+                Some((_, text)) => ph_api::later(answer(StatusCode::SERVICE_UNAVAILABLE, text)),
+                None => answer(StatusCode::UNAUTHORIZED, "Authentication required"),
             };
-            return (status, axum::Json(json!({ "error": text }))).into_response();
         }
     };
     let write = !matches!(method, Method::GET | Method::HEAD);
@@ -480,7 +481,7 @@ async fn route(
                 (StatusCode::GATEWAY_TIMEOUT, axum::Json(body)).into_response()
             }
             _ => {
-                let lost = ph_api::store_unavailable(&error).is_some();
+                let lost = ph_api::undecided(&error).is_some();
                 if !lost && !error.is::<ph_api::Consequence>() {
                     let package = endpoint.node.package().unwrap_or_default();
                     tracing::warn!("an HTTP route of {package} failed: {error:#}");

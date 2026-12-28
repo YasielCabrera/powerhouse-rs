@@ -164,7 +164,7 @@ impl Gateway {
                 match ctx.is_admin() {
                     Ok(true)=>{}
                     // The answer is not complete, so it must not look like that.
-                    Err(e) if ph_api::store_unavailable(&e).is_some()=>Err(std::io::Error::other("the store is not available"))?,
+                    Err(e) if let Some((_,text))=ph_api::undecided(&e)=>Err(std::io::Error::other(text))?,
                     _=>break,
                 }
                 yield chunk;

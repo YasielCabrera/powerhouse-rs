@@ -3,7 +3,7 @@
 //! Each request weighs the bytes of its text and something for each value in
 //! it, and so does each answer. A host such as a Worker ends if they need too
 //! much memory, so one that finds no room gets a refusal in place of the others.
-use super::{failure, large::later};
+use super::{failure, later};
 use axum::{
     body::{Body, BodyDataStream, Bytes, HttpBody},
     extract::Request,
@@ -64,9 +64,7 @@ impl Full {
         match self {
             Self::Busy => {
                 let code = Fault::SERVER_BUSY.name();
-                let mut answer = failure(StatusCode::SERVICE_UNAVAILABLE, code, &text);
-                later(&mut answer);
-                answer
+                later(failure(StatusCode::SERVICE_UNAVAILABLE, code, &text))
             }
             Self::Never(_) => failure(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", &text),
         }

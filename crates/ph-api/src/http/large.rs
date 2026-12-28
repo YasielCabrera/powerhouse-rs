@@ -6,7 +6,7 @@
 //! operations are read. So a mistake has the answer that it has in a request
 //! that arrives as a whole. Every other body has the usual limit.
 use super::{
-    Asked, Client, admission, answered, authenticate, failure, no_query,
+    Asked, Client, admission, answered, authenticate, failure, later, no_query,
     outline::{Item, List, Outline},
     room::{Full, REST, ROOM, Room, Ticket},
     too_large, too_slow,
@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, FromRequest},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::Response,
 };
 use futures::StreamExt;
@@ -58,8 +58,6 @@ const SHELL: (usize, usize) = (64 * 1024, 16 * 1024 * 1024);
 const PLACES: usize = 3;
 /// How long a client can take for each part.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// When a refused client should come back.
-const LATER: HeaderValue = HeaderValue::from_static("5");
 
 /// The host gives this to a request whose time counts from the last progress.
 #[derive(Clone)]
@@ -332,19 +330,11 @@ pub(super) struct Sizes {
     pub push: usize,
 }
 
-pub(super) fn later(answer: &mut Response) {
-    answer.headers_mut().insert(header::RETRY_AFTER, LATER);
-}
 fn broken(error: &anyhow::Error) -> Response {
     tracing::warn!("a large request body is not stored: {error:#}");
     let (status, code) = (StatusCode::SERVICE_UNAVAILABLE, Fault::SERVER_BUSY.name());
-    let mut answer = failure(
-        status,
-        code,
-        "The server could not store the request. Try again later.",
-    );
-    later(&mut answer);
-    answer
+    let text = "The server could not store the request. Try again later.";
+    later(failure(status, code, text))
 }
 
 /// A body whose bytes are still coming.
