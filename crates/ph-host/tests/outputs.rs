@@ -2,10 +2,10 @@
 use anyhow::{Context, Result};
 use ph_host::{
     Export, Live, Server, Sources,
-    runs::{Absent, NoOutputs, Producers},
+    runs::{Absent, NoOutputs, Producers, Records},
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 const SWITCHBOARD: &str = "@powerhousedao/ph-cli/runners/switchboard";
 const CONNECT: &str = "@powerhousedao/ph-cli/runners/connect";
@@ -265,6 +265,35 @@ fn a_host_reads_the_outputs_of_the_only_running_producer() -> Result<()> {
     // The host on its own in the own folder comes first.
     record(&own, "team-api", "team", &now, single(5))?;
     assert_eq!(ask(None).unwrap(), switchboard(5));
+    Ok(())
+}
+
+#[test]
+fn only_an_old_lock_proves_that_a_host_ended() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let session = json!({"extra": {"rustSession": "00000000-0000-4000-8000-000000000001"}});
+    let now = ph_wire::timestamp();
+    record(dir.path(), "api", "team", &now, session)?;
+    let records = Records::new(dir.path(), "team");
+    let status = || -> Result<Value> { Ok(records.list()?["api"]["status"].clone()) };
+    // Somebody deleted the lock of a host that runs. A refused start does not
+    // make a new one, which the next start would trust.
+    for _ in 0..2 {
+        let error = records.claim("api").err().context("started twice")?;
+        assert_eq!(error.to_string(), "host already running");
+        assert_eq!(status()?, "live");
+    }
+
+    // The process has the number of a host that ended.
+    std::fs::write(dir.path().join(".ph/run/.api.lock"), "")?;
+    assert_eq!(status()?, "stale");
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    let stopped = runtime
+        .enable_time()
+        .build()?
+        .block_on(records.stop("api", Duration::from_secs(3600)));
+    assert_eq!(stopped.unwrap_err().to_string(), "stale run record");
+    records.claim("api")?;
     Ok(())
 }
 
