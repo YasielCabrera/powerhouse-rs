@@ -1,6 +1,6 @@
 # Deploy a Rust server
 
-This guide runs a Switchboard in a container. The [operations guide](operations.md) describes the settings of the server, and all of them also apply here.
+This guide runs a Switchboard in a container. [Choose where a server runs](serverless.md) compares this with the other ways. The [operations guide](operations.md) describes the settings of the server, and all of them also apply here.
 
 No image is published. Build it from a checkout of this repository. [A script](../scripts/container.mjs) runs the setups of this guide with the real image, and CI runs the script. See [the checks](qualification.md#hosted-checks).
 
@@ -151,7 +151,7 @@ With `PH_INSTANCES=many` several copies of the same container share one PostgreS
 
 ## Deploy to Vercel, Cloud Run or Fly.io
 
-`ph-rs cloud` makes a project with the files of the platform, and deploys it with the tool of the platform. For Cloudflare, use [the Worker](worker.md).
+`ph-rs cloud` makes a project with the files of the platform, and deploys it with the tool of the platform. For Cloudflare, use [the Worker](serverless.md#the-first-deployment).
 
 **No command was tested on a real account.** The tests run the containers of a project for Vercel [on one computer](qualification.md#several-servers), and check the commands with false tools that record their calls.
 

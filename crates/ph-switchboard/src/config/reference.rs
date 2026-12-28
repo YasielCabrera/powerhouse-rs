@@ -13,6 +13,7 @@ use super::{
 use clap::CommandFactory;
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     rc::Rc,
@@ -787,4 +788,39 @@ fn the_reference_has_every_variable() {
         .filter(|name| !read.contains_key(**name));
     let gone: Vec<_> = gone.collect();
     assert!(gone.is_empty(), "no program reads these: {gone:?}");
+}
+
+#[test]
+fn the_reference_tells_which_variables_a_worker_reads() {
+    let page = std::fs::read_to_string(root().join(PAGE)).unwrap();
+    let (_, table) = page
+        .split_once("| Variables that a Worker reads |")
+        .unwrap();
+    let listed: BTreeSet<&str> = table
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with('|'))
+        .filter_map(|line| line.split('|').nth(1))
+        .flat_map(|names| names.split('`').skip(1).step_by(2))
+        .collect();
+    // With both parts in the settings, the server asks for all their variables.
+    // It reads the keys and secrets elsewhere, so this does not find those.
+    let settings = json!({
+        "server": {"publicUrl": "https://docs.example.org"},
+        "telemetry": {"endpoint": "https://collector.example.org"},
+        "errorReports": {"dsn": "https://key@errors.example.org/1"},
+    });
+    let asked = RefCell::new(BTreeSet::new());
+    Config::for_worker(&settings.to_string(), |name| {
+        asked.borrow_mut().insert(name.to_owned());
+        None
+    })
+    .unwrap();
+    let asked = asked.into_inner();
+    assert!(asked.contains("SENTRY_RELEASE"), "{asked:?}");
+    let missing: Vec<_> = asked
+        .iter()
+        .filter(|name| !listed.contains(name.as_str()))
+        .collect();
+    assert!(missing.is_empty(), "add these to {PAGE}: {missing:?}");
 }

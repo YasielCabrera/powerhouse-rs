@@ -311,6 +311,21 @@ A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` f
 | `PH_SWITCHBOARD_OBJECTS` | [How many objects](worker.md#several-objects) are the server, from 1 to 32. The default is 1 |
 | `PH_RETURN_TO` | [`ph-rs cloud rollback`](worker.md#update-it-and-go-back) sets it for a moment. Never set it by hand: the store goes back to this time, and newer edits are lost |
 
+**A Worker reads only these variables of the sections above.** Each other one has no effect there. Use its setting in `PH_CONFIG` instead, if the column "In a Worker" below says that it works.
+
+| Variables that a Worker reads | Purpose |
+| --- | --- |
+| `PH_SWITCHBOARD_PUBLIC_URL`, `ADMINS` | The address and the administrators |
+| `PH_RENOWN_PRIVATE_KEY`, `PH_RENOWN_NEXT_PRIVATE_KEY`, `PH_ACCOUNT_CREDENTIAL` | The keys and the account of the server |
+| `PH_WORKFLOWS_SECRETS_MASTER_KEY`, `PH_WORKFLOWS_SECRETS_NEW_MASTER_KEY` | The keys of the vault |
+| `PH_PRIVACY_DEPLOYMENT_SECRET` | The secret for [`privacy`](operations.md#erase-documents) |
+| `PH_ATTACHMENT_URL_SIGNING_SECRET`, `PH_METRICS_TOKEN`, `VETRA_GATE_TOKEN` | Secrets of single parts. `attachments.signingSecretEnv`, `server.metricsTokenEnv` and `authorization.access.gateTokenEnv` can name other variables |
+| `PH_OTEL_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `TEMPO_ENDPOINT` | The addresses for metrics and traces |
+| `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_METRIC_EXPORT_INTERVAL`, `OTEL_SDK_DISABLED`, `TENANT_ID`, `NODE_ENV` | What the metrics and traces say, and how often |
+| `SENTRY_DSN`, `SENTRY_ENV`, `SENTRY_RELEASE` | The error reports |
+
+It also reads each variable that you name in `PH_CONFIG`, such as the key of an AI provider or a variable of a package.
+
 ## Settings file
 
 The file of `ph-switchboard --config` is one JSON object. Every part is optional, and an unknown name stops the start. `NAME` stands for a name that you choose, and `[]` for each item of a list. An empty default means that nothing is set. If the server then uses a value of its own, the guide of that part names it. Relative paths start at the folder of the file.
