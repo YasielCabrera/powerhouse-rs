@@ -56,7 +56,10 @@ class Client {
       const [id, name] = write;
       const actions = rename(name);
       for (;;) {
-        const answer = await this.host.ask(EDIT, { id, actions }, this.init);
+        // An object that ends can cut the connection.
+        const answer = await this.host
+          .ask(EDIT, { id, actions }, this.init)
+          .catch(() => ({ status: 503 }));
         if (answer.status === 200 && !answer.errors) {
           this.accepted.push(write);
           this.longest = Math.max(this.longest, performance.now() - last);
@@ -97,8 +100,9 @@ async function moves(host) {
       ),
   );
   const stop = new AbortController();
+  let failure;
   const running = Promise.all(clients.map((c) => c.run(stop.signal)));
-  running.catch(() => {});
+  running.catch((error) => (failure = error));
 
   const before = (await state(host, drive)).object;
   const seen = [];
@@ -122,9 +126,10 @@ async function moves(host) {
     assert(ended, `the move was too fast: ${seen}`);
     // All clients go on in the new place.
     const counts = clients.map(({ accepted }) => accepted.length);
-    await until("a client does not write", () =>
-      clients.every(({ accepted }, n) => accepted.length > counts[n]),
-    );
+    await until("a client does not write", () => {
+      if (failure) throw failure;
+      return clients.every(({ accepted }, n) => accepted.length > counts[n]);
+    });
     // Only the new one answers, and the old one says so.
     const old = { ...at(drive), path: `/objects/${3 - to}/graphql` };
     const answer = await host.ask("{ __typename }", {}, old);
