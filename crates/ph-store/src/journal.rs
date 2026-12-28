@@ -107,43 +107,58 @@ impl Delta {
         delta.valid_until = deadlines.min().map(|time| time.to_string());
         Ok(delta)
     }
-    pub fn decode(self) -> Result<Snapshot> {
-        let snapshot = Snapshot {
-            version: crate::SNAPSHOT_VERSION,
-            head: self.head.parse().map_err(backend)?,
-            records: self
-                .records
-                .into_iter()
-                .map(|(ns, k, body)| {
-                    let row: StoredRecord = serde_json::from_str(&body).map_err(backend)?;
-                    if row.namespace != ns || row.key != k {
-                        return Err(backend("metadata identity mismatch"));
-                    }
-                    Ok(row)
-                })
-                .collect::<Result<_>>()?,
-            events: self
-                .events
-                .into_iter()
-                .map(|(ordinal, doc, body)| {
-                    let event: Event = serde_json::from_str(&body).map_err(backend)?;
-                    if event.ordinal.to_string() != ordinal || event.stream.document_id != doc {
-                        return Err(backend("event identity mismatch"));
-                    }
-                    Ok(event)
-                })
-                .collect::<Result<_>>()?,
-            purged: self.purged,
-        };
-        snapshot.validate()?;
-        Ok(snapshot)
+    /// The contents of a journal that gives all of its rows at once.
+    pub fn decode(self) -> Result<Contents> {
+        let mut contents = Contents::new(&self.head, self.purged)?;
+        for row in self.records {
+            contents.record(row)?;
+        }
+        for row in self.events {
+            contents.event(row)?;
+        }
+        Ok(contents)
     }
 }
-#[derive(Serialize, Deserialize)]
+/// What a journal has. A journal with a long history adds a few rows at a time
+/// and drops their text, so that the text of all rows is never in memory.
+pub struct Contents {
+    head: u64,
+    pub purged: Vec<String>,
+    rows: memory::Resuming,
+}
+impl Contents {
+    pub fn new(head: &str, purged: Vec<String>) -> Result<Self> {
+        Ok(Self {
+            head: head.parse().map_err(backend)?,
+            purged,
+            rows: memory::Resuming::default(),
+        })
+    }
+    /// The namespace, the key and the text of a record.
+    pub fn record(&mut self, (namespace, key, body): (String, String, String)) -> Result<()> {
+        let row: StoredRecord = serde_json::from_str(&body).map_err(backend)?;
+        if row.namespace != namespace || row.key != key {
+            return Err(backend("metadata identity mismatch"));
+        }
+        self.rows.record(row)
+    }
+    /// The ordinal, the document and the text of an event, in the order of the
+    /// ordinals.
+    pub fn event(&mut self, (ordinal, document, body): (String, String, String)) -> Result<()> {
+        let event: Event = serde_json::from_str(&body).map_err(backend)?;
+        if event.ordinal.to_string() != ordinal || event.stream.document_id != document {
+            return Err(backend("event identity mismatch"));
+        }
+        self.rows.event(event)
+    }
+    fn store(self) -> Result<MemoryStore> {
+        self.rows.finish(self.head, self.purged)
+    }
+}
 pub struct Loaded {
     pub version: u32,
     pub position: String,
-    pub data: Delta,
+    pub data: Contents,
 }
 #[async_trait]
 pub trait Journal: Send + Sync + 'static {
@@ -285,7 +300,7 @@ impl JournalStore {
         if version != VERSION {
             return Err(StoreError::Schema(version.into()));
         }
-        let durable = MemoryStore::resume(data.decode()?)?;
+        let durable = data.store()?;
         let shared = Arc::new(Shared {
             journal,
             ahead: durable.fork()?,

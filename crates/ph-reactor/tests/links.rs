@@ -374,7 +374,7 @@ impl Journal for Tape {
         Ok(Loaded {
             version: 1,
             position: tape.0.to_string(),
-            data: Delta::from_snapshot(tape.1.export().await?)?,
+            data: Delta::from_snapshot(tape.1.export().await?)?.decode()?,
         })
     }
     async fn persist(&self, expected: &str, changes: Delta) -> StoreResult<String> {

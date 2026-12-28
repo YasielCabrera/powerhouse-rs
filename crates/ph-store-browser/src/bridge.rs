@@ -39,41 +39,57 @@ impl PGlite {
         });
         rx.await.map_err(backend)?
     }
-    /// Reads a table in pages. Each one starts after the last row before it.
+    /// Reads a table in pages. Each one starts after the last row before it,
+    /// and `keep` takes its rows before the next one arrives.
     async fn read(
         &self,
-        rows: &mut Vec<Row>,
         table: &'static str,
         key: fn(&Row) -> Vec<&String>,
+        mut keep: impl FnMut(Row) -> Result<()> + Send,
     ) -> Result<()> {
+        let mut request = "[]".to_owned();
         loop {
-            let after = rows.last().map(key).unwrap_or_default();
-            let request = serde_json::to_string(&after).map_err(backend)?;
             let page: Vec<Row> =
                 serde_json::from_str(&self.invoke(table, request).await?).map_err(backend)?;
-            if page.is_empty() {
+            let Some(last) = page.last() else {
                 return Ok(());
-            }
-            rows.extend(page);
+            };
+            request = serde_json::to_string(&key(last)).map_err(backend)?;
+            page.into_iter().try_for_each(&mut keep)?;
         }
     }
 }
 type Row = (String, String, String);
+#[derive(serde::Deserialize)]
+struct Start {
+    version: u32,
+    position: String,
+    data: Head,
+}
+#[derive(serde::Deserialize)]
+struct Head {
+    head: String,
+    purged: Vec<String>,
+}
 #[async_trait]
 impl Journal for PGlite {
     async fn load(&self) -> Result<Loaded> {
-        let mut loaded: Loaded =
-            serde_json::from_str(&self.invoke("load", String::new()).await?).map_err(backend)?;
-        let Delta {
-            records, events, ..
-        } = &mut loaded.data;
-        self.read(records, "records", |(namespace, key, _)| {
-            vec![namespace, key]
-        })
+        let start = self.invoke("load", String::new()).await?;
+        let start: Start = serde_json::from_str(&start).map_err(backend)?;
+        let mut data = Contents::new(&start.data.head, start.data.purged)?;
+        self.read(
+            "records",
+            |row| vec![&row.0, &row.1],
+            |row| data.record(row),
+        )
         .await?;
-        self.read(events, "events", |(ordinal, ..)| vec![ordinal])
+        self.read("events", |row| vec![&row.0], |row| data.event(row))
             .await?;
-        Ok(loaded)
+        Ok(Loaded {
+            version: start.version,
+            position: start.position,
+            data,
+        })
     }
     fn groups(&self) -> bool {
         true

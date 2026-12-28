@@ -47,7 +47,7 @@ impl Journal for Tape {
         Ok(Loaded {
             version: 1,
             position: tape.0.to_string(),
-            data: tape.1.clone(),
+            data: tape.1.clone().decode()?,
         })
     }
     async fn persist(&self, expected: &str, changes: Delta) -> ph_store::Result<String> {

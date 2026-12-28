@@ -1,6 +1,6 @@
 use crate::{
     Commit, Event, Lease, MAX_JSON_DEPTH, MAX_PAGE, Receipt, Record, Result, SNAPSHOT_VERSION,
-    Snapshot, StoreError, Stream,
+    Snapshot, StoreError, StoredRecord, Stream,
     lease::{self, NAMESPACE},
 };
 use serde::{Deserialize, Deserializer};
@@ -321,6 +321,25 @@ impl Commit {
     }
 }
 
+/// Check a stored record by itself.
+pub(crate) fn record(entry: &StoredRecord) -> Result<()> {
+    key(&entry.namespace, &entry.key)?;
+    counter(entry.revision)?;
+    if entry.revision == 0 {
+        return Err(invalid("unversioned metadata record"));
+    }
+    let Some(value) = &entry.value else {
+        return Ok(());
+    };
+    json(value, MAX_JSON_DEPTH)?;
+    if entry.namespace == NAMESPACE {
+        let lease: Lease =
+            serde_json::from_value(value.clone()).map_err(|_| invalid("invalid lease snapshot"))?;
+        lease.validate(&entry.key, entry.revision)?;
+    }
+    Ok(())
+}
+
 impl Snapshot {
     /// Validate identity, sequence and purge invariants before any external data
     /// reaches a live database. Content signatures remain the Reactor's job.
@@ -331,20 +350,9 @@ impl Snapshot {
         counter(self.head)?;
         let mut keys = BTreeSet::new();
         for entry in &self.records {
-            key(&entry.namespace, &entry.key)?;
-            counter(entry.revision)?;
-            if entry.revision == 0 || !keys.insert((&entry.namespace, &entry.key)) {
-                return Err(invalid("duplicate or unversioned metadata record"));
-            }
-            if let Some(value) = &entry.value {
-                json(value, MAX_JSON_DEPTH)?;
-            }
-            if entry.namespace == NAMESPACE
-                && let Some(value) = &entry.value
-            {
-                let lease: Lease = serde_json::from_value(value.clone())
-                    .map_err(|_| invalid("invalid lease snapshot"))?;
-                lease.validate(&entry.key, entry.revision)?;
+            record(entry)?;
+            if !keys.insert((&entry.namespace, &entry.key)) {
+                return Err(invalid("duplicate metadata record"));
             }
         }
         let mut purged = BTreeSet::new();
