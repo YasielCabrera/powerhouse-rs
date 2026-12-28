@@ -289,6 +289,7 @@ async function moves() {
     await addRemote(shared);
     const drive = await addDrive("Research");
     await addDefaultDrive("handbook", "Handbook");
+    await addReactorDrive("studio");
     await addOldFile(drive, "Old budget");
     return {
       drive,
@@ -342,7 +343,7 @@ async function moves() {
     .waitFor({ timeout: 8000 });
   await old.close();
   await button(page, "Retry").click();
-  await said(page, "This browser has 8 documents");
+  await said(page, "This browser has 11 documents");
   for (const name of ["Research", "Rainfall log", "Team", "Plan", "Welcome"])
     await screen(page).getByText(name, { exact: true }).waitFor();
   await said(page, "Wall plan (lab/board). This site has no document model");
@@ -353,7 +354,7 @@ async function moves() {
   assert(!(await page.evaluate(() => !!globalThis.ph?.reactorClient?.read)));
   const before = await fingerprint(page);
   await button(page, "Copy documents").click();
-  await said(page, "This version now has 6 documents");
+  await said(page, "This version now has 9 documents");
   await said(page, "Wall plan (lab/board)");
   await button(page, "Continue").click();
   await page.getByRole("link", { name: "Research" }).first().click();
@@ -363,6 +364,11 @@ async function moves() {
   await page.goto(origin + "/d/handbook");
   await page.getByText("Chapters", { exact: true }).first().click();
   await page.getByText("Welcome", { exact: true }).first().click();
+  await page.getByRole("textbox", { name: "New task" }).waitFor();
+  await page.goto(origin + "/d/studio");
+  await page.getByText("Brief", { exact: true }).first().waitFor();
+  for (const name of ["Plans", "Ideas", "Final sketch"])
+    await page.getByText(name, { exact: true }).first().click();
   await page.getByRole("textbox", { name: "New task" }).waitFor();
   console.log(
     "PASS the Rust site waited for the TypeScript tab, named the document without a model and opened the copied local drive",
@@ -387,12 +393,15 @@ async function moves() {
     Object.values(once)
       .map(({ name }) => name)
       .sort(),
-    ["Handbook", "Plan", "Rainfall log", "Research", "Team", "Welcome"],
+    [
+      ...["Brief", "Final sketch", "Handbook", "Plan", "Rainfall log"],
+      ...["Research", "Studio", "Team", "Welcome"],
+    ],
   );
   await page.goto(origin + "/?copy-documents");
   await said(page, "You copied them before");
   await button(page, "Copy documents").click();
-  await said(page, "This version now has 6 documents");
+  await said(page, "This version now has 9 documents");
   await button(page, "Continue").click();
   await ready(page);
   assert.equal(new URL(page.url()).search, "");

@@ -94,28 +94,110 @@ function refusal(type, branches, models, place) {
   }
 }
 
-async function earlierDrive(store, drive, { slug, global, header }) {
-  // A Reactor Drive keeps its files as relationships.
-  const children = async () =>
-    (
-      await store.query(
-        "DocumentRelationship",
-        `SELECT "targetId" AS id FROM reactor."DocumentRelationship"
-         WHERE "sourceId"=$1 AND "relationshipType"='child' ORDER BY "createdAt"`,
-        [drive.id],
-      )
-    ).map(({ id }) => ({ id, name: id, kind: "file" }));
-  const nodes = global?.nodes ?? (await children());
+const below = (nodes, id) => {
+  const found = new Set(nodes.has(id) ? [id] : []);
+  for (const above of found)
+    for (const node of nodes.values())
+      if (node.parentFolder === above) found.add(node.id);
+  return found;
+};
+// A Reactor Drive also takes the actions of a Document Drive. Whether this was
+// one of them.
+function nodeAction(nodes, type, input) {
+  const node = nodes.get(input.id ?? input.srcFolder ?? input.srcId);
+  if (type === "ADD_FILE" || (type === "ADD_FOLDER" && !input.folderId)) {
+    const { id, name, parentFolder } = input;
+    const kind = type === "ADD_FILE" ? "file" : "folder";
+    if (id) nodes.set(id, { id, name, kind, parentFolder });
+  } else if (type === "UPDATE_FILE" || type === "UPDATE_NODE") {
+    if (!node) return true;
+    node.name = input.name ?? node.name;
+    if (type === "UPDATE_NODE" && input.parentFolder === null)
+      node.parentFolder = null;
+  } else if (type === "MOVE_NODE") {
+    const parent = input.targetParentFolder || null;
+    if (node && !below(nodes, node.id).has(parent)) node.parentFolder = parent;
+  } else if (type === "COPY_NODE") {
+    const { targetId: id, targetName, targetParentFolder } = input;
+    if (node && id)
+      nodes.set(id, {
+        ...{ ...node, id, name: targetName || node.name },
+        parentFolder: targetParentFolder || null,
+      });
+  } else if (type === "DELETE_NODE")
+    for (const id of below(nodes, input.id)) nodes.delete(id);
+  else return false;
+  return true;
+}
+
+// The nodes of a Reactor Drive, oldest first. Its state does not have them: a
+// folder is an operation of the document scope, and a file is a relationship.
+function treeOf(rows) {
+  const nodes = new Map();
+  for (const { action, error, deniedReason } of rows) {
+    if (error || deniedReason) continue;
+    const { type, input } = action;
+    if (nodeAction(nodes, type, input ?? {})) continue;
+    const id = input?.folderId || input?.targetId;
+    const file = input?.relationshipType === "drive/child";
+    if (type === "ADD_FOLDER" && input.folderId)
+      nodes.set(id, {
+        ...{ id, name: input.name, kind: "folder" },
+        parentFolder: input.parentFolderId,
+      });
+    else if (type === "ADD_RELATIONSHIP" && file)
+      nodes.set(id, {
+        ...{ id, kind: "file" },
+        parentFolder: input.metadata?.parentFolderId,
+      });
+    else if (type === "UPDATE_FOLDER" && nodes.has(id)) {
+      const { name, parentFolderId: parentFolder } = input;
+      const node = nodes.get(id);
+      if (name !== undefined) node.name = name;
+      if (parentFolder !== undefined) node.parentFolder = parentFolder;
+    } else if (
+      type === "REMOVE_FOLDER" ||
+      (type === "REMOVE_RELATIONSHIP" && file)
+    )
+      nodes.delete(id);
+  }
+  return nodes;
+}
+
+async function earlierDrive(store, drive, branches, views) {
+  const { slug, global, header } = views.get(drive.id) ?? {};
+  const children = (
+    await store.query(
+      "DocumentRelationship",
+      `SELECT "targetId" AS id FROM reactor."DocumentRelationship"
+       WHERE "sourceId"=$1 AND "relationshipType" IN ('child','drive/child')
+       ORDER BY "createdAt"`,
+      [drive.id],
+    )
+  ).filter(({ id }) => !views.get(id)?.deleted);
+  let nodes = global?.nodes;
+  if (!nodes) {
+    const scopes = branches.get("main");
+    // TypeScript applies each row when it arrives, also one with an earlier time
+    // and one that a later row replaces. The ID of a row has this order.
+    const rows = ["document", "global"].flatMap(
+      (scope) => scopes?.get(scope) ?? [],
+    );
+    const tree = treeOf(rows.sort((a, b) => Number(a.id) - Number(b.id)));
+    // A document that was created in the drive has only this relationship.
+    for (const { id } of children)
+      if (!tree.has(id)) tree.set(id, { id, kind: "file" });
+    nodes = [...tree.values()];
+  }
   return {
     ...drive,
     slug,
     icon: global?.icon,
     preferredEditor: header?.meta?.preferredEditor,
+    children: children.length,
     nodes: nodes.map(({ id, name, kind, parentFolder }) => ({
-      id,
-      name,
-      kind,
-      parentFolder,
+      ...{ id, kind, parentFolder },
+      name: name ?? (views.get(id)?.name || id),
     })),
   };
 }
@@ -167,7 +249,7 @@ export async function documentsOf(store, models, place = "This site") {
           " Its documents are copied, and they appear when the Switchboard has a new drive with them.";
       else {
         reason = undefined;
-        drive = await earlierDrive(store, { id, type, name }, view);
+        drive = await earlierDrive(store, { id, type, name }, branches, views);
       }
     }
     const document = {
@@ -188,12 +270,18 @@ export async function documentsOf(store, models, place = "This site") {
     result.push(document);
     if (drive) rebuilt.set(document, oldFormat(versionsOf(branches)));
   }
-  // A new drive is of no use when all its documents stay behind.
+  // A new drive is of no use when all its documents stay behind, or when nobody
+  // knows where they were.
   const copied = new Set(result.filter((d) => !d.reason).map((d) => d.id));
   for (const [document, reason] of rebuilt) {
-    const files = document.drive.nodes.filter(({ kind }) => kind === "file");
-    if (!files.length || files.some(({ id }) => copied.has(id))) continue;
-    document.reason = reason;
+    const { nodes, children } = document.drive;
+    const files = nodes.filter(({ kind }) => kind === "file");
+    const lost = !nodes.length && children > 0;
+    if (!lost && (!files.length || files.some(({ id }) => copied.has(id))))
+      continue;
+    document.reason = lost
+      ? `${reason} The drive has no files or folders, but the store has relationships from it to other documents (${children}). These are copied without a drive.`
+      : reason;
     document.drive = undefined;
   }
   return result;

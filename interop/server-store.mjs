@@ -29,6 +29,7 @@ import { Kysely, sql } from "kysely";
 import { PGliteDialect } from "kysely-pglite-dialect";
 import { loadRustModels } from "../crates/ph-model-wasm/js/model.mjs";
 import { inOrder, Memo } from "./earlier-desktop.mjs";
+import { writeEarlierReactorDrive } from "./earlier-drive.mjs";
 import { until } from "./mesh-peer.mjs";
 import { Sprint } from "./sprint.ts";
 
@@ -186,6 +187,23 @@ export async function writeServerStore({ folder, database, count = 0 }) {
   office.header.name = "Office";
   await (await write.create(office)).document();
   ids.kept = await add(ids.office, "lab/sprint", "Kept");
+  // The same for a Reactor Drive. Its folders and files are no part of a state.
+  ids.studio = "studio";
+  const tree = await writeEarlierReactorDrive(read, write, ids.studio);
+  Object.assign(ids, { sketch: tree.file, brief: tree.top });
+  // This one has a document that is not among its files.
+  ids.bare = "bare";
+  const bare = await read.newDocument("powerhouse/document-drive", {
+    initialState: { global: { name: "Bare", icon: null, nodes: [] } },
+    signaturePolicy: "legacy",
+    id: ids.bare,
+  });
+  bare.header.name = "Bare";
+  await (await write.create(bare)).document();
+  ids.stray = await add(undefined, "lab/sprint", "Stray");
+  await (
+    await write.addRelationship(ids.bare, ids.stray, "child")
+  ).readable;
 
   // The documents that Rust cannot hold.
   ids.memo = await add(ids.drive, "lab/memo", "Cash book");
@@ -309,6 +327,7 @@ export async function writeServerStore({ folder, database, count = 0 }) {
 
   const unsupported = new Set([
     ...[ids.memo, ids.design, ids.earlier, ids.office, ids.erased],
+    ...[ids.studio, ids.bare],
     ...[ids.broken, ids.dependent],
   ]);
   const documents = [];
@@ -326,5 +345,5 @@ export async function writeServerStore({ folder, database, count = 0 }) {
   if (sync) await sync.shutdown().completed;
   await reactor.shutdown();
   if (!database) await reads.destroy();
-  return { ids, hashes, documents, folder: nodeId };
+  return { ids, hashes, documents, folder: nodeId, tree };
 }

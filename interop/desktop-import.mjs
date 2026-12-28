@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { fingerprint, inOrder, writeEarlierStore } from "./earlier-desktop.mjs";
+import { treeOf, treeQuery } from "./earlier-drive.mjs";
 
 const run = promisify(execFile);
 const root = mkdtempSync(join(tmpdir(), "ph-desktop-import-"));
@@ -67,7 +68,10 @@ try {
   );
   assert.deepEqual(
     report.newDrives.map(({ name, earlierId }) => [name, earlierId]),
-    [["Office", "office"]],
+    [
+      ["Office", "office"],
+      ["Studio", "studio"],
+    ],
   );
   assert.deepEqual(fingerprint(store), before);
   assert(existsSync(join(database, "reactor.sqlite3")));
@@ -95,19 +99,24 @@ try {
   const [line] = await once(createInterface({ input: server.stdout }), "line", {
     signal: AbortSignal.timeout(30000),
   });
-  const response = await fetch(JSON.parse(line).url + "/graphql/r", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      query: `query($id:String!){
-        document(identifier:$id){document{id name state}}
-        drive:document(identifier:"office"){document{id name state}}
-      }`,
-      variables: { id: original.id },
-    }),
-  });
-  const { data, errors } = await response.json();
-  assert(!errors, JSON.stringify(errors));
+  const { url } = JSON.parse(line);
+  const ask = async (query, variables) => {
+    const response = await fetch(url + "/graphql/r", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query, variables }),
+    });
+    const { data, errors } = await response.json();
+    assert(!errors, JSON.stringify(errors));
+    return data;
+  };
+  const data = await ask(
+    `query($id:String!){
+      document(identifier:$id){document{id name state}}
+      drive:document(identifier:"office"){document{id name state}}
+    }`,
+    { id: original.id },
+  );
   const { document } = data.document;
   assert.deepEqual(
     [document.id, document.name, document.state.global],
@@ -126,6 +135,11 @@ try {
       [original.folder, "Plans", null],
       [original.id, "Release plan", original.folder],
     ],
+  );
+  const studio = report.newDrives[1].id;
+  assert.deepEqual(
+    treeOf(await ask(treeQuery, { id: studio })),
+    original.tree.nodes,
   );
   console.log(
     "PASS the Rust service opened the document in its drive with the same ID, state and signed history",

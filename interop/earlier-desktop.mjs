@@ -4,8 +4,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { reactorDriveDocumentModelModule } from "@powerhousedao/reactor-drive";
 import { driveDocumentModelModule } from "@powerhousedao/shared/document-drive";
 import { defineDocumentModel, materialize, ph } from "document-model";
+import { writeEarlierReactorDrive } from "./earlier-drive.mjs";
 import { startConnect, startServer } from "./server.ts";
 import { Sprint } from "./sprint.ts";
 
@@ -57,7 +59,10 @@ export async function writeEarlierStore(folder, { unsupported = false } = {}) {
   mkdirSync(store, { recursive: true });
   const hub = await startServer();
   try {
-    const models = [Memo, driveDocumentModelModule];
+    const models = [
+      ...[Memo, driveDocumentModelModule],
+      reactorDriveDocumentModelModule,
+    ];
     const app = await startConnect(
       ...[hub.url, hub.driveId, models],
       ...[undefined, undefined, undefined, store],
@@ -87,6 +92,9 @@ export async function writeEarlierStore(folder, { unsupported = false } = {}) {
         await app.write.execute(id, "main", actions)
       ).readable;
       if (unsupported) await add("lab/memo", "Cash book");
+      const tree = await writeEarlierReactorDrive(
+        ...[app.read, app.write, "studio"],
+      );
       const { state } = await app.read.get(id);
       const { results } = await app.read.getOperations(id);
       assert.equal(
@@ -98,6 +106,7 @@ export async function writeEarlierStore(folder, { unsupported = false } = {}) {
         state: state.global,
         history: inOrder(results),
         folder: nodeId,
+        tree,
       };
     } finally {
       await app.close();
