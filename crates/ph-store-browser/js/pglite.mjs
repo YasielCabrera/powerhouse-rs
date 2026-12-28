@@ -8,6 +8,7 @@ import {
   ProfileFiles,
   reclaim,
   removeDatabase,
+  shareFlushes,
   vacuum,
 } from "./files.mjs";
 const active = new Map();
@@ -223,6 +224,7 @@ export async function attachJournal(
 ) {
   const owner = crypto.randomUUID();
   let replaced = 0;
+  shareFlushes(db);
   // PGlite 0.3.15 suppresses the normal filesystem sync while its
   // transaction flag is set, including during COMMIT. A worker may be
   // terminated before the next query. Flush before publishing a receipt,

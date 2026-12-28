@@ -265,6 +265,25 @@ export class ProfileFiles extends IdbFs {
   }
 }
 
+// PGlite returns at once from a flush while another one waits to start. So a
+// transaction could give its receipt before its bytes were in the browser. Here
+// each call waits for a flush that starts after it, and shares it with the other
+// calls that wait.
+export function shareFlushes(db) {
+  const flush = db.syncToFs.bind(db);
+  let last = Promise.resolve();
+  let next;
+  db.syncToFs = () => {
+    next ??= last = last
+      .catch(() => {})
+      .then(() => {
+        next = undefined;
+        return flush();
+      });
+    return next;
+  };
+}
+
 // PGlite has no autovacuum. Every commit replaces the record of a document,
 // so without this the old copies stay in the file until it reaches the limit.
 const cleaned = "ph_records,ph_events";

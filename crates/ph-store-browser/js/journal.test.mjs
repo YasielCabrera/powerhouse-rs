@@ -326,6 +326,50 @@ test("the journal waits for the backing filesystem after SQL commit", async () =
     await db.close();
   }
 });
+test("a receipt waits for a flush that starts after its commit", async () => {
+  const db = new PGlite();
+  await db.waitReady;
+  const session = await attachJournal(db);
+  const original = db.fs.syncToFs.bind(db.fs);
+  const flushes = [];
+  db.fs.syncToFs = () => {
+    const flush = Promise.withResolvers();
+    flushes.push(flush);
+    return flush.promise;
+  };
+  const turn = () => new Promise((resolve) => setTimeout(resolve));
+  try {
+    const receipts = [];
+    const receive = (name) => db.syncToFs().then(() => receipts.push(name));
+    const running = receive("first");
+    await turn();
+    assert.equal(flushes.length, 1);
+    // One more flush serves both of them.
+    const waiting = [receive("second"), receive("third")];
+    await turn();
+    assert.deepEqual(receipts, []);
+    flushes[0].resolve();
+    await running;
+    await turn();
+    assert.deepEqual(receipts, ["first"]);
+    assert.equal(flushes.length, 2);
+    // A flush that fails is no receipt, and the next one runs again.
+    flushes[1].reject(new Error("storage interrupted"));
+    for (const receipt of waiting)
+      await assert.rejects(receipt, /storage interrupted/);
+    const again = receive("again");
+    await turn();
+    assert.equal(flushes.length, 3);
+    flushes[2].resolve();
+    await again;
+    assert.deepEqual(receipts, ["first", "again"]);
+  } finally {
+    for (const flush of flushes) flush.resolve();
+    db.fs.syncToFs = original;
+    session.detach();
+    await db.close();
+  }
+});
 test("replaced copies of a record do not make its file grow", async () => {
   const session = await openJournal({ directory: "memory://", lock: false });
   try {
