@@ -85,6 +85,196 @@ const server = createServer(async (req, res) => {
     res.end();
   }
 });
+// Clear Storage of one account removes the stores of all accounts, but not one
+// that another worker has open.
+async function clearsAccounts() {
+  const site = "accounts-" + randomUUID();
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  page.setDefaultTimeout(20000);
+  page.on("pageerror", (e) => console.error(e.message));
+  ttl = 3600;
+  // The page tells the account before it asks for anything, as in Connect.
+  const open = async (wallet, at = site) => {
+    await page.goto(origin);
+    await page.waitForFunction(() => typeof boot === "function");
+    proof = wallet && (await sign(wallet, session.key));
+    const info = await page.evaluate(
+      async ({ site, user }) => {
+        const started = boot(site);
+        while (!globalThis.port)
+          await Promise.race([started, new Promise((r) => setTimeout(r, 10))]);
+        port.postMessage({ k: "identity", user });
+        const info = await started;
+        globalThis.kept = [];
+        globalThis.session.router.on("storage-kept", ({ text }) =>
+          kept.push(text),
+        );
+        return info;
+      },
+      { site: at, user: wallet ? asUser(wallet) : null },
+    );
+    session = { key: info.key };
+  };
+  const create = (name) =>
+    page.evaluate(
+      async (name) =>
+        (await client.createEmpty("lab/sprint", { name })).header.id,
+      name,
+    );
+  const events = async () =>
+    (await page.evaluate(() => session.query(sql)))[0].n;
+  // The account ends its session, so that the next one gets the worker.
+  const leave = async () => {
+    await page.evaluate(() => session.identity(null));
+    await page.waitForFunction(() => reloads.includes("identity changed"));
+  };
+  const clear = async () => {
+    await page.evaluate(() => session.admin("clearStorage"));
+    await page.waitForFunction(() => reloads.includes("storage cleared"));
+    return page.evaluate(() => kept);
+  };
+  const stores = () =>
+    page.evaluate(async () =>
+      (await indexedDB.databases())
+        .map(({ name }) => /^\/pglite\/ph-rust-v1-(.+)$/.exec(name)?.[1])
+        .filter(Boolean),
+    );
+  // Another tab keeps a store, as a second worker does.
+  const hold = async (name) => {
+    const other = await context.newPage();
+    await other.goto(origin);
+    await other.evaluate(
+      (name) =>
+        new Promise((held) => {
+          navigator.locks.request("ph-rust-v1-" + name, () => {
+            held();
+            return new Promise((release) => (globalThis.release = release));
+          });
+        }),
+      name,
+    );
+    return other;
+  };
+  await open(null);
+  await create("Guest");
+  await open(alice);
+  const id = await create("Alice");
+  const [aliceStore] = (await stores()).filter((name) => name !== site);
+  assert.match(aliceStore, /^account-/);
+  await leave();
+  await open(bob);
+  await create("Bob");
+  assert.equal((await stores()).length, 3);
+  // Another worker has the store of one account.
+  const holder = await hold(aliceStore);
+  const [text, ...more] = await clear();
+  assert.deepEqual(more, []);
+  assert.match(text, RegExp(alice.address, "i"));
+  assert.doesNotMatch(text, RegExp(bob.address, "i"));
+  assert.deepEqual(await stores(), [aliceStore]);
+  await holder.close();
+  await open(alice);
+  assert.equal(
+    await page.evaluate(
+      async (id) => (await client.read.get(id)).header.name,
+      id,
+    ),
+    "Alice",
+  );
+  await leave();
+  await open(bob);
+  assert.equal(await events(), 0);
+  await create("Bob");
+  await leave();
+  // An earlier version wrote no list of the accounts. The stores that it made
+  // tell their site, and another one at this address keeps its own.
+  const before = await stores();
+  await open(alice, "accounts-" + randomUUID());
+  await create("Elsewhere");
+  await leave();
+  const elsewhere = (await stores()).filter((name) => !before.includes(name));
+  assert.match(elsewhere[0], /^account-/);
+  await page.evaluate(
+    () =>
+      new Promise((resolve, reject) => {
+        const request = indexedDB.deleteDatabase("ph-rust-v1-accounts");
+        request.onsuccess = resolve;
+        request.onerror = () => reject(request.error);
+      }),
+  );
+  await open(null);
+  assert.equal((await stores()).length, 3 + elsewhere.length);
+  await page.waitForFunction(
+    async (names) => {
+      const { held } = await navigator.locks.query();
+      return !held.some(({ name }) => names.includes(name));
+    },
+    elsewhere.map((name) => "ph-rust-v1-" + name),
+  );
+  // The version of the database, and when each of its files was written.
+  const written = (name) =>
+    page.evaluate(
+      (name) =>
+        new Promise((resolve, reject) => {
+          const opening = indexedDB.open("/pglite/ph-rust-v1-" + name);
+          opening.onerror = () => reject(opening.error);
+          opening.onsuccess = () => {
+            const db = opening.result;
+            const files = db.transaction("FILE_DATA").objectStore("FILE_DATA");
+            files.getAll().onsuccess = ({ target }) => {
+              const times = target.result.map((file) => Number(file.timestamp));
+              db.close();
+              resolve([db.version, ...times]);
+            };
+          };
+        }),
+      name,
+    );
+  const untouched = await written(elsewhere[0]);
+  // A tab of the other site has its store open. That is no matter of this one.
+  const neighbor = await hold(elsewhere[0]);
+  assert.deepEqual(await clear(), []);
+  assert.deepEqual((await stores()).sort(), elsewhere.sort());
+  assert.deepEqual(await written(elsewhere[0]), untouched);
+  await neighbor.close();
+
+  // The worker waits for its own store. The other accounts are cleared anyway.
+  await open(bob);
+  await create("Bob");
+  await leave();
+  await open(null);
+  await create("Guest");
+  await page.goto(origin);
+  await page.waitForFunction(() => typeof boot === "function");
+  const guest = await hold(site);
+  const waits = await page.evaluate(
+    (site) =>
+      new Promise((resolve) => {
+        boot(site).catch(() => {});
+        const ask = () => {
+          if (!globalThis.port) return setTimeout(ask, 10);
+          const texts = [];
+          port.addEventListener("message", ({ data }) => {
+            if (data?.k === "storage-kept") texts.push(data.text);
+            if (data?.k === "reload") resolve(texts);
+          });
+          port.postMessage({ k: "identity", user: null });
+          port.postMessage({ k: "admin", id: "all", method: "clearStorage" });
+        };
+        ask();
+      }),
+    site,
+  );
+  assert.equal(waits.length, 1);
+  assert.match(waits[0], /^The documents of the guest are still/);
+  assert.deepEqual((await stores()).sort(), [site, ...elsewhere].sort());
+  await guest.close();
+  await context.close();
+  console.log(
+    "PASS clear storage removes the stores of all accounts, and names the one that another worker has open",
+  );
+}
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const origin = "http://127.0.0.1:" + server.address().port;
@@ -284,6 +474,7 @@ try {
   console.log(
     "PASS remote revocation stops replication, authority denial prevents login, session expiry relocks every tab",
   );
+  await clearsAccounts();
 } finally {
   await browser?.close();
   await peer?.close();

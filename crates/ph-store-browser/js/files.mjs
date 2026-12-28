@@ -258,6 +258,26 @@ function answer(request) {
   });
 }
 const databaseName = (directory) => "/pglite/" + directory.slice(6);
+// Gives the bytes of each file of a database to `visit`, but not those of a
+// file in parts. Changes nothing, so another worker can have it open.
+export async function readFiles(directory, visit) {
+  const request = indexedDB.open(databaseName(directory));
+  // Somebody deleted it just now. Do not create it again.
+  request.onupgradeneeded = () => request.transaction.abort();
+  const db = await answer(request);
+  // Another worker can delete it, or give it another version.
+  db.onversionchange = () => db.close();
+  try {
+    const files = () => db.transaction("FILE_DATA").objectStore("FILE_DATA");
+    for (const path of await answer(files().getAllKeys())) {
+      if (path.includes("\n")) continue;
+      const file = await answer(files().get(path));
+      if (file?.contents) visit(file.contents);
+    }
+  } finally {
+    db.close();
+  }
+}
 export async function removeDatabase(directory) {
   if (!directory.startsWith("idb://")) return;
   const request = indexedDB.deleteDatabase(databaseName(directory));

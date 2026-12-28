@@ -74,11 +74,11 @@ export function accountId(user) {
     throw Error("InvalidWalletAccount");
   return JSON.stringify([networkId, chainId, address.toLowerCase()]);
 }
-export async function profileNamespace(namespace, user) {
-  if (!user) return namespace;
-  const bytes = new TextEncoder().encode(
-    JSON.stringify([namespace, accountId(user)]),
-  );
+export const profileNamespace = async (namespace, user) =>
+  user ? accountNamespace(namespace, accountId(user)) : namespace;
+/** The name of the store of an account, which `accountId` gives. */
+export async function accountNamespace(namespace, account) {
+  const bytes = new TextEncoder().encode(JSON.stringify([namespace, account]));
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return (
     "account-" +
