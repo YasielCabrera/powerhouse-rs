@@ -1,4 +1,4 @@
-//! Who can store a file, and what a refusal says.
+//! Who can store a file, how long a link works, and what a refusal says.
 use crate::store::Form;
 use anyhow::{Context, Result};
 use ph_api::{Host, PackageService, serve_router};
@@ -195,6 +195,49 @@ async fn package_code_follows_the_rules_of_its_caller() -> Result<()> {
         }
         let stored = site.service.stat(&hash(b"note")).await?;
         assert_eq!(stored.status, Status::Available);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_download_link_works_as_long_as_the_settings_allow() -> Result<()> {
+    const WEEK: u64 = 7 * 24 * 60 * 60;
+    for (most, wanted, expected) in [
+        (None, None, 300),
+        (None, Some(60), 60),
+        (None, Some(3600), 300),
+        (Some(3600), None, 3600),
+        (Some(1_000_000), None, WEEK),
+        (Some(1_000_000), Some(900_000), WEEK),
+        (Some(1_000_000), Some(60), 60),
+    ] {
+        let site = Site::with(AuthorizationPolicy::Open, |routes| {
+            routes.max_ttl_seconds = most.unwrap_or(routes.max_ttl_seconds);
+        })
+        .await?;
+        let (hash, document) = site.store("note").await?;
+        let wish = wanted
+            .map(|s| format!("&expiresIn={s}"))
+            .unwrap_or_default();
+        let path = format!("/{hash}/download-target?documentId={document}{wish}");
+        let host = &site.routes.host;
+        let files = PackageAttachments::new(site.routes.clone());
+        let caller = host.request(host.authenticate(None)?);
+        let input = json!({"ref":reference(&hash)?,"documentId":document,"expiresIn":wanted});
+
+        let clock = host.reactor.store();
+        let before = clock.now_ms().await? / 1000;
+        let link = answer(site.ask(Method::GET, &path).send().await?, 200).await?;
+        let own = files.call(&caller, "target", input, false).await?;
+        let after = clock.now_ms().await? / 1000;
+        for link in [link, own] {
+            let link = url::Url::parse(link["url"].as_str().context("url")?)?;
+            let mut query = link.query_pairs();
+            let (_, end) = query.find(|(name, _)| name == "expires").context("end")?;
+            let end: u64 = end.parse()?;
+            let range = before + expected..=after + expected;
+            assert!(range.contains(&end), "{most:?} {wanted:?}: {end}");
+        }
     }
     Ok(())
 }

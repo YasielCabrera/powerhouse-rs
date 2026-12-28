@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use url::Url;
 
+/// No link lives longer, because S3 permits no more.
+const MAX_LINK_SECONDS: u32 = 7 * 24 * 60 * 60;
 const MAX_DOCUMENT_ID: usize = 512;
 
 // The texts of TypeScript.
@@ -31,7 +33,8 @@ pub struct Routes {
     pub service: Service,
     pub signer: Option<DownloadSigner>,
     pub public_url: Option<Url>,
-    /// The longest time that a client can ask for.
+    /// How long a download link works when the client asks for no time, and the
+    /// longest time that it can ask for. Seven days at most.
     pub max_ttl_seconds: u32,
 }
 impl Routes {
@@ -41,7 +44,7 @@ impl Routes {
             service,
             signer: None,
             public_url: None,
-            max_ttl_seconds: 3600,
+            max_ttl_seconds: 300,
         }
     }
     pub fn signed(mut self, signer: DownloadSigner, public_url: Option<&str>) -> Result<Self> {
@@ -60,9 +63,9 @@ impl Routes {
     }
     /// The seconds that a link works. `wanted` is what the client asks for.
     pub(crate) fn lifetime(&self, wanted: Option<f64>) -> Result<u32> {
-        let most = self.max_ttl_seconds.max(1);
+        let most = self.max_ttl_seconds.clamp(1, MAX_LINK_SECONDS);
         let Some(wanted) = wanted else {
-            return Ok(most.min(300));
+            return Ok(most);
         };
         ensure!(
             wanted >= 1.0 && wanted.fract() == 0.0,

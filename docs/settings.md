@@ -134,8 +134,8 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `S3_ATTACHMENT_PREFIX` | `attachments.s3.prefix` | The start of each object name |
 | `PH_ATTACHMENT_S3_FORCE_PATH_STYLE` | `attachments.s3.forcePathStyle` | Put the bucket in the path |
 | `PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS` | `attachments.reservationTtlSeconds` | The time for an upload to S3. 900 when nothing sets it |
-| `PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS` | `attachments.downloadTtlSeconds` | The time for a download from S3. 300 when nothing sets it |
-| `ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS` | `attachments.downloadTtlSeconds` | The longest time that a download link works |
+| `PH_ATTACHMENT_S3_DOWNLOAD_TTL_SECONDS` | `attachments.downloadTtlSeconds` | The same as the next variable, for a server with S3. It counts only when the next one is not set |
+| `ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS` | `attachments.downloadTtlSeconds` | The longest time that a download link works, and the time of a link when the client asks for none. 300 when nothing sets it, and at most seven days |
 | `PH_ATTACHMENT_URL_SIGNING_SECRET` | `attachments.signingSecretEnv` | Secret. It signs the download links, with at least 32 characters |
 | `PH_ATTACHMENT_MAX_BYTES` | `attachments.maxBytes` | The largest file |
 | `PH_ATTACHMENT_ACCOUNT_MAX_BYTES` | `attachments.maxAccountBytes` | The most bytes of one account |
@@ -514,7 +514,7 @@ The files of documents. See [attachment limits](operations.md#attachment-limits)
 | `attachments.directory` | path |  | Refused: the files are in the R2 bucket with the binding PH_ATTACHMENTS | The folder for the files. The default is `attachments` in `node.dataDir`. |
 | `attachments.maxBytes` | number | `268435456` | Works | The largest file. |
 | `attachments.signingSecretEnv` | text | `"PH_ATTACHMENT_URL_SIGNING_SECRET"` | Works | The variable with the secret that signs download links, at least 32 characters. |
-| `attachments.downloadTtlSeconds` | number | `3600` | Works | How long a download link works. |
+| `attachments.downloadTtlSeconds` | number | `300` | Works | The longest time that a download link works, and the time of a link for a client that asks for none. No link works longer than seven days. |
 | `attachments.reservationTtlSeconds` | number | `3600` | Works | How long an upload can take to start or, with S3, to finish. |
 | `attachments.maxOpenReservations` | number | `1000` | Works | Reservations that one account can have open. 0 turns the limit off. |
 | `attachments.maxAccountBytes` | number | `0` | Works | Bytes that one account can store. 0 turns the limit off. |

@@ -1872,6 +1872,7 @@ The defaults of this server differ from the TypeScript Switchboard:
 | Size of one attachment | 256 MiB. Set `attachments.maxBytes` or `PH_ATTACHMENT_MAX_BYTES`. A larger file gets status 413 | No limit |
 | Time that a reservation stays open | 1 hour. Set `attachments.reservationTtlSeconds` | 24 hours |
 | Time with direct S3 uploads | 15 minutes. Set `PH_ATTACHMENT_S3_UPLOAD_TTL_SECONDS` | The same |
+| Time that a download link works | 5 minutes, also when the client asks for more. Set `attachments.downloadTtlSeconds`, at most seven days | The same |
 | Who can upload | An account that can create or change a document. Everybody on an `OPEN` server without `authorization.requireAuthenticatedCaller` | Every verified account. Everybody on a server without a sign-in |
 
 **A slow upload can take any time.** The server ends an upload when no byte arrives for `server.requestSeconds`, and it extends the reservation while bytes arrive. It cannot see an upload that goes directly to S3, so such an upload must finish before its reservation ends.
