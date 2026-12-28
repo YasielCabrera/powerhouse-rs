@@ -17,7 +17,9 @@ use crate::{
     provision::{self, Provision},
     remotes, renown,
     reports::{self, Reports},
-    segments, uploads, workflows,
+    segments,
+    stopping::Deadline,
+    uploads, workflows,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -1335,27 +1337,46 @@ impl Embedded {
         }
         Ok(())
     }
-    pub async fn close(mut self) -> Result<()> {
+    pub async fn close(self) -> Result<()> {
+        let deadline = Deadline::after(self.drain);
+        self.close_until(&deadline).await
+    }
+    pub(crate) async fn close_until(mut self, deadline: &Deadline) -> Result<()> {
         // The processes of the packages need these until they end.
         #[cfg(feature = "native")]
         let databases = self.provision.databases();
-        let mut result = self.plugins.close().await;
+        let mut result = self.plugins.close_until(deadline).await;
         self.api.host.shutdown.cancel();
-        result = result.and(self.managed.stop().await);
-        if let Some(remotes) = &self.remotes {
-            result = result.and(remotes.stop(self.drain).await);
-        }
-        result = result.and(self.workers.stop(self.drain).await);
-        result = result.and(self.own_workers.stop(self.drain).await);
-        for graph in self.graphs {
-            result = result.and(graph.close().await);
-        }
-        for node in self.nodes {
-            result = result.and(node.close().await);
-        }
+        let remotes = async {
+            match &self.remotes {
+                Some(remotes) => remotes.stop(deadline.work()).await,
+                None => Ok(()),
+            }
+        };
+        let (packages, remotes, workers) = futures::future::join3(
+            self.managed.stop(deadline),
+            remotes,
+            self.workers.stop(deadline.work()),
+        )
+        .await;
+        result = result.and(packages).and(remotes).and(workers);
+        // They look after the work above, and end at once without it.
+        result = result.and(self.own_workers.stop(deadline.work()).await);
+        let graphs: Vec<_> = self.graphs.iter().map(|graph| graph.close()).collect();
+        let nodes: Vec<_> = self.nodes.iter().map(|node| node.close()).collect();
+        let (graphs, nodes) = futures::future::join(
+            deadline.all("a subgraph", graphs),
+            deadline.all("a package", nodes),
+        )
+        .await;
+        result = result.and(graphs).and(nodes);
         #[cfg(feature = "native")]
-        for closed in futures::future::join_all(databases.iter().map(|d| d.close())).await {
-            result = result.and(closed);
+        {
+            // Their processes end before the deadline, also if they are killed.
+            let limit = deadline.rest().saturating_sub(Duration::from_secs(1));
+            let databases = databases.iter().map(|d| d.close_within(limit)).collect();
+            let closed = deadline.all("the database of a package", databases);
+            result = result.and(closed.await);
         }
         result
     }

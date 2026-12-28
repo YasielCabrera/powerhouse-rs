@@ -5,6 +5,7 @@ use crate::{
     plugins::{self, Pipeline},
     provision::Provision,
     services::{Installation, Setup, WorkflowSetup},
+    stopping::Deadline,
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -348,6 +349,9 @@ impl Builder {
     }
 }
 
+/// How long the return of the lease can take at the end of a stop.
+const RELEASE: Duration = Duration::from_secs(3);
+
 pub struct App {
     /// The listener of a start that had to wait.
     waiting: Option<api::Waiting>,
@@ -427,18 +431,32 @@ impl App {
         }
     }
     pub async fn close(self) -> Result<()> {
-        let mut result = self.services.close().await;
-        result = result.and(self.runtime.close().await);
-        // A collector that is away must not make a complete stop a failure.
-        if let Some(exporter) = self.telemetry
-            && let Err(error) = exporter.close().await
-        {
-            tracing::warn!(target: crate::LOG, "the last metrics and traces were not sent: {error:#}");
-        }
-        if let Some(reporter) = self.reporter {
-            result = result.and(reporter.close().await);
-        }
-        result
+        let deadline = Deadline::after(self.config.drain());
+        let mut result = self.services.close_until(&deadline).await;
+        // Writes that need longer stay in the store for the next start.
+        let rest = deadline.rest().max(Duration::from_secs(1));
+        // A database that does not answer cannot take the lease back. It ends
+        // by itself then.
+        let closed = tokio::time::timeout(rest + RELEASE, self.runtime.close_within(rest)).await;
+        let closed = closed.context("the store did not close in time");
+        result = result.and(closed.flatten());
+        let (exporter, reporter) = (self.telemetry, self.reporter);
+        let telemetry = async {
+            // A collector that is away must not make a complete stop a failure.
+            if let Some(exporter) = exporter
+                && let Err(error) = exporter.close().await
+            {
+                tracing::warn!(target: crate::LOG, "the last metrics and traces were not sent: {error:#}");
+            }
+        };
+        let reports = async {
+            match reporter {
+                Some(reporter) => reporter.close().await,
+                None => Ok(()),
+            }
+        };
+        let ((), reported) = tokio::join!(telemetry, reports);
+        result.and(reported)
     }
 }
 pub struct Switchboard {
@@ -466,14 +484,15 @@ impl Switchboard {
     }
     pub async fn stop(self) -> Result<()> {
         self.app.api.host.shutdown.cancel();
-        let server = tokio::time::timeout(self.app.config.drain(), self.server.stop())
-            .await
-            .context("HTTP drain timed out")
-            .and_then(|v| v);
-        if let Some(metrics) = self.metrics {
-            // A scrape is short, and nobody waits for its end.
-            let _ = tokio::time::timeout(Duration::from_secs(1), metrics.stop()).await;
-        }
+        let server = tokio::time::timeout(self.app.config.drain(), self.server.stop());
+        let metrics = async {
+            if let Some(metrics) = self.metrics {
+                // A scrape is short, and nobody waits for its end.
+                let _ = tokio::time::timeout(Duration::from_secs(1), metrics.stop()).await;
+            }
+        };
+        let (server, ()) = tokio::join!(server, metrics);
+        let server = server.context("HTTP drain timed out").and_then(|v| v);
         server.and(self.app.close().await)
     }
 }

@@ -7,6 +7,7 @@ use crate::{
     late::Late,
     package_http,
     provision::{Provision, TABLES_LIBRARY},
+    stopping::Deadline,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
@@ -98,8 +99,9 @@ impl Running {
     }
     async fn stop(mut self, timeout: Duration) -> Result<()> {
         let mut result = self.service.stop(timeout).await;
-        for node in self.nodes {
-            result = result.and(node.close().await);
+        let nodes: Vec<_> = self.nodes.iter().map(|node| node.close()).collect();
+        for closed in futures::future::join_all(nodes).await {
+            result = result.and(closed);
         }
         // Old schema snapshots keep their graph workers until the final
         // in-flight resolver has returned.
@@ -247,15 +249,14 @@ impl Packages {
             p.service.release()
         }
     }
-    pub async fn stop(&self) -> Result<()> {
+    pub async fn stop(&self, deadline: &Deadline) -> Result<()> {
         self.0.running.store(false, Ordering::Release);
-        let _lock = self.0.changes.lock().await;
+        // A change that hangs does not keep the packages from their end.
+        let _lock = ph_rt::time::timeout(deadline.work(), self.0.changes.lock()).await;
         let running = std::mem::take(&mut *self.active());
-        let mut result = Ok(());
-        for (_, p) in running {
-            result = result.and(p.stop(self.0.timeout).await);
-        }
-        result
+        let packages = running.into_values().map(|p| p.stop(deadline.work()));
+        let packages: Vec<_> = packages.collect();
+        deadline.all("a package", packages).await
     }
     async fn stage(&self, package: Arc<VerifiedPackage>, failures: &Failures) -> Result<Running> {
         let state = &self.0;

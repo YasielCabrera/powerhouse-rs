@@ -11,10 +11,12 @@ use opentelemetry_sdk::{
 };
 use std::time::Duration;
 
+/// How long a stop waits for the last export.
+const LAST: Duration = Duration::from_secs(3);
+
 pub(super) struct Providers {
     pub metrics: SdkMeterProvider,
     pub traces: SdkTracerProvider,
-    pub timeout: Duration,
 }
 impl Providers {
     pub fn new(options: &Options) -> Result<Self> {
@@ -59,18 +61,12 @@ impl Providers {
             ))))
             .with_batch_exporter(spans)
             .build();
-        Ok(Self {
-            metrics,
-            traces,
-            timeout,
-        })
+        Ok(Self { metrics, traces })
     }
-    pub fn close(&self) -> Result<()> {
-        let timeout = self.timeout + Duration::from_secs(1);
-        let a = self.traces.shutdown_with_timeout(timeout);
-        let b = self.metrics.shutdown_with_timeout(timeout);
-        a?;
-        b?;
-        Ok(())
+    pub fn close_traces(&self) -> Result<()> {
+        Ok(self.traces.shutdown_with_timeout(LAST)?)
+    }
+    pub fn close_metrics(&self) -> Result<()> {
+        Ok(self.metrics.shutdown_with_timeout(LAST)?)
     }
 }
