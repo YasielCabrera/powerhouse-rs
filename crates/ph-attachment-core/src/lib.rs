@@ -20,10 +20,19 @@ pub enum Error {
     TooLarge,
     #[error("attachment not found")]
     Missing,
-    #[error("invalid attachment request")]
-    Invalid,
-    #[error("unauthenticated")]
+    #[error("Reservation not found: {0}")]
+    NoReservation(String),
+    /// What is wrong with the request.
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("Authentication required")]
     Unauthenticated,
+    /// The caller has a token, and it is not valid.
+    #[error("Authentication failed")]
+    Unverified,
+    /// The storage gives no address for the file.
+    #[error("Attachment download target unavailable")]
+    NoTarget,
     #[error("too many open reservations, at most {0} for one account")]
     TooManyReservations(usize),
     #[error("no room for attachments, at most {limit} bytes {}", if *.of_account { "for one account" } else { "on this server" })]
@@ -60,16 +69,25 @@ impl Options {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.mime_type.parse::<mime::Mime>().is_ok()
-                && !self.file_name.trim().is_empty()
-                && self.file_name.chars().count() <= 255
-                && !self.file_name.chars().any(char::is_control)
-                && self
-                    .extension
-                    .as_ref()
-                    .is_none_or(|s| s.len() <= 64 && !s.chars().any(char::is_control))
-                && self.client_hash.is_some() == self.size_bytes.is_some(),
-            Error::Invalid
+            self.mime_type.parse::<mime::Mime>().is_ok(),
+            Error::Invalid("Invalid attachment mimeType")
+        );
+        let name = &self.file_name;
+        ensure!(
+            !name.trim().is_empty()
+                && name.chars().count() <= 255
+                && !name.chars().any(char::is_control),
+            Error::Invalid("Invalid attachment fileName")
+        );
+        ensure!(
+            self.extension
+                .as_ref()
+                .is_none_or(|s| s.len() <= 64 && !s.chars().any(char::is_control)),
+            Error::Invalid("Invalid attachment extension")
+        );
+        ensure!(
+            self.client_hash.is_some() == self.size_bytes.is_some(),
+            Error::Invalid("clientHash and sizeBytes are only valid together")
         );
         if let Some(hash) = &self.client_hash {
             validate_hash(hash)?;
@@ -128,7 +146,7 @@ pub fn validate_hash(hash: &str) -> Result<()> {
             && hash
                 .bytes()
                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
-        Error::Invalid
+        Error::Invalid("Invalid attachment hash")
     );
     Ok(())
 }
@@ -139,11 +157,10 @@ pub fn reference(hash: &str) -> Result<String> {
     Ok(format!("attachment://v1:{hash}"))
 }
 pub fn parse_ref(value: &str) -> Result<String> {
-    let digest = value
-        .strip_prefix("attachment://v1:")
-        .ok_or(Error::Invalid)?
-        .to_ascii_lowercase();
-    validate_hash(&digest)?;
+    let invalid = || Error::Invalid("Invalid attachment ref");
+    let digest = value.strip_prefix("attachment://v1:").ok_or_else(invalid)?;
+    let digest = digest.to_ascii_lowercase();
+    validate_hash(&digest).map_err(|_| invalid())?;
     Ok(digest)
 }
 
@@ -181,7 +198,7 @@ fn visit(
             }
         }
         Some("scalar" | "named") if ty["name"] == "AttachmentRef" => {
-            out.insert(parse_ref(value.as_str().ok_or(Error::Invalid)?)?);
+            out.insert(parse_ref(value.as_str().unwrap_or_default())?);
         }
         Some("named") => {
             let types = spec["types"].as_array().context("missing types")?;

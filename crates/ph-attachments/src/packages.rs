@@ -29,7 +29,7 @@ impl PackageAttachments {
     }
     async fn read(&self, ctx: &RequestContext, method: &str, input: &Value) -> Result<Value> {
         let r = &self.routes;
-        let hash = parse_ref(input["ref"].as_str().ok_or(Error::Invalid)?)?;
+        let hash = parse_ref(input["ref"].as_str().unwrap_or_default())?;
         let id = input["documentId"].as_str().ok_or(Error::Missing)?;
         let document = ctx
             .get(&DocumentKey::main(id))
@@ -43,11 +43,11 @@ impl PackageAttachments {
             return Ok(record);
         }
         let id = &document.header.id;
-        let ttl = input["expiresIn"]
-            .as_u64()
-            .unwrap_or(300)
-            .min(u64::from(r.max_ttl_seconds));
-        ensure!(ttl > 0, Error::Invalid);
+        let ttl = match &input["expiresIn"] {
+            Value::Null => None,
+            wanted => Some(wanted.as_f64().unwrap_or_default()),
+        };
+        let ttl = u64::from(r.lifetime(ttl)?);
         #[cfg(feature = "s3")]
         if let Some(direct) = &r.service.direct {
             return direct.download(&r.service.place(&hash).await?, ttl).await;
@@ -80,9 +80,9 @@ impl PackageAttachments {
         match method {
             "stat" | "download" | "target" => self.read(ctx, method, &input).await,
             "reserve" | "begin" | "chunk" | "finish" | "abort" if write => {
-                ensure!(ctx.user().is_some(), Error::Unauthenticated);
-                if method != "abort" {
-                    crate::http::require_contributor(ctx)?;
+                match method {
+                    "abort" => crate::http::require_account(ctx)?,
+                    _ => crate::http::require_contributor(ctx)?,
                 }
                 self.streams
                     .write(&self.routes.service, &ctx.subject, method, input)
@@ -190,7 +190,9 @@ impl Streams {
         let sink = active.get(id).ok_or(Error::Missing)?;
         ensure!(sink.subject == *subject, Error::Forbidden);
         if method == "chunk" {
-            let data = STANDARD.decode(input["data"].as_str().ok_or(Error::Invalid)?)?;
+            let data = input["data"].as_str();
+            let data = data.ok_or(Error::Invalid("data must be the bytes in Base64"))?;
+            let data = STANDARD.decode(data)?;
             ensure!(data.len() <= BLOCK, Error::TooLarge);
             let sender = sink.sender.clone();
             drop(active);
@@ -244,8 +246,9 @@ impl Service {
         }
         ensure!(header.status == Status::Available, Error::Missing);
         if method == "download" {
-            let offset = input["offset"].as_u64().ok_or(Error::Invalid)?;
-            ensure!(offset < header.size_bytes, Error::Invalid);
+            let outside = || Error::Invalid("offset must be a position in the file");
+            let offset = input["offset"].as_u64().ok_or_else(outside)?;
+            ensure!(offset < header.size_bytes, outside());
             let end = offset.saturating_add(BLOCK as u64).min(header.size_bytes);
             let name = self.place(hash).await?;
             let chunk = self.blobs.open(&name, Some(offset..end)).await?;
@@ -256,7 +259,7 @@ impl Service {
             );
             return Ok(json!(STANDARD.encode(chunk)));
         }
-        ensure!(method == "target", Error::Invalid);
+        ensure!(method == "target", "unknown attachment method");
         Ok(Value::Null)
     }
 }

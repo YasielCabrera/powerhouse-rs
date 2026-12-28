@@ -10,9 +10,9 @@ impl DownloadSigner {
     pub fn new(secret: impl AsRef<[u8]>) -> Result<Self> {
         let secret = secret.as_ref();
         ensure!(secret.len() >= 32, "attachment signing secret is too short");
-        Ok(Self(
-            Hmac::new_from_slice(secret).map_err(|_| Error::Invalid)?,
-        ))
+        Ok(Self(Hmac::new_from_slice(secret).map_err(|_| {
+            Error::Invalid("Invalid attachment signing secret")
+        })?))
     }
     pub fn ephemeral() -> Self {
         let mut secret = [0; 32];
@@ -29,7 +29,7 @@ impl DownloadSigner {
                 && expires.len() <= 16
                 && !expires.starts_with('0')
                 && expires.bytes().all(|b| b.is_ascii_digit()),
-            Error::Invalid
+            Error::Invalid("Invalid parameters of a signed download")
         );
         let mut mac = self.0.clone();
         mac.update(&serde_json::to_vec(&[
