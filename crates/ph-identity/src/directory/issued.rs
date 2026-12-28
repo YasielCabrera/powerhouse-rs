@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, ops::Deref};
 const ACCOUNT_BYTES: usize = 2 * 1024 * 1024;
 /// From here on a store loses the ended credentials of all accounts. It has no
 /// limit for the others.
-const ALL_BYTES: usize = 12 * 1024 * 1024;
+pub(super) const ALL_BYTES: usize = 12 * 1024 * 1024;
 /// Servers that share the credentials can have different clocks.
 const CLOCKS: i64 = 3600;
 /// A clock that is ahead for a while must not forget what is revoked. The
@@ -117,26 +117,39 @@ impl Issued {
         let claims = &record.claims;
         let name = account(&claims.address);
         let new = size(&id, &record);
-        if !self.make_room(Some(&name), new, ACCOUNT_BYTES, now) {
-            let active = |record: &RenownRecord| !record.revoked && !ended(record, now);
-            // The others that have not ended are revoked, and have a share too.
-            if new + self.bytes(&name, active) > ACCOUNT_BYTES
-                || !self.make_room(Some(&name), new, 2 * ACCOUNT_BYTES, now)
-            {
+        // First decide, so that a refused sign-in changes nothing.
+        let left = |record: &RenownRecord| !ended(record, now);
+        let own = new + self.bytes(&name, left);
+        let share = if own <= ACCOUNT_BYTES {
+            ACCOUNT_BYTES
+        } else {
+            // Revoked ones that have not ended have a share too. If both shares
+            // are full, it does not help to revoke one more.
+            if own > 2 * ACCOUNT_BYTES {
+                return Err(IdentityError::TooManyRevoked);
+            }
+            let active = |record: &RenownRecord| left(record) && !record.revoked;
+            if new + self.bytes(&name, active) > ACCOUNT_BYTES {
                 return Err(IdentityError::TooManyCredentials);
             }
-        }
-        if let Some(space) = space {
+            2 * ACCOUNT_BYTES
+        };
+        let limit = match space {
             // An account can take at most half of what the others leave, so no
-            // single account takes the last space. About twelve accounts that
-            // take all they can fill a file.
-            let own = new + self.bytes(&name, |record| !ended(record, now));
-            if !self.make_room(None, new, space.saturating_sub(own), now) {
-                return Err(IdentityError::DirectoryFull);
+            // single account takes the last space.
+            Some(space) => {
+                let limit = space.saturating_sub(own);
+                let names = self.accounts.keys();
+                let all = names.map(|name| self.bytes(name, left)).sum::<usize>();
+                if new + all > limit {
+                    return Err(IdentityError::DirectoryFull);
+                }
+                limit
             }
-        } else {
-            self.make_room(None, new, ALL_BYTES, now);
-        }
+            None => ALL_BYTES,
+        };
+        self.trim(Some(&name), new, share, now);
+        self.trim(None, new, limit, now);
         // The new one is a proof for the same key.
         let old = self.ids(&name).filter(|(id, _)| {
             let old = self.records.get(*id);
@@ -160,16 +173,10 @@ impl Issued {
         let ids = ids.filter(|(id, _)| self.records.get(*id).is_some_and(&matches));
         ids.map(|(_, size)| size).sum()
     }
-    /// Remove ended records of this account, or of all, if there is no space
-    /// for `new` more bytes. Returns whether there is space. If what has not
-    /// ended needs too much, this removes nothing.
-    pub(super) fn make_room(
-        &mut self,
-        account: Option<&str>,
-        new: usize,
-        limit: usize,
-        now: i64,
-    ) -> bool {
+    /// Remove ended records of this account, or of all, until there is space for
+    /// `new` more bytes below the limit. All others stay, also if they need more
+    /// than the limit.
+    pub(super) fn trim(&mut self, account: Option<&str>, new: usize, limit: usize, now: i64) {
         let accounts = self.accounts.iter();
         let accounts = accounts.filter(|(name, _)| account.is_none_or(|a| a == name.as_str()));
         let mut bytes = new;
@@ -178,10 +185,9 @@ impl Issued {
             .flat_map(|(_, ids)| ids.values())
             .sum::<usize>();
         if bytes <= limit {
-            return true;
+            return;
         }
         let (mut last, mut old) = (BTreeMap::new(), vec![]);
-        let mut needed = new;
         for (name, ids) in accounts {
             for (id, size) in ids {
                 let Some(record) = self.records.get(id) else {
@@ -193,13 +199,8 @@ impl Issued {
                 *newest = this.max(*newest);
                 if ended(record, now) {
                     old.push((recently_revoked(record, now), key, this, *size));
-                } else {
-                    needed += size;
                 }
             }
-        }
-        if needed > limit {
-            return false;
         }
         // First what is no longer the last proof of its key, then the oldest.
         // What somebody revoked a short time ago goes after all others.
@@ -218,6 +219,5 @@ impl Issued {
             self.remove(&id);
             bytes -= size;
         }
-        true
     }
 }

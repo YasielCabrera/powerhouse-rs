@@ -1,5 +1,5 @@
 //! What the directory keeps after many sign-ins.
-use super::*;
+use super::{issued::ALL_BYTES, *};
 use crate::{AppKey, Wallet, credentials::Registry};
 use ph_store::MemoryStore;
 use serde_json::json;
@@ -248,7 +248,9 @@ fn many_accounts_with_all_that_they_can_use_leave_space_for_another() {
 fn a_refused_sign_in_removes_nothing() {
     let case = Case::new();
     let mut issued = Issued::default();
-    for number in 0..50 {
+    // The account has more ended credentials than its share.
+    const COUNT: usize = 1200;
+    for number in 0..COUNT {
         let (account, end) = match number {
             0..40 => (2, i64::MAX),
             _ => (1, case.now - WEEK),
@@ -259,19 +261,45 @@ fn a_refused_sign_in_removes_nothing() {
     }
     // The app of this sign-in has an ended credential.
     let record = case.record(&other_account(1), &app(48), case.now + WEEK);
-    let each = BTreeMap::from([(urn(50), &record)]);
+    let each = BTreeMap::from([(urn(COUNT), &record)]);
     let each = serde_json::to_vec(&each).unwrap().len();
     // An account must leave as much space as it uses.
     let mut sign_in = |space: usize| {
-        let result = issued.issue(urn(50), record.clone(), Some(space * each), case.now);
+        let space = Some(space * each);
+        let result = issued.issue(urn(COUNT), record.clone(), space, case.now);
         (result, issued.len())
     };
     let (refused, count) = sign_in(41);
     assert!(matches!(refused, Err(IdentityError::DirectoryFull)));
-    assert_eq!(count, 50);
+    assert_eq!(count, COUNT);
     let (accepted, count) = sign_in(43);
     accepted.unwrap();
     assert!(count < 50, "{count}");
+}
+
+#[test]
+fn a_store_loses_what_ended_also_if_the_others_need_more_than_its_target() {
+    let case = Case::new();
+    let mut issued = Issued::default();
+    let record = |number: usize, end| {
+        let account = other_account(number % 10);
+        (urn(number), case.record(&account, &app(number), end))
+    };
+    let each = serde_json::to_vec(&BTreeMap::from([record(0, i64::MAX)]));
+    let count = ALL_BYTES / each.unwrap().len() + 100;
+    for number in 0..count {
+        let (id, record) = record(number, i64::MAX);
+        issued.insert(id, record);
+    }
+    for number in count..count + 50 {
+        let (id, record) = record(number, case.now - WEEK);
+        issued.insert(id, record);
+    }
+    let real = case.record(case.address(), case.key.did(), case.now + WEEK);
+    issued.issue(urn(count + 50), real, None, case.now).unwrap();
+    // Nobody was signed out.
+    assert!((0..count).all(|number| issued.contains_key(&urn(number))));
+    assert_eq!(issued.len(), count + 1);
 }
 
 #[test]
@@ -321,6 +349,26 @@ fn an_account_cannot_take_the_space_of_the_others() {
         sign_in(number).unwrap();
     }
     assert!(sign_in(count + 5).is_err());
+}
+
+#[test]
+fn an_account_with_too_many_revoked_credentials_has_to_wait() {
+    let case = Case::new();
+    let mut issued = Issued::default();
+    let record = |number| case.record(case.address(), &app(number), case.now + WEEK);
+    for number in 0..2500 {
+        let record = RenownRecord {
+            revoked: true,
+            ..record(number)
+        };
+        issued.insert(urn(number), record);
+    }
+    let refused = issued.issue(urn(2500), record(2500), None, case.now);
+    assert!(matches!(refused, Err(IdentityError::TooManyRevoked)));
+    assert_eq!(issued.len(), 2500);
+    let later = case.now + 2 * WEEK;
+    let record = case.record(case.address(), &app(2500), later + WEEK);
+    issued.issue(urn(2500), record, None, later).unwrap();
 }
 
 #[test]
