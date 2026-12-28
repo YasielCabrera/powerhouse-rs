@@ -455,16 +455,17 @@ async fn the_protocols_of_a_new_document_need_only_the_channels_of_its_drive() -
         peer.touch(touch("own", &drives[0], json!(server.manifest()))?)
             .await?;
         // Channels of an earlier version are not in the list of their drive.
-        let mut batch = Commit::default();
-        for mut entry in store.scan(CHANNEL, "", None, 2000).await? {
-            batch.delete(
-                "sync.drive",
-                format!("{}\n{}", entry.value["drive"].as_str().unwrap(), entry.key),
-            );
-            entry.value.as_object_mut().unwrap().remove("listed");
-            batch.put(CHANNEL, entry.key, entry.value);
-        }
-        store.commit(batch).await?;
+        let saved_by_an_earlier_version = async || {
+            let mut batch = Commit::default();
+            for mut entry in store.scan(CHANNEL, "", None, 2000).await? {
+                let drive = entry.value["drive"].as_str().unwrap();
+                batch.delete("sync.drive", format!("{drive}\n{}", entry.key));
+                entry.value.as_object_mut().unwrap().remove("listed");
+                batch.put(CHANNEL, entry.key, entry.value);
+            }
+            store.commit(batch).await
+        };
+        saved_by_an_earlier_version().await?;
         let view = host.reactor().view(Subject::default());
         let doc = host.read().require(&file).await?;
         let ask = async || server.creation_protocols(&view, true, Some(&doc)).await;
@@ -476,7 +477,11 @@ async fn the_protocols_of_a_new_document_need_only_the_channels_of_its_drive() -
         reads.push(store.take().read);
         peer.touch(touch("old", &drives[0], Value::Null)?).await?;
         assert_eq!(ask().await?["base-reducer"], 2);
-        server.remove(ph_sync::Role::Serve, "old").await?;
+        // It can also run again after the list was complete.
+        saved_by_an_earlier_version().await?;
+        server.recover().await?;
+        assert_eq!(ask().await?["base-reducer"], 2);
+        server.remove(Role::Serve, "old").await?;
         assert_eq!(ask().await?["base-reducer"], 3);
     }
     assert_eq!(reads[0], reads[1]);
