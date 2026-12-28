@@ -175,11 +175,15 @@ impl Service {
     }
     #[cfg(feature = "s3")]
     pub fn s3(reactor: Reactor, bucket: &str) -> Result<Self> {
+        use object_store::{ClientConfigKey, aws};
         ph_http::use_ring();
-        let store = object_store::aws::AmazonS3Builder::from_env()
-            .with_bucket_name(bucket)
-            .build()?;
-        let mut objects = Objects::new(Arc::new(store));
+        let mut store = aws::AmazonS3Builder::from_env().with_bucket_name(bucket);
+        // The environment can have a time of its own.
+        let idle = aws::AmazonS3ConfigKey::Client(ClientConfigKey::PoolIdleTimeout);
+        if store.get_config_value(&idle).is_none() {
+            store = store.with_config(idle, format!("{:?}", ph_http::IDLE));
+        }
+        let mut objects = Objects::new(Arc::new(store.build()?));
         objects.bucket = true;
         Ok(Self::over(reactor, Arc::new(objects)))
     }
