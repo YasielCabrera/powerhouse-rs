@@ -1,7 +1,9 @@
 //! Discover the documents affected by a delete. The topology must include
 //! unreadable parents. A filtered listing can turn a shared file into an
 //! apparent orphan. Only authorized endpoints leave this module.
-use crate::{DocumentKey, HEAD, MAX_TRIES, Reactor, View, execution::Head, over_limit};
+use crate::{
+    DocumentKey, HEAD, MAX_TRIES, Reactor, View, execution::Head, links::Linked, over_limit,
+};
 use anyhow::{Context, Result, ensure};
 use ph_wire::Fault;
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +30,8 @@ struct Topology<'a> {
     mode: Propagation,
     live: BTreeMap<DocumentKey, bool>,
     incoming: BTreeMap<DocumentKey, Vec<(DocumentKey, String)>>,
+    /// The state of the relationships whose children were read.
+    outgoing: BTreeMap<DocumentKey, Linked>,
 }
 impl Topology<'_> {
     /// Read which of these documents exist and are not deleted.
@@ -68,6 +72,12 @@ impl Topology<'_> {
     /// Whether a document that this deletes got or lost a relationship while
     /// others were read. Edits of other documents do not matter.
     async fn is_current(&self, targets: &[DocumentKey]) -> Result<bool> {
+        let parents: Vec<_> = self.outgoing.keys().cloned().collect();
+        let heads = self.reactor.heads_at(&parents).await?;
+        let links = |(_, head): &(u64, Head)| (head.document.key(), head.links);
+        if self.outgoing != heads.iter().map(links).collect() {
+            return Ok(false);
+        }
         for key in targets {
             if self.incoming.get(key) != Some(&self.stored_incoming(key).await?) {
                 return Ok(false);
@@ -75,8 +85,11 @@ impl Topology<'_> {
         }
         Ok(true)
     }
-    async fn children(&self, parent: &DocumentKey) -> Result<BTreeSet<DocumentKey>> {
+    async fn children(&mut self, parent: &DocumentKey) -> Result<BTreeSet<DocumentKey>> {
         let (_, head) = self.reactor.linked_head(parent).await?;
+        if let Some(head) = &head {
+            self.outgoing.insert(parent.clone(), head.links);
+        }
         let edges = head.map(|head| head.document.relationships);
         let edges = edges.into_iter().flatten().filter(|edge| {
             edge.relationship_type == "child"
@@ -153,6 +166,7 @@ impl View {
                 mode,
                 live: BTreeMap::new(),
                 incoming: BTreeMap::new(),
+                outgoing: BTreeMap::new(),
             };
             let mut result = vec![];
             let mut checked = BTreeSet::new();

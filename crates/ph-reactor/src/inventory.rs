@@ -183,7 +183,7 @@ impl Reactor {
         let keys: Vec<_> = ids.iter().copied().flat_map(keys).collect();
         self.heads_at(&keys).await
     }
-    async fn heads_at(&self, keys: &[DocumentKey]) -> Result<Vec<(u64, Head)>> {
+    pub(crate) async fn heads_at(&self, keys: &[DocumentKey]) -> Result<Vec<(u64, Head)>> {
         let mut heads = vec![];
         for keys in keys.chunks(PAGE) {
             let names: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();

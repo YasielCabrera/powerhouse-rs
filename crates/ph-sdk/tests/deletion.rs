@@ -258,3 +258,48 @@ async fn a_document_that_gets_another_parent_meanwhile_stays() -> Result<()> {
     assert_eq!(targets, [&root]);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_document_that_moves_inside_the_deletion_goes_too() -> Result<()> {
+    let (store, c, root) = watched_drive(2).await?;
+    let children = c.read().edges(&root, false, None).await?;
+    let children = children
+        .iter()
+        .map(|edge| DocumentKey::main(&edge.target_id));
+    let mut children: Vec<_> = children.collect();
+    children.sort();
+    let [first, second] = children.try_into().unwrap();
+    let (stays, moves) = (doc(&c, "Stays").await?, doc(&c, "Moves").await?);
+    link(&c, &first, &stays, "child").await?;
+    link(&c, &second, &moves, "child").await?;
+    let stop = async |namespace, from: Option<Pause>| {
+        let pause = Pause {
+            namespace,
+            read: Arc::default(),
+            resume: Arc::default(),
+        };
+        *store.pause.lock().unwrap() = Some(pause.clone());
+        if let Some(from) = from {
+            from.resume.notify_one();
+            pause.read.notified().await;
+        }
+        pause
+    };
+    // First until the children of the root are known, then until the ones of
+    // the first child are.
+    let known = stop(INCOMING, None).await;
+    let view = c.read();
+    let targets = tokio::spawn({
+        let root = root.clone();
+        async move { view.deletion_targets(&[root], Propagation::Cascade).await }
+    });
+    known.read.notified().await;
+    let known = stop("reactor.link", Some(known)).await;
+    let edge = ph_sdk::Relationship::new(&second, &moves.document_id, "child");
+    c.move_link(&edge, &first).await?;
+    known.resume.notify_one();
+    let targets = targets.await??;
+    let targets: std::collections::BTreeSet<_> = targets.iter().map(|t| &t.key).collect();
+    assert_eq!(targets, [&root, &first, &second, &stays, &moves].into());
+    Ok(())
+}
