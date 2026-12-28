@@ -1012,6 +1012,21 @@ The command converts the old records, deletes expired receipts, removes the empt
 
 **The members of a group are stored as one record for each change now.** An earlier version stored the complete list again for each change. The first start converts these lists in small commits, also in the browser. A crash does no harm, because the next start goes on. After the conversion, the first edit of each document that names a group replays its history once. Later edits do not. If the server logs `cannot prepare group`, the old record is damaged. Edits that need this group then fail with `cannot be read`, until you stop the server and run `ph-rs rebuild`.
 
+**The group model follows the rules of TypeScript now**, and the first start applies them to the stored groups once. The rules:
+
+| Operation | Refused with |
+| --- | --- |
+| `SET_GROUP_NAME` | `InvalidGroupName` for an empty name, or one with more than 200 characters |
+| `SET_GROUP_DESCRIPTION` | `InvalidGroupDescription` for more than 2,000 characters |
+| `ADD_MEMBER` | `InvalidMemberAddress` for an empty address, `DuplicateMember` for one that is there, `GroupMemberLimitExceeded` for more than 1,000 members |
+| `REMOVE_MEMBER` | `MemberNotFound` for an address that is not there |
+
+Names and addresses lose the whitespace around them, and addresses are equal without regard to capital letters. A refused operation stays in the history with its error and changes nothing.
+
+- The first start replays each group in a small commit of its own, also in the browser and in a Worker. After a stop, the next start goes on. If the model of a group is not installed, the server logs `keeps its stored result until it can be replayed`.
+- If the members of a group change by this, the server also checks the documents that name the group, as after any other [change of a group](#change-a-group).
+- The signed operations stay as they are, with the state hashes that the earlier version stored, and `ph-rs document history` still shows them without an error. `ph-rs doctor`, `ph-rs document import` and `ph-rs hypercore import` accept such a hash after they replayed the group with the earlier model too.
+
 **The permissions around a model upgrade are decided again once.** An earlier version decided about some operations by their place before or after an upgrade, and not by their time. A TypeScript peer decides by the time, and now this version does so too. The first start checks each document that has an upgrade and also permissions or a deletion. This includes every document with a refused upgrade. The result of such a document can change: an edit that was refused can count now, and one that counted can be refused. The signed operations stay as they are, and all other documents keep their results.
 
 - Each document is one small commit, also in the browser. After a stop, the next start goes on.

@@ -2,6 +2,7 @@
 
 mod document_drive;
 mod drafts;
+mod group;
 mod history;
 mod replay;
 mod upgrades;

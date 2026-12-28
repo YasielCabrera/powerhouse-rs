@@ -1,0 +1,494 @@
+[
+  {
+    "name": "name",
+    "steps": [
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": "Team"
+        },
+        "error": null,
+        "hash": "egTwSuX4VKd5Tl7G9CWp1QUU3NU="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": ""
+        },
+        "error": [
+          "InvalidGroupName",
+          "Group name must be non-empty and at most 200 characters"
+        ],
+        "hash": "egTwSuX4VKd5Tl7G9CWp1QUU3NU="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": "   "
+        },
+        "error": [
+          "InvalidGroupName",
+          "Group name must be non-empty and at most 200 characters"
+        ],
+        "hash": "egTwSuX4VKd5Tl7G9CWp1QUU3NU="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": " Core team "
+        },
+        "error": null,
+        "hash": "bWNYDiSm8htlwNnNh2YGwjkVcUc="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": [["n", 200]]
+        },
+        "error": null,
+        "hash": "tllO8/cEwx/+ySUwkIgS9Hs0DaE="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": [["n", 201]]
+        },
+        "error": [
+          "InvalidGroupName",
+          "Group name must be non-empty and at most 200 characters"
+        ],
+        "hash": "tllO8/cEwx/+ySUwkIgS9Hs0DaE="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": [
+            [" ", 5],
+            ["n", 200],
+            ["\t", 1]
+          ]
+        },
+        "error": null,
+        "hash": "tllO8/cEwx/+ySUwkIgS9Hs0DaE="
+      }
+    ]
+  },
+  {
+    "name": "description",
+    "steps": [
+      {
+        "type": "SET_GROUP_DESCRIPTION",
+        "input": {
+          "description": " with spaces "
+        },
+        "error": null,
+        "hash": "GM8RnNeBlk98YNqMY3tUp2l8LME="
+      },
+      {
+        "type": "SET_GROUP_DESCRIPTION",
+        "input": {
+          "description": ""
+        },
+        "error": null,
+        "hash": "M2R3r7O6BUsrL0CHknjq4czTgtE="
+      },
+      {
+        "type": "SET_GROUP_DESCRIPTION",
+        "input": {
+          "description": [["d", 2000]]
+        },
+        "error": null,
+        "hash": "Mok68L43wgSnFyDi9DnEMbXmDMM="
+      },
+      {
+        "type": "SET_GROUP_DESCRIPTION",
+        "input": {
+          "description": [["d", 2001]]
+        },
+        "error": [
+          "InvalidGroupDescription",
+          "Group description must be at most 2000 characters"
+        ],
+        "hash": "Mok68L43wgSnFyDi9DnEMbXmDMM="
+      },
+      {
+        "type": "SET_GROUP_DESCRIPTION",
+        "input": {
+          "description": [
+            ["d", 1999],
+            [" ", 2]
+          ]
+        },
+        "error": [
+          "InvalidGroupDescription",
+          "Group description must be at most 2000 characters"
+        ],
+        "hash": "Mok68L43wgSnFyDi9DnEMbXmDMM="
+      }
+    ]
+  },
+  {
+    "name": "characters outside the basic plane",
+    "steps": [
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": [["🙂", 100]]
+        },
+        "error": null,
+        "hash": "JhkZZId59ilnD033ZW0Ku1aDirw="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": [
+            ["🙂", 100],
+            ["a", 1]
+          ]
+        },
+        "error": [
+          "InvalidGroupName",
+          "Group name must be non-empty and at most 200 characters"
+        ],
+        "hash": "JhkZZId59ilnD033ZW0Ku1aDirw="
+      },
+      {
+        "type": "SET_GROUP_DESCRIPTION",
+        "input": {
+          "description": [["🙂", 1000]]
+        },
+        "error": null,
+        "hash": "eK7DYCGk2mQ+DeVaticFlrAdNSY="
+      },
+      {
+        "type": "SET_GROUP_DESCRIPTION",
+        "input": {
+          "description": [
+            ["🙂", 1000],
+            ["a", 1]
+          ]
+        },
+        "error": [
+          "InvalidGroupDescription",
+          "Group description must be at most 2000 characters"
+        ],
+        "hash": "eK7DYCGk2mQ+DeVaticFlrAdNSY="
+      }
+    ]
+  },
+  {
+    "name": "whitespace of trim",
+    "steps": [
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": "﻿ 　 A  \u000b\f"
+        },
+        "error": null,
+        "hash": "wfYkuv9b1UcR3s7u7pcCV7pZwVc="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": ""
+        },
+        "error": null,
+        "hash": "5GJxcUyIDj3qXplRTmMAZg8ArEQ="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": "﻿"
+        },
+        "error": [
+          "InvalidGroupName",
+          "Group name must be non-empty and at most 200 characters"
+        ],
+        "hash": "5GJxcUyIDj3qXplRTmMAZg8ArEQ="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": "​B​"
+        },
+        "error": null,
+        "hash": "IrU1Gl0jSg4MyeX4bjPe4juJD8g="
+      },
+      {
+        "type": "SET_GROUP_NAME",
+        "input": {
+          "name": "᠎C"
+        },
+        "error": null,
+        "hash": "eqILIJz9z6Cdik/eszZL4nj5nso="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": " 0xA﻿"
+        },
+        "error": null,
+        "hash": "WfzYESs49Gv1We9mIeidPlJwxGM="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "0xa"
+        },
+        "error": ["DuplicateMember", "Address is already a member: 0xa"],
+        "hash": "WfzYESs49Gv1We9mIeidPlJwxGM="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": ""
+        },
+        "error": null,
+        "hash": "OtEw6fGRpoY6NSv2k3x4JlSe0gA="
+      },
+      {
+        "type": "REMOVE_MEMBER",
+        "input": {
+          "address": " 0xA "
+        },
+        "error": null,
+        "hash": "u8ge46aAsw6d3p4kWpA6lqNcZhg="
+      }
+    ]
+  },
+  {
+    "name": "members",
+    "steps": [
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "0xAb"
+        },
+        "error": null,
+        "hash": "iab4fT6OKB0oTa2gzHQtMLf0pIo="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": ""
+        },
+        "error": ["InvalidMemberAddress", "Member address must be non-empty"],
+        "hash": "iab4fT6OKB0oTa2gzHQtMLf0pIo="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": " "
+        },
+        "error": ["InvalidMemberAddress", "Member address must be non-empty"],
+        "hash": "iab4fT6OKB0oTa2gzHQtMLf0pIo="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "0xab"
+        },
+        "error": ["DuplicateMember", "Address is already a member: 0xab"],
+        "hash": "iab4fT6OKB0oTa2gzHQtMLf0pIo="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": " 0xCd "
+        },
+        "error": null,
+        "hash": "pjebIJ/NhVH2XBGeXOhdgMdlrDY="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "0xCD"
+        },
+        "error": ["DuplicateMember", "Address is already a member: 0xCD"],
+        "hash": "pjebIJ/NhVH2XBGeXOhdgMdlrDY="
+      },
+      {
+        "type": "REMOVE_MEMBER",
+        "input": {
+          "address": "0xEf"
+        },
+        "error": ["MemberNotFound", "Address is not a member: 0xEf"],
+        "hash": "pjebIJ/NhVH2XBGeXOhdgMdlrDY="
+      },
+      {
+        "type": "REMOVE_MEMBER",
+        "input": {
+          "address": " 0xAB"
+        },
+        "error": null,
+        "hash": "4z2sX2z3ExOPkFsa29hadecMq9I="
+      },
+      {
+        "type": "REMOVE_MEMBER",
+        "input": {
+          "address": "0xab"
+        },
+        "error": ["MemberNotFound", "Address is not a member: 0xab"],
+        "hash": "4z2sX2z3ExOPkFsa29hadecMq9I="
+      },
+      {
+        "type": "REMOVE_MEMBER",
+        "input": {
+          "address": ""
+        },
+        "error": ["MemberNotFound", "Address is not a member: "],
+        "hash": "4z2sX2z3ExOPkFsa29hadecMq9I="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "0xAb"
+        },
+        "error": null,
+        "hash": "sCfDhNSkegT5lgzay8nlGPgYP3Q="
+      }
+    ]
+  },
+  {
+    "name": "letters with another length in lower case",
+    "steps": [
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "İ"
+        },
+        "error": null,
+        "hash": "Lx5dzbJSyLf9iETqibdhIwqEPvI="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "i̇"
+        },
+        "error": ["DuplicateMember", "Address is already a member: i̇"],
+        "hash": "Lx5dzbJSyLf9iETqibdhIwqEPvI="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "ΑΣ"
+        },
+        "error": null,
+        "hash": "tpQZbVlSQzInOyGQGfeuS6C9gpA="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "ας"
+        },
+        "error": ["DuplicateMember", "Address is already a member: ας"],
+        "hash": "tpQZbVlSQzInOyGQGfeuS6C9gpA="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "ß"
+        },
+        "error": null,
+        "hash": "K3s542mVClQeHRXl5lPw+BnuaEk="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "ẞ"
+        },
+        "error": ["DuplicateMember", "Address is already a member: ẞ"],
+        "hash": "K3s542mVClQeHRXl5lPw+BnuaEk="
+      },
+      {
+        "type": "REMOVE_MEMBER",
+        "input": {
+          "address": "ΑΣ"
+        },
+        "error": null,
+        "hash": "6SgGctfujlYL+xg3/knHbMCR1Zs="
+      }
+    ]
+  },
+  {
+    "name": "limit of members",
+    "steps": [
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "zero"
+        },
+        "error": null,
+        "hash": "S3PA0aSz/eCnCJw+aUDIBvVBeB8="
+      },
+      {
+        "type": "REMOVE_MEMBER",
+        "input": {
+          "address": "zero"
+        },
+        "error": null,
+        "hash": "M2R3r7O6BUsrL0CHknjq4czTgtE="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "members": 1000,
+        "error": null,
+        "hash": "mPdUJGiB6vaxUihl5+ZZ7vra5iA="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "0x7"
+        },
+        "error": ["DuplicateMember", "Address is already a member: 0x7"],
+        "hash": "mPdUJGiB6vaxUihl5+ZZ7vra5iA="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": ""
+        },
+        "error": ["InvalidMemberAddress", "Member address must be non-empty"],
+        "hash": "mPdUJGiB6vaxUihl5+ZZ7vra5iA="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "one more"
+        },
+        "error": [
+          "GroupMemberLimitExceeded",
+          "A group holds at most 1000 members"
+        ],
+        "hash": "mPdUJGiB6vaxUihl5+ZZ7vra5iA="
+      },
+      {
+        "type": "REMOVE_MEMBER",
+        "input": {
+          "address": "0X7"
+        },
+        "error": null,
+        "hash": "yr+5iIW9AkHXPcJ1pH2Vcih0NSk="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "one more"
+        },
+        "error": null,
+        "hash": "sWoWD6LOdYQY+KV9V6m7nqQhLGI="
+      },
+      {
+        "type": "ADD_MEMBER",
+        "input": {
+          "address": "0x7"
+        },
+        "error": [
+          "GroupMemberLimitExceeded",
+          "A group holds at most 1000 members"
+        ],
+        "hash": "sWoWD6LOdYQY+KV9V6m7nqQhLGI="
+      }
+    ]
+  }
+]

@@ -537,6 +537,7 @@ if (profiles.has("peers")) {
     "processor-reach.mjs",
     "platform.mjs",
     "decimals.mjs",
+    "group-cases.mjs",
     "document-drive.mjs",
     "drive-cases.mjs",
     "model-schema.mjs",

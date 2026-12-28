@@ -283,6 +283,9 @@ enum State {
     /// Only the conversion of an earlier store has this handle. It must not
     /// wait for itself.
     Converting,
+    /// Replays with the group model of an earlier version, to explain a hash
+    /// that it stored.
+    EarlierGroups,
 }
 struct LocalAuthor {
     identity: Identity,

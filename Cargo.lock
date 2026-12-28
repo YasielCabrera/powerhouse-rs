@@ -5854,6 +5854,7 @@ dependencies = [
  "ph-model",
  "ph-policy",
  "ph-signing",
+ "ph-system-models",
  "ph-wire",
  "serde",
  "serde_json",

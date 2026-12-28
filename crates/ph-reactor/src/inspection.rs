@@ -404,6 +404,7 @@ impl Reactor {
         rows.sort_by_key(|row| row.index);
         let history = History::from_rows(rows);
         let (key, registry, options) = (key.clone(), self.registry(), self.config().replay);
+        let earlier = self.with_earlier_groups().registry();
         self.compute(move || {
             let replay = Replay {
                 registry: &registry,
@@ -427,11 +428,21 @@ impl Reactor {
                     return Ok(());
                 }
             };
+            let differs = |scope: &str, document: &Document| {
+                let last = history.stream(scope).last();
+                last.filter(|last| !last.hash.is_empty() && last.hash != document.hash(scope))
+            };
             for scope in [GLOBAL, LOCAL] {
-                if let Some(last) = history.stream(scope).last()
-                    && !last.hash.is_empty()
-                    && last.hash != result.document.hash(scope)
-                {
+                if let Some(last) = differs(scope, &result.document) {
+                    // An earlier version exported this group.
+                    if result.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE {
+                        let registry = &earlier;
+                        let replay = Replay { registry, options };
+                        let result = replay.derive(&key, history, &Evidence::default())?;
+                        if differs(scope, &result.document).is_none() {
+                            continue;
+                        }
+                    }
                     bail!(
                         "HashMismatchError: the {scope} state after {} {} has hash {} in the file and {} here",
                         last.action.kind,

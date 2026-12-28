@@ -289,7 +289,10 @@ impl Reactor {
             }
             head.index_references(&mut batch, false);
             let (marked, through) = self.record::<Value>(SETTINGS, REBUILDS).await?;
-            let through = if saved.reducer_changed(&old.document, &p) {
+            // The upgrade of the groups has a mark of its own.
+            let ruled = self.2 == State::Converting
+                && head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
+            let through = if !ruled && saved.reducer_changed(&old.document, &p) {
                 self.store().head().await?
             } else {
                 rebuilt_through(through.as_ref()).min(self.store().head().await?)

@@ -358,11 +358,11 @@ impl Roster {
             .apply(&key, Action::new(operation, json!({"address":address})))
             .await
     }
-    /// Add an account.
+    /// Add an account. The group refuses one that it has already.
     pub async fn add(&self, address: &str) -> Result<Document> {
         self.change("ADD_MEMBER", address).await
     }
-    /// Remove an account.
+    /// Remove an account. The group refuses one that it does not have.
     pub async fn remove(&self, address: &str) -> Result<Document> {
         self.change("REMOVE_MEMBER", address).await
     }

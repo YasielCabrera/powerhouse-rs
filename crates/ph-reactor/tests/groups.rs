@@ -6,7 +6,7 @@ use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_policy::GROUP_DOCUMENT_TYPE;
 use ph_reactor::{
     Action, Admission, Builder, Config, Creation, DocumentKey, Ending, Event, Job, JobStatus,
-    MemoryStore, Reactor, Restarts, Store, Subject,
+    MemoryStore, RECORDS_VERSION, Reactor, Restarts, Store, Subject,
 };
 use ph_signing::{Identity, User};
 use ph_store::{
@@ -867,9 +867,16 @@ async fn an_unreadable_member_list_is_not_an_empty_group() -> Result<()> {
             row.value = Some(json!([{"operation":1}]));
         }
     }
+    let store = MemoryStore::resume(image)?;
+    // An upgrade also replays each group, which makes its list again.
+    let mut batch = Commit::default();
+    batch
+        .put("reactor.settings", "records", json!(RECORDS_VERSION))
+        .put("reactor.settings", "groups", json!(true));
+    store.commit(batch).await?;
     let mut lab = Lab {
         now: lab.now,
-        ..Lab::on(MemoryStore::resume(image)?, lab.owner)?
+        ..Lab::on(store, lab.owner)?
     };
     let edit = lab.fold(1)?;
     let refused = lab.send(&key, vec![edit.clone()]).await.unwrap_err();
@@ -911,7 +918,7 @@ async fn an_earlier_store_is_converted_once() -> Result<()> {
         let image = old.store.export().await?;
         let version = old.store.get("reactor.settings", "records").await?;
         // From the first commit on, the version before this one refuses it.
-        assert_eq!(version.value, Some(json!(if stops == 0 { 1 } else { 7 })));
+        assert_eq!(version.value, Some(json!(if stops == 0 { 1 } else { 8 })));
         let new = Lab::on(MemoryStore::resume(image)?, lab.owner.clone())?;
         let check = new.r.check().await?;
         check.passed()?;

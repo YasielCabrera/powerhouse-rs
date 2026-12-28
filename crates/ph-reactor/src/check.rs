@@ -780,17 +780,16 @@ impl Reactor {
     /// it, also in a scope whose rows are not written again. Those rows keep
     /// the hash of their time. So a hash that differs is compared again with
     /// the replay of the log as it was after the write of that row.
-    async fn compare_hashes(
+    /// Returns the hashes that are wrong, and those that nothing explains.
+    async fn search(
         &self,
         key: &DocumentKey,
         replayed: &Projection,
         saved: &SavedRows,
-        decides_again: bool,
-        check: &mut Check,
-    ) -> Result<()> {
+    ) -> Result<(Vec<Differing>, Vec<Differing>)> {
         let rows = saved.differing(&replayed.rows);
         if rows.is_empty() {
-            return Ok(());
+            return Ok((vec![], vec![]));
         }
         let (mut wrong, mut open): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.settled);
         open.sort_by_key(|row| row.ordinal);
@@ -823,10 +822,34 @@ impl Reactor {
             open.retain(|row| row.among(&then).is_some());
         }
         uncertain.append(&mut open);
+        Ok((wrong, uncertain))
+    }
+
+    async fn compare_hashes(
+        &self,
+        key: &DocumentKey,
+        replayed: &Projection,
+        saved: &SavedRows,
+        decides_again: bool,
+        check: &mut Check,
+    ) -> Result<()> {
+        let mut upgrades = saved.0.values().flatten().filter(|row| row.upgrade);
+        let upgraded_twice = upgrades.nth(1).is_some();
+        let (mut wrong, mut uncertain) = self.search(key, replayed, saved).await?;
+        // The hashes that an earlier version stored for a group.
+        if replayed.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+            && !(wrong.is_empty() && uncertain.is_empty())
+        {
+            let earlier = self.with_earlier_groups();
+            let replayed = earlier.replay(key).await?;
+            let (still, unsure) = Box::pin(earlier.search(key, &replayed, saved)).await?;
+            uncertain.extend(wrong.extract_if(.., |row| row.among(&still).is_none()));
+            uncertain.retain(|row| row.among(&still).or(row.among(&unsure)).is_some());
+        }
         // This version decided once again about the upgraded documents.
-        let decided = match upgrades.len() {
-            0 | 1 => 0,
-            _ => self.decided_through().await?,
+        let decided = match upgraded_twice {
+            false => 0,
+            true => self.decided_through().await?,
         };
         let expected =
             |row: &Differing| row.other_decision && (decides_again || row.ordinal <= decided);
