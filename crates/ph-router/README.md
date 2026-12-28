@@ -65,6 +65,8 @@ The router sends `Drive-Id` as TypeScript does: for a request about a drive, or 
 
 After three requests in a row without an answer, a backend gets no request for 30 seconds. An answer with status 500 or higher counts as none. Then one request finds out whether it is back. Change the time with `Backend::pause`, or stop a backend yourself with `set_available`.
 
+`find` and `models` wait 30 seconds for each backend. Change the time with `Options::list_timeout`. A list that comes later is a failure of this call, but it does not count as a request without an answer, so the backend stays in use. A backend that accepts no connection for 10 seconds does count. `Options::probe_timeout` is only for the question whether a backend has a document.
+
 `find` and `models` fail with `Partial` when a backend fails. With `Mode::Tolerant` they return the results of the others and list the failures.
 
 `watch` keeps the events of the other backends when one fails. Each item is one of these:

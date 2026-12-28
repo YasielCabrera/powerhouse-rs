@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use ph_api::{Api, ApiBuilder, Host, Identity, serve};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
@@ -257,5 +257,113 @@ async fn embedded_identity_cannot_outlive_revocation() -> Result<()> {
     assert_eq!(r.get(&k).await?["document"]["id"], k.document_id);
     auth.revoke(&claims)?;
     assert!(r.get(&k).await.is_err());
+    Ok(())
+}
+
+fn sprints() -> Filter {
+    Filter {
+        document_type: Some(ph_examples::SPRINT.into()),
+        ..Default::default()
+    }
+}
+/// A backend whose lists take this time, or for ever.
+struct SlowLists(Backend, Option<Duration>);
+#[async_trait]
+impl Endpoint for SlowLists {
+    async fn call(&self, request: &Request) -> Result<Value> {
+        if matches!(&*request.field, "findDocuments" | "documentModels") {
+            match self.1 {
+                Some(time) => tokio::time::sleep(time).await,
+                None => std::future::pending().await,
+            }
+        }
+        self.0.execute(request).await
+    }
+}
+
+#[tokio::test]
+async fn a_slow_list_does_not_take_its_backend_out_of_use() -> Result<()> {
+    let (client, a) = api()?;
+    let key = sprint(&client, "Plan").await?;
+    let filter = sprints();
+    let short = Duration::from_millis(1);
+
+    let time = Some(Duration::from_millis(20));
+    let slow = Backend::new("a", SlowLists(local("a", a.clone()), time));
+    let options = Options {
+        probe_timeout: short,
+        ..Default::default()
+    };
+    let r = Router::new(vec![slow], options)?;
+    let found = r.find(&filter, 10, None, Mode::Strict).await?;
+    assert_eq!(found.results[0]["id"], key.document_id);
+    assert!(
+        !r.models(None, 10, None, Mode::Strict)
+            .await?
+            .results
+            .is_empty()
+    );
+
+    let silent = Backend::new("a", SlowLists(local("a", a), None));
+    let options = Options {
+        probe_timeout: Duration::from_secs(60),
+        list_timeout: short,
+        ..Default::default()
+    };
+    let r = Router::new(vec![silent.clone()], options)?;
+    for _ in 0..3 {
+        let late = r.find(&filter, 10, None, Mode::Strict).await;
+        let late = late.err().context("a list")?.to_string();
+        assert!(late.contains("no list in 1ms"), "{late}");
+    }
+    assert!(silent.available());
+    let edited = r.write(&key, None, &[goal("Still works")], false).await?;
+    assert_eq!(edited["state"]["global"]["goal"], "Still works");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_list_from_a_server_that_is_away_counts() -> Result<()> {
+    // Nothing listens there any more.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/graphql", listener.local_addr()?);
+    drop(listener);
+    let away = Backend::new("a", Graphql::new(&url)?);
+    let r = Router::new(vec![away.clone()], Options::default())?;
+    for _ in 0..3 {
+        assert!(away.available());
+        assert!(r.find(&sprints(), 10, None, Mode::Strict).await.is_err());
+    }
+    assert!(!away.available());
+    Ok(())
+}
+
+/// The connection has a limit of its own for everything else.
+#[tokio::test]
+async fn a_list_over_http_can_take_longer_than_other_requests() -> Result<()> {
+    let (client, a) = api()?;
+    let key = sprint(&client, "Plan").await?;
+    let server = serve(a, "127.0.0.1:0".parse()?).await?;
+    let behind = Graphql::new(&format!("http://{}/graphql/r", server.address))?;
+    let proxy = axum::Router::new().fallback(move |body: String| {
+        let behind = behind.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let body: Value = serde_json::from_str(&body).unwrap();
+            let query = body["query"].as_str().unwrap();
+            let list = behind.request(query, body["variables"].clone(), "findDocuments");
+            let list: Value = list.await.unwrap();
+            json!({"data":{"findDocuments":list}}).to_string()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/graphql", listener.local_addr()?);
+    let task = tokio::spawn(async move { axum::serve(listener, proxy).await });
+    let hasty = Graphql::with_timeout(&url, Duration::from_millis(1))?;
+    let r = Router::new(vec![Backend::new("a", hasty)], Options::default())?;
+    let found = r.find(&sprints(), 10, None, Mode::Strict).await?;
+    assert_eq!(found.results[0]["id"], key.document_id);
+    task.abort();
+    server.stop().await?;
     Ok(())
 }
