@@ -21,13 +21,17 @@ impl Client {
             .resolve(&DocumentKey::new(&edge.target, &edge.source.branch))
             .await?;
         edge.target = target.document_id;
+        if mutation == "UPDATE_RELATIONSHIP" {
+            self.reactor().require_relationship(&edge).await?;
+        }
         self.apply(&edge.source, edge.action(mutation)).await
     }
-    /// Add a relationship.
+    /// Add a relationship. One that is already there keeps its metadata.
     pub async fn link(&self, edge: &Relationship) -> Result<Document> {
         self.relate(edge, "ADD_RELATIONSHIP").await
     }
-    /// Replace the metadata of a relationship.
+    /// Replace the metadata of a relationship. Without one, this fails with
+    /// `RelationshipNotFoundError`.
     pub async fn update_link(&self, edge: &Relationship) -> Result<Document> {
         self.relate(edge, "UPDATE_RELATIONSHIP").await
     }

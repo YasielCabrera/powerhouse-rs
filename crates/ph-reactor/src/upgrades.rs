@@ -1,9 +1,7 @@
-//! Decide again about the upgraded documents of an earlier version. That one
-//! used the revisions of an upgrade for the order of the permissions. Now, as
-//! in TypeScript, they only select the reducer of each operation.
+//! Replay the documents of which an earlier version stored another result.
 use crate::{
-    DocumentKey, HEAD, Reactor, State, SubjectBindings, conflict, event_row, execution::Head,
-    protocol::SETTINGS,
+    Action, DocumentKey, HEAD, Reactor, State, SubjectBindings, conflict, event_row,
+    execution::Head, protocol::SETTINGS,
 };
 use anyhow::Result;
 use futures::future::BoxFuture;
@@ -11,9 +9,15 @@ use ph_store::{Commit, Stream};
 use ph_wire::{AUTH, DOCUMENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+/// The upgraded documents. An earlier version used the revisions of an upgrade
+/// for the order of the permissions. Now, as in TypeScript, they only select the
+/// reducer of each operation.
 const DECIDED: &str = "upgrades";
+/// The documents that added a relationship again. An earlier version replaced
+/// its metadata.
+const REPEATED: &str = "relationships";
 
 /// How far the documents of an earlier version are decided again. The record
 /// stays, because the check of a store must know which rows came before it.
@@ -61,11 +65,25 @@ impl Reactor {
         Ok(decided.map_or(0, |decided| decided.through))
     }
 
+    pub(crate) fn begin_repeated(&self, batch: &mut Commit) {
+        let decided = Decided {
+            after: Some(String::new()),
+            ..Default::default()
+        };
+        batch.put(SETTINGS, REPEATED, json!(decided));
+    }
+
+    pub(crate) async fn decide_upgrades(&self) -> Result<()> {
+        self.replay_again(DECIDED).await
+    }
+    pub(crate) async fn repeat_links(&self) -> Result<()> {
+        self.replay_again(REPEATED).await
+    }
     /// Each document is one commit. A start after a stop continues close to the
     /// last one, and other processes can do the same work.
-    pub(crate) async fn decide_upgrades(&self) -> Result<()> {
+    async fn replay_again(&self, setting: &str) -> Result<()> {
         loop {
-            let (revision, decided) = self.record::<Decided>(SETTINGS, DECIDED).await?;
+            let (revision, decided) = self.record::<Decided>(SETTINGS, setting).await?;
             let Some(mut decided) = decided else {
                 return Ok(());
             };
@@ -82,12 +100,15 @@ impl Reactor {
                 decided.after = page.last().map(|row| row.key.clone());
                 let mut found = false;
                 for row in page {
-                    if !can_differ(&row.value) {
-                        continue;
-                    }
+                    let differs = match setting {
+                        DECIDED if can_differ(&row.value) => self.is_upgraded(&row.key).await,
+                        REPEATED if row.value["links"]["count"] != 0 => {
+                            self.has_repeated(&row.key).await
+                        }
+                        _ => continue,
+                    };
                     // Without its operations, the replay finds the problem.
-                    let upgraded = self.is_upgraded(&row.key).await;
-                    if self.readable(upgraded).await?.unwrap_or(true) {
+                    if self.readable(differs).await?.unwrap_or(true) {
                         found = true;
                         self.decide_upgraded(row.key, &mut decided.left).await?;
                     }
@@ -97,9 +118,13 @@ impl Reactor {
                 }
             }
             let mut batch = Commit::default();
-            batch
-                .guard(SETTINGS, DECIDED, revision)
-                .put(SETTINGS, DECIDED, json!(decided));
+            batch.guard(SETTINGS, setting, revision);
+            // Only the ordinal of the decisions has a later reader.
+            if setting == REPEATED && decided == Decided::default() {
+                batch.delete(SETTINGS, setting);
+            } else {
+                batch.put(SETTINGS, setting, json!(decided));
+            }
             match self.store().commit(batch).await {
                 Err(e) if e.is_conflict() => continue,
                 result => result?,
@@ -111,6 +136,29 @@ impl Reactor {
     }
 
     async fn is_upgraded(&self, name: &str) -> Result<bool> {
+        self.any_of_document(name, &mut |action| ph_history::is_migration(action))
+            .await
+    }
+    async fn has_repeated(&self, name: &str) -> Result<bool> {
+        let mut added = BTreeMap::new();
+        let mut repeated = |action: &Action| {
+            if action.kind != "ADD_RELATIONSHIP" {
+                return false;
+            }
+            let field = |name: &str| action.input[name].to_string();
+            let pair = (field("targetId"), field("relationshipType"));
+            // The log can have the same operation at more than one place.
+            let first = added.entry(pair).or_insert_with(|| action.id.clone());
+            *first != action.id
+        };
+        self.any_of_document(name, &mut repeated).await
+    }
+    /// Whether an action in the `document` scope is such a one.
+    async fn any_of_document(
+        &self,
+        name: &str,
+        is: &mut (dyn FnMut(&Action) -> bool + Send),
+    ) -> Result<bool> {
         let key = DocumentKey::from_storage_key(name)?;
         let stream = Stream {
             document_id: key.document_id,
@@ -126,8 +174,7 @@ impl Reactor {
             from = last.index + 1;
             for event in &rows {
                 // A damaged row is a problem of the replay, not of this check.
-                if event_row(event).is_ok_and(|row| ph_history::is_migration(&row.operation.action))
-                {
+                if event_row(event).is_ok_and(|row| is(&row.operation.action)) {
                     return Ok(true);
                 }
             }
@@ -152,7 +199,7 @@ impl Reactor {
             let Some(value) = row.value else {
                 return Ok(());
             };
-            tracing::warn!(document = %name, "an upgraded document keeps its stored result until it can be replayed: {error:#}");
+            tracing::warn!(document = %name, "a document of an earlier version keeps its stored result until it can be replayed: {error:#}");
             if let Ok(mut head) = serde_json::from_value::<Head>(value)
                 && let Some(checkpoint) = head.checkpoint.take()
             {

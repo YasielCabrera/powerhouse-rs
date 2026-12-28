@@ -40,7 +40,8 @@ pub struct Watched {
     /// The next commit that adds events breaks the read of a head after it.
     pub cut: AtomicBool,
     broken: AtomicBool,
-    /// The largest page of a scan.
+    /// The largest page of a scan over all documents. The entries of one
+    /// document come in full pages, as in every store.
     pub page: AtomicU32,
     /// The ordinal of an event that the disk lost. Zero is no event.
     pub lost: AtomicU64,
@@ -211,7 +212,10 @@ impl Store for Watched {
     ) -> Result<Vec<Entry>> {
         self.ask();
         tokio::task::yield_now().await;
-        let limit = limit.min(self.page.load(SeqCst));
+        let limit = match prefix.is_empty() {
+            true => limit.min(self.page.load(SeqCst)),
+            false => limit,
+        };
         let rows = self.inner.scan(namespace, prefix, after, limit).await?;
         let paused = |pause: &mut Pause| pause.namespace == namespace;
         let pause = self.pause.lock().unwrap().take_if(paused);

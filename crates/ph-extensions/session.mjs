@@ -28,6 +28,8 @@ const inBackground = new WeakSet();
 /** The errors of the services of the server, with their text and code. */
 const fromServer = new WeakMap();
 function serverError(text, code, error = new Error(text)) {
+  // As in TypeScript, package code tells some errors by their name.
+  if (code === "RelationshipNotFoundError") error.name = code;
   fromServer.set(error, { text, code });
   return error;
 }

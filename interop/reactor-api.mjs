@@ -479,9 +479,9 @@ try {
     "editorClear",
     "setPreferredEditor(documentIdOrSlug:$a,preferredEditor:null)" + doc,
   );
-  const different = (name, args) =>
+  const different = (name, args, label = name) =>
     writeTests(
-      name,
+      label,
       name +
         '(sourceIdOrSlug:$a,targetIdOrSlug:$b,relationshipType:"references"' +
         args +
@@ -489,8 +489,35 @@ try {
         doc,
     );
   await different("addRelationship", ",metadata:{priority:1}");
+  const metadata = async () => {
+    const pair = await request(
+      'query Edges($a:String!){documentOutgoingRelationshipEdges(sourceIdOrSlug:$a,relationshipType:"references"){items{metadata}}}',
+      { a },
+    );
+    return pair.map(
+      (reply) => reply.data.documentOutgoingRelationshipEdges.items,
+    );
+  };
+  const again = ",metadata:{priority:99}";
+  await different("addRelationship", again, "addRelationshipAgain");
+  const original = [{ metadata: { priority: 1 } }];
+  assert.deepEqual(await metadata(), [original, original]);
   await different("updateRelationship", ",metadata:{priority:2}");
+  const updated = [{ metadata: { priority: 2 } }];
+  assert.deepEqual(await metadata(), [updated, updated]);
   await different("removeRelationship", "");
+  const absent = await request(
+    'mutation Write($a:String!,$b:String!){updateRelationship(sourceIdOrSlug:$a,targetIdOrSlug:$b,relationshipType:"references",metadata:{priority:3}){id}}',
+    { a, b },
+  );
+  // Rust also gives the name as the code. See docs/differences.md.
+  assert.equal(
+    absent[1].errors[0].extensions.code,
+    "RelationshipNotFoundError",
+  );
+  for (const { errors } of absent)
+    assert.match(errors[0].message, /No references relationship from/);
+  assert.deepEqual(await metadata(), [[], []]);
   const handles = await writeTests(
     "async",
     "executeAsync(documentIdOrSlug:$a,actions:$ops){id " + selectJob + "}",

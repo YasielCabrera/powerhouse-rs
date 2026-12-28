@@ -41,6 +41,7 @@ faults! {
     PEER_PROTOCOL_UNSUPPORTED = "PEER_PROTOCOL_UNSUPPORTED",
     REACTOR_BUSY = "ReactorBusyError",
     REDUCER = "ReducerError",
+    RELATIONSHIP_NOT_FOUND = "RelationshipNotFoundError",
     REMOTE_NOT_FOUND = "RemoteNotFoundError",
     SERVER_BUSY = "SERVER_BUSY",
     STORE_FULL = "StoreFullError",
