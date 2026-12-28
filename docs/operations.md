@@ -1617,7 +1617,10 @@ One host at a time does this work. It renews its lease during a long purge, and 
 
 A peer that cannot apply the operations of a document stores them and reports a dead letter. Later operations of the same document wait behind them, in order. Every other document stays in sync. The server tries a waiting document again when it restarts. If it waits for an operation that had not arrived, or for a [closed group](#open-a-group-again), it is also tried again with each new operation. A new document that failed with `StoreFullError` waits until the [database has room](worker.md#a-database-that-is-nearly-full).
 
-When the type is `UNSUPPORTED_PROTOCOL`, the peer cannot run the protocol of the document. The sender then holds the document, and shows it as held and not as failed. It sends the document again after the peer announced a new version.
+Two failures have their own rule:
+
+- **The type is `INVALID_TIMESTAMP`.** A client received an operation whose time it cannot read. The document waits on this client, until someone repairs it. A server refuses such a push instead, and the sender gets the error.
+- **The type is `UNSUPPORTED_PROTOCOL`.** The peer cannot run the protocol of the document. The sender then holds the document, and shows it as held and not as failed. It sends the document again after the peer announced a new version.
 
 An operation whose signature does not verify is dropped, and the other operations of the page are applied. Its dead letter has the type `SIGNATURE_INVALID` and names the document, the scope and the operation. Only the peer that received the operation has this report. The report stays until the valid operation arrives or someone clears it. When the message has the code `SIGNER_UNAUTHORIZED`, the operations were not dropped. The signature is valid, but the server does not trust the signer, so the document waits as described above.
 

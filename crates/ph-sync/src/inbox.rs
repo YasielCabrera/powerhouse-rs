@@ -8,7 +8,7 @@ use futures::stream::{self, StreamExt};
 use ph_reactor::Reactor;
 use ph_store::Commit;
 use ph_wire::Fault;
-use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, Weight, protocols};
+use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, Weight, protocols, validate_name};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
@@ -288,8 +288,9 @@ pub(crate) struct Admission {
     pub high: u64,
     /// The hash of the operation at each position.
     positions: BTreeMap<u64, u64>,
-    /// The documents of another protocol. Their signatures have another form
-    /// too, so one report about the document says more than one for each row.
+    /// The documents of another protocol, and the ones with an operation that
+    /// nobody can read. Their signatures can have another form too, so one
+    /// report about the document says more than one for each row.
     foreign: BTreeSet<DocumentKey>,
     checked: usize,
     signatures: usize,
@@ -370,8 +371,24 @@ impl SyncManager {
             if seen.checked.is_multiple_of(32) {
                 pause().await;
             }
-            row.check_target()?;
             let key = row.context.key();
+            // A server answers with the error. A client cannot, and without its
+            // confirmation the server would send the same page for ever.
+            let readable = match row.check_target() {
+                Err(error) if state.role == Role::Serve => return Err(error),
+                result => result.is_ok(),
+            };
+            // The position of a row and what the filter reads must be right.
+            key.validate()?;
+            validate_name(&row.context.scope)?;
+            ensure!(
+                row.context.scope == row.operation.action.scope,
+                "operation scope mismatch"
+            );
+            ensure!(
+                row.context.ordinal <= i32::MAX as u64,
+                "ordinal exceeds GraphQL Int"
+            );
             ensure!(
                 row.context.branch == state.filter.branch,
                 "branch outside channel filter"
@@ -430,7 +447,7 @@ impl SyncManager {
                 );
             }
             seen.high = seen.high.max(row.context.ordinal);
-            if check_created_protocol(row).is_err() {
+            if !readable || check_created_protocol(row).is_err() {
                 seen.foreign.insert(key.clone());
             }
             if seen.foreign.contains(&key) {
@@ -733,16 +750,20 @@ impl SyncManager {
         receipt.refused += rows - 1;
         Ok(())
     }
-    /// What one document needs before its rows can run.
-    fn check_document(&self, state: &Channel, rows: &[Row], fresh: bool) -> Result<()> {
+    /// What one document needs before its rows can run. Returns how many of
+    /// them come before the first one that nobody can read.
+    fn check_document(&self, state: &Channel, rows: &[Row], fresh: bool) -> Result<usize> {
         ensure!(
             self.manifest.held(&protocols()).is_none(),
             Fault::PEER_PROTOCOL_UNSUPPORTED
         );
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
             let key = row.context.key();
             let action = &row.operation.action;
             check_created_protocol(row)?;
+            if row.check_target().is_err() {
+                return Ok(index);
+            }
             if !fresh {
                 ensure!(
                     state.filter.matches(&key, &row.context.scope),
@@ -759,7 +780,7 @@ impl SyncManager {
                 ph_wire::check_genesis(&key, action)?;
             }
         }
-        Ok(())
+        Ok(rows.len())
     }
     /// Store the rows of one document. A returned failure holds the rows from
     /// the first one that could not be stored. An error is not about them.
@@ -775,7 +796,7 @@ impl SyncManager {
         let mut checked = vec![];
         for rows in std::mem::take(documents) {
             match self.check_document(state, &rows, fresh) {
-                Ok(()) => checked.push(rows),
+                Ok(readable) => checked.push((rows, readable)),
                 Err(error) => {
                     receipt.rejected += rows.len();
                     failures.push(Failure { rows, error });
@@ -787,7 +808,7 @@ impl SyncManager {
         // closes the store.
         let runs = checked
             .into_iter()
-            .map(|rows| self.run_apart(&channel, rows));
+            .map(|(rows, readable)| self.run_apart(&channel, rows, readable));
         let runs: Vec<_> = runs.collect();
         let together = match self.reactor.store().ahead() {
             Some(_) => TOGETHER,
@@ -814,18 +835,24 @@ impl SyncManager {
         fresh: bool,
         receipt: &mut ProgressReceipt,
     ) -> Result<Option<Failure>> {
-        if let Err(error) = self.check_document(state, &rows, fresh) {
-            return Ok(Some(Failure { rows, error }));
-        }
-        let run = run_rows(&self.reactor, &state.storage_key(), &rows).await?;
+        let readable = match self.check_document(state, &rows, fresh) {
+            Ok(readable) => readable,
+            Err(error) => return Ok(Some(Failure { rows, error })),
+        };
+        let run = run_rows(&self.reactor, &state.storage_key(), &rows, readable).await?;
         Ok(self.record(state, rows, run, receipt))
     }
     /// The rows of one document in a task of their own, because most of the
     /// work needs a processor.
-    async fn run_apart(&self, channel: &str, rows: Vec<Row>) -> Result<(Vec<Row>, Run)> {
+    async fn run_apart(
+        &self,
+        channel: &str,
+        rows: Vec<Row>,
+        readable: usize,
+    ) -> Result<(Vec<Row>, Run)> {
         let (reactor, channel) = (self.reactor.clone(), channel.to_owned());
         let run = async move {
-            let run = run_rows(&reactor, &channel, &rows).await?;
+            let run = run_rows(&reactor, &channel, &rows, readable).await?;
             anyhow::Ok((rows, run))
         };
         ph_rt::spawn(run).await?
@@ -867,21 +894,27 @@ impl SyncManager {
         })
     }
 }
-async fn run_rows(reactor: &Reactor, channel: &str, rows: &[Row]) -> Result<Run> {
+/// Run the readable rows. The next one is a failure.
+async fn run_rows(reactor: &Reactor, channel: &str, rows: &[Row], readable: usize) -> Result<Run> {
     let mut run = Run::default();
     let config = reactor.config();
-    for chunk in chunks(rows, config.max_actions, config.max_state_bytes)? {
+    for chunk in chunks(
+        &rows[..readable],
+        config.max_actions,
+        config.max_state_bytes,
+    )? {
         let job = match reactor.ingest(channel, chunk).await {
             Ok(job) => job,
             Err(error) if temporary(&error) => return Err(error),
             Err(error) => {
                 run.error = Some(error);
-                break;
+                return Ok(run);
             }
         };
         reactor.wait_for(&job.consistency_token).await?;
         run.jobs.push((chunk.len(), job));
     }
+    run.error = rows.get(readable).and_then(|row| row.check_target().err());
     Ok(run)
 }
 /// The rows of each job. One job can also weigh only half as much as a state,

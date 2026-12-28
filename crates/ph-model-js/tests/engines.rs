@@ -365,6 +365,11 @@ fn a_model_has_no_clock_of_its_own() {
         reduce(Some("2023-11-14T22:13:20.123Z")),
         json!([time, time, none, none, none])
     );
+    let midnight = "1699920000000";
+    assert_eq!(
+        reduce(Some("2023-11-13T24:00:00Z")),
+        json!([midnight, midnight, none, none, none])
+    );
     assert_eq!(reduce(None), json!(["0", "0", none, none, none]));
     // The cases of models have the time as a number.
     assert_eq!(reduce(Some(time)), json!([time, time, none, none, none]));

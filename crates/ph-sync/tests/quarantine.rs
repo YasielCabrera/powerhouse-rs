@@ -607,6 +607,54 @@ async fn the_receiver_reports_an_operation_with_a_bad_signature() -> Result<()> 
     Ok(())
 }
 
+/// The peer cannot send another time, so without this the channel would ask for
+/// the same page for ever.
+#[tokio::test]
+async fn an_operation_without_a_readable_time_stops_only_its_document() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let damaged = add(&host, &hub, ph_examples::SPRINT, "Damaged").await?;
+    let intact = add(&host, &hub, ph_examples::SPRINT, "Intact").await?;
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let before = sync.load(Role::Request, NAME).await?.progress.processed;
+
+    host.apply(&damaged, task("good")).await?;
+    host.apply(&damaged, task("bad")).await?;
+    host.apply(&intact, task("other")).await?;
+    let network = Tamper(peer(&server), |o| {
+        if o.action.input["id"] == "bad" {
+            o.timestamp_utc_ms = "2026-01-01T25:00:00Z".into();
+        }
+    });
+    sync.sync(&remote, &network, TIME).await?;
+    assert_eq!(tasks(&client.read().require(&intact).await?), ["other"]);
+    let state = sync.load(Role::Request, NAME).await?;
+    assert!(state.progress.processed >= before + 3);
+    let letters = state.dead_letters;
+    assert_eq!(letters.len(), 1, "{letters:?}");
+    assert_eq!(letters[0].error_type, "INVALID_TIMESTAMP");
+    assert_eq!(letters[0].document_id, damaged.document_id);
+    // The operations before it are applied, and later ones wait behind it.
+    host.apply(&damaged, task("later")).await?;
+    host.apply(&intact, task("next")).await?;
+    sync.sync(&remote, &network, TIME).await?;
+    assert_eq!(tasks(&client.read().require(&damaged).await?), ["good"]);
+    assert_eq!(tasks(&client.read().require(&intact).await?).len(), 2);
+    assert_eq!(errors(&sync, Role::Request).await?, ["INVALID_TIMESTAMP"]);
+
+    // A server refuses the page, and its sender gets the error.
+    client.apply(&intact, task("bad")).await?;
+    let taken = server.load(Role::Serve, NAME).await?.progress.processed;
+    let refused = sync.sync(&remote, &network, TIME).await;
+    let state = server.load(Role::Serve, NAME).await?;
+    assert_eq!(state.progress.processed, taken, "{refused:?}");
+    assert!(state.dead_letters.is_empty());
+    assert_eq!(tasks(&host.read().require(&intact).await?).len(), 2);
+    Ok(())
+}
+
 /// As in TypeScript, the sender holds the document until the receiver announces
 /// something new. That is no failure for the sender.
 #[tokio::test]

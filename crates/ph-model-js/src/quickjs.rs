@@ -2,7 +2,6 @@
 //! engine inside. Another one, such as a Worker, starts it as a WebAssembly
 //! module of its own and gives it as [`QuickJsModule`].
 use crate::host::{Engine, Fault, Host};
-use chrono::DateTime;
 use ph_model::{Model, ModelError, Result, Value, limit};
 #[cfg(not(target_arch = "wasm32"))]
 use ph_quickjs::{Budget, Failure, Limits, Session};
@@ -198,7 +197,7 @@ fn time(request: &Value) -> f64 {
         return now.map_or(0.0, |now| now.as_millis() as f64);
     };
     let time = action["timestampUtcMs"].as_str().unwrap_or_default();
-    let date = DateTime::parse_from_rfc3339(time).map(|time| time.timestamp_millis());
+    let date = ph_wire::parse_millis(time);
     // The cases of models have only the number.
     date.or_else(|_| time.parse()).unwrap_or_default() as f64
 }
