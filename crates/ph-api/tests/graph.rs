@@ -59,6 +59,40 @@ async fn typed_creation_async_jobs_history_paging_and_aliases() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn relationships_can_be_updated_and_moved_only_as_in_typescript() -> Result<()> {
+    let api = api()?;
+    for slug in ["a", "b", "c"] {
+        let create = r#"mutation($s:String!){Sprint{createDocument(name:"Any",slug:$s){id}}}"#;
+        graphql(&api, create, json!({"s": slug})).await?;
+    }
+    let relate = |field: &str, order: u32| {
+        format!(
+            r#"mutation{{{field}(sourceIdOrSlug:"a",targetIdOrSlug:"c",relationshipType:"ref",metadata:{{order:{order}}}){{id}}}}"#
+        )
+    };
+    let update = relate("updateRelationship", 1);
+    let refused = api
+        .execute("", Identity::default(), Request::new(&update))
+        .await?;
+    let error = json!(refused.errors);
+    assert_eq!(error[0]["extensions"]["code"], "RelationshipNotFoundError");
+
+    graphql(&api, &relate("addRelationship", 1), json!({})).await?;
+    graphql(&api, &relate("addRelationship", 99), json!({})).await?;
+    let edges = r#"{documentIncomingRelationshipEdges(targetIdOrSlug:"c"){items{metadata}}}"#;
+    let kept = json!({"documentIncomingRelationshipEdges":{"items":[{"metadata":{"order":1}}]}});
+    assert_eq!(graphql(&api, edges, json!({})).await?, kept);
+    // To the same parent, to another one, and once more.
+    for to in ["a", "b", "b"] {
+        let moved = r#"mutation($to:String!){moveRelationship(sourceParentIdOrSlug:"a",targetParentIdOrSlug:$to,targetIdOrSlug:"c",relationshipType:"ref"){target{slug}}}"#;
+        let moved = graphql(&api, moved, json!({"to": to})).await?;
+        assert_eq!(moved["moveRelationship"]["target"]["slug"], to);
+        assert_eq!(graphql(&api, edges, json!({})).await?, kept);
+    }
+    Ok(())
+}
+
 struct Echo(&'static str, &'static str);
 #[async_trait]
 impl Subgraph for Echo {

@@ -1,5 +1,5 @@
 use crate::{Client, Document, DocumentKey, WriteHandle};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use ph_wire::Fault;
 
 pub use ph_wire::Relationship;
@@ -51,7 +51,9 @@ impl Client {
     }
 
     /// Resolve and authorize both ends before submitting either write. Link
-    /// first, so the child remains reachable during an interrupted move.
+    /// first, so the child remains reachable during an interrupted move. A move
+    /// that is already done succeeds again. With one parent for both ends, both
+    /// handles are the same.
     pub async fn move_link_handles(
         &self,
         edge: &Relationship,
@@ -64,17 +66,16 @@ impl Client {
             .require(&DocumentKey::new(&edge.target, &edge.source.branch))
             .await?
             .key();
-        ensure!(
-            source.header.branch == dest.branch && source.key() != dest,
-            "invalid move"
-        );
+        ensure!(source.header.branch == dest.branch, "invalid move");
         let old = source
             .relationships
             .iter()
-            .find(|e| e.target_id == child.document_id && e.relationship_type == edge.kind)
-            .context("relationship not found")?;
+            .find(|e| e.target_id == child.document_id && e.relationship_type == edge.kind);
         let mut added = Relationship::new(&dest, &child.document_id, &edge.kind);
-        added.metadata = edge.metadata.clone().or_else(|| Some(old.metadata.clone()));
+        added.metadata = edge
+            .metadata
+            .clone()
+            .or_else(|| old.map(|old| old.metadata.clone()));
         let removed = Relationship::new(&source.key(), &child.document_id, &edge.kind);
         let add = added.action("ADD_RELATIONSHIP");
         let remove = removed.action("REMOVE_RELATIONSHIP");
@@ -87,6 +88,9 @@ impl Client {
         }
         let added = self.execute(&dest, vec![add]).await?;
         added.readable().await?.ensure_applied()?;
+        if removed.source == dest {
+            return Ok((added.clone(), added));
+        }
         let removed = self.execute(&removed.source, vec![remove]).await?;
         removed.readable().await?.ensure_applied()?;
         Ok((removed, added))

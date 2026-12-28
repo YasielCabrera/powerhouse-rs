@@ -198,6 +198,57 @@ async fn disabled_policy_evaluation_does_not_block_moves_or_cascades() -> Result
 }
 
 #[tokio::test]
+async fn a_relationship_keeps_its_metadata_and_moves_more_than_once() -> Result<()> {
+    use ph_sdk::{DOCUMENT, Fault, Relationship};
+    let c = client()?;
+    let mut keys = vec![];
+    for name in ["From", "To", "Item"] {
+        keys.push(c.create_named(ph_examples::SPRINT, name).await?.key());
+    }
+    let [from, to, item] = keys.try_into().unwrap();
+    let edge = |source, order: u32| {
+        Relationship::new(source, &item.document_id, "ref").metadata(json!({"order": order}))
+    };
+    let metadata = async |source| {
+        let edges = c.read().edges(source, false, None).await?;
+        anyhow::Ok(
+            edges
+                .into_iter()
+                .map(|edge| edge.metadata)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let revision = async || {
+        let document = c.read().require(&from).await?;
+        anyhow::Ok(document.revisions[DOCUMENT])
+    };
+
+    let before = revision().await?;
+    let error = c.update_link(&edge(&from, 1)).await.unwrap_err();
+    assert!(Fault::RELATIONSHIP_NOT_FOUND.caused(&error));
+    assert_eq!(revision().await?, before);
+
+    c.link(&edge(&from, 1)).await?;
+    c.link(&edge(&from, 99)).await?;
+    assert_eq!(metadata(&from).await?, [json!({"order": 1})]);
+    c.update_link(&edge(&from, 2)).await?;
+    assert_eq!(metadata(&from).await?, [json!({"order": 2})]);
+
+    // To the same parent, to another one, and once more.
+    let plain = Relationship::new(&from, &item.document_id, "ref");
+    c.move_link(&plain, &from).await?;
+    assert_eq!(metadata(&from).await?, [json!({"order": 2})]);
+    for _ in 0..2 {
+        c.move_link(&plain, &to).await?;
+        assert!(metadata(&from).await?.is_empty());
+        assert_eq!(metadata(&to).await?, [json!({"order": 2})]);
+    }
+    let error = c.update_link(&edge(&from, 3)).await.unwrap_err();
+    assert!(Fault::RELATIONSHIP_NOT_FOUND.caused(&error));
+    Ok(())
+}
+
+#[tokio::test]
 async fn equal_names_get_the_numbers_and_the_order_of_typescript() -> Result<()> {
     let c = client()?;
     let key = c.create_named(system_models::DRIVE, "Team").await?.key();
