@@ -80,25 +80,28 @@ export async function bucket() {
     more["content-range"] = `bytes ${start}-${last}/${data.length}`;
     return [206, data.subarray(start, last + 1), more];
   }
-  const server = createServer(async (request, response) => {
-    const { pathname, searchParams } = new URL(request.url, "http://x");
-    // The first part of the path is the name of the bucket.
-    const key = decodeURIComponent(pathname).replace(/^\/[^/]*\/?/, "");
-    const { method, headers } = request;
-    let body;
-    try {
-      body = Buffer.concat(await Array.fromAsync(request));
-    } catch {
-      // The server ended in the middle of its upload.
-      return;
-    }
-    const found = answer(method, key, searchParams, headers, body);
-    const [status, text, more] = found;
-    const data = Buffer.from(text);
-    const length = { "content-length": data.length };
-    if (status !== 204) Object.assign(length, more);
-    response.writeHead(status, status === 204 ? {} : length).end(data);
-  });
+  const server = createServer(
+    { keepAliveTimeout: 0 },
+    async (request, response) => {
+      const { pathname, searchParams } = new URL(request.url, "http://x");
+      // The first part of the path is the name of the bucket.
+      const key = decodeURIComponent(pathname).replace(/^\/[^/]*\/?/, "");
+      const { method, headers } = request;
+      let body;
+      try {
+        body = Buffer.concat(await Array.fromAsync(request));
+      } catch {
+        // The server ended in the middle of its upload.
+        return;
+      }
+      const found = answer(method, key, searchParams, headers, body);
+      const [status, text, more] = found;
+      const data = Buffer.from(text);
+      const length = { "content-length": data.length };
+      if (status !== 204) Object.assign(length, more);
+      response.writeHead(status, status === 204 ? {} : length).end(data);
+    },
+  );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return {

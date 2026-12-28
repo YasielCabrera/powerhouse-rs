@@ -175,7 +175,7 @@ const post = (host, path, body) =>
 /** All names of the internet lead to this server. It tells what it got. */
 async function internet(run) {
   const seen = [];
-  const server = createServer((request, answer) => {
+  const server = createServer({ keepAliveTimeout: 0 }, (request, answer) => {
     const url = `http://${request.headers.host}${request.url}`;
     seen.push(url);
     const { pathname, searchParams } = new URL(url);

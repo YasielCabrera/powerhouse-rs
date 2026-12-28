@@ -57,19 +57,22 @@ const PINNED = { pieceName: PIECE, pieceVersion: "1.0.0" };
 
 /** All names of the internet lead to this service. `on` has its answers. */
 async function service(url, on, run) {
-  const server = createServer(async (request, answer) => {
-    const { host } = request.headers;
-    const address = new URL(request.url, `http://${host}`);
-    if (host.startsWith("127.0.0.1")) {
-      // The service that knows the accounts.
-      const found = await fetch(url + address.pathname + address.search);
-      return answer.writeHead(found.status).end(await found.text());
-    }
-    const [, name, ...rest] = address.pathname.split("/");
-    const reply = await on[name]?.(...rest);
-    if (reply === undefined) answer.writeHead(404);
-    answer.end(JSON.stringify(reply ?? null));
-  });
+  const server = createServer(
+    { keepAliveTimeout: 0 },
+    async (request, answer) => {
+      const { host } = request.headers;
+      const address = new URL(request.url, `http://${host}`);
+      if (host.startsWith("127.0.0.1")) {
+        // The service that knows the accounts.
+        const found = await fetch(url + address.pathname + address.search);
+        return answer.writeHead(found.status).end(await found.text());
+      }
+      const [, name, ...rest] = address.pathname.split("/");
+      const reply = await on[name]?.(...rest);
+      if (reply === undefined) answer.writeHead(404);
+      answer.end(JSON.stringify(reply ?? null));
+    },
+  );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   try {

@@ -65,23 +65,26 @@ const own = (id, actionName, config, more) => ({
 /** A server with the piece, and the service with these answers. */
 async function withPiece({ kind, start }, { settings, secrets, on }, run) {
   let port;
-  const service = createServer(async (request, answer) => {
-    const { host } = request.headers;
-    const { pathname, search } = new URL(request.url, "http://x");
-    if (host.startsWith("127.0.0.1") && !host.endsWith(`:${port}`)) {
-      // In a Worker this is all of the network, and so also the service that
-      // knows the accounts.
-      const found = await fetch(`http://${host}${pathname}${search}`);
-      return answer.writeHead(found.status).end(await found.text());
-    }
-    let body = "";
-    for await (const part of request) body += part;
-    const reply = await on[pathname.slice(1)]?.({ body, request });
-    if (reply === undefined) answer.writeHead(404);
-    if (reply instanceof Buffer)
-      return answer.writeHead(200, { "content-encoding": "gzip" }).end(reply);
-    answer.end(JSON.stringify(reply ?? null));
-  });
+  const service = createServer(
+    { keepAliveTimeout: 0 },
+    async (request, answer) => {
+      const { host } = request.headers;
+      const { pathname, search } = new URL(request.url, "http://x");
+      if (host.startsWith("127.0.0.1") && !host.endsWith(`:${port}`)) {
+        // In a Worker this is all of the network, and so also the service that
+        // knows the accounts.
+        const found = await fetch(`http://${host}${pathname}${search}`);
+        return answer.writeHead(found.status).end(await found.text());
+      }
+      let body = "";
+      for await (const part of request) body += part;
+      const reply = await on[pathname.slice(1)]?.({ body, request });
+      if (reply === undefined) answer.writeHead(404);
+      if (reply instanceof Buffer)
+        return answer.writeHead(200, { "content-encoding": "gzip" }).end(reply);
+      answer.end(JSON.stringify(reply ?? null));
+    },
+  );
   service.listen(0, "127.0.0.1");
   await once(service, "listening");
   port = service.address().port;

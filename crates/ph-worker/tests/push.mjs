@@ -28,19 +28,22 @@ async function between(host, push, run, seen = () => {}) {
     const answer = await fetch(host.server.url + path, init);
     return [answer.status, await answer.text()];
   };
-  const server = createServer(async (asked, answer) => {
-    try {
-      const body = Buffer.concat(await asked.toArray());
-      const send = (body) => forward(asked.url, asked.method, body);
-      const own = body.includes("pushSyncEnvelopes");
-      const [status, text] = await (own ? push(body, send) : send(body));
-      if (status === 200) seen(body);
-      answer.writeHead(status, JSON_BODY).end(text);
-    } catch {
-      // The server ended, and a peer notices that its connection breaks.
-      answer.destroy();
-    }
-  });
+  const server = createServer(
+    { keepAliveTimeout: 0 },
+    async (asked, answer) => {
+      try {
+        const body = Buffer.concat(await asked.toArray());
+        const send = (body) => forward(asked.url, asked.method, body);
+        const own = body.includes("pushSyncEnvelopes");
+        const [status, text] = await (own ? push(body, send) : send(body));
+        if (status === 200) seen(body);
+        answer.writeHead(status, JSON_BODY).end(text);
+      } catch {
+        // The server ended, and a peer notices that its connection breaks.
+        answer.destroy();
+      }
+    },
+  );
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   try {

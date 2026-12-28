@@ -45,12 +45,15 @@ async function sleep(host) {
 /** Answers each request with 200 and keeps it. */
 async function services() {
   const got = [];
-  const server = createServer(async (request, answer) => {
-    const chunks = await request.toArray();
-    const body = Buffer.concat(chunks).toString();
-    got.push({ to: request.headers.host + request.url, request, body });
-    answer.end("{}");
-  });
+  const server = createServer(
+    { keepAliveTimeout: 0 },
+    async (request, answer) => {
+      const chunks = await request.toArray();
+      const body = Buffer.concat(chunks).toString();
+      got.push({ to: request.headers.host + request.url, request, body });
+      answer.end("{}");
+    },
+  );
   await once(server.listen(0, "127.0.0.1"), "listening");
   return {
     got,
