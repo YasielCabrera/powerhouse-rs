@@ -100,13 +100,13 @@ pub(super) async fn resolve(
             }
             // A reducer rejection is a recorded outcome. The generic
             // multi-action mutation reads back the document even then.
-            handle
-                .readable()
-                .await
-                .map_err(|error| match Fault::ACTION_DENIED.caused(&error) {
+            handle.readable().await.map_err(|error| {
+                let own = [Fault::ACTION_DENIED, Fault::DOCUMENT_SLUG_ALREADY_EXISTS];
+                match own.iter().any(|fault| fault.caused(&error)) {
                     true => error,
                     false => failed(error),
-                })?;
+                }
+            })?;
             Ok(gql_document(&ctx.require_bare(&handle.key).await?))
         }
         "executeBatch" => batch(ctx, args, selection).await,

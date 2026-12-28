@@ -120,7 +120,12 @@ impl Host {
         let objects = self.objects.as_ref().context("this is one object")?;
         let names: Vec<_> = objects.coming().keys().cloned().collect();
         for name in names {
-            let key = self.reactor.resolve(&DocumentKey::main(&name)).await?;
+            let key = DocumentKey::main(&name);
+            let key = match self.reactor.resolve(&key).await {
+                // A peer has the ID of a new document as a slug.
+                Err(error) if Fault::AMBIGUOUS_IDENTIFIER.caused(&error) => key,
+                key => key?,
+            };
             if ids.contains(&key.document_id) {
                 objects.coming().remove(&name);
             }

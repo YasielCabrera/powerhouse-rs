@@ -985,7 +985,10 @@ impl Reactor {
             self.0.contents.keep(&projection.document, head.links);
             self.write_keyframes(previous.as_ref(), &head, touched.keys(), anchor, batch)
                 .await?;
-            self.claim_slug(key, previous.as_ref(), &head, batch)
+            let new = by_id.values().copied();
+            let new = new.filter(|op| delta.incoming.contains(&op.id));
+            let client = input.source_peer.is_none();
+            self.claim_slug(key, previous.as_ref(), &head, new, client, batch)
                 .await?;
             if previous
                 .as_ref()
