@@ -39,6 +39,15 @@ struct Seen {
     edits: Changed,
 }
 impl Seen {
+    fn looked(&self, head: u64) -> Option<Looked> {
+        let through = self.scanned.filter(|at| *at >= head)?;
+        Some(Looked {
+            epoch: self.epoch,
+            through,
+            changed: self.changed,
+            erased: self.missing,
+        })
+    }
     /// Every document can have changed.
     fn doubt(&mut self, at: u64) {
         self.changed = self.changed.max(at);
@@ -99,20 +108,21 @@ impl Reactor {
         // Read this before the lock. Otherwise all callers wait in one row
         // while each of them asks a busy store. This way one caller looks at
         // the new events, and those that waited for it have their answer.
-        let known = self.position();
+        let (mut epoch, known) = self.position();
         let head = self.store().head().await?;
-        if known.is_some_and(|(_, scanned)| head < scanned) {
+        if known.is_some_and(|known| head < known) {
             let mut seen = self.seen();
             // Another caller can have found it out first.
-            if known.is_some_and(|(epoch, _)| seen.epoch == epoch) {
+            if seen.epoch == epoch {
                 seen.restart();
+                epoch = seen.epoch;
             }
         }
-        if let Some(place) = self.looked(head) {
+        if let Some(place) = self.seen().looked(head) {
             return Ok(place);
         }
         let reactor = self.clone();
-        let look = async move { reactor.look(head).await };
+        let look = async move { reactor.look(epoch, head).await };
         // A caller can stop in the middle, such as a poll over a slow
         // connection. It must not stop with the lock.
         ph_rt::spawn(look).await?
@@ -139,39 +149,37 @@ impl Reactor {
         self.seen().restart();
     }
     /// The epoch, and the end of the log that this knows.
-    fn position(&self) -> Option<(u64, u64)> {
+    fn position(&self) -> (u64, Option<u64>) {
         let seen = self.seen();
-        seen.scanned.map(|scanned| (seen.epoch, scanned))
+        (seen.epoch, seen.scanned)
     }
     fn seen(&self) -> MutexGuard<'_, Seen> {
         let seen = self.0.structure.seen.lock();
         seen.unwrap_or_else(PoisonError::into_inner)
     }
-    fn looked(&self, head: u64) -> Option<Looked> {
-        let seen = self.seen();
-        let through = seen.scanned.filter(|at| *at >= head)?;
-        Some(Looked {
-            epoch: seen.epoch,
-            through,
-            changed: seen.changed,
-            erased: seen.missing,
-        })
-    }
-    async fn look(&self, head: u64) -> Result<Looked> {
+    /// `epoch` is the one in which the caller asked for the head.
+    async fn look(&self, mut epoch: u64, mut head: u64) -> Result<Looked> {
         let store = self.store();
         let _turn = self.0.structure.looking.lock().await;
         loop {
-            if let Some(place) = self.looked(head) {
-                return Ok(place);
-            }
-            let (epoch, known) = {
-                let seen = self.seen();
-                (seen.epoch, seen.scanned)
-            };
-            let Some(from) = known.filter(|at| head - at <= MAX_BEHIND) else {
+            let from = {
                 let mut seen = self.seen();
-                seen.miss(head);
-                seen.scanned = Some(head);
+                if seen.epoch != epoch {
+                    epoch = seen.epoch;
+                    None
+                } else if let Some(place) = seen.looked(head) {
+                    return Ok(place);
+                } else if let Some(at) = seen.scanned.filter(|at| head - at <= MAX_BEHIND) {
+                    Some(at)
+                } else {
+                    seen.miss(head);
+                    seen.scanned = Some(head);
+                    continue;
+                }
+            };
+            let Some(from) = from else {
+                // The caller has the end of a log that is gone.
+                head = store.head().await?;
                 continue;
             };
             let page = store.feed(from, PAGE).await?;
@@ -234,5 +242,26 @@ impl Reactor {
             }
         }
         Ok(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemoryStore;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn a_look_that_began_before_a_restart_asks_for_the_head_again() -> Result<()> {
+        let store = Arc::new(MemoryStore::default());
+        let reactor = Reactor::builder(crate::Registry::new()).store(store);
+        let reactor = reactor.build()?;
+        let first = reactor.structure().await?;
+        reactor.look_again();
+        // The log was longer when this caller asked.
+        let place = reactor.look(first.epoch, first.through + 50).await?;
+        assert_eq!(place.through, reactor.store().head().await?);
+        assert_ne!(place.epoch, first.epoch);
+        Ok(())
     }
 }
