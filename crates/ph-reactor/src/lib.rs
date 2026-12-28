@@ -102,7 +102,8 @@ pub use ph_store::{MemoryStore, Store};
 use ph_wire::Fault;
 pub use ph_wire::{Action, ConsistencyToken, DocumentKey, Operation, Row};
 pub use purge::{
-    Erasure, PURGE_ACTION, PurgeCandidate, PurgeOptions, PurgeRecord, validate_marker,
+    Erased, Erasure, Erasures, PURGE_ACTION, PurgeCandidate, PurgeOptions, PurgeRecord,
+    validate_marker,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::{
@@ -343,6 +344,7 @@ struct Inner {
     /// How long the upgrades of this start waited for the store.
     upgrade_waits: AtomicU32,
     structure: structure::Structure,
+    erasures: tokio::sync::Mutex<Option<Arc<purge::Erasures>>>,
     reads: reads::Reads,
     loads: loads::Loads,
     waiting: distant::Waiting,
@@ -426,6 +428,7 @@ impl Builder {
                 ahead: self.store.ahead(),
                 unsettled: Default::default(),
                 structure: Default::default(),
+                erasures: Default::default(),
                 reads: Default::default(),
                 loads: Default::default(),
                 waiting: Default::default(),

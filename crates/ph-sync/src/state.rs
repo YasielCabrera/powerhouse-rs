@@ -368,6 +368,7 @@ impl Channel {
             self.owed
                 .extend(std::mem::take(&mut self.holds).into_keys());
             self.offer_again();
+            self.memo.markers = None;
         }
         self.peer = manifest;
         self.peer_received_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
@@ -398,6 +399,7 @@ impl Channel {
     pub(crate) fn restart(&mut self, received: u64) {
         // `visible` stays, because it tells which deletions to send.
         self.outbox.clear();
+        self.memo.markers = None;
         self.catch_up.clear();
         self.progress.scanned = 0;
         self.progress.acknowledged = received;
@@ -424,6 +426,7 @@ impl Channel {
         {
             self.marker_acks.insert(item.id.clone(), item.ordinal);
         }
+        self.memo.markers = None;
         self.outbox
             .retain(|item| !item.sent || item.ordinal > ordinal);
         self.progress.acknowledged = ordinal;

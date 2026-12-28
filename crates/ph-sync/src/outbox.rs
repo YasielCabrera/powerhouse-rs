@@ -188,12 +188,19 @@ impl SyncManager {
         // committed later. An arriving tail is picked up by the next page.
         let head = self.reactor.store().head().await?;
         let basis = self.basis(ch).await?;
-        if basis.is_none() {
-            self.reactor.structure().await?;
-        }
+        let looked = match &basis {
+            Some(basis) => basis.looked(),
+            None => self.reactor.structure().await?,
+        };
+        let erasures = self.reactor.erasures(looked).await?;
+        let handled = basis
+            .as_ref()
+            .map(|basis| basis.handled(ch, erasures.through));
         if let Some(basis) = basis.as_ref().filter(|basis| self.holds(ch, basis)) {
             // Nothing changed that decides which documents to exchange.
-            self.queue_markers(ch).await?;
+            if handled != ch.memo.markers {
+                self.queue_markers(ch, &erasures).await?;
+            }
             if let Some((known, _)) = &mut ch.memo.documents {
                 known.clone_from(basis);
             }
@@ -201,7 +208,7 @@ impl SyncManager {
             let (visible, walk) = self.visibility(ch).await?;
             ch.outbox
                 .retain(|p| p.marker || visible.get(&p.id).is_some_and(|s| s.contains(&p.scope)));
-            self.queue_markers(ch).await?;
+            self.queue_markers(ch, &erasures).await?;
             ch.catch_up.retain(|k, _| visible.contains_key(k));
             for (id, scopes) in &visible {
                 if ch.progress.scanned > 0 && ch.visible.get(id) != Some(scopes) {
@@ -216,6 +223,8 @@ impl SyncManager {
             ch.show(visible);
             ch.memo.documents = basis.map(|basis| (basis, Arc::new(walk)));
         }
+        // Without room, some markers still wait for it.
+        ch.memo.markers = handled.filter(|_| ch.outbox.len() < self.max_buffered);
         for id in ch.catch_up.keys().cloned().collect::<Vec<_>>() {
             let mut after = ch.catch_up[&id];
             while ch.outbox.len() < self.max_buffered {

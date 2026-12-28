@@ -8,6 +8,7 @@ use ph_rt::async_trait;
 use ph_store::Commit;
 use ph_wire::Fault;
 use serde_json::json;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct LocalPeer {
@@ -220,6 +221,7 @@ impl SyncManager {
         channel.ack(input.outbox_ack)?;
         channel.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
         for refusal in input.refusals.into_iter().flatten().take(TAKEN_REFUSALS) {
+            channel.memo.markers = None;
             if refusal.kind.as_deref() == Some("marker") {
                 if refusal.branch == "main"
                     && (channel.marker_acks.remove(&refusal.document_id).is_some()
@@ -239,27 +241,10 @@ impl SyncManager {
                 channel.refused.insert(refusal.document_id);
             }
         }
-        for letter in &channel.dead_letters {
-            if channel.is_local_report(letter)
-                || !self.access.read(subject, &letter.document_id)
-                || channel.is_stale(letter)
-            {
-                continue;
-            }
-            // The client itself sent a document that does not exist here.
-            let (id, branch) = (&letter.document_id, &letter.branch);
-            let store = self.reactor.store();
-            let visible = letter.error_type == "MARKER_REFUSED"
-                || store.document(id, branch, 0, 1).await?.is_empty()
-                || {
-                    let view = self.reactor.view(subject.clone());
-                    let key = ph_wire::DocumentKey::new(id, branch);
-                    let scopes = ph_reactor::unless_closed(view.access(&key).await)?;
-                    scopes.is_some_and(|scopes| !scopes.is_empty())
-                };
-            if visible {
-                result.dead_letters.push(json!(letter));
-            }
+        if !channel.dead_letters.is_empty() {
+            let shown = self.shown_letters(&mut channel).await?;
+            let letters = shown.iter().map(|place| &channel.dead_letters[*place]);
+            result.dead_letters = letters.map(|letter| json!(letter)).collect();
         }
         // Only now, because a push can hold the channel for long.
         let work = async {
@@ -269,5 +254,44 @@ impl SyncManager {
         };
         (result.envelopes, result.has_more) = self.reactor.in_turn(work).await?;
         Ok(result)
+    }
+    /// The places of the dead letters that the owner of the channel may hear of.
+    async fn shown_letters(&self, ch: &mut Channel) -> Result<Arc<Vec<usize>>> {
+        let basis = self.basis(ch).await?;
+        if let (Some(basis), Some(shown)) = (&basis, &ch.memo.letters)
+            && shown.holds(ch, basis)
+        {
+            return Ok(shown.places.clone());
+        }
+        let store = self.reactor.store();
+        let view = self.reactor.view(ch.owner.clone());
+        let mut places = vec![];
+        // The group of a document can open again without a trace in the log.
+        let mut closed = false;
+        for (place, letter) in ch.dead_letters.iter().enumerate() {
+            if ch.is_local_report(letter)
+                || !self.access.read(&ch.owner, &letter.document_id)
+                || ch.is_stale(letter)
+            {
+                continue;
+            }
+            // The client itself sent a document that does not exist here.
+            let (id, branch) = (&letter.document_id, &letter.branch);
+            let visible = letter.error_type == "MARKER_REFUSED"
+                || store.document(id, branch, 0, 1).await?.is_empty()
+                || {
+                    let key = ph_wire::DocumentKey::new(id, branch);
+                    let scopes = ph_reactor::unless_closed(view.access(&key).await)?;
+                    closed |= scopes.is_none();
+                    scopes.is_some_and(|scopes| !scopes.is_empty())
+                };
+            if visible {
+                places.push(place);
+            }
+        }
+        let places = Arc::new(places);
+        let basis = basis.filter(|_| !closed);
+        ch.memo.letters = basis.map(|basis| basis.shown(ch, places.clone()));
+        Ok(places)
     }
 }
