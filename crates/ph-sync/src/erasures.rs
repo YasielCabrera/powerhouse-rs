@@ -4,7 +4,9 @@
 //! positions say which erasures a channel handled, and its record does not grow
 //! with their number. Whether an erasure concerns the peer is decided once, when
 //! the channel sees it for the first time.
-use crate::{CREATED, Channel, Hold, Role, SyncManager, queue::Pointer, visible::LOOKUP};
+use crate::{
+    CREATED, Channel, DeadLetter, Hold, Role, SyncManager, queue::Pointer, visible::LOOKUP,
+};
 use anyhow::{Result, ensure};
 use ph_reactor::{Erased, Erasures, Looked};
 use ph_wire::{DOCUMENT, HoldReason};
@@ -138,11 +140,18 @@ impl Channel {
         self.outbox.retain(|p| !p.marker);
     }
     /// The peer announced something else, so maybe it takes other markers now.
-    pub(crate) fn offer_markers_again(&mut self) {
-        if self.takes_markers() {
+    /// `took` tells whether it took some before.
+    pub(crate) fn offer_markers_again(&mut self, took: bool) {
+        let takes = self.takes_markers();
+        if takes {
             self.owed.append(&mut self.marker_refusals);
         }
         if let Some(now) = &mut self.erasures {
+            if takes && !took && self.role == Role::Request {
+                // An app passed the erasures that this server did not need, see
+                // `announces`. The server can have such a document by now.
+                now.told = 0;
+            }
             (now.seen, now.held) = (now.told, 0);
         }
     }
@@ -194,10 +203,23 @@ impl Channel {
         });
         Ok(())
     }
+    /// Whether the letter says that the peer refused a marker from here. It
+    /// stays, because the peer still has the document.
+    fn is_peer_refusal(&self, letter: &DeadLetter) -> bool {
+        letter.error_type == "MARKER_REFUSED"
+            && self.role == Role::Request
+            && self.marker_refusals.contains(&letter.document_id)
+    }
+    /// The document is erased here.
+    pub(crate) fn drop_letters_of(&mut self, id: &str) {
+        let mut letters = std::mem::take(&mut self.dead_letters);
+        letters.retain(|d| d.document_id != id || self.is_peer_refusal(d));
+        self.dead_letters = letters;
+    }
     /// The documents that this state names for another reason than an erasure.
     fn named(&self) -> impl Iterator<Item = &String> {
         let letters = self.dead_letters.iter();
-        let letters = letters.filter(|d| d.error_type != "MARKER_REFUSED");
+        let letters = letters.filter(|d| !self.is_peer_refusal(d));
         letters
             .map(|d| &d.document_id)
             .chain(self.catch_up.keys())
@@ -351,8 +373,7 @@ impl SyncManager {
         let is_erased = |id: &&String| list.get(id).is_some_and(|record| record.ordinal <= end);
         let erased: BTreeSet<_> = ch.named().filter(is_erased).cloned().collect();
         for id in &erased {
-            ch.dead_letters
-                .retain(|d| d.document_id != *id || d.error_type == "MARKER_REFUSED");
+            ch.drop_letters_of(id);
             ch.catch_up.remove(id);
             ch.refused.remove(id);
             ch.rejected.remove(id);
