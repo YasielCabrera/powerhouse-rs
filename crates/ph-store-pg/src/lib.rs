@@ -27,6 +27,9 @@ impl PoolLimits {
         PgPoolOptions::new()
             .max_connections(self.max_connections)
             .acquire_timeout(self.acquire_timeout)
+            // Each read would wait for one more answer. The store tries again
+            // on another connection when one ended.
+            .test_before_acquire(false)
     }
 }
 

@@ -5,7 +5,10 @@
 use super::support::{Cluster, PORT};
 use std::{
     io::{Error, Result},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream},
@@ -17,6 +20,7 @@ pub struct Pooler {
     url: String,
     /// While this is false, nothing passes.
     open: Arc<watch::Sender<bool>>,
+    checks: Arc<AtomicUsize>,
 }
 trait Link: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Link for T {}
@@ -32,11 +36,14 @@ impl Pooler {
         };
         let open = Arc::new(watch::Sender::new(true));
         let (gate, port_there) = (open.clone(), cluster.port());
+        let checks = Arc::new(AtomicUsize::new(0));
+        let counted = checks.clone();
         let folder = cluster.directory.path().to_owned();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let _ = client.set_nodelay(true);
                 let (gate, folder, port) = (gate.subscribe(), folder.clone(), port_there.clone());
+                let checks = counted.clone();
                 tokio::spawn(async move {
                     let server: Box<dyn Link> = if cfg!(windows) {
                         let server = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
@@ -45,7 +52,13 @@ impl Pooler {
                     } else {
                         socket(&folder).await?
                     };
-                    pass(BufStream::new(client), BufStream::new(server), gate).await
+                    pass(
+                        BufStream::new(client),
+                        BufStream::new(server),
+                        gate,
+                        &checks,
+                    )
+                    .await
                 });
             }
         });
@@ -54,7 +67,13 @@ impl Pooler {
                 "postgres://ph_store_test{password}@127.0.0.1:{port}/postgres?sslmode=disable&statement-cache-capacity=0"
             ),
             open,
+            checks,
         }
+    }
+    /// How often a client only asked whether its connection works.
+    #[allow(dead_code, reason = "each test file uses its own part")]
+    pub fn checks(&self) -> usize {
+        self.checks.load(SeqCst)
     }
     pub fn url(&self) -> &str {
         &self.url
@@ -114,6 +133,7 @@ async fn pass(
     mut client: BufStream<TcpStream>,
     mut server: Server,
     mut open: watch::Receiver<bool>,
+    checks: &AtomicUsize,
 ) -> Result<()> {
     let start = body(&mut client, vec![]).await?;
     server.write_all(&start).await?;
@@ -134,8 +154,12 @@ async fn pass(
         let _ = open.wait_for(|open| *open).await;
         client.write_all(&ready).await?;
         client.flush().await?;
+        let mut first = true;
         loop {
             let asked = message(&mut client).await?;
+            if std::mem::take(&mut first) && asked[0] == b'S' {
+                checks.fetch_add(1, SeqCst);
+            }
             let _ = open.wait_for(|open| *open).await;
             server.write_all(&asked).await?;
             if matches!(asked[0], b'Q' | b'S') {
