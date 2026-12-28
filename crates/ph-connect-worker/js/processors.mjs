@@ -5,9 +5,13 @@ import { Kysely } from "kysely";
 import { PGliteDialect } from "kysely-pglite-dialect";
 import { PGlite } from "@electric-sql/pglite";
 import {
+  cleanupBytes,
+  logBytes,
   ProfileFiles,
   shareFlushes,
   shortenLog,
+  shrink,
+  vacuum,
 } from "../../ph-store-browser/js/files.mjs";
 import { createRelationalDb } from "@powerhousedao/shared/processors";
 import {
@@ -32,7 +36,7 @@ globalThis.phProcessorCall = async (handle, raw) => {
   return JSON.stringify(result);
 };
 
-function adapter(owner, spec, channel, db, analyticsStore, report) {
+function adapter(owner, spec, channel, db, analyticsStore, report, worked) {
   const connection = channel(spec);
   const router = new MessageRouter(crypto.randomUUID());
   const transport = createPortTransport(connection.port);
@@ -99,6 +103,7 @@ function adapter(owner, spec, channel, db, analyticsStore, report) {
         return answer;
       } finally {
         running--;
+        worked();
       }
     },
     async close() {
@@ -161,6 +166,29 @@ export class ProcessorOwner {
       await db.close().catch(() => {});
       throw error;
     }
+  }
+  // The edits are in another database, and no delivery waits for the answer of
+  // this. It takes the only connection, so a transaction of a processor ends
+  // before it.
+  clean() {
+    const { db, queries } = this;
+    if (!db || this.cleaning) return;
+    this.cleaning = queries
+      .exclusive(async () => {
+        const written = await logBytes(db);
+        const { cleaned } = this;
+        if (written - cleaned < cleanupBytes) return;
+        // After a failure, the next try also waits for more changes.
+        this.cleaned = written;
+        if (cleaned === undefined) await shrink(db);
+        await vacuum(db);
+        this.cleaned = await logBytes(db);
+      })
+      .catch((error) => {
+        if (this.db === db)
+          console.warn("The processor database was not cleaned", error);
+      })
+      .finally(() => (this.cleaning = undefined));
   }
   async run(instance, name, signal) {
     let delay = 100;
@@ -236,6 +264,7 @@ export class ProcessorOwner {
           spec.relational !== false ? this.relational : undefined,
           analytics,
           (error) => this.report(spec.name, error),
+          () => this.clean(),
         );
         this.active.set(host, entry);
         sessions.set(host, entry);
@@ -246,6 +275,7 @@ export class ProcessorOwner {
       this.tasks = [undefined, ...specs.map((s) => s.name)].map((name) =>
         this.run(instance, name, signal),
       );
+      this.clean();
     } catch (error) {
       await this.stop();
       throw error;
@@ -274,7 +304,7 @@ export class ProcessorOwner {
       await this.relational?.destroy();
     } finally {
       const db = this.db;
-      this.db = this.relational = this.queries = undefined;
+      this.db = this.relational = this.queries = this.cleaned = undefined;
       if (db && !db.closed) await db.close();
     }
   }
