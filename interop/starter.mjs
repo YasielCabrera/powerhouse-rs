@@ -59,11 +59,22 @@ async function start(...args) {
 }
 /// A step and a trigger of a generated piece work in the server of the project.
 async function workflow() {
+  // The commands of the guide give a piece with one action and one trigger.
+  // The other piece has only a trigger.
+  const guide = readFileSync("docs/applications.md", "utf8");
+  const shown = [...guide.matchAll(/^ph-rs generate (piece.*)$/gm)];
+  const commands = shown.map(([, command]) => command.trim().split(" "));
+  assert.deepEqual(
+    commands.map(([kind]) => kind),
+    ["piece", "piece-action", "piece-trigger"],
+  );
   for (const args of [
-    ["piece", "help-desk", "--description", "Requests of customers"],
-    ["piece-action", "tidy"],
-    ["piece-trigger", "minute"],
-    ["piece-trigger", "answered", "--strategy", "webhook"],
+    ...commands,
+    ["piece", "front-office", "--description", "Requests of customers"],
+    [
+      ...["piece-trigger", "called", "--piece", "front-office"],
+      ...["--strategy", "webhook"],
+    ],
   ])
     execFileSync(exe("ph-rs"), ["generate", ...args, "--project", project], {
       stdio: ["ignore", "ignore", "inherit"],
@@ -86,18 +97,18 @@ async function workflow() {
   };
   const step = {
     ...block,
-    id: "tidy",
-    key: "tidy",
-    actionName: "tidy",
+    id: "send",
+    key: "send",
+    actionName: "send",
     config: { text: "  {{trigger.payload.until}} is late  " },
   };
   const trigger = {
     ...block,
     id: "start",
-    triggerName: "minute",
+    triggerName: "answered",
     config: { pollEverySeconds: 1 },
   };
-  const edges = [{ id: "1", from: "start", to: "tidy", port: "next" }];
+  const edges = [{ id: "1", from: "start", to: "send", port: "next" }];
   writeFileSync(
     join(project, "server.json"),
     JSON.stringify({
