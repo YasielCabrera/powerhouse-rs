@@ -71,7 +71,17 @@ fn operation(model: &Model, name: &str) -> Result<Value> {
             result["description"] = op["description"].clone()
         }
         if entries(&op["errors"]).next().is_some() {
-            result["errors"] = op["errors"].clone()
+            let error = |e: &Value| {
+                let mut error = json!({"name":e["name"]});
+                for key in ["code", "description"] {
+                    if e[key].is_string() {
+                        error[key] = e[key].clone()
+                    }
+                }
+                error
+            };
+            let named = entries(&op["errors"]).filter(|e| e["name"].is_string());
+            result["errors"] = named.map(error).collect()
         }
         Ok(result)
     } else if let Some((scope, schema)) = base(name) {
@@ -112,7 +122,9 @@ pub(crate) fn describe(models: &Registry, args: &Value) -> Result<Value> {
                     && types.get(name).is_none()
                     && let Some(def) = entries(&spec["types"]).find(|t| t["name"] == name)
                 {
-                    types[name] = json!(compact_type(def));
+                    // An input without fields has no text.
+                    let text = compact_type(def);
+                    types[name] = json!(text.unwrap_or_else(|| format!("input {name}")));
                     pending.push(def);
                 }
             }
@@ -145,7 +157,7 @@ pub(crate) fn describe(models: &Registry, args: &Value) -> Result<Value> {
         let modules = entries(&spec["modules"])
             .map(|m| {
                 let ops = entries(&m["operations"])
-                    .map(|op| &op["name"])
+                    .filter_map(|op| op["name"].as_str())
                     .collect::<Vec<_>>();
                 json!({"name":m["name"],"operations":ops})
             })

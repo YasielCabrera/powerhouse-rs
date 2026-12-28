@@ -4,6 +4,7 @@
 //! types of the messages. Its server needs the runtime of Tokio, which a Worker
 //! does not have.
 mod actions;
+mod catalog;
 mod drives;
 mod error;
 mod http;
@@ -19,5 +20,5 @@ pub use error::{Code, ToolError};
 pub use http::router;
 pub use messages::INSTRUCTIONS;
 pub use server::Tools;
-use server::{missing, not_a_drive, read, refused, target, tool};
+use server::{missing, not_a_drive, read, refused, target};
 pub use services::{Options, RemoteDrives, Remotes, Workflows};

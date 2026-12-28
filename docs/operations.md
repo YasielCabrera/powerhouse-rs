@@ -1943,7 +1943,7 @@ These tools change data. Without `allowWrites`, a server does not list them, and
 - A link to a drive that this server already has gets `CONFLICT`. Sync goes both ways, so the link could make the server send its own drive to somebody else. Use `peers` to connect such a drive.
 - Deleting a drive does not end its connection, as in TypeScript. The deletion then goes to the other server like every other change. To keep the drive there, [disconnect it](#disconnect-a-remote-drive) first.
 
-A failed call reports a code of TypeScript in `_meta.error`, and this port repeats it in `structuredContent.error`:
+A failed call reports a code of TypeScript in `_meta.error`. It has no `structuredContent`, because a client compares that with the output schema of the tool. The text of the call names the code too:
 
 | Code | Meaning |
 | --- | --- |

@@ -1,5 +1,5 @@
 //! A list for an agent has a fixed largest size, and says when it is cut.
-use crate::watched::Watched;
+use crate::{schemas::fits, watched::Watched};
 use anyhow::Result;
 use ph_api::{Host, Identity};
 use ph_mcp::{Options, Tools};
@@ -34,6 +34,7 @@ async fn a_long_list_stops_at_500_rows_and_says_so() -> Result<()> {
     let cut = tools.call(identity.clone(), "getDrives", json!({})).await?;
     assert_eq!(cut["drives"].as_array().map(Vec::len), Some(500));
     assert_eq!(cut["note"], "Only the first 500 drives are listed.");
+    fits(&json!(tools.tools()), "getDrives", &cut)?;
     assert!(store.take_documents().len() <= 500);
 
     let args = json!({"documentId":team.header.id});
@@ -44,6 +45,7 @@ async fn a_long_list_stops_at_500_rows_and_says_so() -> Result<()> {
     let more = client.create_named(ph_examples::SPRINT, "Plan").await?;
     folder.put(&more, None).await?;
     let below = tools.call(identity, "getDocuments", args).await?;
+    fits(&json!(tools.tools()), "getDocuments", &below)?;
     assert_eq!(below["documents"].as_array().map(Vec::len), Some(500));
     assert_eq!(below["note"], "Only the first 500 documents are listed.");
     Ok(())

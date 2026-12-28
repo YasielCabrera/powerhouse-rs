@@ -59,7 +59,8 @@ async fn call_as(
 fn code(result: &Value) -> &str {
     let error = &result["_meta"]["error"];
     assert_eq!(result["isError"], true, "{result}");
-    assert_eq!(&result["structuredContent"]["error"], error);
+    // A client compares it with the form of an answer, also in a failed call.
+    assert!(result["structuredContent"].is_null(), "{result}");
     let code = error["code"].as_str().unwrap_or_default();
     let message = error["message"].as_str().unwrap_or_default();
     let text = format!("Error: {code}: {message}");
