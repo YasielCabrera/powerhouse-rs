@@ -75,6 +75,9 @@ pub struct Deployment {
     pub reads: u32,
     /// A moment before this server began, by the clock of the platform.
     pub before: DateTime<Utc>,
+    /// How many objects are the server. None if an earlier `ph-rs` wrote this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub objects: Option<u32>,
     /// Somebody took it back, and the store kept what it had changed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken_back: bool,
@@ -162,6 +165,10 @@ pub struct Back {
     /// The store must go back to this moment, because this server could not
     /// read it otherwise.
     pub moment: Option<DateTime<Utc>>,
+    /// How many objects this version has, if somebody noted it.
+    pub objects: Option<u32>,
+    /// The most that a version had. Each of them can have drives.
+    pub most: u32,
 }
 
 impl History {
@@ -207,7 +214,13 @@ impl History {
         self.all.last().is_none_or(|last| last.version_id.is_some())
     }
     /// Note that an upload begins now, over what runs.
-    pub fn begin(&mut self, server: &str, form: &Form, over: Option<&Running>) -> Result<()> {
+    pub fn begin(
+        &mut self,
+        server: &str,
+        form: &Form,
+        objects: u32,
+        over: Option<&Running>,
+    ) -> Result<()> {
         ensure!(self.is_settled(), "the last upload has no end");
         self.returned = None;
         self.all.push(Deployment {
@@ -217,6 +230,7 @@ impl History {
             layout: form.number(),
             reads: form.reads,
             before: Utc::now(),
+            objects: Some(objects),
             taken_back: false,
         });
         self.write()
@@ -259,6 +273,7 @@ impl History {
         })?;
         let target = &self.all[place];
         let later = self.all[place + 1..].iter();
+        let most = self.all.iter().filter_map(|one| one.objects).max();
         Ok(Back {
             version_id: target.version_id.clone().context("no version")?,
             server: target.server.clone(),
@@ -266,6 +281,8 @@ impl History {
                 .filter(|one| one.reads > target.layout)
                 .map(|one| one.before)
                 .min(),
+            objects: target.objects,
+            most: most.unwrap_or(1),
         })
     }
     /// Note that the store went back for this version, before it begins.
@@ -322,6 +339,7 @@ mod tests {
             layout,
             reads,
             before: at(hour),
+            objects: None,
             taken_back: false,
         }
     }
@@ -396,14 +414,14 @@ mod tests {
         history.all.push(deployment("a", 1, 1, 1));
         let form = Form::own();
         // Nothing came to the platform, so the store has its form still.
-        history.begin("0.9.0", &form, old.as_ref())?;
+        history.begin("0.9.0", &form, 1, old.as_ref())?;
         let mut history = History::read(folder.path())?;
-        assert!(!history.is_settled() && history.begin("0.9.0", &form, None).is_err());
+        assert!(!history.is_settled() && history.begin("0.9.0", &form, 1, None).is_err());
         history.settle(old.as_ref())?;
         assert_eq!(history.all, [deployment("a", 1, 1, 1)]);
         assert!(history.change(&form).is_some());
         // It came there, and the time is the one of the platform.
-        history.begin("0.9.0", &form, old.as_ref())?;
+        history.begin("0.9.0", &form, 1, old.as_ref())?;
         let mut history = History::read(folder.path())?;
         history.settle(running("b", 2).as_ref())?;
         let history = History::read(folder.path())?;

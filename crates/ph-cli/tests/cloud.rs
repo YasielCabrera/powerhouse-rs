@@ -458,6 +458,66 @@ fn a_deployment_can_stop_anywhere_and_creates_everything_once() -> Result<()> {
 }
 
 #[test]
+fn a_way_back_never_leaves_a_server_with_fewer_objects() -> Result<()> {
+    let mut cloud = Cloud::new()?;
+    let answers = format!("docs.example.org\n{ADMIN}\n");
+    cloud.done(&["init", "--server", "server.tgz"], &answers)?;
+    fs::create_dir_all(cloud.path(PACKAGE).parent().context("folder")?)?;
+    fs::write(cloud.path(PACKAGE), r#"{"version":"0.1.0"}"#)?;
+    let config = cloud.read("wrangler.jsonc")?;
+    let deploy = ["deploy", "--yes", "--wait", "0"];
+    cloud.done(&deploy, "")?;
+    // A number and a text are the same for the server.
+    for number in ["4", "\"4\""] {
+        let vars = format!("\"vars\": {{ \"PH_SWITCHBOARD_OBJECTS\": {number},");
+        let more = config.replace("\"vars\": {", &vars);
+        fs::write(cloud.path("wrangler.jsonc"), more)?;
+        cloud.done(&deploy, "")?;
+    }
+    let history = cloud.read("deployments.json")?;
+    let mut all: Value = serde_json::from_str(&history)?;
+    let objects = [0_usize, 1, 2].map(|n| all["deployments"][n]["objects"].clone());
+    assert_eq!(objects, [json!(1), json!(4), json!(4)]);
+    cloud.calls()?;
+
+    let reason = "drives in 4 objects";
+    cloud.refused(&["rollback", "--to", "1", "--dry-run"], reason)?;
+    assert_eq!(cloud.calls()?, [""; 0]);
+    cloud.refused(&["rollback", "--to", "1", "--yes"], reason)?;
+    assert_eq!(cloud.calls()?, [STATUS]);
+    assert_eq!(cloud.read("deployments.json")?, history);
+    // The version with the same number is no problem, and the other one stays
+    // out of reach after it.
+    cloud.done(&["rollback", "--yes", "--wait", "0"], "")?;
+    let again = "rollback 2 --message ph-rs cloud rollback --yes";
+    assert_eq!(cloud.calls()?, [STATUS, again]);
+    cloud.refused(&["rollback", "--yes"], reason)?;
+
+    // Several stores cannot go back together.
+    for (place, more) in [(1_usize, 1), (2, 2)] {
+        let layout = all["deployments"][place]["layout"].as_u64();
+        let layout = json!(layout.context("layout")? + more);
+        all["deployments"][place]["reads"] = layout.clone();
+        all["deployments"][place]["layout"] = layout;
+    }
+    fs::write(cloud.path("deployments.json"), all.to_string())?;
+    let agreed = ["rollback", "--lose-newer-edits"];
+    cloud.refused(&agreed, "cannot go back together")?;
+    assert_eq!(cloud.calls()?, [STATUS, STATUS]);
+
+    // An earlier `ph-rs` noted no number.
+    let mut old: Value = serde_json::from_str(&history)?;
+    old["deployments"][0]
+        .as_object_mut()
+        .context("deployment")?
+        .remove("objects");
+    fs::write(cloud.path("deployments.json"), old.to_string())?;
+    cloud.done(&["rollback", "--to", "1", "--dry-run"], "")?;
+    ensure!(cloud.printed.contains("does not say how many objects"));
+    Ok(())
+}
+
+#[test]
 fn code_for_node_gets_a_container_only_if_somebody_asks() -> Result<()> {
     let mut cloud = Cloud::new()?;
     let mut init = vec!["init", "--server", "server.tgz", "--admin", ADMIN];

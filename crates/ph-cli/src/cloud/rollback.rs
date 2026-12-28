@@ -58,6 +58,7 @@ impl Rollback {
             }
         };
         let back = history.back(self.to.as_deref())?;
+        fits(&back, project.worker.objects())?;
         let mut report = json!({
             "worker": project.worker.name,
             "url": url.as_str().trim_end_matches('/'),
@@ -118,6 +119,32 @@ impl Rollback {
             None => bail!("nothing changed. Without a terminal, add {option} to agree"),
         }
     }
+}
+
+/// The server of the earlier version has to find all drives. `now` is the number
+/// of objects in the settings of the project.
+fn fits(back: &Back, now: u32) -> Result<()> {
+    let Back {
+        version_id: version,
+        server,
+        most,
+        ..
+    } = back;
+    match back.objects {
+        Some(objects) => ensure!(
+            objects >= *most,
+            "nothing changed. The version {version} has PH_SWITCHBOARD_OBJECTS {objects}, and the server has drives in {most} objects, so it would not start. To run the earlier server, install its version {server} in the project, leave the number at {most}, and run `ph-rs cloud deploy`"
+        ),
+        None if now.max(*most) > 1 => eprintln!(
+            "warning: {FILE} does not say how many objects the version {version} has. With fewer than now, the server does not start until you run `ph-rs cloud deploy` again"
+        ),
+        None => {}
+    }
+    ensure!(
+        back.moment.is_none() || *most == 1,
+        "nothing changed. The server {server} cannot read the present store, and the stores of {most} objects cannot go back together"
+    );
+    Ok(())
 }
 
 async fn ready(url: &Url, limit: Duration) -> Result<Option<bool>> {
