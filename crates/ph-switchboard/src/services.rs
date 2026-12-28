@@ -6,7 +6,9 @@ use crate::{
     config::AccessMode,
     exports::{self, Export, Started},
     failures::Failures,
-    fleet, inspection, maintenance, metrics, moving,
+    fleet, inspection, maintenance, metrics,
+    moves::Moves,
+    moving,
     objects::{Following, Objects},
     package_http, packages,
     pieces::Pieces,
@@ -200,6 +202,8 @@ pub struct Embedded {
     remotes: Option<Arc<remotes::RemoteDrives>>,
     /// Takes the packages of the first object, if this is another one.
     pub(crate) following: Option<Following>,
+    /// If several objects are this server.
+    pub(crate) moves: Option<Moves>,
     pub(crate) workers: Supervisor,
     /// For [`Embedded::own_tasks`].
     own_workers: Supervisor,
@@ -358,9 +362,11 @@ impl Installation {
         };
         host.limits = Arc::new(limits);
         host.request_timeout = Some(Duration::from_secs(config.server.request_seconds));
+        let mut several = None;
         if let Some(objects) = place.objects.take() {
-            let Objects { own, count, peers } = objects;
-            host.join_objects(own, count, peers).await?;
+            host.join_objects(objects.own, objects.count, objects.peers.clone())
+                .await?;
+            several = Some(objects);
         }
         let hooks = package_http::WebhookStore::new(&host);
         host.provide("webhooks", hooks.clone())?;
@@ -806,6 +812,18 @@ impl Installation {
         if let Some(following) = following.clone() {
             tasks.push(Arc::new(Duties::one(following, changes)));
         }
+        let moves = match several {
+            Some(objects) => {
+                let settled = runtime.drives.ids.values().cloned().collect();
+                let (files, runners) = (cache.clone(), runners.clone());
+                let moves =
+                    Moves::open(&host, objects, files, runners, managed.clone(), settled).await?;
+                tasks.push(Arc::new(Duties::one(moves.clone(), changes)));
+                builder.mount(Arc::new(moves.clone()))?;
+                Some(moves)
+            }
+            None => None,
+        };
         builder.mount(Arc::new(managed.clone()))?;
         let kinds: Vec<Box<dyn maintenance::Kind>> = vec![
             Box::new(maintenance::Check {
@@ -1150,6 +1168,7 @@ impl Installation {
             workers,
             managed,
             following,
+            moves,
             attachments,
             graphs,
             nodes,

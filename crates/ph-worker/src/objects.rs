@@ -1,12 +1,13 @@
 //! The other objects that are the same server, by the platform. A message to
 //! them goes from object to object, and no client can send one.
-use crate::{exchange, server::Host};
+use crate::{exchange, files::Bucket, server::Host};
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::{extract::Request, response::Response};
 use js_sys::{Array, Uint8Array};
 use ph_api::Peers;
+use ph_attachments::Blobs;
 use ph_store::{Commit, Store};
-use ph_switchboard::Objects;
+use ph_switchboard::{Folders, Objects};
 use send_wrapper::SendWrapper;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
@@ -69,7 +70,19 @@ pub async fn join(host: &Arc<SendWrapper<Host>>, store: &dyn Store) -> Result<Op
         return Ok(None);
     }
     let peers = Arc::new(Others(host.clone()));
-    let objects = Objects { own, count, peers };
+    let folders = host.clone();
+    let folders = move |object| -> Arc<dyn Blobs> {
+        match folders.folder(object) {
+            Some(files) => Arc::new(Bucket::new(files)),
+            None => unreachable!("the deployment has a bucket"),
+        }
+    };
+    let objects = Objects {
+        own,
+        count,
+        peers,
+        files: host.files().map(|_| Arc::new(folders) as Folders),
+    };
     objects.prepare(store).await?;
     Ok(Some(objects))
 }

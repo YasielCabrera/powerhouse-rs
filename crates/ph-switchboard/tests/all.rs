@@ -8,6 +8,8 @@ mod changes;
 mod cloud;
 mod drives;
 mod error_reports;
+#[path = "../../ph-processors/tests/common/every.rs"]
+mod every;
 mod fleet;
 #[path = "support/group.rs"]
 mod group;
@@ -20,6 +22,7 @@ mod local_access;
 mod mcp;
 mod metrics;
 mod moved;
+mod moves;
 #[path = "../../ph-runtime/tests/common/outage.rs"]
 mod outage;
 mod package_access;

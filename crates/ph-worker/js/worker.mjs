@@ -10,7 +10,7 @@ import { Isolates } from "../../ph-extensions/isolate-host.mjs";
 import { Busy, Files, receive } from "./files.mjs";
 import { instance } from "./instance.js";
 import * as log from "./log.mjs";
-import { direct, forget, names, others, route } from "./objects.mjs";
+import { direct, isMoved, names, others, route } from "./objects.mjs";
 import { missingPage } from "./page.mjs";
 import module from "./ph_worker.wasm";
 import quickjs from "./quickjs.wasm";
@@ -662,6 +662,7 @@ export async function forward(request, env, name, ctx) {
   try {
     const ids = names(env, name).map((name) => objects.idFromName(name));
     let id = ids[0];
+    let place = {};
     const chosen = ids.length > 1 && direct(url, ids);
     if (chosen instanceof Response) return chosen;
     if (chosen) {
@@ -674,9 +675,9 @@ export async function forward(request, env, name, ctx) {
       );
       if (found) return found;
       if (ids.length > 1) {
-        const to = await route(request, url, headers, objects, ids);
-        if (to instanceof Response) return to;
-        id = ids[to];
+        place = await route(request, url, headers, objects, ids);
+        if (place instanceof Response) return place;
+        id = ids[place.to];
       }
     }
     const bucket = env.PH_ATTACHMENTS;
@@ -685,13 +686,14 @@ export async function forward(request, env, name, ctx) {
       const answer = file(objects, id, request, headers, files);
       // The object also has to know it if the client left.
       ctx.waitUntil(answer.catch(() => {}));
-      if ((await answer).status === 404) forget(url, headers);
-      return await answer;
+      const moved = await isMoved(place, (await answer).status, objects, ids);
+      return moved ?? (await answer);
     }
     const object = objects.get(id);
     // The bodies are streams in both directions.
     const answer = await object.fetch(new Request(request, { headers }));
-    if (answer.status === 421 || answer.status === 404) forget(url, headers);
+    const moved = await isMoved(place, answer.status, objects, ids);
+    if (moved) return moved;
     const ticket = answer.headers.get(STREAM);
     if (!ticket) return answer;
     if (!known(answer.headers)) return updates();

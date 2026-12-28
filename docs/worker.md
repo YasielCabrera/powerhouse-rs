@@ -333,6 +333,7 @@ A request can also get one of these answers:
 | `WRONG_OBJECT` | 421 | It names a drive, and a document that is not in the object of this drive. Groups, credentials and packages need a request without a drive |
 | `wrong-shard` | 421 | No object has the drive, as [on a server of several](operations.md) that lacks it |
 | `TRUST_UNAVAILABLE` | 503, or 200 with this code in `errors` | The object needs another one for this decision, and gets no answer. It can be a group, a stored credential, or whether a new ID is free. Try again, and keep the credential |
+| `DRIVE_MOVING` | 503 | The drive [moves to another object](#move-a-drive). The server did nothing for this request, so send it again |
 | `OBJECT_UNAVAILABLE` | 503 | One object gives no answer, and it can have the document. Try again. **The server never guesses**, so it does not say "not found" and does not create a document a second time |
 
 **IDs and slugs are unique in the whole server.** Before a document gets one, its object asks all others. So a new document needs an answer of each object, and it does not matter which way the document comes: from a client, a sync peer or a package. A document that another object already has is refused with `DocumentAlreadyExistsError`. For a sync peer, this is a dead letter with the reason, and its other documents go on.
@@ -351,17 +352,64 @@ A request can also get one of these answers:
 - **Commands with `--url` reach the first object.** Add `/objects/2` to the address for the second one, for example `ph-rs doctor --url https://team.example.org/objects/2`.
 - **A backup has one object.** Without a number, `ph-rs backup` refuses to make one, because it would miss the others. Make one for each object, soon after each other: they are not from the same moment. To [restore](#restore-into-a-worker) them, take a new `PH_SWITCHBOARD_NAME` with the same number of objects, and each archive into the object with its number.
 - Packages install on the first object, and the others follow at once. If one does not, `installPackage` gives an error that says so, and the object tries again by itself.
+- Make no backup of either object while [a drive moves](#move-a-drive). It could miss the drive, or have it twice.
 - Limits such as `attachments.maxTotalBytes`, the database size, the metrics and the analytics are for each object.
+
+### Move a drive
+
+If one object has more work than the others, an administrator can move a drive with all its documents. People can work in it meanwhile.
+
+```graphql
+mutation { moveDrive(driveId: "<drive>", toObject: 2) { state } }
+```
+
+The number is the one from `/objects/2`, and the first object is 1. The answer comes at once, and `driveMove` tells how far the move is:
+
+```graphql
+{ driveMove(driveId: "<drive>") { object toObject state documents copied error } }
+```
+
+| State | What happens | For clients |
+| --- | --- | --- |
+| `RESTS` | No move | |
+| `PREPARING` | The files go to the other object | Nothing changes |
+| `COPYING` | The operations go over | They can read. A write gets status 503 with `DRIVE_MOVING`, and works when the client repeats it. So does an upload into any drive of the old object |
+| `SWITCHING` | The other object takes over | Reads get this answer too, for a moment |
+| `CLEANING` | The drive is in its new object. The old one erases it | They work with the new object |
+| `UNDOING`, `FAILED` | The drive stays where it was, for the reason in `error` | Nothing changes |
+
+- **No accepted write is lost, and none is there twice.** Either object can end at any moment. The next start continues the move.
+- If the other object gives no answer for about 30 seconds, the move ends, and the drive takes writes again. The same mutation begins a new one. After an end in `SWITCHING` or `CLEANING`, the server tries again until it works.
+- `cancelDriveMove` leaves the drive in its object, until the state is `SWITCHING`. The state is `FAILED` when it has done so. Repeat it if the object ended before that. It also removes the note about a move that failed.
+- Drives move one after the other.
+- **Deploy no version without `moveDrive` while a drive moves**, also not with `rollback`. It does not know the move, and could show the drive in both objects.
+
+**These move with the drive:** its documents with their operations, signatures, slugs and relations, the permissions of the documents, the marks of erased documents, the files, and how far each processor of the drive is. No processor of the drive gets an operation twice.
+
+**These do not:**
+
+- **Open connections.** Subscriptions end with `DRIVE_MOVING`, and WebSockets with the code 1013. The client connects again. Sync peers register again by themselves, and compare the drive once.
+- **Uploads that are not complete**, and open uploads that name neither a document nor a drive. The client begins again.
+- A file that is more than an hour old and that no edit names yet. A client that sends such an edit later has to upload the file again.
+- The status of old jobs, also by their ID, and the analytics of the old object.
+- Rows that a processor keeps about other drives. A processor that is not made for each drive gets the operations in the new object as if they came from a sync peer.
+
+**The move does not begin if something would be lost.** The error says what to do. This is so for:
+
+- a drive with a group, a workflow or a connection, or with a document that is also in another drive
+- a drive that the settings name in `node.drives`, or that this server gets from another server
+- a drive with operations of a peer that wait for a decision of the operator
+- a drive for which a processor failed, or for which a package keeps [tables](#tables-of-packages) in the first object
+- a drive with so many documents that the list of their IDs is larger than 1 MB, so about 12,000
 
 These parts do not work with several objects:
 
-- To move a drive to another object, or a new drive to an object that you select.
 - `ph-rs cloud move`, and a `rollback` that has to take the store back.
 - [Tables](#tables-of-packages) and host plugins in the objects after the first one. Code of packages runs there, but only with the documents of its own object.
 - `documentChanges` and `userDocumentPermissions` for all drives in one request.
 - The settings `privacy`, `authorization.ownerClaim` and `authorization.offlineCredentials`. The server does not start with them.
 
-In our test, the first page of 100 from 500 documents in two objects needed 16 ms, and the last one 5 ms. A new document needed about 4 ms more than with one object, because its object asks the other one. Reads and edits with a known drive ask nobody, except about a group or a stored credential after 2 seconds.
+In our test, the first page of 100 from 500 documents in two objects needed 16 ms, and the last one 5 ms. A new document needed about 4 ms more than with one object, because its object asks the other one. Reads and edits with a known drive ask nobody, except about a group or a stored credential after 2 seconds. A drive with 500 documents moved while four clients wrote, and none of them waited longer than 3 seconds.
 
 ## How it works
 
@@ -846,7 +894,7 @@ The server works without them, and only their downloads fail until you have copi
 - Uploads above the [limit of the platform](#attachments) for one request. A native server with S3 gives the client a signed address of the bucket for that.
 - The installation of a package by the server itself, directly from a registry. [`ph-rs install --url`](#install-a-package) does it from your computer.
 - [Tables](#tables-of-packages) for code of packages that runs in [a companion](#code-that-needs-node).
-- The move of a drive between [several objects](#several-objects), and the other parts that the list there names.
+- Some parts of a server with [several objects](#several-objects), which the list there names.
 - Other commands of `ph-rs` that open a data directory. `doctor`, `compact`, `rebuild` and `processors` work with [`--url`](operations.md#maintain-a-running-server). For the others, [move the server to your computer](operations.md#move-a-server-to-a-worker-or-back).
 
 ## Size and speed
@@ -932,6 +980,7 @@ The other tests look inside the object:
 - [telemetry.mjs](../crates/ph-worker/tests/telemetry.mjs) reads each line of the log, compares the counters after a sleep and an end, and sends metrics, traces and one report about a panic to a server on the same computer. The object still sleeps.
 - [purge.mjs](../crates/ph-worker/tests/purge.mjs) erases a document with 20,000 operations, and kills the process three times in the middle of a page. Nobody sees the document in between.
 - [objects.mjs](../crates/ph-worker/tests/objects.mjs) runs [two objects](#several-objects) behind one address: requests with and without a drive, a search while somebody creates documents, a removed member while either one ends, files, and packages. At the end it counts that neither object writes anything without a request.
+- [moves.mjs](../crates/ph-worker/tests/moves.mjs) moves a drive to the other object and back while two clients write. The old object ends in the first move, and the new one in the second. Each accepted write must be there once. With `--large`, it has 500 documents and four clients.
 - [versions.mjs](../crates/ph-worker/tests/versions.mjs) puts the Worker in front of the version before in front of the new object, with edits, an event stream and a file. It also starts the object with an order to take its store back.
 - [maintenance.mjs](../crates/ph-worker/tests/maintenance.mjs) checks and rebuilds 400 documents, or as many as you name. It kills the process three times during the rebuild and edits documents meanwhile.
 - [segments.mjs](../crates/ph-worker/tests/segments.mjs) moves [old operations](#old-operations) into the bucket and kills the process during a move and during an erasure. A new peer and a backup must get every operation with the same hash.

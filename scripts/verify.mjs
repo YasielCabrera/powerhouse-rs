@@ -645,6 +645,7 @@ if (cell) {
     ["Models that need Node", "node-models", ...built],
     ["Container of the Worker", "container"],
     ["Several objects of the Worker", "objects"],
+    ["Drives that move between objects", "moves"],
     ["Uploads of packages", "uploads", ...built],
     ["Files of the Worker", "files"],
     ["Crash of the Worker", "crash"],

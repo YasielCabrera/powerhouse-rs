@@ -2,7 +2,7 @@
 //! [`ph_api::Peers`]. The first one is the home. It has the packages, the
 //! connections to other servers and the workflows of the settings, and the
 //! others take the packages from it.
-use crate::{Config, packages::Packages, services::Embedded};
+use crate::{Config, moves::Step, packages::Packages, services::Embedded};
 use anyhow::{Context, Result, ensure};
 use ph_api::{HOME, Host, Peers};
 use ph_rt::duty::{Budget, Duty, Next, Place};
@@ -19,8 +19,12 @@ pub struct Objects {
     pub own: usize,
     pub count: usize,
     pub peers: Arc<dyn Peers>,
+    /// The storage of the files of the object with this number, if this server
+    /// has attachments.
+    pub files: Option<Folders>,
 }
-/// What the objects ask each other about packages. All other questions are
+pub type Folders = Arc<dyn Fn(usize) -> Arc<dyn ph_attachments::Blobs> + Send + Sync>;
+/// What the objects ask each other about packages and moves. All other questions are
 /// for [`Host::answer_object`].
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "of")]
@@ -31,6 +35,8 @@ enum Question {
     Upload(String),
     /// The home has other packages now. The answer comes when they are here.
     PackagesChanged,
+    /// A drive moves from the one that asks to this object.
+    Move(Step),
 }
 impl Question {
     fn text(&self) -> Result<String> {
@@ -133,6 +139,10 @@ impl Duty for Following {
     }
 }
 
+/// The question of an object about the move of a drive.
+pub(crate) fn about_move(step: Step) -> Result<String> {
+    Question::Move(step).text()
+}
 /// Tell the other objects that the home has other packages now.
 pub(crate) async fn tell(host: &Host) -> Result<()> {
     host.tell_objects(&Question::PackagesChanged.text()?).await
@@ -161,6 +171,10 @@ impl Embedded {
                 let following = self.following.as_ref();
                 following.context("this is the home")?.follow().await?;
                 Ok("null".into())
+            }
+            Question::Move(step) => {
+                let moves = self.moves.as_ref();
+                moves.context("this is one object")?.answer(step).await
             }
         }
     }
