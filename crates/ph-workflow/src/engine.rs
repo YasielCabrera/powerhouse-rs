@@ -20,6 +20,7 @@ use ph_rt::{duty::Changes, time::Instant};
 use ph_sdk::reactor::{Observation, Observer, is_outage};
 use ph_store::{Lease, Store};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -1037,6 +1038,10 @@ impl Engine {
             }
             Ok(Outcome::Wait { kind, resume_at }) => {
                 record.status = StepStatus::Waiting;
+                record.output = match resume_at {
+                    Some(at) => json!({"resumeAt":crate::blocks::iso(at)?}),
+                    None => json!({}),
+                };
                 job.entry.run.status = Status::Waiting;
                 job.entry.run.waiting = Some(Waitpoint::new(
                     record,
