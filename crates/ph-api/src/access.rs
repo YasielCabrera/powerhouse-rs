@@ -996,6 +996,7 @@ impl Host {
     /// Continue after an outage of the store. A commit without an answer can
     /// have reached it, so read what this process keeps in memory again.
     pub async fn resume(&self) -> Result<()> {
+        self.reactor.look_again();
         self.reload_permissions().await?;
         self.reactor.load_parents().await?;
         self.reactor.recover().await?;

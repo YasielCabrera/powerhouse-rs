@@ -94,17 +94,18 @@ impl PurgeRecord {
 /// in the [`PurgeRecord`].
 #[derive(Debug, Clone)]
 pub struct Erased {
-    pub id: String,
-    pub source_peer: Option<String>,
-    pub collections: BTreeSet<String>,
+    pub id: Box<str>,
+    pub source_peer: Option<Arc<str>>,
+    /// Many documents have the same ones.
+    pub collections: Arc<BTreeSet<String>>,
     pub hidden: bool,
 }
 impl From<PurgeRecord> for Erased {
     fn from(record: PurgeRecord) -> Self {
         Self {
-            id: record.document_id().to_owned(),
-            source_peer: record.source_peer,
-            collections: record.collections,
+            id: record.document_id().into(),
+            source_peer: record.source_peer.map(Into::into),
+            collections: Arc::new(record.collections),
             hidden: record.hidden,
         }
     }
@@ -112,9 +113,33 @@ impl From<PurgeRecord> for Erased {
 /// Every erased document of the store, in one list for all readers.
 #[derive(Debug, Default)]
 pub struct Erasures {
+    epoch: u64,
     /// The list has every erasure up to this position of the log.
-    pub through: u64,
+    through: u64,
     pub documents: Vec<Erased>,
+}
+impl Erasures {
+    fn has(&self, looked: Looked) -> bool {
+        self.epoch == looked.epoch && self.through >= looked.erased
+    }
+}
+/// A host with little memory reads a longer list again each time. The list
+/// needs about 100 bytes for each document.
+const KEPT: usize = 20_000;
+
+#[derive(Default)]
+pub(crate) struct Listed {
+    /// Only one caller reads the store. The others wait for its result.
+    reading: tokio::sync::Mutex<()>,
+    list: std::sync::Mutex<Option<Arc<Erasures>>>,
+}
+impl Listed {
+    fn list(&self) -> MutexGuard<'_, Option<Arc<Erasures>>> {
+        self.list.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn get(&self, looked: Looked) -> Option<Arc<Erasures>> {
+        self.list().clone().filter(|list| list.has(looked))
+    }
 }
 
 /// Caller authority is a separate channel policy. A signature authenticates
@@ -160,6 +185,15 @@ pub trait Erasure: Send + Sync {
     fn erased(&self);
 }
 
+/// The first one of all equal ones.
+fn shared<T: ?Sized + Ord>(known: &mut BTreeSet<Arc<T>>, one: Arc<T>) -> Arc<T> {
+    if let Some(known) = known.get(&one) {
+        return known.clone();
+    }
+    known.insert(one.clone());
+    one
+}
+
 impl Reactor {
     /// Tell `watcher` about each erasure. Only the first one counts.
     pub fn watch_erasures(&self, watcher: Arc<dyn Erasure>) {
@@ -178,23 +212,41 @@ impl Reactor {
     /// The erased documents at the time of this look or later. The store is read
     /// again only after another erasure, which any server can have made.
     pub async fn erasures(&self, looked: Looked) -> Result<Arc<Erasures>> {
-        let mut known = self.0.erasures.lock().await;
-        if let Some(known) = &*known
-            && known.through >= looked.erased
-        {
-            return Ok(known.clone());
+        if let Some(list) = self.0.erasures.get(looked) {
+            return Ok(list);
+        }
+        let reactor = self.clone();
+        let read = async move { reactor.read_erasures(looked).await };
+        // As in `structure`, a caller that stops must not keep the lock.
+        ph_rt::spawn(read).await?
+    }
+    async fn read_erasures(&self, looked: Looked) -> Result<Arc<Erasures>> {
+        let known = &self.0.erasures;
+        let _turn = known.reading.lock().await;
+        if let Some(list) = known.get(looked) {
+            return Ok(list);
         }
         let mut documents = vec![];
+        let mut peers = BTreeSet::<Arc<str>>::new();
+        let mut collections = BTreeSet::<Arc<BTreeSet<String>>>::new();
         let mut after = Some(String::new());
         while let Some(page) = self.next_entries(PURGED, &mut after).await? {
             for entry in page {
                 let record: PurgeRecord = serde_json::from_value(entry.value)?;
-                documents.push(record.into());
+                let mut erased = Erased::from(record);
+                erased.source_peer = erased.source_peer.map(|peer| shared(&mut peers, peer));
+                erased.collections = shared(&mut collections, erased.collections);
+                documents.push(erased);
             }
         }
-        let through = looked.through;
-        let list = Arc::new(Erasures { through, documents });
-        *known = Some(list.clone());
+        documents.shrink_to_fit();
+        let list = Arc::new(Erasures {
+            epoch: looked.epoch,
+            through: looked.through,
+            documents,
+        });
+        let keep = self.access_cache().is_none() || list.documents.len() <= KEPT;
+        *known.list() = keep.then(|| list.clone());
         Ok(list)
     }
     pub async fn purge(&self, id: &str) -> Result<()> {

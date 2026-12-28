@@ -344,7 +344,7 @@ struct Inner {
     /// How long the upgrades of this start waited for the store.
     upgrade_waits: AtomicU32,
     structure: structure::Structure,
-    erasures: tokio::sync::Mutex<Option<Arc<purge::Erasures>>>,
+    erasures: purge::Listed,
     reads: reads::Reads,
     loads: loads::Loads,
     waiting: distant::Waiting,

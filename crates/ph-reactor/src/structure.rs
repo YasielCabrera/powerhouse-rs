@@ -23,6 +23,9 @@ pub(crate) struct Structure {
 }
 #[derive(Default)]
 struct Seen {
+    /// Moves when the store can have another history than before, for example
+    /// after a database lost its last commits. Nothing from before holds then.
+    epoch: u64,
     /// Every event up to here was looked at. None before the first call.
     scanned: Option<u64>,
     /// The last event that is not only the edit of a content.
@@ -41,6 +44,12 @@ impl Seen {
         self.changed = self.changed.max(at);
         self.documents.doubt_at(at);
     }
+    fn restart(&mut self) {
+        *self = Self {
+            epoch: self.epoch + 1,
+            ..Self::default()
+        };
+    }
     /// The log does not tell what happened up to here.
     fn miss(&mut self, at: u64) {
         self.doubt(at);
@@ -52,6 +61,8 @@ impl Seen {
 /// See [`Reactor::structure`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Looked {
+    /// Two looks with different ones have nothing in common.
+    pub epoch: u64,
     /// The end of the log at the time of the look.
     pub through: u64,
     /// The last event up to there that can change who reads any document or
@@ -88,7 +99,15 @@ impl Reactor {
         // Read this before the lock. Otherwise all callers wait in one row
         // while each of them asks a busy store. This way one caller looks at
         // the new events, and those that waited for it have their answer.
+        let known = self.position();
         let head = self.store().head().await?;
+        if known.is_some_and(|(_, scanned)| head < scanned) {
+            let mut seen = self.seen();
+            // Another caller can have found it out first.
+            if known.is_some_and(|(epoch, _)| seen.epoch == epoch) {
+                seen.restart();
+            }
+        }
         if let Some(place) = self.looked(head) {
             return Ok(place);
         }
@@ -98,19 +117,31 @@ impl Reactor {
         // connection. It must not stop with the lock.
         ph_rt::spawn(look).await?
     }
-    /// Whether an event after this position can change who reads one of these
+    /// Whether an event after this look can change who reads one of these
     /// documents or what belongs to it. It knows the events up to the last look.
-    pub fn restructured(&self, since: u64, has: impl Fn(&str) -> bool) -> bool {
+    pub fn restructured(&self, since: Looked, has: impl Fn(&str) -> bool) -> bool {
         let seen = self.seen();
-        let changed = seen.documents.since(since);
-        changed.is_none_or(|mut ids| ids.any(has))
+        let changed = seen.documents.since(since.through);
+        seen.epoch != since.epoch || changed.is_none_or(|mut ids| ids.any(has))
     }
-    /// Whether one of these documents has an event after this position. It knows
-    /// the events up to the last look.
-    pub fn edited(&self, since: u64, has: impl Fn(&str) -> bool) -> bool {
+    /// Whether one of these documents has an event after this position, which is
+    /// before the look. It knows the events up to the last look.
+    pub fn edited(&self, looked: Looked, since: u64, has: impl Fn(&str) -> bool) -> bool {
         let seen = self.seen();
+        if seen.epoch != looked.epoch {
+            return true;
+        }
         let edited = seen.edits.since(since);
         edited.is_none_or(|mut ids| ids.any(has))
+    }
+    /// Forget what the log told, because the store can have another one now.
+    pub fn look_again(&self) {
+        self.seen().restart();
+    }
+    /// The epoch, and the end of the log that this knows.
+    fn position(&self) -> Option<(u64, u64)> {
+        let seen = self.seen();
+        seen.scanned.map(|scanned| (seen.epoch, scanned))
     }
     fn seen(&self) -> MutexGuard<'_, Seen> {
         let seen = self.0.structure.seen.lock();
@@ -120,6 +151,7 @@ impl Reactor {
         let seen = self.seen();
         let through = seen.scanned.filter(|at| *at >= head)?;
         Some(Looked {
+            epoch: seen.epoch,
             through,
             changed: seen.changed,
             erased: seen.missing,
@@ -132,7 +164,10 @@ impl Reactor {
             if let Some(place) = self.looked(head) {
                 return Ok(place);
             }
-            let known = self.seen().scanned;
+            let (epoch, known) = {
+                let seen = self.seen();
+                (seen.epoch, seen.scanned)
+            };
             let Some(from) = known.filter(|at| head - at <= MAX_BEHIND) else {
                 let mut seen = self.seen();
                 seen.miss(head);
@@ -163,6 +198,9 @@ impl Reactor {
             }
             let conditional = self.conditional(&edited).await?;
             let mut seen = self.seen();
+            if seen.epoch != epoch {
+                continue;
+            }
             if let Some(at) = missing {
                 seen.miss(at);
             }
