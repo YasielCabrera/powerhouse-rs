@@ -1,6 +1,7 @@
 // The name, images and web app manifest of a site, with the file names of the
 // TypeScript build. That build skips an image it cannot use and prints a
 // warning. This one stops and names the setting.
+import { once } from "./changes.mjs";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import {
@@ -281,8 +282,9 @@ export function brand({ project, config, assets, path }) {
       }
     },
     page: (html) => {
-      if (links) html = html.replace(/<link rel="icon"[^>]*>/, () => links);
-      return html.replace("</head>", () => head.join("") + "</head>");
+      if (links)
+        html = once(html, /<link rel="icon"[^>]*>/, links, "index.html");
+      return once(html, "</head>", head.join("") + "</head>", "index.html");
     },
   };
 }

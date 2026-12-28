@@ -3,6 +3,7 @@
 // Rust models. Its editors keep the parts that only make actions.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { once } from "./changes.mjs";
 
 const inPackage = (path) =>
   /[/\\]@powerhousedao[/\\]workflow[/\\]dist[/\\]/.test(path);
@@ -75,11 +76,8 @@ export function workflowPackage({ entry, models, app, shell }) {
         let contents = readFileSync(path, "utf8");
         for (const part of pending) {
           if (!contents.includes(`\n// ${part.source}\n`)) continue;
-          for (const [from, to] of part.changes) {
-            if (contents.split(from).length !== 2)
-              throw Error(`Unknown ${part.source} in ${path}`);
-            contents = contents.replace(from, () => to);
-          }
+          for (const [from, to] of part.changes)
+            contents = once(contents, from, to, `${part.source} in ${path}`);
           contents = part.head + contents;
           pending.delete(part);
         }

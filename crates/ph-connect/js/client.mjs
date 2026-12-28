@@ -12,6 +12,7 @@ import {
 import { basename, dirname, resolve, join } from "node:path";
 import { createRequire } from "node:module";
 import { defaultIcons } from "./brand.mjs";
+import { once, pending } from "./changes.mjs";
 import { workflowPackage } from "./workflows.mjs";
 import { record, recordStyles } from "../../ph-connect-worker/js/licenses.mjs";
 const require = createRequire(import.meta.url);
@@ -23,7 +24,7 @@ const require = createRequire(import.meta.url);
 // on. The list of the documents in a drive has -1 columns in a window that is
 // narrower than 420 pixels, as on a phone, and then shows nothing. The Reactor
 // of TypeScript in the page is not part of a site. "mode.mjs" says why.
-const changes = {
+export const changes = {
   "../../../packages/powerhouse-vetra-packages/editors/generic-drive-explorer/components/file-content-view.tsx":
     [
       [
@@ -67,6 +68,42 @@ const changes = {
 };
 // The base path of a compiled shell. A site build replaces it with its own.
 const shellBase = "/ph-shell-base/";
+// The changes to what Connect imports, with the file that has the import.
+const FILES = "the file service in src/store/reactor.ts";
+const IDENTITY = "@renown/sdk in src/store/reactor.ts";
+const PACKAGES = "../package-manager.js in src/store/reactor.ts";
+const REGISTER = "ph-bundled-packages-virtual in src/store/reactor.ts";
+const SESSION = "reactor-browser/rpc in src/reactor-worker-client.ts";
+const COMMON = "powerhouse-vetra-packages in src/package-manager.ts";
+const EXPLORER = "powerhouse-vetra-packages/editors in src/generic";
+const ADDRESS = "the base path in the scripts of the shell";
+/** The page of a site, or the one of a shell. */
+function startPage(app, { shell, capture, production, base }) {
+  if (shell) {
+    const page = readFileSync(join(shell, "template.html"), "utf8");
+    if (!page.includes(shellBase))
+      throw Error("Unknown source in template.html: expected " + shellBase);
+    return page.replaceAll(shellBase, base);
+  }
+  const start = capture ? shellBase : base;
+  const script = start + (production ? "bootstrap.js" : "main.js");
+  const manifest = `<link rel="manifest" href="${start}manifest.webmanifest"/>`;
+  // Safari on a phone draws its toolbar over the end of a page that is 100vh
+  // high, and there Connect has the links to its drives.
+  const height = "<style>.h-screen{height:100dvh}</style>";
+  let html = readFileSync(join(app, "index.html"), "utf8");
+  for (const [from, to] of [
+    ["%BASE_URL%", start],
+    ['"/style.css"', `"${start}style.css"`],
+    ["/main.tsx", script],
+    [
+      "</head>",
+      `<link rel="stylesheet" href="${start}main.css"/>${height}${production ? manifest : ""}</head>`,
+    ],
+  ])
+    html = once(html, from, to, "index.html");
+  return html;
+}
 // All generated assets go into the chosen output directory. The TypeScript
 // checkout supplies the official shell, styles and generic drive explorer.
 export async function buildClient({
@@ -94,8 +131,20 @@ export async function buildClient({
   // esbuild canonicalizes file imports, including the /var alias used by
   // macOS temporary directories for shell archives.
   const app = realpathSync(shell ?? resolve(root, "apps/connect"));
-  let boundFiles = false;
-  const unpatched = new Set(shell ? [] : Object.keys(changes));
+  const html = startPage(app, { shell, capture, production, base });
+  const replaces = pending(
+    ...(shell ? [ADDRESS] : Object.keys(changes)),
+    ...(localAttachments ? [FILES] : []),
+    ...(capture || shell || profileNamespace ? [IDENTITY] : []),
+    ...(bundled && !shell ? [PACKAGES] : []),
+    ...(bundled && !capture ? [REGISTER] : []),
+    SESSION,
+    ...(capture ? [] : [COMMON, EXPLORER]),
+  );
+  const replaced = (name, result) => {
+    replaces.done(name);
+    return result;
+  };
   mkdirSync(out, { recursive: true });
   const entry = join(app, shell ? "connect.js" : "main.tsx");
   const version = JSON.parse(
@@ -189,19 +238,16 @@ export async function buildClient({
       {
         name: "code-first-project",
         setup(b) {
-          for (const name of [...unpatched]) {
+          for (const name of shell ? [] : Object.keys(changes)) {
             const path = join(app, "src", name);
             const filter = RegExp("[/\\\\]" + basename(name) + "$");
             b.onLoad({ filter, namespace: "file" }, (args) => {
               if (args.path !== path) return;
               let contents = readFileSync(path, "utf8");
-              for (const [from, to] of changes[name]) {
-                if (contents.split(from).length !== 2)
-                  throw Error("Unknown source in " + path);
-                contents = contents.replace(from, to);
-              }
-              unpatched.delete(name);
-              return { contents, loader: name.endsWith("x") ? "tsx" : "ts" };
+              for (const [from, to] of changes[name])
+                contents = once(contents, from, to, path);
+              const loader = name.endsWith("x") ? "tsx" : "ts";
+              return replaced(name, { contents, loader });
             });
           }
           if (localAttachments) {
@@ -217,8 +263,13 @@ export async function buildClient({
                     !(shell && args.importer.startsWith(join(app, "/"))))
                 )
                   return;
-                boundFiles = true;
-                return { path: "file-store", namespace: "project" };
+                const files = { path: "file-store", namespace: "project" };
+                // Other imports of this package do not set the file service.
+                return readFileSync(args.importer, "utf8").includes(
+                  "setAttachmentService",
+                )
+                  ? replaced(FILES, files)
+                  : files;
               },
             );
             b.onResolve({ filter: /^ph-worker:files$/ }, () => ({
@@ -248,14 +299,17 @@ export async function buildClient({
             }));
             b.onResolve({ filter: /^@renown\/sdk$/ }, (args) =>
               args.importer === join(app, "src/store/reactor.ts")
-                ? { path: "ph-shell:identity", external: true }
+                ? replaced(IDENTITY, {
+                    path: "ph-shell:identity",
+                    external: true,
+                  })
                 : undefined,
             );
             b.onResolve(
               { filter: /^@powerhousedao\/reactor-browser\/rpc$/ },
               (args) =>
                 args.importer === join(app, "src/reactor-worker-client.ts")
-                  ? { path: "ph-shell:rpc", external: true }
+                  ? replaced(SESSION, { path: "ph-shell:rpc", external: true })
                   : undefined,
             );
             // Leave the singleton runtime and project definitions for the
@@ -282,18 +336,15 @@ export async function buildClient({
             );
           }
           if (shell) {
-            b.onLoad({ filter: /\.js$/, namespace: "file" }, ({ path }) =>
-              dirname(path) === app
-                ? {
-                    contents: readFileSync(path, "utf8").replaceAll(
-                      shellBase,
-                      base,
-                    ),
-                  }
-                : undefined,
-            );
+            b.onLoad({ filter: /\.js$/, namespace: "file" }, ({ path }) => {
+              if (dirname(path) !== app) return;
+              const contents = readFileSync(path, "utf8");
+              if (contents.includes(shellBase)) replaces.done(ADDRESS);
+              return { contents: contents.replaceAll(shellBase, base) };
+            });
             b.onResolve({ filter: /^ph-shell:(identity|rpc)$/ }, (args) => {
               const identity = args.path === "ph-shell:identity";
+              replaces.done(identity ? IDENTITY : SESSION);
               if (identity && profileNamespace)
                 return { path: "renown-profile", namespace: "project" };
               if (!identity)
@@ -307,7 +358,10 @@ export async function buildClient({
           if (profileNamespace) {
             b.onResolve({ filter: /^@renown\/sdk$/ }, (args) =>
               args.importer === join(app, "src/store/reactor.ts")
-                ? { path: "renown-profile", namespace: "project" }
+                ? replaced(IDENTITY, {
+                    path: "renown-profile",
+                    namespace: "project",
+                  })
                 : undefined,
             );
             b.onLoad(
@@ -328,7 +382,10 @@ export async function buildClient({
             // at that point too, without ever resolving them through a CDN.
             b.onResolve({ filter: /^\.\.\/package-manager\.js$/ }, (args) =>
               args.importer === join(app, "src/store/reactor.ts")
-                ? { path: "local-packages", namespace: "project" }
+                ? replaced(PACKAGES, {
+                    path: "local-packages",
+                    namespace: "project",
+                  })
                 : undefined,
             );
             b.onLoad(
@@ -352,7 +409,10 @@ export async function buildClient({
               { filter: /^@powerhousedao\/reactor-browser\/rpc$/ },
               (args) =>
                 args.importer === join(app, "src/reactor-worker-client.ts")
-                  ? { path: "worker-client", namespace: "project" }
+                  ? replaced(SESSION, {
+                      path: "worker-client",
+                      namespace: "project",
+                    })
                   : undefined,
             );
             b.onLoad(
@@ -392,7 +452,10 @@ export async function buildClient({
             {
               filter: /^@powerhousedao\/powerhouse-vetra-packages(\/editors)?$/,
             },
-            ({ path }) => ({ path: path === pkg ? common : generic }),
+            ({ path }) =>
+              path === pkg
+                ? replaced(COMMON, { path: common })
+                : replaced(EXPLORER, { path: generic }),
           );
           b.onResolve(
             {
@@ -402,7 +465,7 @@ export async function buildClient({
           );
           b.onResolve({ filter: /^ph-bundled-packages-virtual$/ }, () =>
             bundled
-              ? { path: bundled }
+              ? replaced(REGISTER, { path: bundled })
               : {
                   path: "register",
                   namespace: "project",
@@ -452,12 +515,7 @@ export async function buildClient({
     );
   if (process.env.PH_DEBUG_BROWSER)
     console.log("Optional imports", [...new Set(imports.map((i) => i.path))]);
-  if (unpatched.size)
-    throw Error("Missing package controls " + [...unpatched].join(", "));
-  if (localAttachments && !boundFiles)
-    throw Error(
-      "Unable to bind the Connect file service to the selected worker",
-    );
+  replaces.check();
   if (shell) {
     for (const name of readdirSync(shell)) {
       if (
@@ -474,29 +532,11 @@ export async function buildClient({
     if (readdirSync(out).includes("main.css"))
       css.push(readFileSync(main, "utf8"));
     writeFileSync(main, css.join("\n"));
-    const page = readFileSync(join(shell, "template.html"), "utf8");
-    writeFileSync(join(out, "index.html"), page.replaceAll(shellBase, base));
+    writeFileSync(join(out, "index.html"), html);
     return;
   }
   copyFileSync(join(app, "dist/style.css"), join(out, "style.css"));
   await recordStyles(join(app, "style.css"));
-  const start = capture ? shellBase : base;
-  // Safari on a phone draws its toolbar over the end of a page that is 100vh
-  // high, and there Connect has the links to its drives.
-  const height = "<style>.h-screen{height:100dvh}</style>";
-  let html = readFileSync(join(app, "index.html"), "utf8")
-    .replace("%BASE_URL%", start)
-    .replace('"/style.css"', `"${start}style.css"`)
-    .replace("/main.tsx", start + (production ? "bootstrap.js" : "main.js"))
-    .replace(
-      "</head>",
-      `<link rel="stylesheet" href="${start}main.css"/>${height}</head>`,
-    );
-  if (production)
-    html = html.replace(
-      "</head>",
-      `<link rel="manifest" href="${start}manifest.webmanifest"/></head>`,
-    );
   for (const name of capture ? defaultIcons : ["icon.ico"])
     copyFileSync(join(app, "assets", name), join(out, name));
   writeFileSync(join(out, capture ? "template.html" : "index.html"), html);
