@@ -202,6 +202,16 @@ async fn a_run_ends_at_its_deadline_as_in_typescript() -> Result<()> {
 }
 
 #[test]
+fn a_loop_is_refused_as_in_typescript() {
+    for case in record()["loops"].as_array().unwrap() {
+        let flow = workflow(&case["definition"]);
+        let error = crate::dag::check_loops(&flow.definition).err();
+        let found = json!(error.map(|error| error.to_string()));
+        assert_eq!(found, case["violation"], "{}", case["name"]);
+    }
+}
+
+#[test]
 fn a_position_is_stored_as_in_typescript() {
     let now = 1_800_000_000_000;
     let record = record();

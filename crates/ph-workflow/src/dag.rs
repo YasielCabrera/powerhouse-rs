@@ -1,8 +1,8 @@
 use crate::{
-    Definition, Failure, Frame, Iteration, Journal, Past, Result, Run, Step, StepRecord,
+    Definition, Edge, Failure, Frame, Iteration, Journal, Past, Result, Run, Step, StepRecord,
     StepStatus, Value, condition, history::iteration, json,
 };
-use anyhow::Context;
+use anyhow::{Context, bail};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// As in TypeScript, the size of the iterations in the output of a loop. The
@@ -14,18 +14,23 @@ const NESTING: usize = 16;
 /// Steps under "each" are executed once for every item. A downstream join
 /// reachable on the loop's "next" port belongs to the enclosing graph.
 fn reachable(d: &Definition, id: &str, each: bool) -> BTreeSet<String> {
+    walk(d, id, each).into_iter().collect()
+}
+/// The same steps, the nearest first.
+fn walk(d: &Definition, id: &str, each: bool) -> Vec<String> {
     let mut queue = d
         .edges
         .iter()
         .filter(|e| e.from == id && (e.port == "each") == each)
         .map(|e| e.to.clone())
         .collect::<VecDeque<_>>();
-    let mut seen = BTreeSet::new();
+    let mut seen = vec![];
     while let Some(s) = queue.pop_front() {
-        if s == id || !seen.insert(s.clone()) {
+        if s == id || seen.contains(&s) {
             continue;
         }
-        queue.extend(d.edges.iter().filter(|e| e.from == s).map(|e| e.to.clone()))
+        queue.extend(d.edges.iter().filter(|e| e.from == s).map(|e| e.to.clone()));
+        seen.push(s);
     }
     seen
 }
@@ -34,6 +39,47 @@ pub(crate) fn body(d: &Definition, id: &str) -> BTreeSet<String> {
     let after = reachable(d, id, false);
     each.retain(|s| !after.contains(s));
     each
+}
+/// Refuse a loop whose body has a second way in, or leads back to the loop. Its
+/// steps would run at the wrong time, or never. The texts are those of
+/// `loopStructure` in TypeScript.
+pub(crate) fn check_loops(d: &Definition) -> Result<()> {
+    let key = |id: &str| {
+        let step = d.steps.iter().find(|s| s.id == id);
+        step.map_or_else(|| id.to_owned(), |s| s.key.clone())
+    };
+    for owner in d.steps.iter().filter(|s| s.is_core("loop")) {
+        let name = &owner.key;
+        let each = |e: &Edge| e.from == owner.id && e.port == "each";
+        let body = walk(d, &owner.id, true);
+        let leads_back = |id: &&String| d.edges.iter().any(|e| e.from == **id && e.to == owner.id);
+        if let Some(back) = body.iter().find(leads_back) {
+            bail!(
+                "Step \"{}\" in the body of loop \"{name}\" leads back to the loop; the loop runs its body again for each item by itself",
+                key(back)
+            );
+        }
+        let entry = d
+            .edges
+            .iter()
+            .find(|e| body.contains(&e.to) && !body.contains(&e.from) && !each(e));
+        let Some(entry) = entry else { continue };
+        let (to, from) = (key(&entry.to), key(&entry.from));
+        let inside = d
+            .edges
+            .iter()
+            .find(|e| e.to == entry.to && body.contains(&e.from));
+        if let Some(inside) = inside {
+            bail!(
+                "Step \"{to}\" is reached both from \"{}\" in the body of loop \"{name}\" and from \"{from}\" outside it; a loop body can only continue through the loop's \"next\" port",
+                key(&inside.from)
+            );
+        }
+        bail!(
+            "Step \"{to}\" in the body of loop \"{name}\" is also reached from \"{from}\" outside it"
+        );
+    }
+    Ok(())
 }
 fn members(d: &Definition, subset: BTreeSet<String>) -> BTreeSet<String> {
     let mut members = subset.clone();
