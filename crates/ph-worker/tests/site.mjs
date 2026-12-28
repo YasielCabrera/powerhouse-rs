@@ -230,6 +230,26 @@ const nested = check("A site below the prefix of a server", second, (host) =>
     assert.equal(await (await host.fetch(path)).text(), "scoped()");
   }),
 );
+const whole = settings({
+  prefix: "/team",
+  bundle: pack({ basePath: "/team" }),
+});
+const together = check("A site at the prefix of a server", whole, (host) =>
+  beside(whole, async (native) => {
+    const [bare, start, ...rest] = await same(host, native, [
+      ["/team", HTML],
+      ["/team/", HTML],
+      ["/team/settings/look", HTML],
+      ["/team/main.js"],
+      ["/team/graphql/nothing", HTML],
+      ["/team/api/nothing", HTML],
+    ]);
+    assert.deepEqual([bare.status, bare.location], [307, "/team/"]);
+    assert.deepEqual([start.status, start.text], [200, page("/team")]);
+    const codes = rest.map(({ status }) => status);
+    assert.deepEqual(codes, [200, 200, 404, 404]);
+  }),
+);
 // A proxy can remove the prefix. Then the Worker in front looks for each file.
 const third = settings({ prefix: "/team", bundle: pack({}) });
 const proxied = check("A site without the prefix", third, (host) =>
@@ -277,5 +297,5 @@ const other = check("A site that does not fit", first, async (host) => {
   assert(host.count(/belong to other settings/), host.server.log());
 });
 
-await Promise.all([root, nested, proxied, incomplete, other]);
+await Promise.all([root, nested, together, proxied, incomplete, other]);
 finish();

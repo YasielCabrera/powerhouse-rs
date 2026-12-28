@@ -428,7 +428,7 @@ pub fn filling(host: Host, fill: Arc<dyn Fill>) -> Router {
     let router = trust.protect(router);
     match prefix.as_str() {
         "" => router,
-        prefix => Router::new().nest(prefix, router),
+        prefix => Router::new().nest_service(prefix, router),
     }
 }
 async fn waits(State(state): State<Filling>) -> Response {

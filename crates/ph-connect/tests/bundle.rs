@@ -148,11 +148,12 @@ async fn a_base_path_moves_the_site_and_not_the_api() -> Result<()> {
     assert_eq!(bundle.base(), "/connect/");
     let app = mount(api(), bundle);
     // A server prefix is part of the public path, so the base path has it too.
-    let nested = Router::new().nest(
+    let nested = Router::new().nest_service(
         "/team",
         mount(api(), site("/team/connect/", "/team/connect/")?),
     );
-    let whole = Router::new().nest("/team", mount(api(), site("/team", "/team/")?));
+    let start = r#"<script src="/team/main.js">"#;
+    let whole = Router::new().nest_service("/team", mount(api(), site("/team", "/team/")?));
     for (app, path, accept, status, text) in [
         (&app, "/connect/", "text/html", 200, page),
         (&app, "/connect/d/demo/file", "text/html", 200, page),
@@ -176,6 +177,8 @@ async fn a_base_path_moves_the_site_and_not_the_api() -> Result<()> {
         (&nested, "/team/graphql", "*/*", 200, "GraphiQL"),
         (&whole, "/team/main.js", "*/*", 200, "main"),
         (&whole, "/team", "text/html", 307, "/team/"),
+        (&whole, "/team/", "text/html", 200, start),
+        (&whole, "/team/graphql/nothing", "text/html", 404, ""),
         (&whole, "/team/d/demo", "*/*", 200, "Discovery"),
     ] {
         let reply = ask(app, path, accept).await?;
