@@ -67,12 +67,7 @@ const create =
 function newDrive() {
   const versions = { "base-reducer": 3 };
   const module = reactorDriveDocumentModelModule;
-  const drive = headNewDocument(module, {}, "v2-required", versions);
-  // The module has no version, so TypeScript writes 0 here and 1 in the state.
-  // A Rust server accepts only a draft with one version.
-  const upgrade = drive.operations.document[1];
-  upgrade.input.toVersion = upgrade.action.input.toVersion = 1;
-  return drive;
+  return headNewDocument(module, {}, "v2-required", versions);
 }
 const rename = (id, name) =>
   `mutation{renameDocument(documentIdentifier:"${id}",name:"${name}"){name}}`;
