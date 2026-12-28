@@ -467,6 +467,43 @@ fn an_editor_page_cannot_flood_the_window() -> Result<()> {
 }
 
 #[test]
+fn an_editor_of_a_package_gives_its_keys_to_the_window() -> Result<()> {
+    use crate::web::Request;
+    let mut window = Window::open(WIDE, async |ws| {
+        a_plan(ws).await?;
+        let key = ws.prefs.selected.clone().unwrap();
+        ws.runtime.client.execute(&key, goals(3)).await?;
+        Ok(())
+    })?;
+    window.shell.web.add_for_test(ph_examples::SPRINT);
+    let goal = |shell: &Shell| shell.data.selected.as_ref().unwrap().state[GLOBAL]["goal"].clone();
+    let count = |shell: &Shell| shell.data.selected.as_ref().unwrap().revisions[GLOBAL];
+    fn press(window: &mut Window, redo: bool) {
+        // A key that the person holds comes more than once in a slow frame.
+        window.shell.web.requests = vec![Request::Keys { redo }; 2];
+        let ctx = window.ctx.clone();
+        window.shell.answer(&ctx);
+    }
+    window.until("the document", |shell| {
+        shell.data.undo && goal(shell) == "Goal 2"
+    })?;
+    let before = count(&window.shell);
+    // There is nothing to redo, and a dialog is in front of the editor.
+    press(&mut window, true);
+    window.shell.open(Dialog::New { protect: false });
+    press(&mut window, false);
+    window.shell.dialog = None;
+    press(&mut window, false);
+    window.until("one undo", |shell| {
+        shell.data.redo && goal(shell) == "Goal 1"
+    })?;
+    assert_eq!(count(&window.shell), before + 1);
+    press(&mut window, true);
+    window.until("the redo", |shell| goal(shell) == "Goal 2")?;
+    window.close()
+}
+
+#[test]
 fn a_screen_reader_opens_the_details_of_an_operation() -> Result<()> {
     let mut window = Window::open(WIDE, async |ws| {
         a_plan(ws).await?;

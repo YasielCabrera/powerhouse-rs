@@ -221,6 +221,8 @@ While a drive is open, drop `.phd`, `.phdm`, `.zip` or `.phdoc` files on the win
 
 Without an open drive, a dropped document opens and stays outside of all drives.
 
+An editor of a package gets the files that you drop on it. Nothing happens with those that it does not take. In Connect they go to the folder. Drop files for the folder on the bar at the left of the window.
+
 A document of a newer version of its type than the installed one stays outside. A message names both versions and leads to the packages. The same happens for each other way to import a document.
 
 #### What is different from Connect on purpose
@@ -241,7 +243,7 @@ A document opens with the toolbar of Connect above its editor. An editor of the 
 | The Switchboard sign | Open the document on its server, in the system browser. Like in Connect, it does nothing for a document that is on no server. The address signs you in for ten minutes, so do not share it. A server without `https` works too |
 | The cross            | Go back to the folder, or to the settings if you opened the document from there                                                                                                                                                |
 
-On a Mac, Command+Z undoes and Shift+Command+Z repeats. On Windows and Linux, Ctrl+Z undoes, and Ctrl+Y or Ctrl+Shift+Z repeats. A field for text and an editor of a package get these keys themselves while they have the focus.
+On a Mac, Command+Z undoes and Shift+Command+Z repeats. On Windows and Linux, Ctrl+Z undoes, and Ctrl+Y or Ctrl+Shift+Z repeats. They also work while an editor of a package has the focus. A field for text keeps these keys, and so does an editor that uses them itself.
 
 The toolbar that an editor of a package brings, `DocumentToolbar` of the design system, does the same things in this window. Its change of the name reaches the drive only if the recipe of the editor has `readDrive: true`. An editor can download only the open document, and it can open a dialog or the browser once in two seconds.
 

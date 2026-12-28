@@ -594,9 +594,7 @@ impl Shell {
             self.open(Dialog::New { protect: false });
         }
         // The settings can be above a document that is still selected.
-        if self.page() == Page::Document
-            && let Some(doc) = &self.data.selected
-        {
+        if self.page() == Page::Document {
             // Connect repeats with Shift+Command+Z on a Mac and with Ctrl+Y
             // elsewhere. The check for undo ignores Shift, so it comes last.
             let mac = ctx.os().is_mac();
@@ -605,11 +603,23 @@ impl Shell {
                 let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || other;
                 (redo, i.consume_key(Modifiers::COMMAND, Key::Z))
             });
-            if redo && self.data.redo {
-                self.send(Command::Redo(doc.key(), "global".into()));
-            } else if undo && self.data.undo {
-                self.send(Command::Undo(doc.key(), "global".into()));
+            if redo || undo {
+                self.step(redo);
             }
+        }
+    }
+    /// Undo or redo after its keys, which can come from an editor of a package.
+    fn step(&self, redo: bool) {
+        if self.blocked() || self.page() != Page::Document {
+            return;
+        }
+        let Some(key) = self.data.selected.as_ref().map(Document::key) else {
+            return;
+        };
+        if redo && self.data.redo {
+            self.send(Command::Redo(key, "global".into()));
+        } else if !redo && self.data.undo {
+            self.send(Command::Undo(key, "global".into()));
         }
     }
 }
