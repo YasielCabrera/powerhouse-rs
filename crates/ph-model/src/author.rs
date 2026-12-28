@@ -2,7 +2,10 @@ use crate::{
     DomainError, Model, ModelError, Record, Reducer, Result, Transition, TypeSet, Usage, Value,
     contract, definition_id, json, types,
 };
-use crate::{naming, values};
+use crate::{
+    likeness::{Likeness, likeness},
+    naming, values,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
@@ -156,8 +159,7 @@ struct Operation {
 }
 
 fn decode_state<S: DeserializeOwned>(state: &Value) -> Result<S> {
-    serde_json::from_value(state.clone())
-        .map_err(|e| ModelError::Invalid(format!("invalid typed state: {e}")))
+    S::deserialize(state).map_err(|e| ModelError::Invalid(format!("invalid typed state: {e}")))
 }
 
 fn decode_input<I: Record + DeserializeOwned>(input: &Value) -> Result<I> {
@@ -282,10 +284,10 @@ impl<G: Serialize, L: Serialize> ModelBuilder<G, L> {
         let upgrade = move |doc: &Value, action: &Value| {
             let mut next = doc.clone();
             for bag in ["state", "initialState"] {
-                let global = serde_json::from_value(doc[bag]["global"].clone()).map_err(|e| {
+                let global = OldG::deserialize(&doc[bag]["global"]).map_err(|e| {
                     ModelError::Host(format!("invalid {bag}.global before migration: {e}"))
                 })?;
-                let local = serde_json::from_value(doc[bag]["local"].clone()).map_err(|e| {
+                let local = OldL::deserialize(&doc[bag]["local"]).map_err(|e| {
                     ModelError::Host(format!("invalid {bag}.local before migration: {e}"))
                 })?;
                 let (global, local) = convert(global, local, doc, action)?;
@@ -404,8 +406,12 @@ impl Declaration {
         let fields = I::fields(&mut self.types, Usage::Input);
         let reduce = Arc::new(move |state: &Value, action: &Value, _: &Value| {
             let mut next: S = decode_state(state)?;
-            let before =
-                serde_json::to_value(&next).map_err(|e| ModelError::Host(e.to_string()))?;
+            // A state can be large, so a copy is only for what the type left out.
+            let likeness = likeness(&next, state);
+            let before = (likeness == Likeness::Different)
+                .then(|| serde_json::to_value(&next))
+                .transpose()
+                .map_err(|e| ModelError::Host(e.to_string()))?;
             let input: I = decode_input(&action["input"])?;
             let mut ctx = ReducerContext {
                 action,
@@ -414,7 +420,11 @@ impl Declaration {
             reduce(&mut next, input, &mut ctx)?;
             let mut next =
                 serde_json::to_value(next).map_err(|e| ModelError::Host(e.to_string()))?;
-            values::preserve(state, &before, &mut next);
+            match before {
+                Some(before) => values::preserve(state, &before, &mut next),
+                None if likeness == Likeness::Numbers => values::preserve_numbers(state, &mut next),
+                None => {}
+            }
             Ok(Transition {
                 state: next,
                 dispatches: ctx.dispatches,

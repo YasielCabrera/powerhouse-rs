@@ -181,6 +181,23 @@ struct Edits<'a> {
     /// Retraction targets, also those that did not arrive yet.
     named: HashSet<(String, String)>,
     decided: Option<&'a Decisions>,
+    checked: Checked,
+}
+
+/// The version of the model that accepted the present state of each scope, so
+/// that no reducer checks it again. It is the result of an upgrade or of the
+/// last reducer. A state of a store or of a snapshot is not in here.
+#[derive(Default)]
+struct Checked(BTreeMap<String, u32>);
+impl Checked {
+    /// An upgrade checks both states.
+    fn upgraded(document: &Document) -> Self {
+        let scopes = [GLOBAL, LOCAL].map(|scope| (scope.to_owned(), document.version()));
+        Self(match document.is_apart() {
+            true => BTreeMap::new(),
+            false => scopes.into(),
+        })
+    }
 }
 
 pub struct Replay<'a> {
@@ -267,7 +284,9 @@ impl<'a> Replay<'a> {
             } else if upgrades::is_migration(a) {
                 p.document.adopt_policy(a);
             } else if a.kind == "UPGRADE_DOCUMENT" {
-                self.upgrade(&mut p.document, a)?;
+                if self.upgrade(&mut p.document, a)? {
+                    edits.checked = Checked::upgraded(&p.document);
+                }
                 edits.seed.get_or_insert_with(|| p.document.clone());
             } else if a.kind == "DELETE_DOCUMENT" {
                 p.document.delete(a)?;
@@ -331,6 +350,7 @@ impl<'a> Replay<'a> {
                         "UPGRADE_DOCUMENT" => {
                             let again = p.document.ready();
                             if self.upgrade(&mut p.document, a)? {
+                                edits.checked = Checked::upgraded(&p.document);
                                 p.hashed.clear();
                                 p.links.extend(p.document.listed_nodes(again));
                             }
@@ -357,7 +377,9 @@ impl<'a> Replay<'a> {
                         ) =>
                         {
                             let version = p.document.version();
-                            let applied = self.apply_row(&mut p.document, &mut op, version)?;
+                            let checked = &mut edits.checked;
+                            let applied =
+                                self.apply_row(&mut p.document, checked, &mut op, version)?;
                             dispatched = applied.dispatches;
                             if op.error.is_none() {
                                 let row = p.document.place(&op.action)?;
@@ -462,10 +484,11 @@ impl<'a> Replay<'a> {
         }
         if rewritten {
             self.rebuild_scope(p, edits, op)?;
+            edits.checked.0.remove(&op.action.scope);
             return Ok(Vec::new());
         }
         let version = edits.version(op, &p.document);
-        let applied = self.apply_row(&mut p.document, op, version)?;
+        let applied = self.apply_row(&mut p.document, &mut edits.checked, op, version)?;
         if applied.changed {
             p.hashed.remove(&op.action.scope);
         }
@@ -535,9 +558,12 @@ impl<'a> Replay<'a> {
             .collect();
         let resolved = Retractions::resolve(&rows);
         let mut last_error = None;
+        let mut checked = Checked::upgraded(&document);
         for row in p.rows.iter().chain(std::iter::once(&*op)) {
             if upgrades::is_migration(&row.action) && row.denied_reason.is_none() {
-                self.upgrade(&mut document, &row.action)?;
+                if self.upgrade(&mut document, &row.action)? {
+                    checked = Checked::upgraded(&document);
+                }
             }
             if row.action.scope != scope {
                 continue;
@@ -556,7 +582,7 @@ impl<'a> Replay<'a> {
             next.error_code = None;
             next.error_name = None;
             let version = edits.version(&next, &document);
-            self.apply_row(&mut document, &mut next, version)?;
+            self.apply_row(&mut document, &mut checked, &mut next, version)?;
             if next.error.is_none() {
                 p.applied.insert(next.action.id.clone());
             }
@@ -578,7 +604,13 @@ impl<'a> Replay<'a> {
         Ok(())
     }
 
-    fn apply_row(&self, doc: &mut Document, op: &mut Operation, version: u32) -> Result<Applied> {
+    fn apply_row(
+        &self,
+        doc: &mut Document,
+        checked: &mut Checked,
+        op: &mut Operation,
+        version: u32,
+    ) -> Result<Applied> {
         let a = &op.action;
         if is_header(&a.kind) {
             let name = doc.header.name.clone();
@@ -617,16 +649,21 @@ impl<'a> Replay<'a> {
                 doc.header.id
             );
             // The reducer of a document-drive reads only its own scope.
+            let mut known = checked.0.get(&a.scope) == Some(&version);
             let reduced = if runs_apart(self.registry, &doc.header.document_type) {
-                model.reduce(&doc.state[&a.scope], &action, &Value::Null)
+                model.reduce_checked(&doc.state[&a.scope], &mut known, &action, &Value::Null)
             } else {
                 // A state can be large, so the context borrows it.
                 let mut context = json!({});
                 context["state"] = doc.state.take();
-                let reduced = model.reduce(&context["state"][&a.scope], &action, &context);
+                let state = &context["state"][&a.scope];
+                let reduced = model.reduce_checked(state, &mut known, &action, &context);
                 doc.state = context["state"].take();
                 reduced
             };
+            if known {
+                checked.0.insert(a.scope.clone(), version);
+            }
             match reduced {
                 Ok(transition) => {
                     ensure!(has_levels(&transition.state, MAX_STATE_LEVELS), too_deep());
@@ -684,6 +721,7 @@ impl<'a> Edits<'a> {
             seed: None,
             named: HashSet::new(),
             decided,
+            checked: Checked::default(),
         }
     }
     fn version(&self, op: &Operation, doc: &Document) -> u32 {
