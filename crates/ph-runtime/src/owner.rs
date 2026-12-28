@@ -793,6 +793,7 @@ impl Store for GuardedStore {
     async fn commit(&self, mut batch: Commit) -> Result<Receipt> {
         let term = self.term().filter(|t| t.valid()).ok_or_else(lost)?;
         let moves = batch.moves()?;
+        let sent = AtomicBool::new(false);
         let write = async {
             // Hold it until the store answers. A renewal replaces the fence.
             let lease = timeout_at(term.until(), term.lease.read()).await;
@@ -805,6 +806,7 @@ impl Store for GuardedStore {
             }
             // Without a definite answer the records stay out of the memory.
             let writing = term.records.as_ref().map(|records| records.write(&batch));
+            sent.store(true, Relaxed);
             let result = self.backend.commit(batch).await;
             let result = match &claim {
                 Some(claim) => claim.check(result),
@@ -820,7 +822,13 @@ impl Store for GuardedStore {
         let result = tokio::select! {
             biased;
             result = write => result,
-            _ = term.over.cancelled() => Err(lost()),
+            // The store can have the commit already.
+            _ = term.over.cancelled() => Err(match sent.load(Relaxed) {
+                true => StoreError::Backend(
+                    "the lease ended before the store answered a commit".into(),
+                ),
+                false => lost(),
+            }),
         };
         match (&result, moves) {
             (Ok(_), Some(to)) => self.moves(to),
@@ -830,7 +838,9 @@ impl Store for GuardedStore {
         match &result {
             // A computer that slept finds out here.
             Err(StoreError::LeaseLost(name)) if *name == term.name => self.refused.notify_one(),
-            Err(StoreError::Backend(_)) => self.uncertain.store(true, Relaxed),
+            Err(StoreError::Backend(_) | StoreError::Unwritten(_)) => {
+                self.uncertain.store(true, Relaxed)
+            }
             _ => {}
         }
         result

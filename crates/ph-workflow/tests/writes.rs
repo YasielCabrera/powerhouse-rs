@@ -17,8 +17,8 @@ use ph_workflow::{
 };
 use std::{
     path::PathBuf,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use support::*;
 
@@ -252,6 +252,37 @@ async fn a_write_whose_end_nobody_knows_has_no_second_try() -> Result<()> {
             assert_eq!(doc.revision("global"), 1, "{how}");
         }
     }
+    Ok(())
+}
+
+/// The same, but the store did not confirm that it has the write, and gave no
+/// answer about its job while the server asked. The run itself needs the store,
+/// so everything else works.
+#[tokio::test]
+async fn a_write_that_the_store_never_confirmed_has_no_second_try() -> Result<()> {
+    let s = Setup::start(Place::Node).await?;
+    let key = DocumentKey::new(s.sprint(&s.editor).await?, "main");
+    let goal = json!([action("SET_GOAL", json!({"goal":"Once"}))]);
+    // More than the server asks. The job runs after the others too.
+    s.store.forgets.store(8, SeqCst);
+    s.store.lose("reactor.job");
+    let run = s.run("always", "execute", &key.document_id, goal).await?;
+    let step = &run.steps[0];
+    assert_eq!(step.status, StepStatus::Indeterminate, "{step:?}");
+    let name = step.error_name.as_deref();
+    assert_eq!(name, Some("ReactorJobPendingError"));
+    let error = step.error.as_deref().context("no error")?;
+    assert!(error.contains("Reactor job "), "{error}");
+    assert_eq!(step.attempts, 1);
+    // The store had it.
+    let applied = async {
+        while s.editor.require(&key).await?.revision("global") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(20), applied).await??;
+    assert_eq!(s.editor.require(&key).await?.revision("global"), 1);
     Ok(())
 }
 

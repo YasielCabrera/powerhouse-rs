@@ -240,7 +240,10 @@ impl Reactor {
                         tries += 1;
                         continue;
                     }
-                    if !matches!(e.downcast_ref(), Some(StoreError::Backend(_))) {
+                    let failed = |e: &StoreError| {
+                        matches!(e, StoreError::Backend(_) | StoreError::Unwritten(_))
+                    };
+                    if !e.downcast_ref().is_some_and(failed) {
                         return Err(e);
                     }
                     e

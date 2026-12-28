@@ -18,6 +18,8 @@ mod keyframes;
 mod late;
 mod links;
 mod moves;
+#[path = "../../ph-runtime/tests/common/outage.rs"]
+mod outage;
 mod pages;
 mod protocol;
 mod reactor;
@@ -32,6 +34,7 @@ mod signatures;
 mod slugs;
 mod states;
 mod targets;
+mod unanswered;
 mod unnamed;
 mod upgrades;
 #[path = "../../ph-store/tests/common/watched.rs"]

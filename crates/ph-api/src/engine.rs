@@ -1099,7 +1099,7 @@ impl Place<'_> {
 pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
     error.chain().find_map(|cause| match cause.downcast_ref()? {
         StoreError::LeaseLost(_) => Some(NOT_WRITABLE),
-        StoreError::Backend(_) => {
+        StoreError::Backend(_) | StoreError::Unwritten(_) => {
             Some("The server lost the connection to its store. Try again later.")
         }
         _ => None,

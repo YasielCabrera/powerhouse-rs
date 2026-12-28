@@ -28,14 +28,25 @@ pub(crate) fn is_passing(error: &anyhow::Error) -> bool {
 /// Whether the same work can succeed soon, and nobody has to act first.
 pub(crate) fn is_short(error: &anyhow::Error) -> bool {
     let store = error.downcast_ref::<StoreError>();
-    store.is_some_and(|error| matches!(error, StoreError::Backend(_) | StoreError::Conflict(_)))
-        || crate::distant::is_away(error)
-        || Fault::REACTOR_BUSY.caused(error)
+    let store = store.is_some_and(|error| {
+        matches!(
+            error,
+            StoreError::Backend(_) | StoreError::Unwritten(_) | StoreError::Conflict(_)
+        )
+    });
+    store || crate::distant::is_away(error) || Fault::REACTOR_BUSY.caused(error)
 }
 /// Whether the store can have the commit that failed like this.
 pub(crate) fn is_unknown(error: &anyhow::Error) -> bool {
-    let store = error.downcast_ref::<StoreError>();
-    store.is_some_and(|error| matches!(error, StoreError::Backend(_) | StoreError::LeaseLost(_)))
+    matches!(error.downcast_ref(), Some(StoreError::Backend(_)))
+}
+/// Whether the store failed or has no writer. The end of a job must then be
+/// looked up later, because the job can have left its queue.
+pub(crate) fn is_down(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(StoreError::Backend(_) | StoreError::Unwritten(_) | StoreError::LeaseLost(_))
+    )
 }
 /// Whether the store refused the data itself.
 pub(crate) fn is_refused(error: &anyhow::Error) -> bool {
