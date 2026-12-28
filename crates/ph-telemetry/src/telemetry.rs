@@ -4,8 +4,9 @@ use anyhow::Result;
 use opentelemetry::{metrics::MeterProvider, trace::TracerProvider};
 use opentelemetry_sdk::trace::SdkTracer;
 use ph_extensions::{Duties, Runner, Task, async_trait};
-use ph_reactor::{Observer, Reactor};
+use ph_reactor::Observer;
 use ph_rt::duty::{Budget, Duty, Next};
+use ph_sync::SyncManager;
 use ph_workflow::Engine;
 use std::{
     sync::{
@@ -20,12 +21,15 @@ pub struct Telemetry {
     providers: Arc<Providers>,
     record: Arc<Record<SdkTracer>>,
     interval: Duration,
+    /// False if this server sends traces only.
+    metrics: bool,
     stopped: Arc<AtomicBool>,
 }
 
 impl Telemetry {
     pub async fn open(options: Options) -> Result<Self> {
         let interval = Duration::from_millis(options.interval_ms);
+        let metrics = options.metrics;
         let providers =
             Arc::new(tokio::task::spawn_blocking(move || Providers::new(&options)).await??);
         let tracer = providers.traces.tracer("powerhouse.reactor");
@@ -34,6 +38,7 @@ impl Telemetry {
             providers,
             record,
             interval,
+            metrics,
             stopped: Default::default(),
         })
     }
@@ -43,21 +48,26 @@ impl Telemetry {
     pub fn record(&self) -> &Arc<Record<SdkTracer>> {
         &self.record
     }
+    /// Reads the values that nobody reports before each export. None if this
+    /// server sends traces only.
     pub fn sampler(
         &self,
-        reactor: Reactor,
+        sync: SyncManager,
         runners: impl Fn() -> Vec<Runner> + Send + Sync + 'static,
         workflows: Option<Engine>,
-    ) -> impl Task {
-        self.record.attach_pool(&reactor);
-        let changes = reactor.growth().clone();
+    ) -> Option<impl Task> {
+        if !self.metrics {
+            return None;
+        }
+        self.record.attach_pool(sync.reactor());
+        let changes = sync.reactor().growth().clone();
         let sampler = Sampler {
             telemetry: self.clone(),
-            reactor,
+            sync,
             runners,
             workflows,
         };
-        Duties::one(sampler, &changes)
+        Some(Duties::one(sampler, &changes))
     }
     pub async fn flush(&self) -> Result<()> {
         let providers = self.providers.clone();
@@ -84,7 +94,7 @@ impl Telemetry {
 
 struct Sampler<F> {
     telemetry: Telemetry,
-    reactor: Reactor,
+    sync: SyncManager,
     runners: F,
     workflows: Option<Engine>,
 }
@@ -97,7 +107,7 @@ impl<F: Fn() -> Vec<Runner> + Send + Sync + 'static> Duty for Sampler<F> {
         let runners = (self.runners)();
         let record = self.telemetry.record();
         record
-            .sample(&self.reactor, &runners, self.workflows.as_ref())
+            .sample(&self.sync, &runners, self.workflows.as_ref())
             .await?;
         budget.item();
         Ok(Next::after(self.telemetry.interval))

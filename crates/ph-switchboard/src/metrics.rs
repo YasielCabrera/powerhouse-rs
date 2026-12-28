@@ -428,9 +428,12 @@ async fn authorize(m: &Metrics, headers: &HeaderMap) -> Result<(), Response> {
         .then_some(())
         .ok_or_else(forbidden)
 }
+/// The most channels, and the most failed transfers, that the console gets.
+const SHOWN: usize = 100;
+
 /// Set the gauges. Returns the head of the store and what each processor did.
-/// A collector asks for them all the time, so this does not hold the channels
-/// of all clients in memory.
+/// A collector asks for them all the time, so this reads no channel and no job
+/// that waits.
 async fn measure(m: &Metrics) -> Result<(u64, Vec<serde_json::Value>)> {
     let head = m.api.host.reactor.store().head().await?;
     let mut processors = vec![];
@@ -446,7 +449,7 @@ async fn measure(m: &Metrics) -> Result<(u64, Vec<serde_json::Value>)> {
     }
     let current = &m.current;
     let reactor = &m.api.host.reactor;
-    let queue = reactor.queue_state().await?;
+    let queue = reactor.queue_page(0).await?;
     current.queued.set(queue.total_pending as i64);
     current.executing.set(queue.total_executing as i64);
     let execution = reactor.worker_stats();
@@ -466,8 +469,7 @@ async fn measure(m: &Metrics) -> Result<(u64, Vec<serde_json::Value>)> {
     if let Some(bytes) = crate::Memory::used() {
         current.memory.set(bytes as i64);
     }
-    let held = m.api.host.sync.states_where(|c| !c.holds.is_empty());
-    let holds = held.await?.iter().map(|c| c.holds.len()).sum::<usize>();
+    let holds = m.api.host.sync.totals().await?.holds;
     m.head.set(head as i64);
     m.lag.set(worst as i64);
     m.holds.set(holds as i64);
@@ -477,13 +479,17 @@ async fn measure(m: &Metrics) -> Result<(u64, Vec<serde_json::Value>)> {
 async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     let (head, processors) = measure(m).await?;
     let execution = m.api.host.reactor.worker_stats();
-    let channels = m.api.host.sync.states().await?;
+    let sync = &m.api.host.sync;
+    let (totals, channels) = sync.overview(SHOWN).await?;
     let mut transfers = match &m.attachments {
-        Some(cache) => cache.failed_transfers(&channels).await?,
+        Some(cache) => {
+            let failing = sync.states_of(&cache.failing_channels()).await?;
+            cache.failed_transfers(&failing).await?
+        }
         None => vec![],
     };
     let failed_transfers = transfers.len();
-    transfers.truncate(100);
+    transfers.truncate(SHOWN);
     let channels:Vec<_>=channels.into_iter().map(|c|{
         let info=c.info();
         json!({"id":c.id,"name":c.name,"role":c.role,"progress":c.progress,"holds":c.holds.len(),"deadLetters":c.dead_letters.len(),
@@ -502,6 +508,7 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     workers.extend(m.managed.workers());
     Ok(
         json!({"head":head,"subgraphs":m.api.routes(),"omittedSubgraphs":m.api.host.omitted.list(),"processors":processors,"channels":channels,
+        "channelTotals":{"channels":totals.channels,"pending":totals.pending,"holds":totals.holds,"deadLetters":totals.dead_letters},
         "transfers":transfers,"failedTransfers":failed_transfers,"platform":platform,
         "workers":workers,"execution":execution,"uptime":m.start.elapsed().as_secs(),"requests":m.requests.get(),"errors":m.errors.get(),
         "policy":m.api.host.read_settings(|auth| auth.policy())?,"observedAt":ph_runtime::now()}),
@@ -539,7 +546,8 @@ async fn scrape_route(State(m): State<Metrics>, headers: HeaderMap) -> Response 
     values(&m).await
 }
 async fn values(m: &Metrics) -> Response {
-    if measure(m).await.is_err() {
+    if let Err(error) = measure(m).await {
+        tracing::warn!("the metrics could not be read: {error:#}");
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let mut text = String::new();
@@ -561,6 +569,9 @@ async fn ops(State(m): State<Metrics>, headers: HeaderMap) -> Response {
     }
     match collect(&m).await {
         Ok(value) => ([(header::CACHE_CONTROL, "no-store")], axum::Json(value)).into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(error) => {
+            tracing::warn!("the values of the console could not be read: {error:#}");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
     }
 }

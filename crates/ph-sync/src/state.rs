@@ -5,7 +5,7 @@ use crate::{
     visible::{Basis, Visible},
 };
 use anyhow::{Context, Result, ensure};
-use ph_store::Commit;
+use ph_store::{Commit, Entry};
 use ph_wire::{HoldReason, Refusal, validate_name};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -457,7 +457,8 @@ impl SyncManager {
         batch
             .guard(STATE, &key, state.revision)
             .put(STATE, &key, state.state());
-        let receipt = self.reactor.store().commit(batch).await?;
+        let commit = self.reactor.store().commit(batch);
+        let receipt = self.tally.watch(commit).await?;
         if self.reactor.config().observer.is_some() {
             for letter in &state.dead_letters {
                 if !state.tracked_letters.contains(&letter.job_id) {
@@ -476,6 +477,7 @@ impl SyncManager {
         state.saved_exchange_at = state.last_exchange_at;
         state.scanned_events = false;
         self.remember(state);
+        self.tally.saved(&key, state);
         Ok(())
     }
     /// Save what a request of a peer changed since `before`. An idle peer asks
@@ -541,13 +543,7 @@ impl SyncManager {
             return Ok(None);
         };
         *after = Some(last.key.clone());
-        let page = page.into_iter().map(|entry| {
-            let mut channel: Channel = serde_json::from_value(entry.value)?;
-            channel.revision = entry.revision;
-            channel.saved_exchange_at = channel.last_exchange_at;
-            channel.track_letters();
-            Ok(channel)
-        });
+        let page = page.into_iter().map(Channel::stored);
         page.collect::<Result<_>>().map(Some)
     }
     pub async fn remove(&self, role: Role, id: &str) -> Result<()> {
@@ -564,8 +560,10 @@ impl SyncManager {
             .delete(STATE, &key)
             .delete(VISIBLE, &key)
             .delete(INBOX, &key);
-        self.reactor.store().commit(batch).await?;
+        let commit = self.reactor.store().commit(batch);
+        self.tally.watch(commit).await?;
         self.forget(&key);
+        self.tally.removed(&key);
         Ok(())
     }
     /// The TypeScript create selector negotiates the reducer independently
@@ -642,6 +640,14 @@ impl SyncManager {
 }
 
 impl Channel {
+    /// The state as a scan or a lookup of the store returns it.
+    pub(crate) fn stored(entry: Entry) -> Result<Self> {
+        let mut channel: Self = serde_json::from_value(entry.value)?;
+        channel.revision = entry.revision;
+        channel.saved_exchange_at = channel.last_exchange_at;
+        channel.track_letters();
+        Ok(channel)
+    }
     fn track_letters(&mut self) {
         self.tracked_letters = self.dead_letters.iter().map(|d| d.job_id.clone()).collect();
     }

@@ -942,6 +942,7 @@ impl Host {
         self.reactor.load_parents().await?;
         self.reactor.recover().await?;
         self.recover_creations().await?;
+        self.sync.recount();
         self.sync.recover_channels().await?;
         Ok(())
     }

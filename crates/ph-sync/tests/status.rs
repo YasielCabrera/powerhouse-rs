@@ -144,6 +144,59 @@ async fn the_status_of_some_documents_reads_the_same_in_a_large_drive() -> Resul
     Ok(())
 }
 
+/// A collector asks every few seconds, and a server has the channels of many
+/// clients that are gone.
+#[tokio::test]
+async fn the_numbers_of_all_channels_do_not_read_them_again() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let builder = Reactor::builder(ph_examples::registry()?);
+    let reactor = builder.store(store.clone()).build()?;
+    let (client, sync) = (Client::new(reactor.clone()), SyncManager::new(reactor));
+    let (_host, server) = app()?;
+    let peer = server.peer(Subject::default());
+    let (drive, sprint) = drive(&client).await?;
+    let remote = |name: &str| Remote::drive(name, &drive.document_id);
+    for name in ["laptop", "phone"] {
+        sync.sync(&remote(name), &peer, TIME).await?;
+    }
+    let first = sync.totals().await?;
+    assert_eq!((first.channels, first.remotes, first.pending), (2, 2, 0));
+    assert_eq!(server.totals().await?.remotes, 0);
+
+    // What changes later counts too, without a read of the channels.
+    let unconfirmed = Unconfirmed(peer.clone(), AtomicBool::new(false));
+    goal(&client, &sprint, "Next").await?;
+    assert!(
+        sync.sync(&remote("phone"), &unconfirmed, TIME)
+            .await
+            .is_err()
+    );
+    sync.register(&remote("tablet"), None).await?;
+    sync.remove(Role::Request, "laptop").await?;
+    store.take_namespaces();
+    let now = sync.totals().await?;
+    assert_eq!((now.channels, now.remotes), (2, 2));
+    assert!(now.pending > 0);
+    assert_eq!(store.take_namespaces().get("sync.channel"), None);
+
+    // The channel with a problem comes first.
+    let (totals, channels) = sync.overview(1).await?;
+    assert_eq!(totals, now);
+    assert_eq!(channels.len(), 1);
+    assert_eq!(channels[0].name, "phone");
+    assert_eq!(store.take_namespaces().get("sync.channel"), Some(&1));
+
+    // A change that reached the store without an answer counts at once.
+    let lose = || *store.unanswered.lock().unwrap() = Some("sync.channel");
+    lose();
+    assert!(sync.register(&remote("watch"), None).await.is_err());
+    assert_eq!(sync.totals().await?.channels, 3);
+    lose();
+    assert!(sync.remove(Role::Request, "watch").await.is_err());
+    assert_eq!(sync.totals().await?.channels, 2);
+    Ok(())
+}
+
 /// The store returns the channels in pages, and a selection crosses them.
 #[tokio::test]
 async fn a_selection_of_channels_covers_every_page() -> Result<()> {

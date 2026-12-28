@@ -1,9 +1,21 @@
 //! A scraper reads the metrics of a protected server, and nothing else.
-use crate::probe;
+use crate::{probe, watched};
 use anyhow::{Context, Result, ensure};
+use axum::{
+    body::{Body, to_bytes},
+    http::Request,
+};
+use ph_attachments::Service;
+use ph_runtime::{AppKey, Parts, Runtime};
+use ph_sdk::{Client, Reactor, Subject};
+use ph_store::{Commit, MemoryStore, Store};
+use ph_switchboard::{Builder, Config, Embedded};
+use ph_sync::{Remote, SyncManager};
 use probe::Probe;
-use serde_json::json;
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use tower::ServiceExt;
+use watched::Watched;
 
 const ADMIN: &str = "0x000000000000000000000000000000000000afaa";
 const TOKEN: &str = "a-token-that-only-the-scraper-has";
@@ -100,5 +112,87 @@ async fn a_metrics_address_without_a_token_is_local() -> Result<()> {
     probe.settings["server"]["metricsTokenEnv"] = json!("OTHER_TOKEN");
     let message = probe.refused()?;
     ensure!(message.contains("OTHER_TOKEN is not set"), "{message}");
+    Ok(())
+}
+
+const CHANNELS: &str = "sync.channel";
+
+async fn page(server: &Embedded, path: &str) -> Result<String> {
+    let request = Request::get(path).header("host", "localhost");
+    let answer = server
+        .router()
+        .oneshot(request.body(Body::empty())?)
+        .await?;
+    let status = answer.status();
+    let text = String::from_utf8(to_bytes(answer.into_body(), 1 << 24).await?.into())?;
+    ensure!(status == 200, "{path}: {status} {text}");
+    Ok(text)
+}
+
+/// A server keeps the channel of every client that it ever had, and a collector
+/// asks every few seconds.
+#[tokio::test(start_paused = true)]
+async fn a_scrape_reads_the_same_with_one_and_with_many_channels() -> Result<()> {
+    let mut work = vec![];
+    for channels in [1, 200] {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let mut config = Config::default();
+        config.node.memory = true;
+        config.node.examples = true;
+        let (key, node) = (AppKey::generate(), config.node.clone());
+        let parts = Parts::in_store(store.clone(), key, None, Default::default(), node);
+        let runtime = Runtime::assemble(parts.await?).await?;
+        let files = Service::memory(runtime.reactor().clone());
+        let server = Builder::new(config).mount(&runtime, &files).await?;
+        let drive = runtime.client.create_named(ph_examples::DRIVE, "Hub");
+        let drive = drive.await?.key();
+
+        let client: Client = Reactor::memory(ph_examples::registry()?)?.into();
+        let laptop = SyncManager::new(client.reactor().clone());
+        let remote = Remote::drive("laptop", &drive.document_id);
+        let peer = server.api.host.sync.peer(Subject::default());
+        laptop.sync(&remote, &peer, Duration::from_secs(20)).await?;
+        let stored = store.scan(CHANNELS, "", None, 2).await?.remove(0);
+        let mut batch = Commit::default();
+        for n in 1..channels {
+            let id = format!("copy-{n:04}");
+            let mut value = stored.value.clone();
+            value["id"] = json!(id);
+            if n == 150 {
+                value["deadLetters"] = json!([{"documentId": "d", "error": "e", "errorType": "t",
+                    "jobId": "j", "branch": "main", "scopes": [], "operationCount": 1}]);
+            }
+            batch.put(CHANNELS, format!("serve:{id}"), value);
+        }
+        if channels > 1 {
+            store.commit(batch).await?;
+        }
+
+        // The work of the start ends.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
+        // The first scrape counts the channels.
+        page(&server, "/metrics").await?;
+        store.take_namespaces();
+        let text = page(&server, "/metrics").await?;
+        ensure!(text.contains("powerhouse_sync_holds 0"), "{text}");
+        let read = store.take_namespaces();
+        assert_eq!(read.get(CHANNELS), None);
+        work.push(read);
+
+        let console: Value = serde_json::from_str(&page(&server, "/operations").await?)?;
+        assert_eq!(console["channelTotals"]["channels"], channels);
+        let shown = console["channels"].as_array().context("no channels")?;
+        assert_eq!(shown.len(), channels.min(100));
+        assert_eq!(store.take_namespaces().get(CHANNELS), Some(&shown.len()));
+        if channels > 1 {
+            // The one with a problem is among them, and it is the first.
+            assert_eq!(shown[0]["id"], "copy-0150");
+            assert_eq!(console["channelTotals"]["deadLetters"], 1);
+        }
+        server.close().await?;
+        runtime.close().await?;
+    }
+    assert_eq!(work[0], work[1]);
     Ok(())
 }

@@ -1099,7 +1099,7 @@ No request failed, and no subscriber missed a change. In the second half of the 
 **What grows with the server**
 
 - **Clients.** Each change goes to every subscriber, so five changes per second and 100 subscribers are 500 messages per second. This is a large part of the work above.
-- **Channels.** The server keeps the channel of each client that ever synchronized, as in TypeScript, because the client can return. A channel needs about 3 KB in the store for a drive with 20 documents. `/metrics`, `syncHolds`, `/operations` and the inspector read all of them: 0.2 seconds for 10,000 channels. `/metrics` and `syncHolds` read one page after the other, so a collector does not make the memory of the server follow the number of channels. The inspector, the console and an erasure hold all channels until they answer.
+- **Channels.** The server keeps the channel of each client that ever synchronized, as in TypeScript, because the client can return. A channel needs about 3 KB in the store for a drive with 20 documents. `/metrics`, `/operations` and the export of metrics count them in memory: the first request reads all channels, and then one request in ten minutes. Between servers with one store it is one request in each minute, so `powerhouse_sync_holds` can be a minute old there. `syncHolds` and the inspector read all channels each time: 0.2 seconds for 10,000 channels. `syncHolds` reads one page after the other. The inspector and an erasure hold all channels until they answer.
 - **New documents, links and permissions.** Each one makes every channel look through its own drive once at the next exchange. Ordinary edits do not.
 - **Edits of others during an exchange.** An exchange ends after it took everything that the server had ten times, although there is more by then. The next exchange takes the rest.
 - **A replica that opens** gets the whole history of its drive. 100 clients that open 50 documents each at the same moment wait 4 to 5 seconds.
@@ -1434,6 +1434,8 @@ A [Worker](worker.md#logs-metrics-traces-and-error-reports) has no other address
 | `powerhouse_memory_used_bytes` | Memory in use by the Rust code, without SQLite. The process has more, because [the allocator keeps free blocks](#what-holds-memory). An application that embeds the server gets it when it declares `ph_switchboard::Memory` as its global allocator |
 | `powerhouse_http_requests_total`, `powerhouse_http_server_errors_total` | Requests, and answers with status 500 or more |
 
+Status 503 means that the server could not read its values. The log has the reason.
+
 ### Metrics, traces and error reports
 
 A server sends nothing to another service by default. These settings start an export:
@@ -1485,7 +1487,7 @@ Set `node.strictModels` to true to refuse a start with a missing model or with s
 A background task that fails starts again after a delay of up to 26 seconds. This covers each peer in `peers`, the privacy workflow and the removal of old attachments. The reason is in three places:
 
 - **The log** has a line `restarting worker` with the name of the task, which is the ID of the peer, and `error`.
-- **`/operations`** has `lastFailure` and `lastFailureAt` for each task under `workers`. The admin console shows them too. They stay after the task recovers.
+- **`/operations`** has at most 100 channels, those with the most rejected and held operations first, and the numbers of all channels in `channelTotals`. It also has `lastFailure` and `lastFailureAt` for each task under `workers`. The admin console shows them too. They stay after the task recovers.
 - **The inspector** has the state of each connection. It needs `server.inspectionAdmin`, as in the next section.
 
 ```graphql

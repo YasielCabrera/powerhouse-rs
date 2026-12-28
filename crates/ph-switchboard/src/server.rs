@@ -317,8 +317,10 @@ impl Builder {
             let fixed = composition.processors.clone();
             let runners = move || fixed.iter().cloned().chain(live.runners()).collect();
             let workflows = composition.workflow_engine.clone();
-            let sampler = t.sampler(runtime.reactor().clone(), runners, workflows);
-            composition.own_tasks.push(Arc::new(sampler));
+            let sync = composition.api.host.sync.clone();
+            if let Some(sampler) = t.sampler(sync, runners, workflows) {
+                composition.own_tasks.push(Arc::new(sampler));
+            }
             let exporter = t.record().clone();
             composition.router =
                 composition

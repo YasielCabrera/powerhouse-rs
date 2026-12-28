@@ -83,7 +83,7 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
     let telemetry = sb.app.telemetry.as_ref().context("telemetry")?;
     telemetry
         .record()
-        .sample(sb.app.runtime.reactor(), &sb.app.processors, None)
+        .sample(&sb.app.api.host.sync, &sb.app.processors, None)
         .await?;
     telemetry.flush().await?;
     sb.stop().await?;
@@ -601,7 +601,7 @@ async fn a_dashboard_for_typescript_finds_the_same_metrics_and_labels() -> Resul
     let sample = async || -> Result<_> {
         telemetry
             .record()
-            .sample(reactor, &sb.app.processors, None)
+            .sample(&sb.app.api.host.sync, &sb.app.processors, None)
             .await?;
         telemetry.flush().await?;
         exported(&log)
@@ -686,5 +686,30 @@ async fn a_dashboard_for_typescript_finds_the_same_metrics_and_labels() -> Resul
     }
     sb.stop().await?;
     listener.abort();
+    Ok(())
+}
+
+/// Nobody would see the values, and each sample reads the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_sends_only_traces_takes_no_samples() -> Result<()> {
+    for metrics in [true, false] {
+        let data = tempfile::tempdir()?;
+        let mut config = Config::default();
+        config.node.data_dir = data.path().to_owned();
+        config.server.port = 0;
+        config.telemetry = Some(ph_telemetry::Options {
+            // Nothing listens there.
+            endpoint: "http://127.0.0.1:9".into(),
+            timeout_ms: 100,
+            metrics,
+            ..Default::default()
+        });
+        let sb = Switchboard::start(config).await?;
+        let duties = sb.app.duties();
+        let samples = duties.iter().any(|d| d.name() == "switchboard.telemetry");
+        // An export to nobody can fail at the end.
+        let _ = sb.stop().await;
+        assert_eq!(samples, metrics);
+    }
     Ok(())
 }
