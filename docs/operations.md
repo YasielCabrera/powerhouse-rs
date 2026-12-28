@@ -1703,7 +1703,7 @@ mutation { syncDisconnectRemoteDrive(driveId: "<drive ID>") }
 
 **Before you start:**
 
-1. Make the new server with the same models and settings. For a Worker, [deploy it](worker.md#deploy-it) with a `PH_SWITCHBOARD_NAME` that has no data yet. Leave `node.drives` out until the end, because a server that made a drive is not empty.
+1. Make the new server with the same models and settings. For a Worker, [deploy it](worker.md#deploy-it) or [run it yourself](worker.md#run-it-on-a-private-server) with a `PH_SWITCHBOARD_NAME` that has no data yet. Leave `node.drives` out until the end, because a server that made a drive is not empty.
 2. Give it the two keys of the old server, `PH_RENOWN_PRIVATE_KEY` and `PH_WORKFLOWS_SECRETS_MASTER_KEY`. The command never moves a key. It only checks that both servers have the same ones.
 3. Get a token of an account that administers both servers.
 

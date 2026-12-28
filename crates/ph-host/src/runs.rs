@@ -263,17 +263,23 @@ pub fn interrupt(pid: u32) -> bool {
         File::options().write(true).open(pipe).is_ok()
     }
     #[cfg(not(windows))]
-    {
-        let pid = Pid::from_u32(pid);
-        let mut system = System::new();
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        let process = system.process(pid);
-        process.and_then(|p| p.kill_with(sysinfo::Signal::Interrupt)) == Some(true)
-    }
+    signal(pid, sysinfo::Signal::Interrupt)
+}
+/// Ask a program that this process started to finish its work and end. False on
+/// Windows, which has no such request.
+pub fn terminate(pid: u32) -> bool {
+    signal(pid, sysinfo::Signal::Term)
+}
+fn signal(pid: u32, signal: sysinfo::Signal) -> bool {
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let process = system.process(pid);
+    process.and_then(|p| p.kill_with(signal)) == Some(true)
 }
 
 pub struct Lease {

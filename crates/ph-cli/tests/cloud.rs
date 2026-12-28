@@ -572,3 +572,82 @@ fn code_for_node_gets_a_container_only_if_somebody_asks() -> Result<()> {
     ensure!(!cloud.path("companion").exists(), "half of a change");
     Ok(())
 }
+
+#[test]
+fn a_private_server_says_what_it_needs_before_it_writes_a_file() -> Result<()> {
+    let mut cloud = Cloud::new()?;
+    let init = ["init", "--server", "server.tgz", "--admin", ADMIN];
+    let url = ["--url", "https://docs.example.org"];
+    cloud.done(&[&init[..], &url].concat(), "")?;
+    fs::create_dir_all(cloud.path(PACKAGE).parent().context("folder")?)?;
+    fs::write(cloud.path(PACKAGE), r#"{"version":"0.1.0"}"#)?;
+    let serve = ["serve", "--data-dir", "data"];
+    let bin = cloud.folder.path().join("bin");
+    let workerd = |version: &str| -> Result<PathBuf> {
+        let (name, text) = if cfg!(windows) {
+            ("workerd.cmd", format!("@echo workerd {version}\r\n"))
+        } else {
+            ("workerd", format!("#!/bin/sh\necho workerd {version}\n"))
+        };
+        fs::write(bin.join(name), text)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(bin.join(name))
+    };
+    let old = workerd("2026-01-01")?;
+    let old = old.to_str().context("path")?;
+
+    // Nobody downloads the program for a person.
+    cloud.refused(&serve, "Run `npm ci` in the project")?;
+    let named = [&serve[..], &["--workerd", old]].concat();
+    cloud.refused(&named, "has the version 2026-01-01")?;
+    let header = [&named[..], &["--client-address-header", "x y"]].concat();
+    cloud.refused(&header, "is not the name of a header")?;
+
+    let config = cloud.read("wrangler.jsonc")?;
+    let entry = cloud.read("src/worker.js")?;
+    for (part, other, reason) in [
+        (ADMIN, "", "ADMINS"),
+        (
+            "DOCUMENT_PERMISSIONS",
+            "OPEN",
+            "lets everybody read and write",
+        ),
+        (
+            "\"server\": {",
+            "\"extensions\": { \"companion\": true }, \"server\": {",
+            "--companion",
+        ),
+    ] {
+        ensure!(config.contains(part), "{part}: {config}");
+        fs::write(cloud.path("wrangler.jsonc"), config.replace(part, other))?;
+        cloud.refused(&named, reason)?;
+    }
+    fs::write(cloud.path("wrangler.jsonc"), &config)?;
+    let own = config.replace("src/worker.js", "src/own.js");
+    fs::write(cloud.path("wrangler.jsonc"), own)?;
+    cloud.refused(&named, "is not src/worker.js")?;
+    fs::write(cloud.path("wrangler.jsonc"), &config)?;
+    let code = format!("{entry}\nconsole.log(1);\n");
+    fs::write(cloud.path("src/worker.js"), code)?;
+    cloud.refused(&named, "code of its own")?;
+    fs::write(cloud.path("src/worker.js"), &entry)?;
+    assert_eq!(cloud.calls()?, [""; 0]);
+    ensure!(!cloud.folder.path().join("data").exists(), "a new folder");
+    ensure!(!cloud.path(".prod.vars").exists(), "a new key");
+
+    // A folder with documents needs the key of its server, and no older program.
+    workerd("2026-12-20")?;
+    let data = cloud.folder.path().join("data");
+    fs::create_dir_all(data.join("objects"))?;
+    fs::write(data.join("serve.lock"), "")?;
+    cloud.refused(&named, "its signing key is missing")?;
+    cloud.refused(&named, "PH_RENOWN_PRIVATE_KEY")?;
+    fs::write(data.join("workerd.version"), "2026-12-21")?;
+    cloud.refused(&named, "Name workerd 2026-12-21 or later")?;
+    ensure!(!cloud.path(".prod.vars").exists(), "a new key");
+    Ok(())
+}

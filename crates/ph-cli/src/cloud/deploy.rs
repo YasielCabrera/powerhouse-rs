@@ -121,35 +121,15 @@ impl<'a> Plan<'a> {
         let domain = (!own && !host.ends_with(PLATFORM)).then(|| host.to_owned());
         let mut domains: BTreeSet<_> = worker.domains().map(str::to_owned).collect();
         domains.extend(domain.clone());
-        ensure!(
-            !worker.vars.contains_key(KEY),
-            "{CONFIG} has the signing key in `vars`, where everybody who sees the deployment can read it. Remove it there, and use a new key as a secret"
-        );
-        // The file wins: it is the copy that somebody keeps.
-        let mut values: BTreeMap<_, _> = secrets(&project.folder.join(SECRETS))?
-            .into_iter()
-            .map(|(name, value)| (name, (value, SECRETS)))
-            .collect();
-        let needed = settings.needed_variables().into_iter();
-        let mut names: BTreeSet<String> = needed.chain([KEY]).map(str::to_owned).collect();
+        let mut names = project.needed(&settings);
         for name in &names {
             if worker.vars.contains_key(name) {
                 eprintln!(
                     "warning: everybody who sees the deployment can read {name}, because it is in `vars` of {CONFIG}"
                 );
-            } else if !values.contains_key(name)
-                && let Some(value) = dotenv::variable(name)
-            {
-                values.insert(name.clone(), (value, "the environment"));
             }
         }
-        for name in settings.database_bindings() {
-            if !values.contains_key(name)
-                && let Some(value) = dotenv::variable(name)
-            {
-                values.insert(name.to_owned(), (value, "the environment"));
-            }
-        }
+        let values = project.secrets(names.iter().map(String::as_str), &settings)?;
         worker.check_databases(&settings, |name| values.contains_key(name))?;
         names.extend(values.keys().cloned());
         names.retain(|name| !worker.vars.contains_key(name));
@@ -370,7 +350,7 @@ impl Deploy {
 }
 
 /// Make the key of the public server, in a file that only this account can read.
-fn keep_key(folder: &Path) -> Result<String> {
+pub fn keep_key(folder: &Path) -> Result<String> {
     let path = folder.join(SECRETS);
     let mut text = match fs::read_to_string(&path) {
         // The other secrets of the file stay.
