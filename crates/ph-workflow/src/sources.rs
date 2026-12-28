@@ -12,6 +12,7 @@ use crate::{
     json,
     links::random_token,
     pieces::{Block, Reply},
+    pool::Pool,
     redact::{Known, is_marked},
     sealed::{Given, missing, texts},
     services::{POSITION, VALUES, is_lost},
@@ -165,6 +166,21 @@ fn caller_secrets(headers: &Value) -> impl Iterator<Item = String> {
         .filter_map(|(_, value)| value.as_str().map(str::to_owned))
 }
 type Values = BTreeMap<String, Option<Value>>;
+/// When a source has something to do. A time that is over by now waits for
+/// something else, such as a free place.
+#[derive(Default)]
+struct Times {
+    /// A poll and its items wait while the workflow is busy.
+    poll: Option<u64>,
+    other: Option<u64>,
+    /// Whether it takes the calls of its webhook now.
+    takes_calls: bool,
+}
+impl Times {
+    fn first(&self) -> Option<u64> {
+        self.poll.into_iter().chain(self.other).min()
+    }
+}
 
 /// A workflow another workflow calls. It has no schedule and no public URL.
 pub(crate) fn callable(t: &Trigger) -> bool {
@@ -425,33 +441,56 @@ impl Engine {
         }
         Ok(())
     }
-    /// All workflows that have a trigger of a piece, or had one.
+    /// Which triggers of pieces have something to do now, and when the next one
+    /// has. The number of reads does not grow with each trigger.
     pub(crate) async fn serving(&self) -> Result<Serving> {
         // Before the rows are read: a source without a workflow is released.
         self.follow().await?;
         self.adopt_calls().await?;
-        let mut flows = self
-            .flows()
-            .into_iter()
-            .filter(|flow| self.piece_trigger_of(&flow.definition).is_some())
-            .map(|flow| flow.id.clone())
-            .collect::<std::collections::BTreeSet<_>>();
+        let flows = self.flows().into_iter();
+        let flows = flows.filter(|flow| self.piece_trigger_of(&flow.definition).is_some());
+        let mut rows: BTreeMap<_, _> = flows.map(|flow| (flow.id.clone(), None)).collect();
         let mut after = None;
         loop {
-            let rows = self.store.scan(SOURCES, "", after.as_deref(), 256).await?;
-            let done = rows.len() < 256;
-            for row in rows {
+            let page = self.store.scan(SOURCES, "", after.as_deref(), 256).await?;
+            let done = page.len() < 256;
+            for row in page {
                 after = Some(row.key.clone());
-                flows.insert(row.key);
+                // Its own turn tells what is wrong with one that cannot be read.
+                rows.insert(row.key, serde_json::from_value::<Source>(row.value).ok());
             }
             if done {
                 break;
             }
         }
-        Ok(Serving {
-            flows: flows.into_iter().collect(),
-            ..Default::default()
-        })
+        let calls = self.called().await?;
+        for flow in calls.iter().filter(|flow| !rows.contains_key(*flow)) {
+            // The server ended between the release of the trigger and this.
+            self.clear_calls(flow).await?;
+        }
+        let pool = self.pool().await?.1;
+        let now = self.store.now_ms().await?;
+        let mut serving = Serving::default();
+        for (flow, row) in rows {
+            let mut times = self.times(&flow, row.as_ref(), pool.parked.contains(&flow))?;
+            if self.holds_polls(&pool, &flow) {
+                // It cannot take another run, so this look writes nothing.
+                serving.due = times.poll.take().into_iter().chain(serving.due).min();
+            }
+            if times.takes_calls && calls.contains(&flow) {
+                if self.is_full(&pool, &flow) {
+                    serving.due = Some(0);
+                } else {
+                    let call = self.first_call(&flow).await?.map(|call| call.due);
+                    times.other = call.into_iter().chain(times.other).min();
+                }
+            }
+            match times.first() {
+                Some(due) if due <= now => serving.flows.push_back(flow),
+                due => serving.due = due.into_iter().chain(serving.due).min(),
+            }
+        }
+        Ok(serving)
     }
     /// Serve the next workflows, some of them at the same time. After a stop,
     /// this ends soon, also in a hook.
@@ -492,33 +531,57 @@ impl Engine {
         }
         Ok(())
     }
-    /// When a source has something to do again. What is late by now waits for
-    /// something else, such as a free place.
+    /// When a source has something to do again.
     async fn source_next(&self, flow: &str, parked: bool) -> Result<Option<u64>> {
         let row = self.source(flow).await?;
-        if self.is_suspended(flow, row.as_ref()) {
-            // Who brings the piece also wakes the triggers.
-            return Ok(None);
-        }
-        let known = self.piece_trigger(flow).is_some();
-        let Some(row) = row else {
-            // Another server has it now.
-            return Ok(known.then_some(0));
+        let times = self.times(flow, row.as_ref(), parked)?;
+        let call = match times.takes_calls {
+            true => self.first_call(flow).await?.map(|call| call.due),
+            false => None,
         };
-        // Who releases the workflow also wakes the triggers.
-        let owes = row.batch.is_some();
-        if !known {
-            return Ok((!(parked && owes)).then_some(0));
+        Ok(call.into_iter().chain(times.first()).min())
+    }
+    fn times(&self, flow: &str, row: Option<&Source>, parked: bool) -> Result<Times> {
+        let at_once = |due: bool| Times {
+            other: due.then_some(0),
+            ..Default::default()
+        };
+        if self.is_suspended(flow, row) {
+            // Who brings the piece also wakes the triggers.
+            return Ok(at_once(false));
         }
-        let mut due: Vec<u64> = row.renew_at.into_iter().collect();
-        if row.status != SourceStatus::Enabled {
-            due.extend(row.next);
-        } else if !parked {
-            due.extend(row.next);
-            due.extend(owes.then_some(0));
-            due.extend(self.first_call(flow).await?.map(|call| call.due));
+        let Some((t, block)) = self.piece_trigger(flow) else {
+            // Who releases the workflow also wakes the triggers.
+            let known = self.flow(flow).is_some();
+            let waits = |row: &Source| parked && known && row.batch.is_some();
+            return Ok(at_once(row.is_some_and(|row| !waits(row))));
+        };
+        let version = self.source_version(flow, &t, &block)?;
+        let runs = self.runs(&t);
+        let Some(row) = row.filter(|row| row.is_from(&version, runs.as_deref())) else {
+            return Ok(at_once(true));
+        };
+        let mut times = Times {
+            other: row.renew_at,
+            ..Default::default()
+        };
+        let enabled = row.status == SourceStatus::Enabled;
+        if !enabled {
+            times.other = row.next.into_iter().chain(times.other).min();
         }
-        Ok(due.into_iter().min())
+        if parked {
+            return Ok(times);
+        }
+        match &row.batch {
+            Some(batch) if row.polled(batch) => times.poll = Some(0),
+            Some(_) => times.other = Some(0),
+            None if enabled => {
+                times.poll = row.next;
+                times.takes_calls = true;
+            }
+            None => {}
+        }
+        Ok(times)
     }
     async fn source_lease(&self, flow: &str) -> Result<Option<Lease>> {
         let name = format!("workflow/source/{flow}");
@@ -571,9 +634,6 @@ impl Engine {
         on().await
     }
     async fn serve(&self, flow: &str) -> Result<bool> {
-        if !self.source_due(flow).await? {
-            return Ok(false);
-        }
         let Some(mut lease) = self.source_lease(flow).await? else {
             return Ok(false);
         };
@@ -581,43 +641,21 @@ impl Engine {
         self.store.release_lease(&lease).await?;
         result
     }
-    async fn source_due(&self, flow: &str) -> Result<bool> {
-        let row = self.source(flow).await?;
-        if self.is_suspended(flow, row.as_ref()) {
-            return Ok(false);
-        }
-        let Some((t, block)) = self.piece_trigger(flow) else {
-            return Ok(row.is_some());
-        };
-        let Some(row) = row else { return Ok(true) };
-        let now = self.store.now_ms().await?;
-        let version = self.source_version(flow, &t, &block)?;
-        if !row.is_from(&version, self.runs(&t).as_deref())
-            || row.renew_at.is_some_and(|at| at <= now)
-            || self
-                .first_call(flow)
-                .await?
-                .is_some_and(|call| call.due <= now)
-        {
-            return Ok(true);
-        }
-        // A workflow can be busy for hours. This look writes nothing.
-        let poll = row.next.is_some_and(|at| at <= now);
-        Ok(match &row.batch {
-            Some(batch) => !row.polled(batch) || !self.poll_held(flow).await?,
-            None if row.status == SourceStatus::Enabled => poll && !self.poll_held(flow).await?,
-            None => poll,
-        })
-    }
     /// Whether a poll has to wait, as in TypeScript: the workflow cannot take
     /// another run, and the position of the trigger moves with the poll.
-    async fn poll_held(&self, flow: &str) -> Result<bool> {
+    fn holds_polls(&self, pool: &Pool, flow: &str) -> bool {
         let places = self.flow(flow).map_or(1, |flow| flow.policy.places());
-        let pool = self.whole_pool().await?.1;
         let queued = pool.queued(flow);
-        Ok(pool.busy(flow).saturating_add(queued) >= places
-            || queued >= self.limits.max_queued_per_workflow
-            || pool.pending.len() >= self.limits.max_queued)
+        pool.busy(flow).saturating_add(queued) >= places
+            || self.is_full(pool, flow)
+            || pool.pending.len() >= self.limits.max_queued
+    }
+    /// Whether the line of a workflow has no place.
+    fn is_full(&self, pool: &Pool, flow: &str) -> bool {
+        pool.queued(flow) >= self.limits.max_queued_per_workflow
+    }
+    async fn poll_held(&self, flow: &str) -> Result<bool> {
+        Ok(self.holds_polls(&self.whole_pool().await?.1, flow))
     }
     /// Whether a source still has to start runs for this batch.
     pub(crate) async fn owes(&self, prefix: &str) -> Result<bool> {
@@ -931,8 +969,7 @@ impl Engine {
         self.put_source(flow, source, lease).await
     }
     async fn saturated(&self, flow: &str) -> Result<bool> {
-        let queued = self.whole_pool().await?.1.queued(flow);
-        Ok(queued >= self.limits.max_queued_per_workflow)
+        Ok(self.is_full(&self.whole_pool().await?.1, flow))
     }
     async fn poll(
         &self,

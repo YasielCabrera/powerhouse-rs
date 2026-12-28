@@ -156,6 +156,107 @@ async fn a_scheduler_without_work_leaves_the_store_alone() -> Result<()> {
     task.await?
 }
 
+/// A trigger that never finds anything.
+struct Quiet;
+#[async_trait]
+impl PieceTrigger for Quiet {
+    fn descriptor(&self) -> Value {
+        json!({"displayName":"Quiet","strategy":"POLLING"})
+    }
+    async fn run(&self, _: TriggerCall<'_>) -> std::result::Result<Vec<Value>, Failure> {
+        Ok(vec![])
+    }
+}
+/// The passes until nothing is due, and when the next one is.
+async fn rested(duty: &dyn Duty) -> Result<Next> {
+    for _ in 0..50 {
+        let next = duty.pass(&Budget::unlimited()).await?;
+        if next.at().is_none_or(|at| at > SystemTime::now()) {
+            return Ok(next);
+        }
+    }
+    anyhow::bail!("it does not end")
+}
+#[tokio::test]
+async fn a_look_does_not_read_each_trigger() -> Result<()> {
+    const PIECE: &str = "@test/quiet";
+    let mut costs = vec![];
+    for (schedules, polls) in [(1, 1), (100, 20)] {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let mut builder = Builder::new(store.clone())
+            .describe(PIECE, "1", json!({"displayName":"Quiet"}))?
+            .trigger(PIECE, "1", "look", Quiet)?;
+        for n in 0..schedules {
+            let flow = flow(&format!("timed-{n}"), hourly(), vec![step("a", "stop")])?;
+            builder = builder.workflow(flow)?;
+        }
+        for n in 0..polls {
+            let trigger = json!({"id":"t","triggerName":"look","pieceName":PIECE,
+                "pieceVersion":"1","config":{"pollEverySeconds":3600}});
+            let flow = flow(&format!("polls-{n}"), trigger, vec![step("a", "stop")])?;
+            builder = builder.workflow(flow)?;
+        }
+        let engine = builder.build()?;
+        let duties = ["workflows", "workflows/triggers"].map(|name| duty(&engine, name));
+        for duty in &duties {
+            rested(&**duty).await?;
+        }
+        store.take_reads();
+        // Something happened, but no trigger is due.
+        engine.unpark("timed-0").await?;
+        store.take_reads();
+        let mut cost = vec![];
+        for duty in &duties {
+            duty.woken().await;
+            let next = duty.pass(&Budget::unlimited()).await?;
+            let rest = next
+                .at()
+                .context("no time")?
+                .duration_since(SystemTime::now())?;
+            assert!(
+                rest > Duration::from_secs(60),
+                "{} in {rest:?}",
+                duty.name()
+            );
+            cost.push(store.take_reads());
+        }
+        costs.push(cost);
+    }
+    assert_eq!(costs[0], costs[1]);
+    Ok(())
+}
+#[tokio::test]
+async fn a_remembered_schedule_is_on_time() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let engine = engine(store.clone())?;
+    let runs = duty(&engine, "workflows");
+    rested(&*runs).await?;
+    let mut slot = store.get("workflow.schedules", "timed").await?.value;
+    let slot = slot.as_mut().context("schedule")?;
+    let due = store.now_ms().await? + 1500;
+    slot["next"] = json!(due);
+    let mut batch = Commit::default();
+    batch.put("workflow.schedules", "timed", slot.take());
+    store.commit(batch).await?;
+    // A server that starts reads it once.
+    let engine = self::engine(store.clone())?;
+    let runs = duty(&engine, "workflows");
+    for _ in 0..2 {
+        engine.unpark("many").await?;
+        runs.woken().await;
+        let next = rested(&*runs).await?.at().context("no time")?;
+        let next = next.duration_since(SystemTime::UNIX_EPOCH)?.as_millis() as u64;
+        assert!(next.abs_diff(due) < 500, "{next} is not {due}");
+        assert!(engine.list(None, 9).await?.is_empty());
+    }
+    while store.now_ms().await? <= due {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    runs.pass(&Budget::unlimited()).await?;
+    assert_eq!(engine.list(None, 9).await?.len(), 1);
+    runs.close().await
+}
+
 /// Holds each run until the test ends.
 struct Never;
 #[async_trait]
