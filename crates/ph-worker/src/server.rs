@@ -120,7 +120,7 @@ extern "C" {
     fn renewed(this: &Host) -> bool;
     /// The files of the object, if the deployment has a bucket.
     #[wasm_bindgen(method, getter)]
-    fn files(this: &Host) -> Option<Files>;
+    pub fn files(this: &Host) -> Option<Files>;
     /// The files of uploaded packages, in the same bucket.
     #[wasm_bindgen(method, getter)]
     fn uploads(this: &Host) -> Option<Files>;
@@ -137,6 +137,9 @@ extern "C" {
     /// How many objects are this server.
     #[wasm_bindgen(method, getter)]
     pub fn objects(this: &Host) -> usize;
+    /// The files of another one, if the deployment has a bucket.
+    #[wasm_bindgen(method)]
+    pub fn folder(this: &Host, object: usize) -> Option<Files>;
     /// Call [`Server::answer`] of another one.
     #[wasm_bindgen(method, catch)]
     pub async fn ask(this: &Host, object: usize, question: &str) -> Result<JsValue, JsValue>;

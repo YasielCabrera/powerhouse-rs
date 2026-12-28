@@ -201,7 +201,7 @@ fn database_name(package: &str) -> String {
     format!("{letters}_{}", &hash[..8])
 }
 /// A bundled package has this file if its own code uses `relationalDb`.
-const TABLES_LIBRARY: &str = "library/kysely.js";
+pub(crate) const TABLES_LIBRARY: &str = "library/kysely.js";
 pub(crate) fn is_postgres(url: &str) -> bool {
     url.starts_with("postgres://") || url.starts_with("postgresql://")
 }

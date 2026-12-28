@@ -1,6 +1,7 @@
 // Several objects that are one server. The Worker in front finds the object
 // with the drive of a request. It reads no query and no answer. A request that
 // names no drive goes to the first object, the home, which knows the rest.
+import { Files } from "./files.mjs";
 import * as log from "./log.mjs";
 
 /** `MOST_OBJECTS` of crates/ph-api has the same number. */
@@ -38,6 +39,10 @@ export function others(env, id, name) {
     objects: ids.length,
     /** Only an object of this deployment has this way, and no client. */
     ask: (object, question) => objects.get(ids[object]).ask(question),
+    /** The files of another object, for a drive that comes from it. */
+    folder: (object) =>
+      env.PH_ATTACHMENTS &&
+      new Files(env.PH_ATTACHMENTS, ids[object].toString()),
     send(object, url, headers, body) {
       const request = new Request(url, { method: "POST", headers, body });
       return objects.get(ids[object]).fetch(request);
@@ -60,8 +65,8 @@ const refusal = (status, code, message, headers) =>
     { status, headers },
   );
 
-/** Where drives and documents are. A document never changes its object, but
- * another one can get its slug. An object without it says so: `forget`. */
+/** Where drives and documents are. A move of a drive changes it, and another
+ * document can get a slug. An object without it says so: `isMoved`. */
 const known = new Map();
 const KNOWN = 10_000;
 
@@ -118,40 +123,59 @@ export function direct(url, ids) {
   return { object, path };
 }
 
+/** No object answers for the drive now. */
+const MOVING = "moving";
+const moving = () =>
+  refusal(
+    503,
+    "DRIVE_MOVING",
+    "The drive moves to another object of this server. Send the request again.",
+    { "retry-after": "1" },
+  );
+
+/** The number of the object that says yes, or an answer, or nothing. */
+async function find(objects, ids, name, question, has) {
+  if (known.has(name)) return known.get(name);
+  const answers = await Promise.allSettled(
+    ids.map(async (id) => has(JSON.parse(await objects.get(id).ask(question)))),
+  );
+  const found = answers.findIndex(({ value }) => value === true);
+  if (found >= 0) {
+    if (known.size >= KNOWN) known.clear();
+    known.set(name, found);
+    return found;
+  }
+  if (answers.some(({ value }) => value === MOVING)) return moving();
+  const silent = answers.find(({ reason }) => reason);
+  if (!silent) return;
+  log.error(`An object gives no answer: ${silent.reason?.message}`);
+  return refusal(
+    503,
+    "OBJECT_UNAVAILABLE",
+    "An object of this server gives no answer, and it can have the document of this request. Try again later.",
+    { "retry-after": "1" },
+  );
+}
+/** The object with this drive or document. */
+function holder(objects, ids, name) {
+  const of = { documents: [name], jobs: [], channels: [] };
+  const question = JSON.stringify({ kind: "holds", of });
+  const has = ({ documents, moving }) =>
+    documents.length > 0 || (moving?.length > 0 && MOVING);
+  return find(objects, ids, name, question, has);
+}
+
 /**
- * The number of the object for this request, or an answer. The drive of the
- * address goes into the headers, because the object checks it there.
+ * The object for this request: its number and the `name` that it has to know.
+ * Or it is an answer. The drive of the address goes into the headers, because
+ * the object checks it there.
  */
 export async function route(request, url, headers, objects, ids) {
-  const ask = async (name, question, has) => {
-    if (known.has(name)) return known.get(name);
-    const answers = await Promise.allSettled(
-      ids.map(async (id) =>
-        has(JSON.parse(await objects.get(id).ask(question))),
-      ),
-    );
-    const found = answers.findIndex(({ value }) => value);
-    if (found >= 0) {
-      if (known.size >= KNOWN) known.clear();
-      known.set(name, found);
-      return found;
-    }
-    const silent = answers.find(({ reason }) => reason);
-    if (!silent) return;
-    log.error(`An object gives no answer: ${silent.reason?.message}`);
-    return refusal(
-      503,
-      "OBJECT_UNAVAILABLE",
-      "An object of this server gives no answer, and it can have the document of this request. Try again later.",
-      { "retry-after": "1" },
-    );
-  };
+  const home = { to: HOME };
   const holding = async (name) => {
-    const of = { documents: [name], jobs: [], channels: [] };
-    const question = JSON.stringify({ kind: "holds", of });
-    const has = ({ documents }) => documents.length > 0;
-    const found = await ask(name, question, has);
-    return found ?? bucket(name, ids.length);
+    const found = await holder(objects, ids, name);
+    if (found instanceof Response) return found;
+    return { to: found ?? bucket(name, ids.length), name };
   };
 
   const { pathname, searchParams } = url;
@@ -170,13 +194,15 @@ export async function route(request, url, headers, objects, ids) {
   if (drive) return holding(decoded(drive));
   if (FILE.test(pathname)) {
     const document = searchParams.get("documentId");
-    return document ? holding(document) : HOME;
+    return document ? holding(document) : home;
   }
   const upload = UPLOAD.exec(pathname);
   if (upload?.[1]) {
     const of = decoded(upload[1]);
     const question = JSON.stringify({ kind: "upload", of });
-    return (await ask(`upload ${of}`, question, (has) => has)) ?? HOME;
+    const name = `upload ${of}`;
+    const found = await find(objects, ids, name, question, (has) => has);
+    return found instanceof Response ? found : { to: found ?? HOME };
   }
   if (upload && request.method === "POST") {
     const document = await ordered(request);
@@ -187,12 +213,16 @@ export async function route(request, url, headers, objects, ids) {
       "This server has several objects, and a file has to be in the one with its document. Name the drive in the Drive-Id header or in drive-id of the URL, or send the documentId.",
     );
   }
-  return HOME;
+  return home;
 }
 
-/** The object of this request said that it does not have what it names. */
-export function forget(url, headers) {
-  known.delete(headers.get("drive-id"));
-  known.delete(url.searchParams.get("documentId"));
-  known.delete(decoded(DRIVE.exec(url.pathname)?.[1] ?? ""));
+/** The answer if the object does not have what a request names, but another one
+ * has it now. The body of the request is gone, so the client sends it again. */
+export async function isMoved({ to, name }, status, objects, ids) {
+  if (name === undefined || (status !== 421 && status !== 404)) return;
+  known.delete(name);
+  const now = await holder(objects, ids, name);
+  if (now === undefined || now === to) return;
+  if (now instanceof Response) return now;
+  return moving();
 }

@@ -6,7 +6,7 @@ use crate::{
     failures::Failures,
     late::Late,
     package_http,
-    provision::Provision,
+    provision::{Provision, TABLES_LIBRARY},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use ph_api::{self as api, Api, Host, ModelGraph, Subgraph};
@@ -70,6 +70,8 @@ struct Running {
     http: Arc<package_http::Catalog>,
     service: Supervisor,
     runners: Vec<Runner>,
+    /// Its code can use tables.
+    has_tables: bool,
     nodes: Vec<Node>,
     graphs: Vec<NodeGraph>,
     names: BTreeSet<String>,
@@ -83,6 +85,7 @@ impl Running {
             http: Default::default(),
             service: Supervisor::on(background).held(),
             runners: vec![],
+            has_tables: false,
             nodes: vec![],
             graphs: vec![],
             names: Default::default(),
@@ -186,6 +189,23 @@ impl Packages {
                 .map_or_else(Vec::new, |p| p.runners())
         }
     }
+    /// A package whose processors keep tables about this drive.
+    pub async fn tables_of_drive(&self, drive: &str) -> Result<Option<String>> {
+        let runners: Vec<_> = {
+            let active = self.active();
+            let active = active.iter().filter(|(_, running)| running.has_tables);
+            let active = active.map(|(name, running)| (name.clone(), running.runners.clone()));
+            active.collect()
+        };
+        for (name, runners) in runners {
+            for runner in runners {
+                if runner.serves_drive(drive).await? {
+                    return Ok(Some(name));
+                }
+            }
+        }
+        Ok(None)
+    }
     pub fn runners(&self) -> Vec<Runner> {
         self.active()
             .values()
@@ -255,6 +275,7 @@ impl Packages {
         let host = &self.0.host;
         let shared = self.0.reactor.store().shared().is_some();
         let mut running = Running::new(self.0.provision.background.clone());
+        running.has_tables = package.bytes(TABLES_LIBRARY).is_ok();
         for export in started {
             match export {
                 Export::Graph(_, Ok(graph)) => running.graphs.push(graph),
