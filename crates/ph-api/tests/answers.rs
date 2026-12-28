@@ -143,6 +143,45 @@ async fn an_invalid_request_has_a_standard_code_on_every_transport() -> Result<(
     server.stop().await
 }
 
+/// An Apollo client sends only the hash first. After this answer it sends the
+/// text, and no hash any more.
+#[tokio::test]
+async fn a_client_learns_on_every_transport_to_send_the_text_of_a_query() -> Result<()> {
+    let (server, url) = open().await?;
+    let client = reqwest::Client::new();
+    let extensions = json!({"persistedQuery":{"version":1,"sha256Hash":"ab".repeat(32)}});
+    let request = json!({"variables":{},"extensions":extensions});
+    let expected = (
+        "PERSISTED_QUERY_NOT_SUPPORTED".to_owned(),
+        "PersistedQueryNotSupported".to_owned(),
+    );
+    let parameters = [("extensions", extensions.to_string())];
+    let (get, post) = (client.get(&url).query(&parameters), client.post(&url));
+    for asked in [get, post.json(&request)] {
+        let response = asked.send().await?;
+        assert_eq!(response.status(), 200);
+        assert_eq!(first(&response.json().await?), expected);
+    }
+    let events = format!("{url}/stream");
+    let (get, post) = (client.get(&events).query(&parameters), client.post(&events));
+    for asked in [get, post.json(&request)] {
+        let asked = asked.header("accept", "text/event-stream");
+        let text = asked.send().await?.text().await?;
+        let data = text.lines().find_map(|line| line.strip_prefix("data: "));
+        let event = serde_json::from_str(data.context("no event")?)?;
+        assert_eq!(first(&event), expected);
+    }
+    assert_eq!(first(&websocket(&url, &request).await?), expected);
+    // With the text, the hash changes nothing.
+    let whole = json!({"query":"{__typename}","extensions":extensions});
+    let answer: Value = client.post(&url).json(&whole).send().await?.json().await?;
+    assert_eq!(answer["data"]["__typename"], "Query");
+    // Without both, it is a mistake as before.
+    let response = client.post(&url).json(&json!({})).send().await?;
+    assert_eq!(response.status(), 400);
+    server.stop().await
+}
+
 #[tokio::test]
 async fn variables_are_checked_before_a_resolver_runs() -> Result<()> {
     let api = api()?;

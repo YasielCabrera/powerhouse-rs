@@ -13,7 +13,7 @@ mod stream;
 mod trace;
 #[cfg(feature = "native")]
 mod websocket;
-use crate::{Api, Request};
+use crate::{Api, Request, text::has_only_hash};
 use anyhow::{Context, Result};
 use async_graphql::http::{GraphiQLSource, graphiql_plugin_explorer};
 use axum::{
@@ -665,7 +665,10 @@ impl<S: Send + Sync> axum::extract::FromRequest<S> for Asked {
     async fn from_request(request: axum::extract::Request, state: &S) -> Result<Self, Response> {
         use axum::extract::rejection::JsonRejection;
         match Json::<Request>::from_request(request, state).await {
-            Ok(Json(request)) if request.query.is_empty() => Err(no_query()),
+            // The parser of the query answers a hash.
+            Ok(Json(request)) if request.query.is_empty() && !has_only_hash(&request) => {
+                Err(no_query())
+            }
             Ok(Json(request)) => Ok(Self(request)),
             Err(JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_)) => {
                 Err(no_query())
