@@ -91,9 +91,12 @@ impl SyncManager {
         if ch.staged > 0 {
             self.staged(&ch, &mut mail.incoming).await?;
         }
+        let mut behind = true;
         if documents.is_none() {
             // Nothing saves this copy, so the channel stays as it is.
-            self.derive_pending(&mut ch).await?;
+            let head = self.derive_pending(&mut ch).await?;
+            // With room in the queue, this found every operation.
+            behind = ch.progress.scanned < head;
         }
         let letters = ch.dead_letters.iter().map(|d| &d.document_id);
         // Only a limited number of dead letters is kept.
@@ -115,7 +118,8 @@ impl SyncManager {
         }
         for id in ids {
             known.insert(id.clone());
-            if !mail.outgoing.contains(id) && self.unsent(&ch, id).await? {
+            let open = behind || ch.catch_up.contains_key(id);
+            if open && !mail.outgoing.contains(id) && self.unsent(&ch, id).await? {
                 mail.outgoing.insert(id.clone());
             }
         }

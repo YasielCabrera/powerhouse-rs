@@ -106,6 +106,41 @@ async fn an_edit_is_outgoing_until_the_peer_confirmed_it() -> Result<()> {
     Ok(())
 }
 
+/// A list of all documents asks for the status of each of them.
+#[tokio::test]
+async fn synced_documents_need_no_look_at_their_logs() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let (client, sync) = (Client::new(reactor.clone()), SyncManager::new(reactor));
+    let (_host, server) = app()?;
+    let peer = server.peer(Subject::default());
+    let (drive, sprint) = drive(&client).await?;
+    let space = client.drive(&drive);
+    for n in 0..200 {
+        let name = format!("Sprint {n}");
+        space.create(ph_examples::SPRINT, &name, None).await?;
+    }
+    let remote = Remote::drive(NAME, &drive.document_id);
+    sync.sync(&remote, &peer, TIME).await?;
+    store.take_logs();
+    let all = sync.statuses(&[NAME.into()]).await?;
+    assert_eq!(all.len(), 202);
+    assert!(all.values().all(|status| *status == Synced));
+    assert_eq!(store.take_logs(), [""; 0]);
+
+    goal(&client, &sprint, "Next").await?;
+    store.take_logs();
+    let all = sync.statuses(&[NAME.into()]).await?;
+    assert_eq!(store.take_logs(), [""; 0]);
+    assert_eq!(all[&sprint.document_id], Outgoing);
+    assert_eq!(
+        all.values().filter(|status| **status == Synced).count(),
+        201
+    );
+    Ok(())
+}
+
 /// A window shows some documents of a large drive, and asks again after each
 /// edit.
 #[tokio::test]
