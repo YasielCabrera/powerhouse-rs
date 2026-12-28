@@ -1,25 +1,23 @@
 //! Documents whose signer nobody could check, because the service that knows
 //! the accounts did not answer. Only these documents wait, and the channel
 //! tries them again by itself: soon at first, and then less often.
-use crate::{
-    Channel, Role, SyncManager,
-    moves::door,
-    quarantine::{Quarantine, temporary},
-};
+use crate::{Channel, Role, SyncManager, moves::door, quarantine::temporary};
 use anyhow::Result;
-use ph_reactor::UnknownSigner;
+use ph_reactor::{Answers, Questions, UnknownSigner};
 use ph_rt::time::{Duration, SystemTime, UNIX_EPOCH};
 use ph_store::Commit;
 use ph_wire::{parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::sync::Notify;
 
 /// The longest pause between two questions about a signer.
 const MOST_SECONDS: i64 = 300;
+/// The shortest one, in milliseconds.
+const SHORTEST: i64 = 1000;
 /// The most documents that one step tries.
 const DOCUMENTS: usize = 32;
 
@@ -33,17 +31,29 @@ pub(crate) struct Unchecked {
     next_attempt: i64,
 }
 impl Unchecked {
+    fn new(signer: String, attempts: u32, now: i64) -> Self {
+        let seconds = (1_i64 << attempts.saturating_sub(1).min(10)).min(MOST_SECONDS);
+        Self {
+            signer,
+            attempts,
+            next_attempt: now + seconds * SHORTEST,
+        }
+    }
     /// `last` is what the document had before this failure.
     pub fn after(error: &anyhow::Error, last: Option<&Self>) -> Result<Option<Self>> {
-        let Some(UnknownSigner(signer)) = error.downcast_ref() else {
+        let Some(UnknownSigner { signer, asked }) = error.downcast_ref() else {
             return Ok(None);
         };
-        let attempts = last.map_or(0, |last| last.attempts) + 1;
-        let seconds = (1_i64 << (attempts - 1).min(10)).min(MOST_SECONDS);
-        Ok(Some(Self {
-            signer: signer.clone(),
-            attempts,
-            next_attempt: now()? + seconds * 1000,
+        let last = last.filter(|last| last.signer == *signer);
+        let attempts = last.map_or(0, |last| last.attempts);
+        let (signer, now) = (signer.clone(), now()?);
+        Ok(Some(match asked {
+            true => Self::new(signer, attempts + 1, now),
+            false => Self {
+                signer,
+                attempts,
+                next_attempt: now,
+            },
         }))
     }
 }
@@ -93,69 +103,154 @@ impl Timers {
 }
 
 impl Channel {
-    fn signer(&self, id: &str) -> Option<String> {
+    /// The signer that this document waits for.
+    pub(crate) fn unknown_signer(&self, id: &str) -> Option<&str> {
         let unchecked = self.quarantined.get(id)?.unchecked.as_ref()?;
-        Some(unchecked.signer.clone())
+        Some(&unchecked.signer)
     }
-    /// One question is enough for all documents of a signer. `id` just had its
-    /// attempt. Returns whether there was no answer.
-    fn share_answer(&mut self, signer: &str, id: &str) -> bool {
-        let tried = self.quarantined.get(id);
-        let tried = tried.and_then(|entry| entry.unchecked.clone());
-        let tried = tried.filter(|unchecked| unchecked.signer == signer);
+    fn unchecked(&mut self) -> impl Iterator<Item = &mut Unchecked> {
         let waiting = self.quarantined.values_mut();
-        let waiting = waiting.filter_map(|entry| entry.unchecked.as_mut());
-        for other in waiting.filter(|other| other.signer == signer) {
-            match &tried {
-                Some(tried) => other.clone_from(tried),
-                None => other.next_attempt = 0,
+        waiting.filter_map(|entry| entry.unchecked.as_mut())
+    }
+    /// Ask about all signers at the next opportunity. The pauses after it go on
+    /// from the last one, because a host can start often during an outage.
+    pub(crate) fn ask_soon(&mut self) -> Result<()> {
+        let now = now()?;
+        for unchecked in self.unchecked() {
+            unchecked.next_attempt = now;
+        }
+        Ok(())
+    }
+    /// The next pauses begin with the shortest one.
+    pub(crate) fn forget_attempts(&mut self) {
+        for unchecked in self.unchecked() {
+            unchecked.attempts = 0;
+        }
+    }
+    /// None of these documents is due again at once.
+    fn pause(&mut self, ids: &[String]) -> Result<()> {
+        let soonest = now()? + SHORTEST;
+        for id in ids {
+            let entry = self.quarantined.get_mut(id);
+            if let Some(unchecked) = entry.and_then(|entry| entry.unchecked.as_mut()) {
+                unchecked.next_attempt = unchecked.next_attempt.max(soonest);
             }
         }
-        tried.is_some()
+        Ok(())
+    }
+    /// The documents whose time has come. The first one waits the longest.
+    fn due(&self, most: usize) -> Result<Vec<String>> {
+        let now = now()?;
+        let waiting = self.quarantined.iter().filter_map(|(id, entry)| {
+            let at = entry.unchecked.as_ref()?.next_attempt;
+            (at <= now).then_some((at, id))
+        });
+        let mut waiting: Vec<_> = waiting.collect();
+        waiting.sort();
+        let waiting = waiting.into_iter().take(most);
+        Ok(waiting.map(|(_, id)| id.clone()).collect())
+    }
+    /// One question is enough for all documents of a signer.
+    fn note_answers(&mut self, answers: &Answers) -> Result<()> {
+        let now = now()?;
+        let mut attempts = BTreeMap::<String, u32>::new();
+        for unchecked in self.unchecked() {
+            let most = attempts.entry(unchecked.signer.clone()).or_default();
+            *most = unchecked.attempts.max(*most);
+        }
+        for unchecked in self.unchecked() {
+            match answers.is_silent(&unchecked.signer) {
+                Some(true) => {
+                    let signer = std::mem::take(&mut unchecked.signer);
+                    let attempts = attempts.get(&signer).copied().unwrap_or_default();
+                    *unchecked = Unchecked::new(signer, attempts + 1, now);
+                }
+                Some(false) => unchecked.next_attempt = now,
+                None => {}
+            }
+        }
+        Ok(())
     }
 }
 
 impl SyncManager {
-    /// Try these waiting documents again. Returns how many of them go on.
-    pub(crate) async fn retry_each(&self, ch: &mut Channel, ids: Vec<String>) -> Result<usize> {
-        let (mut count, mut silent) = (0, BTreeSet::new());
+    /// Ask about the signers of these documents. The channel does not have to
+    /// be locked for it, because a service can take long to answer.
+    pub(crate) async fn ask(&self, ch: &Channel, ids: &[String]) -> Result<Answers> {
+        let mut questions = Questions::default();
+        let (mut waited, mut others) = (vec![], vec![]);
         for id in ids {
-            let signer = ch.signer(&id);
-            if signer.as_ref().is_some_and(|s| silent.contains(s)) {
+            let Some(signer) = ch.unknown_signer(id) else {
                 continue;
-            }
-            let done = self.release(ch, &id, &mut Default::default()).await?;
-            count += usize::from(done);
-            if let Some(signer) = signer
-                && ch.share_answer(&signer, &id)
-            {
-                silent.insert(signer);
+            };
+            let (mut after, mut signers) = (None, Vec::<String>::new());
+            // Rows before those of the signer can wait for another reason.
+            while let Some((key, rows)) = self.next_part(ch, id, after.as_deref()).await? {
+                for row in &rows {
+                    let other = questions.add(&row.operation.action)?;
+                    signers.extend(other.filter(|other| !signers.contains(other)));
+                }
+                if signers.iter().any(|other| other == signer) {
+                    waited.push(signer.to_owned());
+                    others.push(signers);
+                    break;
+                }
+                after = Some(key);
             }
         }
-        Ok(count)
+        // First the signers that the documents wait for, so each step gives
+        // every one of them an answer or a pause.
+        let mut answers = Answers::default();
+        self.reactor
+            .ask(&waited, &mut questions, &mut answers)
+            .await;
+        // The rows run together. An answer about one signer helps only with the
+        // answers about the others, which nobody keeps for the next step.
+        let others = waited.iter().zip(others);
+        let others = others.filter(|(signer, _)| answers.is_silent(signer) == Some(false));
+        let others: Vec<_> = others.flat_map(|(_, signers)| signers).collect();
+        self.reactor
+            .ask(&others, &mut questions, &mut answers)
+            .await;
+        Ok(answers)
     }
-    /// Ask again about the signers whose time has come. Returns the number of
-    /// documents that waited for it.
-    pub(crate) async fn retry_due(&self, ch: &mut Channel, most: usize) -> Result<usize> {
-        let now = now()?;
-        let due = |entry: &Quarantine| {
-            let unchecked = entry.unchecked.as_ref();
-            unchecked.is_some_and(|unchecked| unchecked.next_attempt <= now)
-        };
-        let waiting = ch.quarantined.iter().filter(|(_, entry)| due(entry));
-        let ids: Vec<_> = waiting.map(|(id, _)| id.clone()).take(most).collect();
-        if ids.is_empty() {
-            return Ok(0);
+    /// Try these documents again with the answers, and ask nobody.
+    async fn retry_answered(
+        &self,
+        ch: &mut Channel,
+        ids: &[String],
+        answers: &Answers,
+    ) -> Result<()> {
+        ch.note_answers(answers)?;
+        // Then nobody asked about some of the signers.
+        let away = answers.has_silence();
+        for id in ids {
+            let signer = ch.unknown_signer(id);
+            if signer.is_some_and(|signer| !answers.is_silent(signer).unwrap_or(away)) {
+                self.release(ch, id, Some(answers), &mut Default::default())
+                    .await?;
+            }
         }
-        let tried = ids.len();
-        self.retry_each(ch, ids).await?;
-        self.save(ch, Commit::default()).await?;
-        Ok(tried)
+        if away {
+            ch.pause(ids)?;
+        }
+        self.save(ch, Commit::default()).await
+    }
+    /// Ask again about the signers whose time has come, for a caller that has
+    /// the channel for itself.
+    pub(crate) async fn retry_due(&self, ch: &mut Channel) -> Result<()> {
+        let ids = ch.due(usize::MAX)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let answers = self.ask(ch, &ids).await?;
+        self.retry_answered(ch, &ids, &answers).await
     }
     /// Try some of the documents whose signer nobody could check, if it is time
     /// for it. Returns how many, or `None` if nothing is due. The host calls
     /// this again at [`SyncManager::next_retry`], and after
-    /// [`SyncManager::retry_waits`].
+    /// [`SyncManager::retry_waits`]. The channel stays free for its peer while
+    /// this waits for an answer.
     pub async fn retry_step(&self) -> Result<Option<usize>> {
         let Some((key, role, id, at)) = self.timers.first() else {
             return Ok(None);
@@ -163,20 +258,26 @@ impl SyncManager {
         if at > now()? {
             return Ok(None);
         }
-        let _guard = self.lock(&key).await;
         let result = async {
-            let (_, Some(mut ch)) = self.maybe(role, &id).await? else {
+            let (_, Some(ch)) = self.maybe(role, &id).await? else {
                 self.timers.forget(&key);
                 return Ok::<_, anyhow::Error>(0);
             };
-            let _entering = self.reactor.enter([door(&ch.drive)])?;
-            let tried = self.retry_due(&mut ch, DOCUMENTS).await?;
-            if tried > 0 {
-                return Ok(tried);
+            let ids = ch.due(DOCUMENTS)?;
+            let answers = self.ask(&ch, &ids).await?;
+            let _guard = self.lock(&key).await;
+            let (_, Some(mut ch)) = self.maybe(role, &id).await? else {
+                self.timers.forget(&key);
+                return Ok(0);
+            };
+            if ids.is_empty() {
+                // Something else moved the time.
+                self.timers.note(&ch);
+                return Ok(0);
             }
-            // Something else moved the time.
-            self.timers.note(&ch);
-            Ok(0)
+            let _entering = self.reactor.enter([door(&ch.drive)])?;
+            self.retry_answered(&mut ch, &ids, &answers).await?;
+            Ok(ids.len())
         };
         match result.await {
             Ok(tried) => return Ok(Some(tried)),
@@ -203,5 +304,66 @@ impl SyncManager {
     /// Ends when a document has an earlier time than all others had.
     pub async fn retry_waits(&self) {
         self.timers.news.notified().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    fn failure(signer: &str, asked: bool) -> anyhow::Error {
+        let signer = signer.to_owned();
+        anyhow!("away").context(UnknownSigner { signer, asked })
+    }
+
+    #[test]
+    fn each_signer_begins_with_the_shortest_pause() -> Result<()> {
+        let mut last = None;
+        let mut next = |signer: &str, asked| -> Result<_> {
+            let before = now()?;
+            last = Unchecked::after(&failure(signer, asked), last.as_ref())?;
+            let next = last.as_ref().expect("a signer without an answer");
+            let pause = next.next_attempt - before;
+            Ok((next.attempts, pause / 1000))
+        };
+        assert_eq!(next("a", true)?.0, 1);
+        assert_eq!(next("a", true)?.0, 2);
+        let (attempts, pause) = next("a", true)?;
+        assert!(attempts == 3 && pause >= 4);
+        // A turn without a question does not count.
+        assert_eq!(next("a", false)?.0, 3);
+        assert_eq!(next("b", true)?.0, 1);
+        assert_eq!(Unchecked::new("a".into(), 99, 0).next_attempt, 300_000);
+        Ok(())
+    }
+
+    #[test]
+    fn an_outage_does_not_hide_a_refusal() -> Result<()> {
+        let touch = serde_json::from_value(serde_json::json!({
+            "id": "a", "name": "a", "collectionId": "drive.main.d",
+            "filter": {"documentId": [], "scope": [], "branch": "main"},
+            "sinceTimestampUtcMs": "0", "manifest": null,
+        }))?;
+        let mut channel = Channel::new(Role::Serve, &touch, Default::default())?;
+        let mut add = |document: usize, error: String| {
+            channel.add_letter(crate::DeadLetter {
+                document_id: document.to_string(),
+                branch: "main".into(),
+                scopes: vec![],
+                error_type: "UNCLASSIFIED".into(),
+                error,
+                job_id: document.to_string(),
+                operation_count: 1,
+            });
+            channel.dead_letters.len()
+        };
+        let away = ph_wire::Fault::TRUST_UNAVAILABLE;
+        for document in 0..150 {
+            add(document, away.to_string());
+        }
+        assert_eq!(add(200, "refused".into()), 101);
+        assert_eq!(add(201, away.to_string()), 101);
+        Ok(())
     }
 }

@@ -30,6 +30,14 @@ impl SyncManager {
                     channel.name
                 ))
             );
+            let mut waiting = channel.quarantined.values();
+            ensure!(
+                waiting.all(|entry| entry.unchecked.is_none()),
+                Fault::BAD_USER_INPUT.because(format!(
+                    "The server cannot check now who signed some operations of the sync peer {}. They wait here and go on by themselves when the sign-in service answers. Move the drive after that.",
+                    channel.name
+                ))
+            );
             ensure!(
                 channel.quarantined.is_empty(),
                 Fault::BAD_USER_INPUT.because(format!(

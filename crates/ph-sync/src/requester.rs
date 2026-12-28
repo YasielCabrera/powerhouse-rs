@@ -494,7 +494,7 @@ impl SyncManager {
         let started = Instant::now();
         self.settle(&mut ch, false).await?;
         // An app without a server has no other time for this.
-        self.retry_due(&mut ch, usize::MAX).await?;
+        self.retry_due(&mut ch).await?;
         // An error below leaves no session, so the next exchange begins with a
         // touch.
         let mut session = self.end_session(&remote.id).filter(|_| !restored);

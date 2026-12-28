@@ -51,7 +51,9 @@ impl SyncManager {
                     Remedy::Apply if !retry => self.skip(&mut ch, document).await?,
                     Remedy::Apply => {
                         let mut read = Default::default();
-                        if !self.release(&mut ch, document, &mut read).await? {
+                        let asked = self.ask(&ch, &[document.to_owned()]).await?;
+                        let asked = ch.unknown_signer(document).map(|_| &asked);
+                        if !self.release(&mut ch, document, asked, &mut read).await? {
                             let letter =
                                 ch.dead_letters.iter().rfind(|d| d.document_id == document);
                             let reason = letter.map_or("unknown", |d| d.error.as_str());

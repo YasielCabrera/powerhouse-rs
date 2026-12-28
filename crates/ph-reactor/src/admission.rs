@@ -10,12 +10,20 @@ use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, Weight, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 /// Implementations look up independent evidence, not an address asserted by
 /// the signer. Failure in strict mode blocks admission before any mutation.
 #[async_trait::async_trait]
 pub trait SignerTrust: Send + Sync {
     async fn authorize(&self, action: &Action) -> Result<Option<String>>;
+    /// The same answer, if the host has it without a question to a service.
+    fn known(&self, _action: &Action) -> Option<Result<Option<String>>> {
+        None
+    }
     /// Whether the host calls [`Reactor::name_signers`] for the documents in
     /// [`Reactor::unnamed`]. Then the reactor asks only about documents with a
     /// permission policy, and lists those with a signer that has no account. An
@@ -147,9 +155,11 @@ fn check_created_id(key: &DocumentKey, action: &Action) -> Result<(), SignatureE
 struct Stored(crate::execution::Log);
 /// What the trust checks of one request already used.
 #[derive(Default)]
-struct Checks {
+struct Checks<'a> {
     /// The caller tries again by itself, so each signer gets one question.
     once: bool,
+    /// The only answers that such a caller wants to use.
+    answers: Option<&'a Answers>,
     stored: Option<Stored>,
     /// The time that failed attempts and the pauses after them took.
     lost: std::time::Duration,
@@ -160,21 +170,83 @@ const FIRST_TRUST_PAUSE: u32 = 100;
 /// a [`Fault::TRUST_UNAVAILABLE`]. Another document of the same signer has the
 /// same value, which names no key and no account.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnknownSigner(pub String);
+pub struct UnknownSigner {
+    pub signer: String,
+    /// False if nobody asked, because another signer had no answer.
+    pub asked: bool,
+}
 impl std::fmt::Display for UnknownSigner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("no answer about the signer")
     }
 }
-impl UnknownSigner {
-    fn about(action: &Action) -> Result<Self> {
-        let signer = action.context.as_ref().map(|context| &context["signer"]);
-        let user = signer.map(|signer| &signer["user"]);
-        Ok(Self(ph_wire::digest(&json!([action.signer_key(), user]))?))
+fn signer_of(action: &Action) -> Result<String> {
+    let signer = action.context.as_ref().map(|context| &context["signer"]);
+    let user = signer.map(|signer| &signer["user"]);
+    ph_wire::digest(&json!([action.signer_key(), user]))
+}
+/// Whether the host could not answer now. Any other error is a refusal.
+fn is_unanswered(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        None | Some(IdentityError::Unavailable)
+    )
+}
+
+/// The signers that [`Reactor::ask`] asks about.
+#[derive(Debug, Default)]
+pub struct Questions(BTreeMap<String, Action>);
+impl Questions {
+    /// Returns the signer of this action, as in [`UnknownSigner`]. `None` if
+    /// the action has a delegation, because nobody has to ask then.
+    pub fn add(&mut self, action: &Action) -> Result<Option<String>> {
+        let delegation = ph_identity::verify_delegated_action(&json!(action), None);
+        if matches!(delegation, Ok(Some(_))) {
+            return Ok(None);
+        }
+        let signer = signer_of(action)?;
+        let known = self.0.entry(signer.clone());
+        known.or_insert_with(|| action.clone());
+        Ok(Some(signer))
     }
 }
+/// What the host said about some signers.
+#[derive(Debug, Default)]
+pub struct Answers(BTreeMap<String, Answer>);
+#[derive(Debug)]
+enum Answer {
+    Account(Option<String>),
+    Refused,
+    Silent,
+}
+impl Answers {
+    /// Whether the host could not answer about this signer. `None` if nobody
+    /// asked.
+    pub fn is_silent(&self, signer: &str) -> Option<bool> {
+        let answer = self.0.get(signer)?;
+        Some(matches!(answer, Answer::Silent))
+    }
+    /// Whether there was a signer about whom the host could not answer. Others
+    /// can have no question because of it.
+    pub fn has_silence(&self) -> bool {
+        let mut answers = self.0.values();
+        answers.any(|answer| matches!(answer, Answer::Silent))
+    }
+    fn get(&self, signer: &str) -> Option<Result<Option<String>>> {
+        Some(match self.0.get(signer)? {
+            Answer::Account(account) => Ok(account.clone()),
+            Answer::Refused => Err(IdentityError::NotAdmitted.into()),
+            Answer::Silent => Err(IdentityError::Unavailable.into()),
+        })
+    }
+}
+/// How many questions [`Reactor::ask`] has open at the same time.
+const SIDE_BY_SIDE: usize = 16;
+/// How often `trust_retry` fits into the time in which [`Reactor::ingest`] asks
+/// nobody after a question without an answer.
+const QUIET: u32 = 15;
 /// The signers whose last question had no answer, and when that was.
-pub(crate) type Silent = std::sync::Mutex<std::collections::BTreeMap<String, Instant>>;
+pub(crate) type Silent = Mutex<BTreeMap<String, Instant>>;
 
 impl Stored {
     fn accepted(&self, key: &DocumentKey, action: &Action) -> Option<Option<String>> {
@@ -259,7 +331,7 @@ impl Reactor {
         key: &DocumentKey,
         action: &Action,
         peer: bool,
-        checks: &mut Checks,
+        checks: &mut Checks<'_>,
     ) -> Result<Option<String>> {
         let Some(trust) = &self.0.trust else {
             return Ok(None);
@@ -272,36 +344,27 @@ impl Reactor {
         }
         // A host that asks again by itself also knows whom to ask about.
         let once = checks.once && !trust.asks_again();
-        let signer = once.then(|| UnknownSigner::about(action)).transpose()?;
+        let signer = once.then(|| signer_of(action)).transpose()?;
         let mut pause = FIRST_TRUST_PAUSE;
         loop {
             let started = Instant::now();
-            let silent = signer.as_ref().is_some_and(|signer| self.is_silent(signer));
-            let answer = match silent {
-                true => Err(IdentityError::Unavailable.into()),
-                false => trust.authorize(action).await,
+            let answer = match &signer {
+                Some(signer) => self.ask_once(action, signer, checks.answers).await,
+                None => Some(trust.authorize(action).await),
             };
+            let asked = answer.is_some();
             let error = match answer {
-                Ok(address) => return Ok(address),
-                Err(error) => error,
+                Some(Ok(address)) => return Ok(address),
+                Some(Err(error)) => error,
+                None => IdentityError::Unavailable.into(),
             };
-            let unanswered = matches!(
-                error.downcast_ref(),
-                None | Some(IdentityError::Unavailable)
-            );
-            if let Some(signer) = &signer
-                && unanswered
-                && !silent
-            {
-                self.note_silent(signer);
-            }
             if peer && checks.stored.is_none() {
                 checks.stored = Some(self.stored(key).await?);
                 if let Some(address) = known(&checks.stored) {
                     return Ok(address);
                 }
             }
-            if !unanswered {
+            if !is_unanswered(&error) {
                 let reason = "has a key that may not sign as its account";
                 let refused = unauthorized(key, action, reason);
                 return Err(self.refuse_signature(key, action, peer, refused));
@@ -314,16 +377,15 @@ impl Reactor {
             }
             checks.lost += started.elapsed();
             if signer.is_some() || checks.lost >= self.config().trust_retry {
-                // One line is enough for all documents of a signer.
-                if !silent {
-                    tracing::warn!(
-                        document = key.document_id,
-                        "the signer of a write cannot be checked: {error:#}"
-                    );
-                }
                 let error = match signer {
-                    Some(signer) => error.context(signer),
-                    None => error,
+                    Some(signer) => error.context(UnknownSigner { signer, asked }),
+                    None => {
+                        tracing::warn!(
+                            document = key.document_id,
+                            "the signer of a write cannot be checked: {error:#}"
+                        );
+                        error
+                    }
                 };
                 let text = "The server cannot check the signer now. Try again later.";
                 return Err(error.context(Fault::TRUST_UNAVAILABLE.because(text)));
@@ -335,19 +397,105 @@ impl Reactor {
         }
     }
 
-    /// Whether somebody just asked about this signer for another document.
-    fn is_silent(&self, UnknownSigner(signer): &UnknownSigner) -> bool {
-        let silent = self.0.silent.lock();
-        let silent = silent.unwrap_or_else(std::sync::PoisonError::into_inner);
-        let asked = silent.get(signer);
-        asked.is_some_and(|asked| asked.elapsed() < self.config().trust_retry)
+    /// The answer for a caller that tries again by itself, or `None` if nobody
+    /// asked. Such a caller can hold up others, so it waits for a service that
+    /// is away only once, and not for each signer.
+    async fn ask_once(
+        &self,
+        action: &Action,
+        signer: &str,
+        answers: Option<&Answers>,
+    ) -> Option<Result<Option<String>>> {
+        let trust = self.0.trust.as_ref()?;
+        if let Some(known) = trust.known(action) {
+            return Some(known);
+        }
+        if let Some(answers) = answers {
+            return answers.get(signer);
+        }
+        match self.last_silence(signer) {
+            Some(true) => return Some(Err(IdentityError::Unavailable.into())),
+            Some(false) => return None,
+            None => {}
+        }
+        let answer = trust.authorize(action).await;
+        if let Err(error) = &answer
+            && is_unanswered(error)
+        {
+            self.note_silence(signer, error);
+        }
+        Some(answer)
     }
-    fn note_silent(&self, UnknownSigner(signer): &UnknownSigner) {
+    /// Ask about these signers in their order, some of them at the same time,
+    /// for [`Reactor::ingest_with`]. After a question without an answer no
+    /// others begin, so a service that is away holds this up only once. Each
+    /// question leaves `questions`, so nobody asks it twice.
+    pub async fn ask(&self, signers: &[String], questions: &mut Questions, answers: &mut Answers) {
+        let Some(trust) = &self.0.trust else {
+            return;
+        };
+        let mut signers = signers.iter();
+        loop {
+            let next = signers.by_ref();
+            let next = next.filter_map(|signer| questions.0.remove_entry(signer));
+            let next: Vec<_> = next.take(SIDE_BY_SIDE).collect();
+            if next.is_empty() {
+                return;
+            }
+            let mut round = vec![];
+            for (signer, action) in next {
+                let (trust, recent) = (trust.clone(), self.is_silent(&signer));
+                round.push(async move {
+                    let answer = match trust.known(&action) {
+                        Some(known) => Some(known),
+                        None if recent => None,
+                        None => Some(trust.authorize(&action).await),
+                    };
+                    (signer, answer)
+                });
+            }
+            let mut silent = false;
+            for (signer, answer) in futures::future::join_all(round).await {
+                let answer = match answer {
+                    Some(Ok(account)) => Answer::Account(account),
+                    Some(Err(error)) if is_unanswered(&error) => {
+                        self.note_silence(&signer, &error);
+                        Answer::Silent
+                    }
+                    Some(Err(_)) => Answer::Refused,
+                    None => Answer::Silent,
+                };
+                silent |= matches!(answer, Answer::Silent);
+                answers.0.insert(signer, answer);
+            }
+            if silent {
+                return;
+            }
+            // The service is back.
+            self.silences().clear();
+        }
+    }
+    fn silences(&self) -> MutexGuard<'_, BTreeMap<String, Instant>> {
+        let silences = self.0.silent.lock();
+        silences.unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Whether somebody just asked about this signer.
+    fn is_silent(&self, signer: &str) -> bool {
         let limit = self.config().trust_retry;
-        let silent = self.0.silent.lock();
-        let mut silent = silent.unwrap_or_else(std::sync::PoisonError::into_inner);
-        silent.retain(|_, asked| asked.elapsed() < limit);
-        silent.insert(signer.clone(), Instant::now());
+        let silences = self.silences();
+        silences.get(signer).is_some_and(|at| at.elapsed() < limit)
+    }
+    /// Whether the last question without an answer was about this signer. `None`
+    /// if there was none for a while.
+    fn last_silence(&self, signer: &str) -> Option<bool> {
+        let limit = self.config().trust_retry.saturating_mul(QUIET);
+        let mut silences = self.silences();
+        silences.retain(|_, at| at.elapsed() < limit);
+        (!silences.is_empty()).then(|| silences.contains_key(signer))
+    }
+    fn note_silence(&self, signer: &str, error: &anyhow::Error) {
+        tracing::warn!("the signer of received operations cannot be checked: {error:#}");
+        self.silences().insert(signer.to_owned(), Instant::now());
     }
 
     async fn stored(&self, key: &DocumentKey) -> Result<Stored> {
@@ -500,8 +648,17 @@ impl Reactor {
 
     /// Apply operations that a peer sent. Without an answer about a signer this
     /// fails at once with [`UnknownSigner`], because the peer or its channel tries
-    /// again. For a moment, no other call asks about the same signer.
+    /// again. For a while, no other call asks a question then.
     pub async fn ingest(&self, peer: &str, rows: &[Row]) -> Result<Job> {
+        self.ingest_with(peer, rows, None).await
+    }
+    /// The same with the answers of [`Reactor::ask`]. This asks nobody then.
+    pub async fn ingest_with(
+        &self,
+        peer: &str,
+        rows: &[Row],
+        answers: Option<&Answers>,
+    ) -> Result<Job> {
         ph_wire::validate_name(peer)?;
         let first = rows.first().context("missing incoming operations")?;
         let key = first.context.key();
@@ -523,6 +680,7 @@ impl Reactor {
         };
         let checks = Checks {
             once: true,
+            answers,
             ..Checks::default()
         };
         let input = self.prepare_with(&key, actions, admission, checks).await?;
@@ -545,7 +703,7 @@ impl Reactor {
         key: &DocumentKey,
         mut actions: Vec<Action>,
         admission: Admission,
-        mut checks: Checks,
+        mut checks: Checks<'_>,
     ) -> Result<Input> {
         key.validate()?;
         ensure!(

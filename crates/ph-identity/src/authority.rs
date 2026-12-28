@@ -327,6 +327,13 @@ impl Authority {
         Ok(proof)
     }
 
+    /// The proof of an earlier answer.
+    pub fn known_issued(&self, claims: &Claims) -> Option<Claims> {
+        let slot = self.slot(&Binding::from(claims)).ok()?;
+        let record = slot.issued.try_lock().ok()?;
+        record.proof.clone()
+    }
+
     pub async fn invalidate(
         &self,
         address: &str,
