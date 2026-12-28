@@ -5,6 +5,8 @@ mod conceal;
 mod drafts;
 mod editor;
 mod outputs;
+#[cfg(test)]
+pub(crate) use outputs::state_fields;
 mod runs;
 mod search;
 mod tools;

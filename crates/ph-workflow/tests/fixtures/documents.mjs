@@ -27,6 +27,12 @@ const actions = {
     }),
     { requireReactor: "read" },
   ),
+  get: block(
+    "get",
+    { id: text },
+    ({ reactor, propsValue }) => reactor.get(propsValue.id),
+    { requireReactor: "read" },
+  ),
   pick: block(
     "pick",
     {

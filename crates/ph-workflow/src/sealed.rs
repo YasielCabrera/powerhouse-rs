@@ -7,6 +7,7 @@ use crate::{
     journal::{Job, RUNS},
     json,
     redact::{Known, is_marked, marks, unavailable, was_marked, withhold},
+    references,
     template::UNAVAILABLE_VALUE,
 };
 use ph_rt::time::Instant;
@@ -209,6 +210,7 @@ impl Waitpoint {
 impl StepRecord {
     pub(crate) fn conceal(&mut self, known: &Known) {
         self.input = known.value(&self.input);
+        references::shorten(&mut self.output);
         self.output = known.value(&self.output);
         self.error = self.error.as_deref().map(|text| known.text(text));
     }
@@ -267,7 +269,8 @@ impl Journal {
         );
         for index in 0..run.steps.len() {
             let step = &run.steps[index];
-            if !marked(&step.input) && !marked(&step.output) {
+            let referenced = references::has_any(&step.output);
+            if !marked(&step.input) && !marked(&step.output) && !referenced {
                 continue;
             }
             let mut part = kept.remove(&step_part(index));
@@ -277,7 +280,16 @@ impl Journal {
             let what = format!("Input of step \"{}\"", step.key);
             real(&mut step.input, input, &what);
             let what = format!("Output of step \"{}\"", step.key);
-            real(&mut step.output, output, &what);
+            match output {
+                Some(output) if referenced && former => {
+                    step.output = withhold_all(output, &what, former);
+                }
+                Some(output) if referenced => step.output = output,
+                output => {
+                    real(&mut step.output, output, &what);
+                    references::withhold(&mut step.output, &what);
+                }
+            }
         }
         if let Some(resume) = &mut self.resume {
             let what = "The answer that this run waited for";

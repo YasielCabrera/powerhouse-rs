@@ -23,6 +23,7 @@ unicode-normalization="0.1"
 futures.workspace=true
 anyhow.workspace = true
 async-trait.workspace = true
+async-graphql-parser.workspace = true
 chrono.workspace = true
 hex.workspace = true
 ph-api = { path = "../ph-api", default-features = false }

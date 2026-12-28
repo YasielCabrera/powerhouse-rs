@@ -7,6 +7,7 @@ use crate::{
     journal::{Job, RUNS},
     json,
     redact::{Known, is_marked},
+    references,
     sealed::{Keeper, step_part},
 };
 use anyhow::{Context, bail, ensure};
@@ -298,14 +299,18 @@ impl Job {
                 kept.failed = run.steps.iter().rposition(StepRecord::failed);
             }
             let mut row = serde_json::to_value(step)?;
+            if step.ended_at.is_some() {
+                // With the documents, because the values that are sealed and
+                // those in memory have them.
+                kept.bytes += size(&row)?;
+            }
+            references::shorten(&mut row["output"]);
             known.record(&mut row);
-            if real && (is_marked(&row["input"]) || is_marked(&row["output"])) {
+            let partial = is_marked(&row["output"]) || references::has_any(&row["output"]);
+            if real && (partial || is_marked(&row["input"])) {
                 let key = format!("{id}/{}", step_part(*index));
                 let values = json!({"input":step.input,"output":step.output});
                 keeper.put(&mut rows, key, &values)?;
-            }
-            if step.ended_at.is_some() {
-                kept.bytes += size(&row)?;
             }
             rows.put(STEPS, step_key(&id, *index, step.is_own()), row);
         }
@@ -334,7 +339,11 @@ impl Job {
         known.record(&mut progress["run"]);
         known.record(&mut progress["run"]["waiting"]);
         if let Some(samples) = progress.get_mut("samples") {
-            *samples = known.value(samples);
+            // They can have documents, and only a step that still runs reads them.
+            *samples = match goes_on {
+                true => known.value(samples),
+                false => Value::Null,
+            };
         }
         if let Some(resume) = &self.entry.resume {
             let copy = known.value(resume);

@@ -403,7 +403,7 @@ async fn an_editor_gets_the_form_of_a_piece_block() -> Result<()> {
     let listed = listed.context("piece")?;
     assert_eq!(
         (&listed["actionCount"], &listed["triggerCount"]),
-        (&json!(5), &json!(3))
+        (&json!(6), &json!(3))
     );
 
     let started = s

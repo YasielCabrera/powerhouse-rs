@@ -36,7 +36,8 @@ pub fn parse_query(query: &str) -> ServerResult<ExecutableDocument> {
     aside(|| async_graphql_parser::parse_query(query))
         .map_err(|error| coded(error.into(), PARSE_FAILED))
 }
-pub(crate) fn parse_schema(sdl: &str) -> anyhow::Result<ServiceDocument> {
+/// Parse the schema of a model.
+pub fn parse_schema(sdl: &str) -> anyhow::Result<ServiceDocument> {
     let size = measure(sdl);
     anyhow::ensure!(
         size.levels <= MAX_LEVELS,

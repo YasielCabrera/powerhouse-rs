@@ -219,6 +219,9 @@ impl Documents {
     fn trusted(&self) -> ph_sdk::reactor::View {
         self.0.host.reactor.view(Subject::default()).unrestricted()
     }
+    pub fn registry(&self) -> Arc<ph_sdk::Registry> {
+        self.0.host.reactor.registry()
+    }
     /// The access of a person to the documents of this server.
     pub async fn acting_for(&self, subject: &Subject) -> Result<RequestContext> {
         // No request came before this that did the same.

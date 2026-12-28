@@ -28,6 +28,7 @@ mod observe;
 pub mod pieces;
 mod pool;
 mod redact;
+mod references;
 mod replay;
 mod resting;
 #[cfg(test)]

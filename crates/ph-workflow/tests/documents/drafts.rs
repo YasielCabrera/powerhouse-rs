@@ -94,6 +94,82 @@ async fn a_draft_step_has_the_access_of_the_caller() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_draft_step_reads_the_documents_of_earlier_tests_again() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let (admin, me) = (s.acts(&w.admin)?, &w.editor);
+    let goal = |goal: &str| vec![Edit::new("SET_GOAL", json!({"goal":goal}))];
+    let sprint = s.create(&w.admin, "lab/sprint", "Sprint").await?;
+    let id = &sprint.document_id;
+    s.edit(&w.admin, &sprint, goal("before")).await?;
+    admin.grant(id, EDITOR, PermissionLevel::Read).await?;
+    let connection = local(&s, me).await?;
+    let mut get = step("get", PIECE, "get", json!({"id":id}));
+    get["reactorConnectionId"] = json!(connection.document_id);
+    let says = json!({"value":"{{steps.get.output.state.global.goal}}"});
+    let key = s.create(me, WORKFLOW, "Chain").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(get));
+    edits.extend(add(step("say", CORE, "assert", says)));
+    s.edit(me, &key, edits).await?;
+
+    let test = s.test_step(me, &key, "get").await?;
+    let reference = &test["output"]["$documentRef"];
+    assert_eq!(reference["documentId"], *id, "{test}");
+    // The picker shows the fields of the model, and none of the data.
+    let tree = s.tree(me, &key, "get").await?;
+    assert_eq!(tree["nodes"][0]["name"], "header", "{tree}");
+    let global = &tree["nodes"][1]["children"][0];
+    assert_eq!(global["children"][1]["name"], "goal", "{tree}");
+    assert_eq!(tree["sample"]["header"]["id"], *id);
+    assert!(tree["sample"]["state"]["global"]["goal"].is_string());
+    assert!(!tree.to_string().contains("before"), "{tree}");
+
+    s.edit(&w.admin, &sprint, goal("after")).await?;
+    let said = s.test_step(me, &key, "say").await?;
+    assert_eq!(said["output"]["value"], "after", "{said}");
+
+    // A payload can name a document that its author cannot read. The test of
+    // somebody else reads it, and the author does not get that run.
+    let hidden = s.create(&w.admin, "lab/sprint", "Hidden").await?;
+    s.edit(&w.admin, &hidden, goal("only for some")).await?;
+    let says = json!({"value":"{{trigger.payload.state.global.goal}}"});
+    let edits = add(step("peek", CORE, "assert", says));
+    s.edit(me, &key, edits.into()).await?;
+    let named = json!({"$documentRef":{"documentId":hidden.document_id,
+        "documentType":"lab/sprint","branch":"main","revision":{"global":1}}});
+    // GraphQL has no such name in a text, so it comes as a variable.
+    let test = "mutation($id:String!,$payload:Unknown){workflowRuntime{testTrigger(workflowId:$id,payload:$payload)}}";
+    let test: ph_api::Request = serde_json::from_value(
+        json!({"query":test,"variables":{"id":key.document_id,"payload":named}}),
+    )?;
+    let reply = s
+        .api
+        .execute("workflow-runtime", s.login(me)?, test)
+        .await?;
+    assert!(reply.errors.is_empty(), "{:?}", reply.errors);
+    let peeked = s.test_step(&w.admin, &key, "peek").await?;
+    assert_eq!(peeked["output"]["value"], "only for some", "{peeked}");
+    let query = format!(
+        "{{workflowRuntime{{run(id:{}){{triggerPayload steps{{input output}}}}}}}}",
+        peeked["runId"]
+    );
+    let shown = s.call(&w.admin, &query).await?.to_string();
+    assert!(shown.contains("only for some"), "{shown}");
+    let shown = s.call(me, &query).await;
+    let shown = shown.map_or_else(|error| error.to_string(), |run| run.to_string());
+    assert!(!shown.contains("only for some"), "{shown}");
+
+    s.acts(&w.admin)?.delete(vec![id.clone()], false).await?;
+    let refused = s.test_step(me, &key, "say").await?;
+    let error = refused["error"].as_str().unwrap_or_default();
+    let reason =
+        format!("The last test of \"get\" read document \"{id}\", which cannot be read now: ");
+    assert!(error.starts_with(&reason), "{refused}");
+    s.stop().await
+}
+
+#[tokio::test]
 async fn a_draft_step_gets_the_last_tests_of_what_it_reads() -> Result<()> {
     let w = World::new().await?;
     let s = w.serve(vec![], true).await?;
