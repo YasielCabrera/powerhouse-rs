@@ -151,30 +151,34 @@ impl PeerSession {
         };
         Some(holds.into_iter().map(describe).collect())
     }
-    /// Exchange operations, then files. Transfers that take longer continue
-    /// between the calls, as long as this session exists.
+    /// Exchange operations, then files. `timeout` is for the operations, and
+    /// then for a file that stands still. One that moves can take any time,
+    /// because the end of this session would end it.
     pub async fn sync(&self, timeout: Duration) -> Result<SyncReport> {
-        self.sync_beside_files(timeout, timeout).await
+        self.exchange(timeout, None, &Budget::unlimited()).await
     }
-    /// As [`PeerSession::sync`], with a limit for the operations. The files
-    /// follow when all operations are here. If the host stops, this ends soon,
-    /// and [`PeerSession::stop`] ends the transfers.
+    /// As [`PeerSession::sync_beside_files`], with one time for both and a
+    /// limit for the operations. The files follow when all operations are here.
+    /// If the host stops, this ends soon, and [`PeerSession::stop`] ends the
+    /// transfers.
     pub async fn sync_within(&self, timeout: Duration, budget: &Budget) -> Result<SyncReport> {
-        self.exchange(timeout, timeout, budget).await
+        self.exchange(timeout, Some(timeout), budget).await
     }
     /// As [`PeerSession::sync`], but wait only this long for the files, so that
-    /// the next operations do not wait for a large one.
+    /// the next operations do not wait for a large one. Transfers that take
+    /// longer continue between the calls, as long as this session exists.
     pub async fn sync_beside_files(
         &self,
         timeout: Duration,
         files: Duration,
     ) -> Result<SyncReport> {
-        self.exchange(timeout, files, &Budget::unlimited()).await
+        self.exchange(timeout, Some(files), &Budget::unlimited())
+            .await
     }
     async fn exchange(
         &self,
         timeout: Duration,
-        files: Duration,
+        files: Option<Duration>,
         budget: &Budget,
     ) -> Result<SyncReport> {
         let started = Instant::now();
@@ -199,9 +203,11 @@ impl PeerSession {
             let mut transfers = self.transfers.lock().await;
             // The operations do not wait for transfers of an earlier call.
             let wait = match &*transfers {
-                None => timeout.saturating_sub(started.elapsed()).min(files),
-                Some(_) => Duration::ZERO,
+                None => files.map(|files| timeout.saturating_sub(started.elapsed()).min(files)),
+                Some(_) => Some(Duration::ZERO),
             };
+            let progress = service.progress();
+            progress.moved();
             let running = transfers.get_or_insert_with(|| {
                 let service = service.clone();
                 let stop = CancellationToken::new();
@@ -215,9 +221,14 @@ impl PeerSession {
                     stop,
                 }
             });
-            let ended = ended_within(wait, &mut running.ended);
+            let ended = async {
+                match wait {
+                    Some(wait) => ended_within(wait, &mut running.ended).await.ok(),
+                    None => progress.watch(timeout, &mut running.ended).await,
+                }
+            };
             match budget.stop().run_until_cancelled(ended).await {
-                Some(Ok(report)) => {
+                Some(Some(report)) => {
                     *transfers = None;
                     report?.context("the transfers were stopped")??
                 }

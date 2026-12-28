@@ -338,12 +338,12 @@ async fn a_quiet_peer_gets_many_files_without_a_pause() -> Result<()> {
     hub.stop().await
 }
 
-/// Passes connections on. Each one waits after `free` bytes of an answer until
-/// the gate opens.
-async fn gate(target: SocketAddr, free: u64) -> Result<(SocketAddr, watch::Sender<bool>)> {
+/// Passes connections on. The answers of each one have at most the bytes that
+/// the gate allows until now.
+async fn gate(target: SocketAddr, free: u64) -> Result<(SocketAddr, watch::Sender<u64>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let (open, gate) = watch::channel(false);
+    let (open, gate) = watch::channel(free);
     tokio::spawn(async move {
         while let Ok((client, _)) = listener.accept().await {
             let mut gate = gate.clone();
@@ -353,9 +353,15 @@ async fn gate(target: SocketAddr, free: u64) -> Result<(SocketAddr, watch::Sende
                 let (mut answers, mut server) = server.into_split();
                 let ask = tokio::io::copy(&mut requests, &mut server);
                 let answer = async {
-                    tokio::io::copy(&mut (&mut answers).take(free), &mut client).await?;
-                    let _ = gate.wait_for(|open| *open).await;
-                    tokio::io::copy(&mut answers, &mut client).await
+                    let mut sent = 0;
+                    while let Ok(allowed) = gate.wait_for(|n| *n > sent).await.map(|n| *n) {
+                        let mut part = (&mut answers).take(allowed - sent);
+                        match tokio::io::copy(&mut part, &mut client).await? {
+                            0 => break,
+                            n => sent += n,
+                        }
+                    }
+                    std::io::Result::Ok(sent)
                 };
                 tokio::select! { done = ask => done, done = answer => done }
             });
@@ -398,7 +404,7 @@ async fn a_long_transfer_does_not_end_or_delay_the_exchange_of_operations() -> R
     assert_eq!(second.attachments.pending, 1);
     desktop.client.read().require(&note.key()).await?;
 
-    open.send(true)?;
+    open.send(u64::MAX)?;
     tokio::time::timeout(DEADLINE, async {
         while session.sync(DEADLINE).await?.attachments.downloaded == 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -408,6 +414,32 @@ async fn a_long_transfer_does_not_end_or_delay_the_exchange_of_operations() -> R
     .await??;
     assert_eq!(local.get(&film.hash).await?.0.size_bytes, 4 * 1024 * 1024);
     desktop.close().await?;
+
+    // A command has only one exchange. Its file moves for longer than the limit.
+    let dir = tempfile::tempdir()?;
+    let command = Runtime::open(Local::at(dir.path())).await?;
+    let local = command.attachment_cache()?;
+    let manager = SyncManager::new(command.reactor().clone());
+    let peer = Peer::new("command", &url, &root.header.id);
+    let session = peer.session(&command, &manager, Some(&local))?;
+    open.send(1 << 20)?;
+    let limit = Duration::from_secs(5);
+    let drip = async {
+        let started = tokio::time::Instant::now();
+        while started.elapsed() < limit + Duration::from_secs(1) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            open.send_modify(|allowed| *allowed += 1024);
+        }
+        open.send_replace(u64::MAX);
+        std::future::pending::<()>().await
+    };
+    let report = tokio::select! {
+        report = session.sync(limit) => report?,
+        () = drip => unreachable!(),
+    };
+    assert_eq!(report.attachments.downloaded, 1);
+    assert_eq!(local.get(&film.hash).await?.0.size_bytes, 4 * 1024 * 1024);
+    command.close().await?;
     sb.stop().await
 }
 

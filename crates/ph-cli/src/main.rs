@@ -296,6 +296,8 @@ enum Command {
         /// network can read the documents and the token.
         #[arg(long)]
         allow_insecure_http: bool,
+        /// Seconds for the operations, and then for a file that stands still.
+        /// One that moves can take any time.
         #[arg(long, default_value_t = 30)]
         timeout: u64,
         #[arg(long)]
@@ -1199,7 +1201,15 @@ async fn run(
                 .then(|| attachments.service(runtime))
                 .transpose()?;
             let session = peer.session(runtime, &sync, content.as_ref())?;
-            let result = session.sync(Duration::from_secs(timeout)).await?;
+            let result = tokio::select! {
+                result = session.sync(Duration::from_secs(timeout)) => result?,
+                // The end of the runtime gives the lease back.
+                stop = ph_runtime::shutdown_signal() => {
+                    stop?;
+                    session.stop().await;
+                    anyhow::bail!("the sync was stopped. Run the command again to go on")
+                }
+            };
             json!({"channel":name,"result":result,"heldByServer":session.held_by_server().await})
         }
         Command::Channels => json!(sync.channels().await?),
