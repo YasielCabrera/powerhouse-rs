@@ -544,6 +544,7 @@ The server merges the settings into the packaged file in memory. The ZIP and its
 The server does not start when a setting is not in the first column or has the wrong type, and the message names the key. A value that is equal to the packaged one is accepted. `offline` can be `true` only for a site that was built for offline use. An image must be an address or a data URI. A server without a site logs a warning and ignores the settings.
 
 - **The worker** reads the same settings when it starts. It uses `connect.renown.switchboardUrl` as the authority for accounts, which must then be an HTTPS address without a query, and it [permits the servers that they name](#permit-other-servers) when `worker.mjs` has no `allowRemote` policy. The peers that receive the token of an account are always the ones in `rustRenown`. A changed setting reaches the worker after all tabs of the site are closed or reloaded.
+- **OpenPanel never gets events about operations.** `connect.openPanel.trackOperations` has no effect, and `ph-rs connect build` prints a warning when `clientId` is set and it is not `false`. `trackUiEvents` has no effect either, as in TypeScript. OpenPanel still learns who signs in, after the visitor accepted the cookies for analytics.
 - **Offline**, a tab sees the settings that it last loaded from the server. The service worker stores them when it installs and with each later visit.
 - `ph-rs run` accepts the environment variable for a host. A desktop app has no such settings.
 

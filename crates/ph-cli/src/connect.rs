@@ -395,6 +395,15 @@ fn supported(public: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Tell what a build accepts and the site never does.
+fn no_effect(public: &Value) -> Option<&'static str> {
+    let settings = &public["connect"]["openPanel"];
+    let client = settings["clientId"].as_str().unwrap_or_default();
+    (!client.is_empty() && settings["trackOperations"] != json!(false)).then_some(
+        "connect.openPanel.trackOperations has no effect: a Rust site sends no events about operations to OpenPanel. Set it to false to remove this warning",
+    )
+}
+
 /// Materialize all five booleans before the TS config builder can insert its
 /// own defaults. The UI, Wasm owner and inventory all consume this single
 /// normalization.
@@ -406,6 +415,9 @@ fn public_settings(path: &Path) -> Result<(Value, ph_sdk::ReplayOptions)> {
         let name = path.display();
         format!("{name} has a setting that a Rust site does not support")
     })?;
+    if let Some(text) = no_effect(&public) {
+        eprintln!("warning: {text}");
+    }
     let base = ph_connect::base_path(&public)?;
     let workflows = workflow_screens(&mut public)?;
     let connect = public
@@ -571,6 +583,19 @@ mod tests {
         let (public, _) = public_settings(&path)?;
         assert_eq!(public["connect"]["app"]["basePath"], "/connect/");
         Ok(())
+    }
+    #[test]
+    fn a_build_warns_about_the_operation_events_of_openpanel() {
+        for (settings, warns) in [
+            (json!({"clientId": "id"}), true),
+            (json!({"clientId": "id", "trackOperations": true}), true),
+            (json!({"clientId": "id", "trackOperations": false}), false),
+            (json!({"clientId": "", "trackOperations": true}), false),
+            (json!(null), false),
+        ] {
+            let public = json!({"connect": {"openPanel": settings}});
+            assert_eq!(no_effect(&public).is_some(), warns, "{public}");
+        }
     }
     #[test]
     fn the_workflow_screens_follow_the_settings_as_in_typescript() -> Result<()> {
