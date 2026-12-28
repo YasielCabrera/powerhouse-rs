@@ -14,7 +14,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::TryStreamExt;
 use hmac::{Hmac, Mac};
 use object_store::{
-    GetOptions, ObjectStore,
+    ClientOptions, GetOptions, ObjectStore,
     aws::{AmazonS3, AmazonS3Builder},
     path::Path,
     prefix::PrefixStore,
@@ -342,6 +342,7 @@ impl Service {
         let endpoint = config.url(bucket)?;
         ph_http::use_ring();
         let store = AmazonS3Builder::new()
+            .with_client_options(ClientOptions::new().with_pool_idle_timeout(ph_http::IDLE))
             .with_region(&config.region)
             .with_bucket_name(bucket)
             .with_access_key_id(required(&env, ACCESS)?)
@@ -626,7 +627,7 @@ mod arrivals;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Options;
+    use crate::{Options, blobs::Blobs};
     use object_store::{CredentialProvider, aws::AwsCredential, signer::SignedUrlOptions};
 
     fn direct(endpoint: &str) -> Result<Direct> {
@@ -701,6 +702,35 @@ mod tests {
             .await?;
         assert_eq!(remote.push(&own, &hash).await?, crate::reference(&hash)?);
         assert_eq!(service.stat(&hash).await?.status, Status::Available);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bucket_that_may_not_be_listed_names_the_missing_right() -> Result<()> {
+        #[derive(Debug)]
+        struct NoRights;
+        #[async_trait::async_trait]
+        impl CredentialProvider for NoRights {
+            type Credential = AwsCredential;
+            async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
+                Err(object_store::Error::PermissionDenied {
+                    path: "tenant".into(),
+                    source: "secret-reason".into(),
+                })
+            }
+        }
+        let store = AmazonS3Builder::new()
+            .with_region("us-east-1")
+            .with_bucket_name("files")
+            .with_endpoint("https://s3.example.org")
+            .with_credentials(Arc::new(NoRights))
+            .build()?;
+        let mut objects = Objects::new(Arc::new(store));
+        objects.bucket = true;
+        let error = objects.remove_unfinished(Duration::ZERO).await;
+        let error = format!("{:#}", error.err().context("nothing was listed")?);
+        assert!(error.contains("s3:ListBucket"), "{error}");
+        assert!(!error.contains("secret-reason"), "{error}");
         Ok(())
     }
 

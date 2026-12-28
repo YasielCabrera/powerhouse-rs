@@ -14,7 +14,10 @@ use anyhow::Result;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::{
-    Error::NotFound, GetOptions, ObjectStore, ObjectStoreExt, buffered::BufWriter, path::Path,
+    Error::{NotFound, PermissionDenied},
+    GetOptions, ObjectStore, ObjectStoreExt,
+    buffered::BufWriter,
+    path::Path,
 };
 use ph_rt::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{ops::Range, sync::Arc};
@@ -78,6 +81,16 @@ impl Objects {
         }
         tracing::warn!("the bucket of the attachments failed: {}", kind(&error));
         Error::NoStorage.into()
+    }
+    /// The same for a list. Only a server that lists needs this right, so the
+    /// error names it.
+    fn unlisted(&self, error: object_store::Error) -> anyhow::Error {
+        match error {
+            PermissionDenied { .. } if self.bucket => anyhow::anyhow!(
+                "the credentials of the bucket may not list its files. Permit s3:ListBucket for them"
+            ),
+            error => self.failed(error),
+        }
     }
     /// Ignores a file that is not there.
     async fn rename(&self, from: &str, to: &str) -> Result<()> {
@@ -151,7 +164,7 @@ impl Blobs for Objects {
         }
         let mut removed = Removed::default();
         let mut objects = self.store.list(Some(&Path::from(FOLDER)));
-        while let Some(object) = objects.try_next().await.map_err(|e| self.failed(e))? {
+        while let Some(object) = objects.try_next().await.map_err(|e| self.unlisted(e))? {
             let written = object.last_modified.timestamp_nanos_opt();
             let written = u64::try_from(written.unwrap_or_default())?;
             match rest(UNIX_EPOCH + Duration::from_nanos(written), age) {
@@ -180,7 +193,7 @@ impl Blobs for Objects {
 }
 /// What the log can tell about an error of a bucket.
 fn kind(error: &anyhow::Error) -> &'static str {
-    use object_store::Error::{PermissionDenied, Unauthenticated};
+    use object_store::Error::Unauthenticated;
     #[cfg(feature = "s3")]
     if let Some(error) = error
         .chain()
