@@ -310,7 +310,10 @@ async fn main() -> Result<()> {
             .start()
             .await?
     } else {
-        Switchboard::start(cfg).await?
+        let mut builder = ph_switchboard::Builder::new(cfg);
+        // The control operation `dispatches` reads them.
+        builder.runtime.reactor.store_dispatches = true;
+        builder.start().await?
     };
     println!(
         "{}",
