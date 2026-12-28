@@ -33,6 +33,11 @@ impl Drive {
         parent: Option<&str>,
         name: Option<&str>,
     ) -> Result<(String, WriteSet)> {
+        // A node that is already there can have an empty name.
+        ensure!(
+            name.is_none_or(|name| !name.trim().is_empty()),
+            "missing node name"
+        );
         let view = self.client.read();
         let pages = self.pages(&view).await?;
         let layout = layout(&pages, &[], parent).await?;
@@ -65,7 +70,6 @@ impl Drive {
             } else {
                 &node.name
             };
-            ensure!(!title.trim().is_empty(), "missing node name");
             let next = match node.kind {
                 Kind::Folder => {
                     let new_id = uuid::Uuid::now_v7().to_string();

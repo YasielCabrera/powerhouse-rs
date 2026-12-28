@@ -102,6 +102,26 @@ async fn placement_alone_never_authorizes_visibility_or_child_deletion() -> Resu
     Ok(())
 }
 
+/// A peer can make one, and TypeScript copies it as it is.
+#[tokio::test]
+async fn a_folder_with_unnamed_nodes_can_be_copied() -> Result<()> {
+    let c = client()?;
+    let key = c.create_named(system_models::DRIVE, "Team").await?.key();
+    let root = c.drive(&key);
+    let folder = root.mkdir("Drafts", None).await?;
+    let nested = json!({"folderId":"nested","name":"","parentFolderId":folder.id});
+    c.apply(&key, Action::scoped("document", "ADD_FOLDER", nested))
+        .await?;
+    root.create(ph_examples::SPRINT, "", Some("nested")).await?;
+    let copy = root.copy(&folder.id, None, None).await?;
+    assert_eq!(root.listing().await?.descendants(&copy.id).len(), 3);
+    let copy = root.copy("nested", None, None).await?;
+    assert_eq!(root.listing().await?.descendants(&copy.id).len(), 2);
+    let refused = root.copy(&folder.id, None, Some(" ")).await.unwrap_err();
+    assert_eq!(refused.to_string(), "missing node name");
+    Ok(())
+}
+
 /// A document can belong to a drive without a node, when the drive refused its
 /// name. A file can also be named by its slug.
 #[tokio::test]
