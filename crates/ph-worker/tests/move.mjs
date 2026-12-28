@@ -99,6 +99,9 @@ async function door(run, { headers = {}, seen = () => {} } = {}) {
       answer.destroy();
     }
   });
+  // On a slow computer the command can wait longer than the 5 seconds after
+  // which Node closes a quiet connection, just when the next request arrives.
+  server.keepAliveTimeout = 0;
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   door.url = `http://127.0.0.1:${server.address().port}`;
