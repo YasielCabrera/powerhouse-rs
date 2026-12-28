@@ -7,6 +7,7 @@ import { showNotice, showProblem } from "./problem.mjs";
 import { POISONED } from "../../ph-connect-worker/js/retirement.mjs";
 
 const RECORD = "ph-connect:worker-reloads";
+const KEPT = "ph-connect:storage-kept";
 const LIMIT = 5;
 const QUIET_MS = 60000;
 // The refusals of the inspector, Settings and a new drive. Connect only logs
@@ -34,6 +35,15 @@ function claimReload() {
   }
 }
 
+// The page reloads after Clear Storage, so the next one says what stayed.
+function showKept() {
+  try {
+    const text = sessionStorage.getItem(KEPT);
+    sessionStorage.removeItem(KEPT);
+    if (text) showNotice(text);
+  } catch {}
+}
+
 function clearStorage(router) {
   let confirmed = false;
   return async (element) => {
@@ -50,6 +60,12 @@ function clearStorage(router) {
 // account that the site must verify. Returns a reload that has a limit.
 export function guard(router, reload, rejected) {
   let requested = false;
+  showKept();
+  router.on("storage-kept", ({ text }) => {
+    try {
+      sessionStorage.setItem(KEPT, text);
+    } catch {}
+  });
   router.on("boot-error", ({ message, clear }) =>
     showProblem(
       "ph-boot-error",

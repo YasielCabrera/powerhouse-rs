@@ -3,6 +3,7 @@ import {
   openJournal,
   profileDirectory,
 } from "../../ph-store-browser/js/pglite.mjs";
+import { readFiles } from "../../ph-store-browser/js/files.mjs";
 import { bindModels } from "./models.mjs";
 import { bindCredentials } from "./credentials.mjs";
 import { appKey } from "./identity.mjs";
@@ -10,6 +11,7 @@ import { walletPolicy, accountId, profileNamespace } from "./session.mjs";
 import { Network } from "./network.mjs";
 import { eventLimit, Listings, Subscription } from "./listings.mjs";
 import { isPresence, whenGone } from "./presence.mjs";
+import * as accounts from "./accounts.mjs";
 import * as waiting from "./waiting.mjs";
 import { binary } from "./binary.mjs";
 import { attachmentLimits } from "./transfer.mjs";
@@ -128,6 +130,8 @@ export class ReactorHost {
     this.arrivals = [];
     this.tasks = Promise.resolve();
     this.user = options.user ?? null;
+    // Whose documents the profile has, for a person.
+    this.profileName = "this site";
     this.fileLimits = attachmentLimits(options);
     this.network = new Network(this);
     this.typescript = new TypescriptStore(this);
@@ -242,10 +246,11 @@ export class ReactorHost {
   }
   // The directory of the projections belongs to the processors.
   get directories() {
-    const { storage } = this.options;
-    const name = this.profile ?? this.namespace;
+    return this.directoriesOf(this.profile ?? this.namespace);
+  }
+  directoriesOf(name) {
     return [
-      storage?.directory ?? profileDirectory(name),
+      this.options.storage?.directory ?? profileDirectory(name),
       "idb://ph-projections-v1-" + name,
     ];
   }
@@ -255,6 +260,9 @@ export class ReactorHost {
     this.profile = this.wallet?.partitioned
       ? await profileNamespace(this.namespace, this.user)
       : this.namespace;
+    this.profileName = this.wallet?.partitioned
+      ? accounts.title(accountId(this.user))
+      : "this site";
     this.opening = new AbortController();
     this.fault = undefined;
     try {
@@ -267,6 +275,10 @@ export class ReactorHost {
         onFault: (error) => this.poison(error),
         ...this.options.storage,
       });
+      // Clear Storage of any account finds the store with this. A worker that
+      // cleared the store just before has already removed the earlier entry.
+      if (this.profile !== this.namespace && !this.options.storage?.directory)
+        await accounts.record(this.profile, this.namespace, this.user);
       if (
         (!this.wallet || (this.wallet.partitioned && !this.user)) &&
         (await this.journal.settings("account"))
@@ -307,7 +319,8 @@ export class ReactorHost {
       if (!erase) await within(accepted, 10000);
       if (!erase) leave();
       try {
-        await this.serial(() => this.shutdown({ erase }));
+        const close = () => this.serial(() => this.shutdown({ erase }));
+        await (erase ? this.eraseStores(close) : close());
       } finally {
         if (erase) leave();
       }
@@ -324,7 +337,7 @@ export class ReactorHost {
     // The tab stays after too many failures. Another worker can own the
     // profile now, and then only that one may clear it.
     await this.retired.catch(() => {});
-    await this.eraseFiles();
+    await this.eraseStores(() => this.eraseFiles());
     // Connect stops to follow a reload for a damaged store after two of them.
     // The store is new now, so every tab has to leave this worker.
     this.broadcast({
@@ -339,6 +352,69 @@ export class ReactorHost {
       directories: this.directories,
       signal: AbortSignal.timeout(3000),
     });
+  }
+  // Clear Storage is for all accounts of the site, as in TypeScript. A store
+  // that another worker has open stays, also the one of this worker, and the
+  // page says so after its reload.
+  async eraseStores(eraseOwn) {
+    const failure = await eraseOwn().then(
+      () => undefined,
+      (error) => error,
+    );
+    const held = /^StorageOwned/.test(failure?.message);
+    const kept = held ? [this.profileName] : [];
+    kept.push(...(await this.eraseOthers(!failure)));
+    if (kept.length)
+      this.broadcast({
+        k: "storage-kept",
+        text: `The documents of ${kept.join(", ")} are still in this browser, because another tab uses them. Close the other tabs of this site and clear the storage again.`,
+      });
+    if (failure && !held) throw failure;
+  }
+  // Returns the names of the stores that stay.
+  async eraseOthers(ownErased) {
+    const { storage } = this.options;
+    if (storage?.directory || storage?.db) return [];
+    const own = this.profile ?? this.namespace;
+    const { stores, unlisted } = await accounts.find(this.namespace);
+    // Without accounts of its own, a site has no such store. One without a
+    // name can belong to another site at this address.
+    for (const profile of this.wallet?.partitioned ? unlisted : []) {
+      const name = await this.nameOf(profile).catch((error) =>
+        console.warn("Nobody knows whose store this is", error),
+      );
+      if (name) stores.push({ profile, name });
+    }
+    const kept = [];
+    for (const { profile, name } of stores) {
+      if (profile === own && !ownErased) continue;
+      try {
+        if (profile !== own)
+          await eraseProfile({
+            namespace: profile,
+            directories: this.directoriesOf(profile),
+            // Do not wait for the lock.
+            signal: AbortSignal.abort(),
+          });
+        if (profile !== this.namespace) await accounts.forget(profile);
+      } catch (error) {
+        console.warn("A store stays", error);
+        kept.push(name);
+      }
+    }
+    return kept;
+  }
+  // An earlier version wrote no list of the accounts, but each store has its
+  // account. This only reads the files, because opening the store would change
+  // one that belongs to another site.
+  async nameOf(profile) {
+    const found = new Set();
+    const reading = readFiles(profileDirectory(profile), (bytes) => {
+      for (const account of accounts.named(bytes)) found.add(account);
+    });
+    // The browser waits with a database that it is about to delete.
+    await within(reading, 20000);
+    return accounts.owned(this.namespace, profile, found);
   }
   // Releases everything that the next owner of the profile needs.
   async shutdown({ erase = false, forget = false } = {}) {

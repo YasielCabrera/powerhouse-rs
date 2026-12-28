@@ -96,7 +96,8 @@ async function own(id, { signal, onWait } = {}) {
 }
 
 // Removes a profile that no worker can open. It waits for its owner only
-// until `signal` aborts.
+// until `signal` aborts. The first directory has the profile itself and goes
+// last, so that Clear Storage finds the others again after a stop between them.
 export async function eraseProfile({ namespace, directories, signal }) {
   const release = await own(profileId(namespace), { signal }).catch((cause) => {
     throw new Error("StorageOwned: another tab still uses the storage", {
@@ -104,7 +105,8 @@ export async function eraseProfile({ namespace, directories, signal }) {
     });
   });
   try {
-    for (const directory of directories) await removeDatabase(directory);
+    for (const directory of directories.toReversed())
+      await removeDatabase(directory);
   } finally {
     await release();
   }
@@ -178,7 +180,7 @@ export async function openJournal({
       // belong to it, before another worker can open it.
       erase: (others = []) =>
         close(async () => {
-          for (const item of [directory, ...others]) await removeDatabase(item);
+          for (const item of [...others, directory]) await removeDatabase(item);
         }),
     };
   } catch (error) {

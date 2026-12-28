@@ -19,6 +19,8 @@ const namespace = searchParams.get("namespace") ?? "test";
 const approval = Promise.withResolvers();
 // As in a site with `rustRenown`.
 const team = namespace.startsWith("team-");
+// Each account has a store of its own.
+const partitioned = namespace.startsWith("accounts-");
 const authority = new URL("/graphql/renown", location.href).href;
 const host = new ReactorHost({
   WorkerReactor,
@@ -66,9 +68,10 @@ const host = new ReactorHost({
       ["processors.rerun", "catchUp.setPriority", "catchUp.sweepNow"].includes(
         method,
       )),
-  ...(namespace.startsWith("wallet-")
+  ...(partitioned || namespace.startsWith("wallet-")
     ? {
         wallet: {
+          partitioned,
           peers: ["/graphql/r", "/redirect"].map((path) => ({
             url: new URL(path, location.href).href,
           })),
