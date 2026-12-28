@@ -176,6 +176,15 @@ impl View {
         branch: &str,
         after: &mut Option<String>,
     ) -> Result<Vec<Summary>> {
+        Ok(self.summed_up(branch, after).await?.0)
+    }
+    /// The same, with the IDs of all documents that it saw. The reader may not
+    /// know of all of them.
+    async fn summed_up(
+        &self,
+        branch: &str,
+        after: &mut Option<String>,
+    ) -> Result<(Vec<Summary>, Vec<String>)> {
         self.reactor.verify_profile().await?;
         let prefix = recent_prefix(branch, None);
         let store = self.reactor.store();
@@ -183,6 +192,8 @@ impl View {
         *after = (rows.len() == 512)
             .then(|| rows.last().map(|row| row.key.clone()))
             .flatten();
+        let ids = rows.iter().filter_map(|row| recent_id(&row.key));
+        let ids = ids.map(str::to_owned).collect();
         let (mut found, mut unknown) = (vec![], vec![]);
         for row in rows {
             // An earlier version can still write a row without a summary.
@@ -195,7 +206,7 @@ impl View {
         if !unknown.is_empty() {
             found.extend(self.summaries_of(branch, &unknown).await?);
         }
-        Ok(found)
+        Ok((found, ids))
     }
     /// The summaries of the documents with these IDs.
     pub async fn summaries_of(&self, branch: &str, ids: &[String]) -> Result<Vec<Summary>> {
@@ -245,6 +256,58 @@ impl View {
         let mut found = self.reactor.found::<String>(SLUG, &names).await?;
         let ids = keys.iter().filter_map(|key| Some(found.remove(key)?.1));
         Ok(ids.collect())
+    }
+
+    /// The documents that `names` finds, without the ones that a search leaves
+    /// out: the names with the IDs, each document once and in the same order.
+    /// It reads no document.
+    pub async fn named(
+        &self,
+        names: &[String],
+        by_slug: bool,
+        filter: &Filter,
+        visible: &(dyn Fn(&str) -> bool + Send + Sync),
+    ) -> Result<Vec<(String, String)>> {
+        let branch = filter.branch.as_deref().unwrap_or("main");
+        let mut slugs = match by_slug {
+            true => {
+                let keys = names.iter().map(|name| DocumentKey::new(name, branch));
+                let keys: Vec<_> = keys.map(|key| key.storage_key()).collect();
+                let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+                self.reactor.verify_profile().await?;
+                self.reactor.found::<String>(SLUG, &keys).await?
+            }
+            false => BTreeMap::new(),
+        };
+        let (mut found, mut seen) = (vec![], BTreeSet::new());
+        for name in names {
+            let id = match by_slug {
+                true => slugs.remove(&DocumentKey::new(name, branch).storage_key()),
+                false => Some((0, name.clone())),
+            };
+            let id = id.map(|(_, id)| id).filter(|id| visible(id));
+            if let Some(id) = id.filter(|id| seen.insert(id.clone())) {
+                let key = DocumentKey::new(&id, branch);
+                if key.validate().is_ok() {
+                    found.push((name.clone(), key));
+                }
+            }
+        }
+        let keys: Vec<_> = found.iter().map(|(_, key)| key.clone()).collect();
+        let readable = self.may_read(&keys).await?;
+        let readable: BTreeSet<_> = readable.iter().map(DocumentKey::storage_key).collect();
+        let keys: Vec<_> = readable.iter().map(String::as_str).collect();
+        let cards = self.reactor.found::<Card>(CARD, &keys).await?;
+        let kind = filter.document_type.as_ref();
+        found.retain(|(_, key)| {
+            let card = cards.get(&key.storage_key());
+            let child = card.and_then(|(_, card)| card.child.as_ref());
+            child.is_some_and(|child| {
+                child.deleted.is_none() && kind.is_none_or(|kind| *kind == child.document_type)
+            })
+        });
+        let found = found.into_iter().map(|(name, key)| (name, key.document_id));
+        Ok(found.collect())
     }
 
     /// The relationships of a document whose other documents the reader may
@@ -329,9 +392,10 @@ impl View {
     async fn oldest(&self, branch: &str, window: &Window<'_>) -> Result<Vec<String>> {
         let (mut all, mut seen, mut after) = (vec![], BTreeSet::new(), None);
         loop {
-            let summaries = self.summaries(branch, &mut after).await?;
+            let (summaries, ids) = self.summed_up(branch, &mut after).await?;
             // A change during the read can also show a document twice.
-            all.extend(summaries.into_iter().filter(|s| seen.insert(s.id.clone())));
+            all.extend(summaries.into_iter().filter(|s| !seen.contains(&s.id)));
+            seen.extend(ids);
             if after.is_none() {
                 break;
             }
