@@ -27,8 +27,9 @@ test("each call starts with the models of one build", () => {
   const { Instance } = WebAssembly;
   let builds = 0;
   const memories = new Set();
-  WebAssembly.Instance = function (module) {
-    const { exports } = new Instance(module);
+  WebAssembly.Instance = function (module, imports) {
+    const { exports } = new Instance(module, imports);
+    if (imports) return { exports };
     const warm = () => (builds++, exports.warm());
     memories.add(exports.memory);
     return { exports: { ...exports, warm } };
@@ -47,6 +48,24 @@ test("each call starts with the models of one build", () => {
     assert.equal(builds, 1);
   } finally {
     WebAssembly.Instance = Instance;
+  }
+});
+
+test("an export of another type is no build of the models", () => {
+  const { Instance } = WebAssembly;
+  for (const name of ["memory", "run", "prepare", "none"]) {
+    WebAssembly.Instance = function (module, imports) {
+      const { exports } = new Instance(module, imports);
+      return { exports: { ...exports, warm: exports[name] } };
+    };
+    try {
+      const model = loadRustModel(bytes);
+      const rename = Sprint.actions.renameSprint({ name: "Launch" });
+      const next = model.reducer(model.utils.createDocument(), rename);
+      assert.equal(next.state.global.name, "Launch");
+    } finally {
+      WebAssembly.Instance = Instance;
+    }
   }
 });
 

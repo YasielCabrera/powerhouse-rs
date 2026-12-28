@@ -15,11 +15,34 @@ const maxFrame = 8 * 1024 * 1024;
 /** Two changes with fewer equal bytes between them are one part. */
 const part = 1024;
 
+/** Imports a function without parameters and results:
+ * (module (import "" "" (func))) */
+const plain = new WebAssembly.Module(
+  // prettier-ignore
+  new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 4, 1, 96, 0, 0,
+    2, 5, 1, 0, 0, 0, 0,
+  ]),
+);
+/** Whether a guest exports a function of this type. JavaScript has no other way
+ * to see the type of a function than the check of an import. */
+function isPlain(value) {
+  try {
+    new WebAssembly.Instance(plain, { "": { "": value } });
+    return true;
+  } catch (error) {
+    if (error instanceof WebAssembly.LinkError) return false;
+    throw error;
+  }
+}
+
 /** What a guest wrote into its memory while it built its models. A guest of an
- * earlier SDK has no function for it, and builds them in each request. */
+ * earlier SDK has no function for it, and builds them in each request. An
+ * export of another type is not this function. */
 function image(instance) {
   const warm = instance();
-  if (!warm.warm) return undefined;
+  if (!isPlain(warm.warm)) return undefined;
   warm.warm();
   const fresh = new Uint8Array(instance().memory.buffer);
   const after = new Uint8Array(warm.memory.buffer);

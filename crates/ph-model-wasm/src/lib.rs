@@ -128,7 +128,8 @@ impl Guest {
     }
 
     /// Build the models once. A guest of an earlier SDK has no function for it,
-    /// and builds them in each request.
+    /// and builds them in each request. An export of another type is not this
+    /// function.
     fn image(&self) -> Result<Option<Image>> {
         let Running {
             mut store,
