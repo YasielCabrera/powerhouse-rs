@@ -7,7 +7,7 @@ use super::{ACCESS, S3Config, SECRET, required};
 use crate::duty::{Page, earlier};
 use crate::{
     Error, HEADER, Header, Pending, RESERVATION, Reservation, Service, Status, archive,
-    objects::{Names, Objects},
+    objects::{FOLDER, Names, Objects},
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -145,10 +145,10 @@ fn failed(error: &anyhow::Error) -> anyhow::Error {
 fn incoming(id: &str) -> String {
     format!("incoming/{id}")
 }
-/// The copy of an upload that the server checks. No client has its address, so
-/// nobody replaces it after the check.
-fn staged(id: &str) -> String {
-    format!("incoming/{id}.checked")
+/// The longest time of a check. Two copies have time to end, and a file can come
+/// at 1 MB for each second.
+pub(crate) fn check_time(size: u64) -> Duration {
+    2 * PATIENCE + Duration::from_millis(size / 1000)
 }
 
 impl Direct {
@@ -427,8 +427,7 @@ impl Service {
     /// Take the lease of a reservation. Returns its new revision.
     async fn begin_check(&self, pending: &mut Pending, revision: u64) -> Result<Option<u64>> {
         let size = pending.reservation.options.size_bytes.unwrap_or(0);
-        // Two copies have time to end, and a file can come at 1 MB for each second.
-        let time = 2 * PATIENCE.as_millis() as i64 + i64::try_from(size / 1000)?;
+        let time = i64::try_from(check_time(size).as_millis())?;
         let now = self.reactor.store().now_ms().await? as i64;
         pending.checked_until = Some(now + time);
         self.save_check(pending, revision).await
@@ -513,21 +512,35 @@ impl Service {
     }
     /// What stays is removed when the reservation has ended.
     async fn forget_upload(&self, id: &str) {
-        for path in [incoming(id), staged(id)] {
-            let _ = self.blobs.delete(&path).await;
-        }
+        let _ = self.blobs.delete(&incoming(id)).await;
     }
     /// Check a copy of the file and give it its place. `None` if the file
-    /// changed meanwhile. The place can have the same file from an earlier
-    /// upload, so nothing else ever comes there.
+    /// changed meanwhile.
     async fn keep_arrived(
         &self,
         header: &Header,
         id: &str,
         file: &Arrived,
     ) -> Result<Option<String>> {
+        // No client has its address, and another check of this upload has a copy
+        // of its own. So nobody replaces it after the check.
+        let staged = format!("{FOLDER}/{}", uuid::Uuid::new_v4());
+        let kept = self.keep_copy(header, id, file, &staged).await;
+        // The sweep of unfinished uploads finds it if this server stops here.
+        let _ = self.blobs.delete(&staged).await;
+        kept
+    }
+    /// The place can have the same file from an earlier upload, so nothing else
+    /// ever comes there.
+    async fn keep_copy(
+        &self,
+        header: &Header,
+        id: &str,
+        file: &Arrived,
+        staged: &str,
+    ) -> Result<Option<String>> {
         let direct = self.direct.as_ref().context("no bucket")?;
-        let (path, staged) = (incoming(id), staged(id));
+        let path = incoming(id);
         let check = |size: u64, digest: Option<&String>| {
             let wrong = archive::IntegrityError("the file is not the announced one");
             let is_right = size == header.size_bytes && digest.is_none_or(|d| *d == header.hash);
@@ -535,25 +548,22 @@ impl Service {
         };
         check(file.size, file.sha256.as_ref())?;
         let place = self.blobs.place(&header.hash).context("no place")?;
-        let copied = direct.copy(&path, file, header, &staged).await;
+        let copied = direct.copy(&path, file, header, staged).await;
         let mut copied = copied.map_err(|error| failed(&error))?;
         if matches!(copied, Copied::Done) {
-            let copy = direct.arrived(&staged).await.map_err(|e| failed(&e))?;
+            let copy = direct.arrived(staged).await.map_err(|e| failed(&e))?;
             let Some(copy) = copy else {
                 return Ok(None);
             };
             let digest = match &copy.sha256 {
                 Some(digest) => Some(digest.clone()),
-                None => direct
-                    .digest(&staged, &copy)
-                    .await
-                    .map_err(|e| failed(&e))?,
+                None => direct.digest(staged, &copy).await.map_err(|e| failed(&e))?,
             };
             let Some(digest) = digest else {
                 return Ok(None);
             };
             check(copy.size, Some(&digest))?;
-            let moved = direct.copy(&staged, &copy, header, &place).await;
+            let moved = direct.copy(staged, &copy, header, &place).await;
             copied = moved.map_err(|error| failed(&error))?;
         }
         match copied {
@@ -592,7 +602,8 @@ impl Service {
                 result.soonest = Some(now);
                 continue;
             }
-            for path in [incoming(id), staged(id)] {
+            // An earlier version gave its copy the second name.
+            for path in [incoming(id), format!("incoming/{id}.checked")] {
                 let cleaned = self.blobs.delete(&path).await;
                 cleaned.context("could not clean S3 staging area")?;
             }
