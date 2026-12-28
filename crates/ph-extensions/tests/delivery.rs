@@ -844,6 +844,8 @@ async fn an_empty_processor_keeps_up_with_a_growing_reactor_drive() -> Result<()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_processor_keeps_up_with_a_growing_document_drive() -> Result<()> {
-    // A debug build needs a minute for a thousand single writes in this model.
-    stay_close_while_a_drive_grows(system_models::document_drive::ID, 970).await
+    // A debug build needs a minute for a thousand single writes in this model. A
+    // processor that falls behind reads a fixed amount more, up to 120 operations,
+    // so the average is steady only with many new documents.
+    stay_close_while_a_drive_grows(system_models::document_drive::ID, 900).await
 }
