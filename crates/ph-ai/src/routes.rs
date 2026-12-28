@@ -1,4 +1,4 @@
-use super::{Gateway, KEY, MODEL, Options, Secret, Vault};
+use super::{Gateway, KEY, MODEL, Options, Secret, Vault, turns};
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use ph_api::{Moves, RequestContext};
+use ph_api::{Moves, RequestContext, Ticket};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -29,12 +29,42 @@ impl Error {
             ),
         )
     }
+    pub fn stopping() -> Self {
+        Self(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "stopping",
+            "The server stops, so the request to the AI provider ended. Try again when it runs."
+                .into(),
+        )
+    }
     pub fn unreachable() -> Self {
         Self(
             StatusCode::BAD_GATEWAY,
             "upstream_unreachable",
             "The AI provider could not be reached.".into(),
         )
+    }
+}
+impl From<turns::Full> for Error {
+    fn from(full: turns::Full) -> Self {
+        match full {
+            turns::Full::Account => Self(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                format!(
+                    "Your account has {} AI requests at a time. Wait until one of them ends.",
+                    turns::OF_ACCOUNT
+                ),
+            ),
+            turns::Full::Server => Self(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                format!(
+                    "The server has {} AI requests at a time. Try again later.",
+                    turns::OF_ALL
+                ),
+            ),
+        }
     }
 }
 impl From<anyhow::Error> for Error {
@@ -186,7 +216,10 @@ impl Gateway {
                 self.keys.set(MODEL, Some(model), actor).await?;
             }
             Route::Models | Route::Chat => {
+                // Before the body, which needs the most memory.
+                let turn = self.turns.take(actor.unwrap_or_default())?;
                 let moves = req.extensions().get::<Moves>().cloned();
+                let place = req.extensions().get::<Ticket>().cloned();
                 let (_, secret) = self.keys.setting(KEY).await?.ok_or_else(|| {
                     Error(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -201,7 +234,7 @@ impl Gateway {
                     None
                 };
                 gate()?;
-                let answer = self.forward(secret, chat, ctx);
+                let answer = self.forward(secret, chat, ctx, turn, place);
                 return match moves {
                     Some(moves) => moves.during(answer).await,
                     None => answer.await,

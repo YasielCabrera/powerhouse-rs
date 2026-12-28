@@ -1327,6 +1327,10 @@ impl RequestContext {
     pub fn user(&self) -> Option<&Claims> {
         self.identity.claims()
     }
+    /// Cancelled when the server stops, for work that waits for others.
+    pub fn shutdown(&self) -> &ph_sdk::CancellationToken {
+        &self.host.shutdown
+    }
     /// Advertise reducer selection independently from the signing policy.
     /// A compatibility hint for an unknown family cannot admit a write.
     pub async fn creation_protocols(
