@@ -30,9 +30,12 @@ pub enum Error {
     /// The caller has a token, and it is not valid.
     #[error("Authentication failed")]
     Unverified,
-    /// The storage gives no address for the file.
-    #[error("Attachment download target unavailable")]
-    NoTarget,
+    /// The storage gives no address for this step.
+    #[error("Attachment {0} target unavailable")]
+    NoTarget(&'static str),
+    /// The bucket did not do its work.
+    #[error("Attachment storage unavailable")]
+    NoStorage,
     #[error("too many open reservations, at most {0} for one account")]
     TooManyReservations(usize),
     #[error("no room for attachments, at most {limit} bytes {}", if *.of_account { "for one account" } else { "on this server" })]

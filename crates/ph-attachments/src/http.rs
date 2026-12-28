@@ -251,7 +251,9 @@ impl IntoResponse for Failure {
             }
             Some(reason @ Error::NoReservation(_)) => (404, json!({"error":reason.to_string()})),
             Some(Error::Invalid(reason)) => (400, json!({"error":reason})),
-            Some(reason @ Error::NoTarget) => (502, json!({"error":reason.to_string()})),
+            Some(reason @ (Error::NoTarget(_) | Error::NoStorage)) => {
+                (502, json!({"error":reason.to_string()}))
+            }
             Some(Error::TooManyReservations(limit)) => (
                 429,
                 json!({"error":"Too many open reservations","limit":limit}),

@@ -164,7 +164,9 @@ impl Service {
         let store = object_store::aws::AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             .build()?;
-        Ok(Self::new(reactor, Arc::new(store)))
+        let mut objects = Objects::new(Arc::new(store));
+        objects.bucket = true;
+        Ok(Self::over(reactor, Arc::new(objects)))
     }
     pub async fn reserve(&self, user: &Subject, options: Options) -> Result<Reservation> {
         self.reserve_inner(user, options, true, false, None).await
