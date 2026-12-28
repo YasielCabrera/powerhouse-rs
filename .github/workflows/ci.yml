@@ -148,6 +148,80 @@ jobs:
           path: target/verification
           retention-days: 1
 
+  # The jobs that only some pull requests need. The nightly workflow runs their
+  # profiles completely.
+  changes:
+    name: What the pull request changes
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      peers: ${{ steps.changes.outputs.peers }}
+      stores: ${{ steps.changes.outputs.stores }}
+      databases: ${{ steps.changes.outputs.databases }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The commit that GitHub merged for the test, and its two parents.
+          fetch-depth: 2
+      - name: Compare with the base branch
+        id: changes
+        env:
+          CHECKS: ^(\.github/(workflows/ci\.yml$|actions/setup/)|scripts/verify\.mjs$|Cargo\.(lock|toml)$|package-lock\.json$)
+          PEERS: ^(crates/ph-(wire|model|drive|sync|sync-graphql|signing|identity|policy|history|reactor|api)/|contracts/|interop/)
+          STORES: ^crates/ph-(store|store-pg|runtime)/
+          DATABASES: ^crates/ph-(store|store-pg|runtime|extensions|switchboard)/
+        run: |
+          git diff --name-only --no-renames HEAD^1 HEAD > files
+          for name in peers stores databases; do
+            paths="${name^^}"
+            if grep -qE -e "$CHECKS" -e "${!paths}" files; then found=true; else found=false; fi
+            echo "$name=$found" | tee -a "$GITHUB_OUTPUT"
+          done
+
+  # `hosts` and `worker` also have a TypeScript Switchboard and a Connect
+  # Reactor, for every pull request. This has all other comparisons.
+  peers:
+    name: TypeScript peers
+    needs: changes
+    if: ${{ needs.changes.outputs.peers == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - run: npm run verify -- peers --keep-going
+
+  postgres:
+    name: PostgreSQL (${{ matrix.part }})
+    needs: changes
+    if: ${{ needs.changes.outputs.databases == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every change that needs `stores` also needs `databases`.
+        part: ${{ fromJSON(needs.changes.outputs.stores == 'true' && '["stores", "databases"]' || '["databases"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: workspace
+      - name: PostgreSQL server tools
+        run: |
+          bin="$(pg_config --bindir)"
+          test -x "$bin/initdb" && test -x "$bin/pg_ctl" && test -x "$bin/pg_basebackup"
+          echo "$bin" >> "$GITHUB_PATH"
+      - run: npm run verify -- ${{ matrix.part }} --keep-going
+
   # A new advisory must not stop unrelated work, so the nightly workflow has them.
   dependencies:
     name: Licenses and sources of dependencies
@@ -208,17 +282,32 @@ jobs:
             done
 
   # The only check that main requires. Add a job to `needs` to make it block a
-  # pull request.
+  # pull request. Only the jobs that depend on `changes` can be left out, and
+  # only if `changes` itself succeeded.
   required:
     name: required
     if: always()
-    needs: [check, dependencies, rust, hosts, windows, worker]
+    needs:
+      - check
+      - dependencies
+      - rust
+      - hosts
+      - windows
+      - worker
+      - changes
+      - peers
+      - postgres
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       - name: Every required job succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
+          # On main nothing compares the changes, and the three jobs are left out.
+          OPTIONAL: ${{ github.event_name == 'pull_request' && '["peers", "postgres"]' || '["changes", "peers", "postgres"]' }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e 'all(.result == "success")' <<< "$NEEDS" > /dev/null
+          jq -e --argjson optional "$OPTIONAL" 'to_entries | all(
+            .value.result == "success" or
+            (.value.result == "skipped" and (.key | IN($optional[])))
+          )' <<< "$NEEDS" > /dev/null

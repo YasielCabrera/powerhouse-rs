@@ -40,14 +40,16 @@ const names = [
   "projects",
   "worker",
 ];
-// The parts of core, rust, servers and worker. They let several machines share
-// the work.
+// The parts of some profiles. They let several machines share the work. A pull
+// request runs `peers`, `stores` and `databases` only for some changes.
 const parts = {
   core: ["rust", "hosts"],
   rust: ["servers", "apps", "crates"],
   servers: ["ph-cli", "ph-switchboard"],
   worker: ["bundle", "adapters", "cell"],
   cell: ["cell-alone", "cell-native"],
+  interop: ["peers", "programs"],
+  postgres: ["stores", "databases", "fleet"],
 };
 const partial = Object.values(parts).flat();
 if (values.help) {
@@ -197,6 +199,8 @@ const onlyRust = [...profiles].every((name) =>
     "worker",
     ...parts.worker,
     ...parts.cell,
+    "stores",
+    "databases",
   ].includes(name),
 );
 if (!values["no-build"]) {
@@ -237,8 +241,9 @@ if (!values["no-build"] && alone)
     ...guest,
     ...wasm,
   );
-// The TypeScript Reactor that follows a drive of the Worker loads it too.
-if (!values["no-build"] && (!onlyRust || cell))
+// The TypeScript Reactor that follows a drive of the Worker loads it too, and so
+// does the one that wrote a database.
+if (!values["no-build"] && (!onlyRust || cell || profiles.has("databases")))
   cargo("Ledger", "build", "-p", "ledger", "--features", "guest", ...wasm);
 if (!values["no-build"] && !onlyRust) {
   cargo(
@@ -459,7 +464,7 @@ if (hosts) {
   // Not beside the other steps, because some of them build the server again.
   play("Behavior of a Switchboard", "switchboards.mjs", "--kind", "native");
 }
-if (pg && !ignored) {
+if (profiles.has("stores") && !ignored) {
   cargo(
     "PostgreSQL recovery and failover",
     "test",
@@ -481,6 +486,8 @@ if (pg && !ignored) {
     "--include-ignored",
     "fleet::",
   );
+}
+if (profiles.has("databases") && !ignored)
   cargo(
     "Extension databases",
     "test",
@@ -499,32 +506,33 @@ if (pg && !ignored) {
     "fleet::",
     "platform::",
   );
-  cargo(
-    "TypeScript server in PostgreSQL",
-    "test",
-    "-p",
-    "ph-cli",
-    "--test",
-    "all",
-    "--",
-    "--include-ignored",
-    "server_import::",
-  );
-}
-if (pg)
+if (profiles.has("fleet")) {
+  if (!ignored)
+    cargo(
+      "TypeScript server in PostgreSQL",
+      "test",
+      "-p",
+      "ph-cli",
+      "--test",
+      "all",
+      "--",
+      "--include-ignored",
+      "server_import::",
+    );
   play("Behavior of several servers", "switchboards.mjs", "--kind", "fleet");
+}
 lane = "peers";
-if (profiles.has("interop")) {
+// What two peers must agree on: operations, signatures, permissions and answers.
+// None of these needs the Worker, which takes long to build.
+if (profiles.has("peers")) {
   js("Live peer contracts", "contracts/live.mjs");
   for (const script of [
     "policy-contract.mjs",
     "identity-contract.mjs",
     "signature-cases.mjs",
     "placement-contract.mjs",
-    "analytics-contract.mjs",
     "priority.mjs",
     "request-peer.ts",
-    "serve-peer.ts",
     "replaced.ts",
     "processor-reach.mjs",
     "platform.mjs",
@@ -544,6 +552,22 @@ if (profiles.has("interop")) {
     "online.mjs",
     "drive-links.mjs",
     "protected.mjs",
+    "late-edit.mjs",
+    "same-slug.mjs",
+    "upgrade-order.mjs",
+    "refused-edits.mjs",
+    "start-time.mjs",
+    "drive-order.mjs",
+    "earlier-protocol.mjs",
+  ]) {
+    play(script, script);
+  }
+  play("mesh.mjs", "mesh.mjs", "native");
+}
+if (profiles.has("programs")) {
+  for (const script of [
+    "analytics-contract.mjs",
+    "serve-peer.ts",
     "deployment.mjs",
     "host-stop.mjs",
     "store-taken.mjs",
@@ -552,18 +576,10 @@ if (profiles.has("interop")) {
     "credential-move.mjs",
     "sign-in.mjs",
     "licensed.mjs",
-    "mesh.mjs",
-    "late-edit.mjs",
-    "same-slug.mjs",
-    "upgrade-order.mjs",
-    "refused-edits.mjs",
-    "start-time.mjs",
     "cutover.mjs",
     "hypercore.mjs",
     "desktop-import.mjs",
     "server-import.mjs",
-    "drive-order.mjs",
-    "earlier-protocol.mjs",
     "design-documents.mjs",
     "mcp.mjs",
     "import.mjs",
@@ -574,6 +590,7 @@ if (profiles.has("interop")) {
   ]) {
     play(script, script);
   }
+  play("Relay in a Worker", "mesh.mjs", "worker");
   if (profiles.has("desktop")) lane = DISPLAY;
   play(
     "Conventional package discovery",
@@ -627,7 +644,7 @@ if (source) {
   play("Reading list", "reading-list.mjs");
 }
 // The checkout has the original attachment of the assistant host.
-if (source || profiles.has("interop"))
+if (source || profiles.has("programs"))
   play("Assistant host with a Rust server", "assistant.mjs");
 if (profiles.has("versions"))
   play(
@@ -655,7 +672,7 @@ if (profiles.has("adapters")) {
     js("Routes in WebAssembly", "crates/ph-rt/tests/hosts.mjs", "ph-api");
 }
 // Peers and browsers also talk to a Worker.
-if (cell || profiles.has("interop") || profiles.has("browser")) {
+if (cell || profiles.has("programs") || profiles.has("browser")) {
   lane = BESIDE;
   js(
     "Worker with the example models",
