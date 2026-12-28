@@ -179,7 +179,7 @@ impl Service {
         self.add(batch, account, change).await?;
         Ok(())
     }
-    async fn add(
+    pub(crate) async fn add(
         &self,
         batch: &mut Commit,
         account: Option<&str>,

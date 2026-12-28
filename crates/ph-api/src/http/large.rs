@@ -451,6 +451,7 @@ struct Pushed {
     list: List,
     /// The request before and after them.
     around: (String, String),
+    _visit: Option<crate::Visit>,
 }
 /// An envelope and the operations of it that belong to a piece.
 struct Slice {
@@ -494,6 +495,9 @@ impl Pushed {
             Ok(_) => identity,
             Err(refusal) => return Err(refused(refusal)),
         };
+        // Before the look at the channel.
+        let objects = api.host.objects.as_ref();
+        let visit = objects.map(|objects| objects.enter());
         let large = api.host.large.as_ref();
         let room = large.map(|large| large.room.clone()).unwrap_or_default();
         let push = Self {
@@ -507,30 +511,24 @@ impl Pushed {
             text,
             list,
             around,
+            _visit: visit,
         };
-        if !push.is_elsewhere().await {
+        let Some(lost) = push.is_elsewhere().await else {
             return Ok(push);
-        }
+        };
         // The usual way gives the whole request to the other object.
         if push.text.length() > limits.usual {
-            return Err(refused(crate::objects::ELSEWHERE.answer()));
+            return Err(refused(lost.answer()));
         }
         Err(Unusual::Other(push.text))
     }
     /// Whether another object of this server can have the channel.
-    async fn is_elsewhere(&self) -> bool {
-        if self.api.host.objects.is_none() {
-            return false;
-        }
+    async fn is_elsewhere(&self) -> Option<crate::objects::Lost> {
+        self.api.host.objects.as_ref()?;
         let first = self.pieces().swap_remove(0);
-        let Ok((_, taken)) = self.read(place(&first), &first).await else {
-            return false;
-        };
-        let Some(envelope) = taken.first() else {
-            return false;
-        };
-        let serves = self.api.host.sync.serves(&envelope.channel_meta.id);
-        !serves.await.unwrap_or(true)
+        let (_, taken) = self.read(place(&first), &first).await.ok()?;
+        let id = &taken.first()?.channel_meta.id;
+        self.api.host.lacks_channel(id).await.ok()?
     }
 
     async fn run(self) -> Response {

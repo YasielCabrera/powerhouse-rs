@@ -167,6 +167,7 @@ pub(crate) fn temporary(error: &anyhow::Error) -> bool {
             Fault::CONSISTENCY_TIMEOUT,
             // The credentials of any signer, not of this document.
             Fault::TRUST_UNAVAILABLE,
+            Fault::DRIVE_MOVING,
         ]
         .iter()
         .any(|fault| fault.caused(error))

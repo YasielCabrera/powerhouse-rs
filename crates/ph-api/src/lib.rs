@@ -7,6 +7,8 @@ pub const INSPECTION_SDL: &str = concat!(
     include_str!("../schema/failed-transfers.graphql"),
     include_str!("../schema/crashes.graphql")
 );
+/// The move of a drive between the objects of a server.
+pub const OBJECTS_SDL: &str = include_str!("../schema/objects.graphql");
 /// Repairs of a sync channel. TypeScript offers them only to its own process.
 pub const SYNC_ADMIN_SDL: &str = include_str!("../schema/sync-admin.graphql");
 /// The accepted credentials of a server that keeps them in its store. TypeScript
@@ -39,7 +41,7 @@ mod info;
 mod limits;
 mod models;
 mod objects;
-pub use objects::{HOME, MOST_OBJECTS, OBJECT_UNAVAILABLE, Peers};
+pub use objects::{HOME, MOST_OBJECTS, Moving, OBJECT_UNAVAILABLE, Peers, Visit};
 mod omitted;
 mod pace;
 mod paths;

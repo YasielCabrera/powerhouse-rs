@@ -97,6 +97,7 @@ impl Routes {
                 Error::Invalid
             })?;
         let identity = self.identity(headers).await?;
+        self.host.settled(&id).await?;
         let key = DocumentKey::main(&id);
         let signed = allow_signed && (params.expires.is_some() || params.signature.is_some());
         let reactor = &self.host.reactor;
@@ -227,6 +228,10 @@ impl IntoResponse for Failure {
                 403,
                 json!({"error":Fault::of(&self.0).and_then(Fault::detail)}),
             ),
+            None if Fault::DRIVE_MOVING.caused(&self.0) => (
+                503,
+                json!({"error":Fault::of(&self.0).and_then(Fault::detail)}),
+            ),
             None if ph_api::store_unavailable(&self.0).is_some() => {
                 (503, json!({"error":"The store is not available"}))
             }
@@ -250,10 +255,23 @@ async fn reserve(
     if let Some(claim) = &mut opts.client_hash {
         claim.make_ascii_lowercase()
     }
-    let r = c
-        .service
-        .reserve_inner(&subject, opts, true, c.service.uses_direct_uploads())
-        .await?;
+    // The host in front can remember an earlier object of the document.
+    let drive = headers.get("drive-id").and_then(|id| id.to_str().ok());
+    let document = opts.document_id.as_deref().or(drive);
+    let visit = match c.host.visit(document).await {
+        Ok(visit) => visit,
+        Err(answer) => return Ok(answer),
+    };
+    let drive = match (&visit, drive) {
+        (Some(_), Some(drive)) => {
+            let key = ph_wire::DocumentKey::main(drive);
+            Some(c.host.reactor.resolve(&key).await?.document_id)
+        }
+        _ => None,
+    };
+    let direct = c.service.uses_direct_uploads();
+    let r = c.service.reserve_inner(&subject, opts, true, direct, drive);
+    let r = r.await?;
     let response =
         json!({"reservationId":r.reservation_id,"ref":r.reference,"expiresAtUtc":r.expires_at_utc});
     #[cfg(feature = "s3")]

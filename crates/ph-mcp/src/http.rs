@@ -118,12 +118,9 @@ impl Endpoint {
             .map_err(|error| (StatusCode::BAD_REQUEST, Json(error)).into_response())?;
         agree(&head.headers, &message)?;
         let path = head.uri.path();
-        if let Some(answer) = self
+        let _visit = self
             .elsewhere(path, &head.headers, &bytes, &message)
-            .await?
-        {
-            return Ok(answer);
-        }
+            .await?;
         drop(bytes);
         let identity = identity.for_request(&head.headers);
         if message.id.is_none() {
@@ -136,15 +133,15 @@ impl Endpoint {
         });
         Ok((status, Json(envelope(message.id.clone(), result))).into_response())
     }
-    /// The answer of another object of this server, if it has the documents that
-    /// a tool names.
+    /// The error is the answer of another object of this server, if it has the
+    /// documents that a tool names.
     async fn elsewhere(
         &self,
         path: &str,
         headers: &HeaderMap,
         body: &[u8],
         message: &Message,
-    ) -> Result<Option<Response>, Response> {
+    ) -> Result<Option<ph_api::Visit>, Response> {
         if message.method != "tools/call" {
             return Ok(None);
         }
@@ -152,11 +149,12 @@ impl Endpoint {
         let named = ["documentId", "driveId", "id", "parentId", "workflowId"];
         let named = named.iter().filter_map(|key| args[key].as_str());
         let named = named.map(str::to_owned).collect::<Vec<_>>();
+        let writes = crate::server::WRITES.iter().any(|(tool, _)| name == tool);
         let answer = self
             .host
-            .send_tool(path, headers, body, named, name == "addDrive")
+            .send_tool(path, headers, body, named, name == "addDrive", writes)
             .await;
-        answer.map_err(|(status, code, message)| rpc_failure(status, code, message))
+        answer.unwrap_or_else(|(status, code, message)| Err(rpc_failure(status, code, message)))
     }
     /// Admit the callers that GraphQL admits, also without a token when the
     /// server takes one from nobody. The tools then apply the permissions.

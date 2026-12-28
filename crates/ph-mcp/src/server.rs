@@ -27,7 +27,7 @@ pub struct Tools {
 /// The most rows of one list, as in TypeScript.
 const MAX_LISTED: usize = 500;
 /// The tools that change documents, and whether they delete.
-const WRITES: [(&str, bool); 8] = [
+pub(crate) const WRITES: [(&str, bool); 8] = [
     ("createDocument", false),
     ("addActions", false),
     ("addDrive", false),

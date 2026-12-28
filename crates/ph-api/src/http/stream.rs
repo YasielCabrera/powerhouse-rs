@@ -130,7 +130,7 @@ enum Mode {
         client: Arc<Client>,
         by_host: bool,
         /// The client named a drive when it connected.
-        addressed: bool,
+        drive: Option<String>,
         /// It runs again after the host slept. A check that asks another server
         /// must not hold it up, so it listens first.
         again: Option<Listening>,
@@ -147,7 +147,7 @@ pub(super) fn operation(
     let mode = Mode::Client {
         client: connection.client.clone(),
         by_host: connection.by_host,
-        addressed: connection.headers.contains_key("drive-id"),
+        drive: connection.headers.get("drive-id").cloned(),
         again,
     };
     let request = request.data(connection.headers.clone());
@@ -182,15 +182,16 @@ fn run(
     mode: Mode,
 ) -> BoxStream<'static, Payload> {
     let signed = identity.claims().is_some();
-    let (client, by_host, again, addressed) = match mode {
+    let (client, by_host, again, drive) = match mode {
         Mode::Inside => (None, false, None, None),
         Mode::Client {
             client,
             by_host,
             again,
-            addressed,
-        } => (Some(client), by_host, again, Some(addressed)),
+            drive,
+        } => (Some(client), by_host, again, drive),
     };
+    let addressed = client.is_some().then_some(drive.is_some());
     let caller = client.as_ref().map(|client| client.caller(&identity));
     let mut check = Check::new(&api.host, by_host);
     let mut ctx = api.host.request(identity);
@@ -203,17 +204,24 @@ fn run(
             (None,false)=>ctx.host.renew().await,
         };
         if let Err(error)=admitted{yield ended(&error);return;}
+        let mut visit=None;
         // One that ran before the host slept had this check at its begin.
         if let (Some(addressed),None)=(addressed,&again){
             match ctx.host.stays(&mut request,addressed).await{
-                Ok(None)=>{}
-                Ok(Some(lost))=>{yield lost.payload();return;}
+                Ok(Ok(given))=>visit=given,
+                Ok(Err(lost))=>{yield lost.payload();return;}
                 Err(_)=>{yield problem(crate::objects::OBJECT_UNAVAILABLE);return;}
             }
         }
         // A subscription holds its connection's place. Only other operations
         // count as running queries.
         let once=!subscribes(&mut request);
+        let _visit=visit.filter(|_|once);
+        let watched=match once{
+            true=>None,
+            false=>ctx.host.watched(&mut request,drive).await,
+        };
+        let mut departure=std::pin::pin!(ctx.host.departure(watched.clone().unwrap_or_default()));
         let limit=ctx.host.request_timeout.filter(|_|once);
         let mut deadline=std::pin::pin!(ph_rt::time::sleep(limit.unwrap_or_default()));
         let _running=match &client{
@@ -237,6 +245,7 @@ fn run(
                 biased;
                 _=shutdown.cancelled()=>break,
                 _=&mut deadline,if limit.is_some()=>{yield late(limit);break;}
+                _=&mut departure,if watched.is_some()=>{yield crate::objects::MOVING.payload();break;}
                 next=events.next()=>{
                     let Some(event)=next else{break};
                     if signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}

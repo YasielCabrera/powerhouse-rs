@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 mod caller;
 mod creation;
 mod follow;
+mod moves;
 mod rows;
 mod stored;
 pub use caller::Right;
@@ -470,6 +471,12 @@ impl Host {
     pub async fn holds_drive(&self, id: &str) -> Result<bool> {
         if id.contains('.') || ph_wire::validate_name(id).is_err() {
             return Ok(false);
+        }
+        match self.permissions.5.movers.of(id) {
+            Some(crate::Moving::Gone) => return Ok(false),
+            // The answer to the request itself says so.
+            Some(_) => return Ok(true),
+            None => {}
         }
         let kind = self.reactor.stored_type(&DocumentKey::main(id)).await?;
         Ok(kind.is_some_and(|kind| crate::drives::is_drive(&kind)))
@@ -1047,8 +1054,9 @@ impl Host {
         // cache after the store has accepted the revocation.
         let host = self.clone();
         let changed = stored.changed_by(&batch);
+        let entering = self.reactor.enter(changed.keys().cloned())?;
         ph_rt::spawn(async move {
-            let _lock = lock;
+            let (_lock, _entering) = (lock, entering);
             let store = host.reactor.store().as_ref();
             if let Some(rows) = &host.permissions.4 {
                 rows.begin(changed)?;
