@@ -1,8 +1,9 @@
 use crate::{
-    CREATED, Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
+    Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
     drives::DRIVES,
     quarantine::{Quarantine, Rejection},
     queue::Queue,
+    retention::{SWEEP, removed_key},
     unconfirmed::Unconfirmed,
     visible::{Memo, Visible},
 };
@@ -617,10 +618,9 @@ impl SyncManager {
         let key = role.key(id);
         let mut batch = Commit::default();
         if let Some(channel) = channel {
-            self.discard(channel, None).await?;
-            self.clear(INBOX, &channel.inbox_prefix(), 8).await?;
-            self.clear(CREATED, &channel.created_key(""), 512).await?;
-            batch.delete(DRIVES, channel.drive_key());
+            batch
+                .delete(DRIVES, channel.drive_key())
+                .put(SWEEP, removed_key(&key), json!(true));
         }
         batch
             .guard(STATE, &key, revision)
@@ -632,7 +632,10 @@ impl SyncManager {
         self.forget(&key);
         self.end_session(id);
         self.tally.removed(&key);
-        Ok(())
+        match channel {
+            Some(_) => self.finish_removal(&key).await,
+            None => Ok(()),
+        }
     }
     /// The TypeScript create selector negotiates the reducer independently
     /// of the signature policy. An unavailable model can return a hint, but

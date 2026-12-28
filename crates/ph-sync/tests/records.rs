@@ -4,14 +4,21 @@ use anyhow::Result;
 use ph_reactor::{MemoryStore, Store};
 use ph_sdk::{Action, Client, DocumentKey, Propagation, Reactor, Subject};
 use ph_store::Commit;
-use ph_sync::{LocalPeer, Page, Poll, Remote, SyncManager, Touch, Transport};
+use ph_sync::{LocalPeer, Page, Poll, Remote, Role, Silence, SyncManager, Touch, Transport};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::Duration,
+};
 
 const TIME: Duration = Duration::from_secs(30);
 const ID: &str = "laptop";
 const CHANNEL: &str = "sync.channel";
 const KEY: &str = "serve:laptop";
+const PURGED: &str = "reactor.purged";
+/// What a channel has beside its state, one record for each item.
+const REST: [&str; 3] = ["sync.created", "sync.inbox", "sync.quarantine"];
 
 fn node(store: Arc<dyn Store>) -> Result<(Client, SyncManager)> {
     let reactor = Reactor::builder(ph_examples::registry()?).store(store);
@@ -307,7 +314,7 @@ async fn the_documents_that_a_client_made_stay_out_of_the_record() -> Result<()>
     assert!(sync.reactor().store().is_purged(&id).await?);
     assert!(server.marker_pending(&id).await?.is_empty());
 
-    server.remove(ph_sync::Role::Serve, ID).await?;
+    server.remove(Role::Serve, ID).await?;
     for namespace in ["sync.created", "sync.visible", CHANNEL] {
         assert!(store.scan(namespace, "", None, 1).await?.is_empty());
     }
@@ -320,7 +327,7 @@ async fn age(store: &Arc<dyn Store>, days: i64) -> Result<()> {
     for mut entry in store.scan(CHANNEL, "", None, 1000).await? {
         for time in ["lastExchangeAt", "peerReceivedAt"] {
             if let Some(at) = entry.value[time].as_i64() {
-                entry.value[time] = (at - days * 24 * 60 * 60 * 1000).into();
+                entry.value[time] = (at - days * DAY).into();
             }
         }
         batch.put(CHANNEL, entry.key, entry.value);
@@ -328,14 +335,36 @@ async fn age(store: &Arc<dyn Store>, days: i64) -> Result<()> {
     store.commit(batch).await?;
     Ok(())
 }
-/// Look at all channels. Returns the number of the removed ones.
-async fn sweep(server: &SyncManager) -> Result<usize> {
+const DAY: i64 = 24 * 60 * 60 * 1000;
+const SWEEP: &str = "sync.sweep";
+
+fn silence() -> Silence {
+    let days = |days: u64| Duration::from_secs(days * 24 * 60 * 60);
+    Silence {
+        age: days(90),
+        grace: days(7),
+        erasing: Default::default(),
+    }
+}
+async fn pass(server: &SyncManager, silence: &Silence) -> Result<usize> {
     let (mut count, mut after) = (0, None);
-    let age = Duration::from_secs(90 * 24 * 60 * 60);
-    while let Some(removed) = server.forget_silent_page(age, &mut after, 2).await? {
+    while let Some(removed) = server.forget_silent_page(silence, &mut after, 2).await? {
         count += removed;
     }
     Ok(count)
+}
+/// The server looked at the channels yesterday, and each day before.
+async fn yesterday(server: &SyncManager) -> Result<()> {
+    let now = ph_wire::parse_millis(&ph_wire::timestamp())?;
+    let mut batch = Commit::default();
+    batch.put(SWEEP, "pass", json!({"at": now - DAY, "from": now - DAY}));
+    server.reactor().store().commit(batch).await?;
+    Ok(())
+}
+/// Look at all channels. Returns the number of the removed ones.
+async fn sweep(server: &SyncManager) -> Result<usize> {
+    yesterday(server).await?;
+    pass(server, &silence()).await
 }
 async fn namespaces(store: &Arc<dyn Store>) -> Result<Vec<&'static str>> {
     let mut found = vec![];
@@ -419,12 +448,160 @@ async fn a_silent_channel_with_something_to_do_stays() -> Result<()> {
     assert_eq!(sweep(&server).await?, 0);
     set("staged", json!(0)).await?;
 
-    // The client was gone at the time of the erasure.
+    // The client was gone at the time of the deletion and of the erasure.
+    let id = file.document_id.clone();
     host.delete(&file, Propagation::Orphan).await?;
-    let all = ph_reactor::PurgeOptions::default();
-    host.reactor().purge_with(&file.document_id, all).await?;
-    assert_eq!(server.marker_pending(&file.document_id).await?.len(), 1);
+    assert_eq!(server.delete_pending(&id).await?.len(), 1);
     assert_eq!(sweep(&server).await?, 0);
+    let all = ph_reactor::PurgeOptions::default();
+    host.reactor().purge_with(&id, all).await?;
+    assert_eq!(server.marker_pending(&id).await?.len(), 1);
+    assert_eq!(sweep(&server).await?, 0);
+
+    // The erasure does not wait for ever, if it is not a part of a request.
+    let mut marker = store.get(PURGED, &id).await?.value.expect("a marker");
+    marker["erasedAt"] = (marker["erasedAt"].as_i64().unwrap() - 8 * DAY).into();
+    let mut batch = Commit::default();
+    batch.put(PURGED, &id, marker);
+    store.commit(batch).await?;
+    let server = restart(&store, &server)?;
+    yesterday(&server).await?;
+    let mut silence = silence();
+    silence.erasing.insert(id);
+    assert_eq!(pass(&server, &silence).await?, 0);
+    silence.erasing.clear();
+    assert_eq!(pass(&server, &silence).await?, 1);
+    Ok(())
+}
+
+/// The client confirmed the deletion, and the erasure waits for others.
+#[tokio::test]
+async fn a_silent_channel_stays_for_a_requested_erasure() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let file = add(&host, &drive, "File").await?;
+    let (_, sync) = node(Arc::new(MemoryStore::default()))?;
+    let peer = server.peer(Subject::default());
+    let remote = Remote::drive(ID, &drive.document_id);
+    sync.sync(&remote, &peer, TIME).await?;
+    host.delete(&file, Propagation::Orphan).await?;
+    for _ in 0..2 {
+        sync.sync(&remote, &peer, TIME).await?;
+    }
+    let id = file.document_id;
+    assert!(server.delete_pending(&id).await?.is_empty());
+    age(&store, 100).await?;
+    yesterday(&server).await?;
+    let mut silence = silence();
+    silence.erasing.insert(id);
+    assert_eq!(pass(&server, &silence).await?, 0);
+    silence.erasing.clear();
+    assert_eq!(pass(&server, &silence).await?, 1);
+    Ok(())
+}
+
+/// The server was off, its store is an old copy, or its clock jumped.
+#[tokio::test]
+async fn clients_have_a_week_to_return_after_a_gap() -> Result<()> {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    Laptop::open(&server, &drive).await?;
+    age(&store, 100).await?;
+    let silence = silence();
+    assert_eq!(pass(&server, &silence).await?, 0, "the first pass");
+    assert_eq!(pass(&server, &silence).await?, 0);
+    // How many days ago the last pass was, and from when channels can go.
+    for (at, from, removed) in [(3, 90, 0), (-1, 90, 0), (1, -1, 0), (1, 1, 1)] {
+        let now = ph_wire::parse_millis(&ph_wire::timestamp())?;
+        let mut batch = Commit::default();
+        let last = json!({"at": now - at * DAY, "from": now - from * DAY});
+        batch.put(SWEEP, "pass", last);
+        store.commit(batch).await?;
+        assert_eq!(pass(&server, &silence).await?, removed, "{at} {from}");
+        let next = store.get(SWEEP, "pass").await?.value.expect("a pass");
+        assert!(next["at"].as_i64() >= Some(now));
+        if !(0..=2).contains(&at) {
+            assert!(next["from"].as_i64() >= Some(now + 7 * DAY));
+        }
+    }
+    Ok(())
+}
+
+/// The client asks another server while this one removes its channel.
+#[tokio::test]
+async fn a_poll_at_another_server_keeps_all_records_of_the_channel() -> Result<()> {
+    let watched = Watched::new(Arc::new(MemoryStore::default()));
+    let store: Arc<dyn Store> = watched.clone();
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    let mut batch = Commit::default();
+    for namespace in REST {
+        batch.put(namespace, format!("{KEY}\nleft"), json!(true));
+    }
+    store.commit(batch).await?;
+    age(&store, 100).await?;
+    *watched.rival.lock().unwrap() = Some((CHANNEL.into(), KEY.into()));
+    assert_eq!(sweep(&server).await?, 0);
+    assert!(watched.rival.lock().unwrap().is_none());
+    for namespace in REST {
+        assert_eq!(store.scan(namespace, "", None, 9).await?.len(), 1);
+    }
+    let mut batch = Commit::default();
+    batch.delete("sync.quarantine", format!("{KEY}\nleft"));
+    batch.delete("sync.inbox", format!("{KEY}\nleft"));
+    store.commit(batch).await?;
+    while laptop.poll(&server).await? {}
+    assert!(!laptop.got.is_empty());
+    Ok(())
+}
+
+/// The process ends right after the commit that removes the channel.
+#[tokio::test]
+async fn the_records_of_a_removed_channel_go_after_a_crash() -> Result<()> {
+    let watched = Watched::new(Arc::new(MemoryStore::default()));
+    let store: Arc<dyn Store> = watched.clone();
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let made = async || {
+        Laptop::open(&server, &drive).await?;
+        let mut batch = Commit::default();
+        for namespace in REST {
+            batch.put(namespace, format!("{KEY}\nleft"), json!(true));
+        }
+        store.commit(batch).await?;
+        anyhow::Ok(())
+    };
+    let left = async || {
+        let mut left = vec![];
+        for namespace in REST {
+            left.extend(store.scan(namespace, "", None, 1).await?);
+        }
+        anyhow::Ok(left.len())
+    };
+    for removed in [false, true] {
+        made().await?;
+        watched.commits.store(usize::from(removed), SeqCst);
+        assert!(server.remove(Role::Serve, ID).await.is_err());
+        watched.commits.store(usize::MAX, SeqCst);
+        let channel = store.get(CHANNEL, KEY).await?.value;
+        assert_eq!(channel.is_none(), removed);
+        assert_eq!(left().await?, REST.len());
+    }
+    let next = restart(&store, &server)?;
+    next.recover_channels().await?;
+    assert_eq!(left().await?, 0);
+    assert!(store.scan(SWEEP, "", None, 1).await?.is_empty());
+
+    // An earlier version removes only the records that it knows.
+    made().await?;
+    let mut batch = Commit::default();
+    batch.delete(CHANNEL, KEY).delete("sync.visible", KEY);
+    store.commit(batch).await?;
+    Laptop::open(&server, &drive).await?;
+    assert_eq!(left().await?, 0);
     Ok(())
 }
 

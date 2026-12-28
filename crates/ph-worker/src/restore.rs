@@ -54,6 +54,7 @@ const START: &[&str] = &[
     "switchboard.authorization",
     "sync.drive",
     "sync.manifest",
+    "sync.sweep",
 ];
 
 /// Close the store and end the object. Its next start is a [`Restore`].

@@ -38,6 +38,7 @@ const PROGRAM: &[&str] = &[
     "runtime.workers",
     "sync.drive",
     "sync.manifest",
+    "sync.sweep",
 ];
 
 /// Where a store moved to.

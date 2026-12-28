@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-const QUARANTINE: &str = "sync.quarantine";
+pub(crate) const QUARANTINE: &str = "sync.quarantine";
 /// The type of a dead letter for rows that the channel did not ask for.
 const UNREQUESTED: &str = "OUTSIDE_FILTER";
 /// The type of a dead letter for a row that was dropped, because its signature
@@ -510,9 +510,10 @@ impl SyncManager {
         self.release(ch, id, &mut Default::default()).await?;
         Ok(())
     }
-    /// Delete the waiting rows of a purged document, or of the whole channel.
-    pub(crate) async fn discard(&self, ch: &Channel, id: Option<&str>) -> Result<()> {
-        self.clear(QUARANTINE, &ch.quarantine_prefix(id), 8).await
+    /// Delete the waiting rows of a purged document.
+    pub(crate) async fn discard(&self, ch: &Channel, id: &str) -> Result<()> {
+        self.clear(QUARANTINE, &ch.quarantine_prefix(Some(id)), 8)
+            .await
     }
     pub(crate) async fn clear(&self, table: &str, prefix: &str, page: u32) -> Result<()> {
         loop {

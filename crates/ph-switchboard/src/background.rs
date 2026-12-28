@@ -8,7 +8,7 @@ use ph_rt::{
     time::SystemTime,
 };
 use ph_runtime::{DriveLink, Peer, PeerSession};
-use ph_sync::{SyncManager, Transport};
+use ph_sync::{Silence, SyncManager, Transport};
 use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -94,6 +94,10 @@ impl Duty for Channels {
 pub(crate) struct Silent {
     pub sync: SyncManager,
     pub age: Duration,
+    /// How long an erasure waits for the peers.
+    pub grace: Duration,
+    /// It knows which erasures did not end.
+    pub privacy: Option<ph_privacy::Privacy>,
     /// The last channel of this round. A new start begins again.
     pub place: tokio::sync::Mutex<Option<String>>,
 }
@@ -107,9 +111,17 @@ impl Duty for Silent {
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         let mut place = self.place.lock().await;
+        let silence = Silence {
+            age: self.age,
+            grace: self.grace,
+            erasing: match &self.privacy {
+                Some(privacy) => privacy.erasing().await?,
+                None => Default::default(),
+            },
+        };
         loop {
             let rows = budget.page(128);
-            let page = self.sync.forget_silent_page(self.age, &mut place, rows);
+            let page = self.sync.forget_silent_page(&silence, &mut place, rows);
             if page.await?.is_none() {
                 *place = None;
                 return Ok(Next::after(ROUND));

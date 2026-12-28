@@ -71,6 +71,10 @@ pub struct PurgeRecord {
     /// only a peer that had it hears about the erasure.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// When this store erased it, in milliseconds since 1970. An earlier version
+    /// did not note it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erased_at: Option<i64>,
 }
 impl PurgeRecord {
     pub fn document_id(&self) -> &str {
@@ -99,10 +103,14 @@ pub struct Erased {
     /// Many documents have the same ones.
     pub collections: Arc<BTreeSet<String>>,
     pub hidden: bool,
+    /// In milliseconds since 1970.
+    pub at: i64,
 }
 impl From<PurgeRecord> for Erased {
     fn from(record: PurgeRecord) -> Self {
+        let signed = || ph_wire::parse_millis(&record.marker.action.timestamp_utc_ms);
         Self {
+            at: record.erased_at.or_else(|| signed().ok()).unwrap_or(0),
             id: record.document_id().into(),
             source_peer: record.source_peer.map(Into::into),
             collections: Arc::new(record.collections),
@@ -304,6 +312,7 @@ impl Reactor {
             collections: BTreeSet::from([drive.to_owned()]),
             operations: None,
             hidden: false,
+            erased_at: None,
         };
         self.erase(id, &PurgeOptions::default(), Some(record)).await
     }
@@ -326,6 +335,7 @@ impl Reactor {
             collections: drives,
             operations: None,
             hidden,
+            erased_at: None,
         };
         let options = PurgeOptions::default();
         let record = self.erase(id, &options, Some(record)).await?;
@@ -544,9 +554,11 @@ impl Reactor {
                 source_peer: None,
                 operations: None,
                 hidden: false,
+                erased_at: None,
             }
         };
         record.operations = Some(count);
+        record.erased_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
         let guardians = self.guardians().clone();
         for guardian in guardians {
             guardian.erase(id, &mut batch).await?;

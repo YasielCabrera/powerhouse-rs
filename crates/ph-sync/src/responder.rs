@@ -115,6 +115,7 @@ impl SyncManager {
             Some(channel) => channel,
             None => {
                 let mut channel = requested;
+                self.clear_rest(&channel.storage_key()).await?;
                 channel.opened_at = self.reactor.store().head().await?;
                 channel
             }

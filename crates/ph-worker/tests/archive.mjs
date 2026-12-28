@@ -145,6 +145,7 @@ const OWN = [
   "runtime.used-models",
   "sync.drive",
   "sync.manifest",
+  "sync.sweep",
 ];
 /** Everything in an archive that a move must keep. */
 function content(file, besides) {

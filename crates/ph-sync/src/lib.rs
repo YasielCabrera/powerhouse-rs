@@ -23,6 +23,7 @@ pub use repair::Repair;
 mod requester;
 mod responder;
 mod retention;
+pub use retention::Silence;
 mod state;
 mod status;
 mod tally;
@@ -381,6 +382,7 @@ impl SyncManager {
         let mut next = after.clone();
         if next.is_none() {
             self.forget_staging().await?;
+            self.finish_removals().await?;
         }
         let Some(channels) = self.states_page(&mut next, limit).await? else {
             self.list_drives(None).await?;
@@ -412,9 +414,9 @@ impl SyncManager {
             };
             match result {
                 Ok(resumed) => count += resumed,
-                Err(error) if ph_reactor::is_outage(&error) => return Err(error),
                 // Another server works at this channel.
                 Err(error) if self.lost_race(&error) => {}
+                Err(error) if ph_reactor::is_outage(&error) => return Err(error),
                 Err(error) => tracing::error!(
                     channel = %state.name,
                     id = %state.id,

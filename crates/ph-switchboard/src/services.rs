@@ -640,6 +640,7 @@ impl Installation {
             builder.mount(Arc::new(engine.clone()))?;
             tasks.push(Arc::new(engine));
         }
+        let mut privacy = None;
         if let Some(options) = &config.privacy {
             let secret = place
                 .variables
@@ -651,6 +652,7 @@ impl Installation {
                 options.clone(),
             )?;
             let service = service.with_recovery(place.recovery);
+            privacy = Some(service.clone());
             builder.mount(Arc::new(service.clone()))?;
             tasks.push(Arc::new(service));
         }
@@ -963,6 +965,10 @@ impl Installation {
             let silent = background::Silent {
                 sync: host.sync.clone(),
                 age: std::time::Duration::from_secs(days * 24 * 60 * 60),
+                grace: std::time::Duration::from_millis(
+                    config.privacy.clone().unwrap_or_default().marker_grace_ms,
+                ),
+                privacy,
                 place: Default::default(),
             };
             tasks.push(Arc::new(Duties::one(silent, changes)));

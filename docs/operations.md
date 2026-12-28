@@ -1018,7 +1018,9 @@ The operation log keeps every signed operation. The records beside it stay small
 **The channel of a client that is gone is deleted after 90 days without an exchange.** Set another number of days with `node.channelRetentionDays` or `PH_CHANNEL_RETENTION_DAYS`. `0` keeps every channel. A server looks for such channels after it starts and then once a day. Several servers with one store share this work.
 
 - A client that returns later registers again by itself, also a TypeScript client. It gets the history of its drive once more and skips what it has. Its own offline edits arrive as before.
-- A channel stays while operations that it received wait for a repair, and until its client confirms an [erasure](#erase-documents).
+- A channel stays while operations that it received wait for a repair. It also stays while its client has not confirmed the deletion of a document that it has, or an [erasure](#erase-documents). An erasure waits for the client until it ends, at the latest after `privacy.markerGraceMs`, which is 7 days by default.
+- A client keeps its copy of a document that was deleted after its channel was gone, because its new channel does not know that the client has it. To remove such copies, reset the local data of the client. To avoid them, keep channels longer than your clients stay away.
+- After more than two days without this search, no channel is deleted for 7 days. So clients can return after the server was off, after the restore of an old backup, or after a wrong clock. It is the same after the first start of a version that has this search.
 - Channels to servers that this one follows stay until you remove them.
 
 **After an upgrade from a version without this section, clean up once.** Such a version stored the address of every signer again in each saved state, and it kept every receipt. The store opens as it is and gives the same results. It becomes smaller when you stop the server and run this command, or [run it with `--url`](#maintain-a-running-server):
