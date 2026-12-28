@@ -4,7 +4,11 @@ import { analyticsAdapter } from "../../ph-extensions/analytics.mjs";
 import { Kysely } from "kysely";
 import { PGliteDialect } from "kysely-pglite-dialect";
 import { PGlite } from "@electric-sql/pglite";
-import { ProfileFiles, shortenLog } from "../../ph-store-browser/js/files.mjs";
+import {
+  ProfileFiles,
+  shareFlushes,
+  shortenLog,
+} from "../../ph-store-browser/js/files.mjs";
 import { createRelationalDb } from "@powerhousedao/shared/processors";
 import {
   createPortTransport,
@@ -139,6 +143,7 @@ export class ProcessorOwner {
     });
     try {
       await db.waitReady;
+      shareFlushes(db);
       await shortenLog(db);
       this.relational = createRelationalDb(
         new Kysely({
