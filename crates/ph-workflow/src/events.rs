@@ -244,6 +244,60 @@ impl Feed {
         key: &DocumentKey,
         ordinal: u64,
     ) -> Result<(Option<String>, Option<String>)> {
+        // As in TypeScript, the operations next to this one tell it first, and
+        // no drive is read: the drive that names the file, or else the last link.
+        let start = ordinal.saturating_sub(u64::from(NEAR) + 1);
+        let near = self.engine.store.feed(start, 2 * NEAR).await?;
+        let mut link = None;
+        for event in near.iter().rev() {
+            if event.stream.branch != key.branch {
+                continue;
+            }
+            let row = event_row(event)?;
+            let op = &row.operation;
+            let input = &op.action.input;
+            let action = op.action.kind.as_str();
+            let names = event.stream.scope == GLOBAL
+                && event.payload["documentType"] == DOCUMENT_DRIVE
+                && matches!(action, "ADD_FILE" | "DELETE_NODE")
+                && input["id"] == key.document_id;
+            let links = link.is_none()
+                && event.stream.scope == DOCUMENT
+                && matches!(action, "ADD_RELATIONSHIP" | "REMOVE_RELATIONSHIP")
+                && matches!(
+                    input["relationshipType"].as_str(),
+                    Some("child" | "drive/child")
+                )
+                && input["targetId"] == key.document_id;
+            if !(names || links)
+                || op.error.is_some()
+                || op.denied_reason.is_some()
+                || !ctx.may_deliver(&row).await?
+            {
+                continue;
+            }
+            let text = |value: &Value| value.as_str().map(str::to_owned);
+            if names {
+                let drive = event.stream.document_id.clone();
+                return Ok((Some(drive), text(&input["parentFolder"])));
+            }
+            link = Some((
+                event.stream.document_id.clone(),
+                text(&input["metadata"]["parentFolderId"]),
+            ));
+        }
+        if let Some((source, folder)) = link {
+            let parent = DocumentKey::new(&source, &key.branch);
+            let parent = ctx.get_outline(&parent).await?;
+            let is_drive = parent.is_some_and(|source| {
+                let kind = source.header.document_type.as_str();
+                matches!(kind, ph_sdk::system_models::DRIVE | DOCUMENT_DRIVE)
+            });
+            return Ok(match is_drive {
+                true => (Some(source), folder),
+                false => (None, Some(source)),
+            });
+        }
         let mut linked = None;
         for link in ctx.sources(key).await? {
             if !matches!(link.relationship_type.as_str(), "child" | "drive/child") {
@@ -262,34 +316,7 @@ impl Feed {
                 _ => (),
             }
         }
-        if let Some(parent) = linked {
-            return Ok(parent);
-        }
-        // This model can name a file without a relationship. As in TypeScript,
-        // only the operations next to this one tell it, and no drive is read.
-        let start = ordinal.saturating_sub(u64::from(NEAR) + 1);
-        let near = self.engine.store.feed(start, 2 * NEAR).await?;
-        for event in near.iter().rev() {
-            if event.stream.branch != key.branch
-                || event.stream.scope != GLOBAL
-                || event.payload["documentType"] != DOCUMENT_DRIVE
-            {
-                continue;
-            }
-            let row = event_row(event)?;
-            let op = &row.operation;
-            let names = matches!(op.action.kind.as_str(), "ADD_FILE" | "DELETE_NODE")
-                && op.action.input["id"] == key.document_id;
-            if names
-                && op.error.is_none()
-                && op.denied_reason.is_none()
-                && ctx.may_deliver(&row).await?
-            {
-                let folder = op.action.input["parentFolder"].as_str().map(str::to_owned);
-                return Ok((Some(event.stream.document_id.clone()), folder));
-            }
-        }
-        Ok((None, None))
+        Ok(linked.unwrap_or_default())
     }
 }
 #[ph_rt::async_trait]

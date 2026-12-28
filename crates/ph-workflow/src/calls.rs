@@ -4,7 +4,7 @@
 use crate::{Engine, Failure, Result, Value, json, sealed::files};
 use anyhow::{Context, bail, ensure};
 use ph_secrets::CALL_VALUES;
-use ph_store::{Commit, Entry};
+use ph_store::{Commit, Entry, Lease};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -18,6 +18,13 @@ const INBOX: &str = "workflow.sources.inbox";
 /// The most calls that wait for one workflow.
 const MOST: usize = 1024;
 
+/// A row of an earlier version.
+#[derive(Deserialize)]
+struct Former {
+    payload: Value,
+    attempts: u32,
+    due: u64,
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Row {
     attempts: u32,
@@ -68,6 +75,16 @@ impl Waiting {
         commit.put(CALLS, next.key(), json!(next.row));
     }
 }
+
+/// The first call of a workflow, and whether one before it cannot be read.
+#[derive(Default)]
+pub(crate) struct First {
+    pub call: Option<Waiting>,
+    pub unreadable: bool,
+}
+/// What the trigger of the workflow then says.
+pub(crate) const UNREADABLE: &str =
+    "A waiting webhook delivery cannot be read. It stays in the database, and the others go on";
 
 impl Engine {
     /// Store a call. Its sender gets an error if too many wait.
@@ -122,11 +139,26 @@ impl Engine {
             }
         }
     }
-    /// The call of this workflow that is due first, maybe later than now.
-    pub(crate) async fn first_call(&self, flow: &str) -> Result<Option<Waiting>> {
-        let rows = self.store.scan(CALLS, &format!("{flow}/"), None, 1).await?;
-        let row = rows.into_iter().next();
-        row.map(|row| Waiting::read(flow, row)).transpose()
+    /// The call of this workflow that is due first, maybe later than now. One
+    /// that cannot be read stays, and holds up no other call.
+    pub(crate) async fn first_call(&self, flow: &str) -> Result<First> {
+        let prefix = format!("{flow}/");
+        let mut first = First::default();
+        let mut after: Option<String> = None;
+        loop {
+            let mut rows = self.store.scan(CALLS, &prefix, after.as_deref(), 1).await?;
+            let Some(row) = rows.pop() else {
+                return Ok(first);
+            };
+            after = Some(row.key.clone());
+            match Waiting::read(flow, row) {
+                Ok(call) => {
+                    first.call = Some(call);
+                    return Ok(first);
+                }
+                Err(_) => first.unreadable = true,
+            }
+        }
     }
     pub(crate) async fn payload_of(
         &self,
@@ -156,13 +188,18 @@ impl Engine {
         let less = |count: usize| Ok(count.saturating_sub(1));
         self.count_calls(&call.flow, commit, less).await
     }
-    /// Nobody will take the calls of this workflow.
+    /// Nobody will take the calls of this workflow, unless it has a trigger
+    /// again.
     pub(crate) async fn clear_calls(&self, flow: &str) -> Result<()> {
         let prefix = format!("{flow}/");
-        self.clear(INBOX, &prefix).await?;
         loop {
             // A call that comes now changes the number, and is found next.
             let count = self.store.get(COUNTS, flow).await?;
+            // Another server can have enabled it in the meantime.
+            if self.has_source(flow).await? {
+                return Ok(());
+            }
+            self.clear(INBOX, &prefix).await?;
             let rows = self.store.scan(CALLS, &prefix, None, 256).await?;
             if rows.is_empty() && count.value.is_none() {
                 return Ok(());
@@ -173,9 +210,9 @@ impl Engine {
             let mut commit = Commit::default();
             commit.guard(COUNTS, flow, count.revision);
             for row in rows {
-                let call = Waiting::read(flow, row)?;
-                commit.forget(CALLS, call.key());
-                commit.forget(CALL_VALUES, call.value_key());
+                let id = row.key.rsplit('/').next().unwrap_or_default();
+                commit.forget(CALL_VALUES, format!("{flow}/{id}"));
+                commit.forget(CALLS, row.key);
             }
             match last || left == 0 {
                 true => commit.delete(COUNTS, flow),
@@ -220,38 +257,75 @@ impl Engine {
         }
         bail!("the webhook deliveries of this workflow are busy")
     }
-    /// Give the rows of an earlier version their new form. During an update, a
-    /// server with that version can still add some.
-    pub(crate) async fn adopt_calls(&self) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Former {
-            payload: Value,
-            attempts: u32,
-            due: u64,
-        }
+    /// The workflows with calls that an earlier version stored. During an
+    /// update, a server with that version can still add some.
+    pub(crate) async fn called_before(&self) -> Result<BTreeSet<String>> {
+        let mut flows = BTreeSet::new();
+        let mut after: Option<String> = None;
         loop {
-            let rows = self.store.scan(INBOX, "", None, 32).await?;
-            if rows.is_empty() {
-                return Ok(());
+            let mut rows = self.store.scan(INBOX, "", after.as_deref(), 1).await?;
+            let Some(row) = rows.pop() else {
+                return Ok(flows);
+            };
+            after = Some(match row.key.rsplit_once('/') {
+                Some((flow, _)) => {
+                    flows.insert(flow.to_owned());
+                    // The first name after all of this workflow.
+                    format!("{flow}0")
+                }
+                None => row.key,
+            });
+        }
+    }
+    /// Whether one of these calls of this workflow can be read.
+    pub(crate) async fn adoptable(&self, flow: &str) -> Result<bool> {
+        let prefix = format!("{flow}/");
+        let mut after: Option<String> = None;
+        loop {
+            let rows = self
+                .store
+                .scan(INBOX, &prefix, after.as_deref(), 32)
+                .await?;
+            let Some(last) = rows.last() else {
+                return Ok(false);
+            };
+            after = Some(last.key.clone());
+            let mut rows = rows.into_iter();
+            if rows.any(|row| serde_json::from_value::<Former>(row.value).is_ok()) {
+                return Ok(true);
             }
+        }
+    }
+    /// Give the calls of an earlier version their new form. That version starts
+    /// them with the lease of the trigger, so only its owner does this. Returns
+    /// whether one cannot be read.
+    pub(crate) async fn adopt_calls(&self, flow: &str, lease: &Lease) -> Result<bool> {
+        let prefix = format!("{flow}/");
+        let mut unreadable = false;
+        let mut after: Option<String> = None;
+        loop {
+            let rows = self
+                .store
+                .scan(INBOX, &prefix, after.as_deref(), 32)
+                .await?;
+            let Some(last) = rows.last() else {
+                return Ok(unreadable);
+            };
+            after = Some(last.key.clone());
             for row in rows {
-                let (flow, id) = row
-                    .key
-                    .rsplit_once('/')
-                    .context("invalid record of a waiting call")?;
-                let former: Former = serde_json::from_value(row.value)?;
-                let (mut call, mut commit) = self.new_call(flow, id.into(), former.payload)?;
+                let id = row.key[prefix.len()..].to_owned();
+                let Ok(former) = serde_json::from_value::<Former>(row.value) else {
+                    unreadable = true;
+                    continue;
+                };
+                let (mut call, mut commit) = self.new_call(flow, id, former.payload)?;
                 (call.due, call.row.attempts) = (former.due, former.attempts);
                 commit
+                    .fence(lease)
                     .put(CALLS, call.key(), json!(call.row))
-                    .guard(INBOX, &row.key, row.revision)
                     .delete(INBOX, &row.key);
-                let added = self.count_calls(flow, commit, |count| Ok(count + 1)).await;
-                // Another server can have taken it.
-                if added.is_err() && self.store.get(INBOX, &row.key).await?.revision == row.revision
-                {
-                    return added;
-                }
+                self.count_calls(flow, commit, |count| Ok(count + 1))
+                    .await?;
             }
         }
     }

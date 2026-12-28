@@ -709,6 +709,75 @@ async fn a_waiting_call_is_sealed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_call_that_cannot_be_read_holds_up_no_other() -> Result<()> {
+    let site = Waiting::open().await?;
+    let mut batch = Commit::default();
+    batch
+        .put("workflow.sources.inbox", "doors/1", json!({"form":"other"}))
+        .put(
+            "workflow.sources.calls",
+            format!("doors/{:020}/2", 1),
+            json!({"form":"other"}),
+        )
+        .put("workflow.sources.calls.count", "doors", json!(1));
+    site.store.commit(batch).await?;
+    let source = async || -> Result<Value> {
+        let row = site.memory.get("workflow.sources", "doors").await?;
+        row.value.context("no trigger")
+    };
+    let triggers = site.triggers()?;
+    triggers.pass(&Budget::unlimited()).await?;
+    let told = |row: &Value| {
+        let error = row["error"].as_str();
+        error.is_some_and(|text| text.contains("cannot be read"))
+    };
+    let row = source().await?;
+    assert!(told(&row), "{row}");
+    site.send(json!([3])).await?;
+    site.engine.tick().await?;
+    assert_eq!(site.sizes().await?, [3]);
+    let mut row = source().await?;
+    assert!(told(&row), "{row}");
+    // Another problem of the trigger is more important, and stays too.
+    row["error"] = json!("HTTP 401");
+    let mut batch = Commit::default();
+    batch.put("workflow.sources", "doors", row);
+    site.store.commit(batch).await?;
+    let revision = async || site.memory.get("workflow.sources", "doors").await;
+    let before = revision().await?.revision;
+    site.engine.tick().await?;
+    assert_eq!(source().await?["error"], "HTTP 401");
+    assert_eq!(revision().await?.revision, before);
+    // Another version of the server can still know what they are.
+    for space in ["workflow.sources.inbox", "workflow.sources.calls"] {
+        assert_eq!(site.memory.scan(space, "", None, 9).await?.len(), 1);
+    }
+    site.server.stop().await
+}
+
+/// A server with the earlier version works on them with this lease.
+#[tokio::test]
+async fn calls_of_an_earlier_version_wait_for_its_lease() -> Result<()> {
+    let site = Waiting::open().await?;
+    let store = &site.memory;
+    let lease = store
+        .acquire_lease("workflow/source/doors", "earlier", 600_000)
+        .await?;
+    let mut batch = Commit::default();
+    let row = json!({"payload":{"headers":{},"body":[1]},"attempts":0,"due":1});
+    batch.put("workflow.sources.inbox", "doors/1", row);
+    site.store.commit(batch).await?;
+    site.engine.tick().await?;
+    let left = async || store.scan("workflow.sources.inbox", "", None, 9).await;
+    assert_eq!(left().await?.len(), 1);
+    store.release_lease(&lease).await?;
+    site.engine.tick().await?;
+    assert!(left().await?.is_empty());
+    assert_eq!(site.sizes().await?, [1]);
+    site.server.stop().await
+}
+
+#[tokio::test]
 async fn calls_that_an_earlier_version_stored_start_their_runs() -> Result<()> {
     let site = Waiting::open().await?;
     let mut batch = Commit::default();

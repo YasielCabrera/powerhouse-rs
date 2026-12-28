@@ -595,15 +595,23 @@ async fn a_new_document_does_not_read_every_drive() -> Result<()> {
     for n in 0..50 {
         drives.push(s.create(me, DRIVE, &format!("Drive {n}")).await?);
     }
+    let child = |drive: &DocumentKey, id: &str| {
+        let link = json!({"sourceId":drive.document_id,"targetId":id,"relationshipType":"child"});
+        Edit::scoped("document", "ADD_RELATIONSHIP", link)
+    };
     let folder = json!({"id":"folder","name":"Folder","parentFolder":null});
     s.edit(me, &drives[7], vec![Edit::new("ADD_FOLDER", folder)])
         .await?;
+    let holder = s.create(me, "lab/sprint", "Holder").await?;
     s.feed().await?;
 
     for (name, drive, parent) in [
         ("Alone", None, Value::Null),
+        // Its last link comes from a document that is no drive.
+        ("Held", None, json!(holder.document_id)),
         ("Filed", Some(&drives[7]), json!("folder")),
         ("Linked", Some(&drives[3]), Value::Null),
+        ("Linked twice", Some(&drives[4]), Value::Null),
     ] {
         let sprint = s.create(me, "lab/sprint", name).await?;
         let id = &sprint.document_id;
@@ -612,13 +620,18 @@ async fn a_new_document_does_not_read_every_drive() -> Result<()> {
                 "ADD_FILE",
                 json!({"id":id,"name":name,"documentType":"lab/sprint","parentFolder":"folder"}),
             )),
-            "Linked" => Some(Edit::scoped(
-                "document",
-                "ADD_RELATIONSHIP",
-                json!({"sourceId":drives[3].document_id,"targetId":id,"relationshipType":"child"}),
-            )),
-            _ => None,
+            "Alone" => None,
+            "Held" => {
+                s.edit(me, &drives[6], vec![child(&drives[6], id)]).await?;
+                s.edit(me, &holder, vec![child(&holder, id)]).await?;
+                None
+            }
+            _ => Some(child(drive.context("no drive")?, id)),
         };
+        if name == "Linked twice" {
+            // The last link counts.
+            s.edit(me, &drives[5], vec![child(&drives[5], id)]).await?;
+        }
         if let (Some(drive), Some(edit)) = (drive, edit) {
             s.edit(me, drive, vec![edit]).await?;
         }
