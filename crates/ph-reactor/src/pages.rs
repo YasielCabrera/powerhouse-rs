@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// How many rows a host with little memory reads at once. Only their text tells
 /// how large they are.
-const STEP: usize = 4;
+pub(crate) const STEP: usize = 4;
 
 /// How full one page is on a host with [`Config::page_weight`].
 ///

@@ -1059,6 +1059,38 @@ async fn a_hidden_document_leaves_no_trace_in_an_equal_name() -> Result<()> {
     Ok(())
 }
 
+/// A host with little memory replays only a history that it can hold.
+#[tokio::test]
+async fn a_check_for_a_request_needs_a_history_that_fits() -> Result<()> {
+    let config = Config {
+        page_weight: Some(35_000),
+        ..Config::default()
+    };
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let r = Reactor::builder(ph_examples::registry()?);
+    let r = r.store(store).config(config).build()?;
+    let file = create(&r, FILE, "File").await?;
+    let mut refused = None;
+    for n in 0..8 {
+        let goal = Action::new("SET_GOAL", json!({"goal": "g".repeat(10_000)}));
+        send(&r, &file, vec![goal]).await?;
+        match r.validate_document(&file).await {
+            Ok(found) => assert!(found.is_consistent && refused.is_none(), "{found:?}"),
+            Err(error) => {
+                assert!(Fault::HISTORY_TOO_LARGE.caused(&error), "{error:#}");
+                let text = error.to_string();
+                assert!(text.contains("70000 bytes") && text.contains("ph-rs doctor"));
+                refused.get_or_insert(n);
+            }
+        }
+    }
+    let first = refused.context("every history was checked")?;
+    assert!((2..=6).contains(&first), "{first}");
+    // What the text names has no such limit.
+    r.check().await?.passed()?;
+    Ok(())
+}
+
 /// Documents and operations of about 10 kB each, on a host where so much is a
 /// full page.
 #[tokio::test]

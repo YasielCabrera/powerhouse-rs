@@ -17,6 +17,7 @@ use ph_rt::time::Instant;
 use ph_sdk::DocumentKey;
 use ph_wire::Fault;
 use std::{
+    collections::BTreeSet,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -40,6 +41,10 @@ pub(super) struct Inspector {
     slots: Arc<tokio::sync::Semaphore>,
 }
 
+/// As in TypeScript, the same answer for a document that does not exist.
+fn unreadable() -> Fault {
+    Fault::FORBIDDEN.because("Forbidden: insufficient permissions to read this document")
+}
 fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     let v = args[key]
         .as_str()
@@ -110,7 +115,7 @@ impl Inspector {
             .slots
             .try_acquire()
             .context("RATE_LIMITED: busy checking integrity")?;
-        if ctx.is_operator()? {
+        if ctx.is_listed_admin()? {
             return Ok(permit);
         }
         let user = ctx
@@ -169,7 +174,7 @@ impl Subgraph for Inspector {
             "inspection" => return Ok(json!({})),
             "info" => {
                 let mut facts = self.facts.clone();
-                if ctx.is_operator()? {
+                if ctx.is_listed_admin()? {
                     facts["access"] = json!({"admin":true,"sql":false})
                 }
                 return Ok(facts);
@@ -186,7 +191,7 @@ impl Subgraph for Inspector {
             "driveIntegrity" => {
                 let _slot = self.limit(ctx)?;
                 let key = DocumentKey::new(text(args, "driveId")?, text(args, "branch")?);
-                let drive = ctx.require(&key).await?;
+                let drive = ctx.get(&key).await?.ok_or_else(unreadable)?;
                 return report::integrity(
                     &drive,
                     ctx.models(),
@@ -194,20 +199,24 @@ impl Subgraph for Inspector {
                 )
                 .await;
             }
-            _ => ensure!(ctx.is_operator()?, Fault::FORBIDDEN),
+            "validateDocument" => {
+                let _slot = self.limit(ctx)?;
+                let branch = args["branch"].as_str().unwrap_or("main");
+                let key = DocumentKey::new(text(args, "documentId")?, branch);
+                let served = ctx.get_outline(&key).await?.ok_or_else(unreadable)?;
+                let scopes = served.state.as_object().into_iter().flatten();
+                let scopes: BTreeSet<_> = scopes.map(|(scope, _)| scope.clone()).collect();
+                let key = served.key();
+                let found = r.in_turn(r.validate_document(&key)).await?;
+                // The rights can have ended during the replay.
+                ensure!(ctx.can_read(&served.header.id), unreadable());
+                return Ok(json!(found.seen_with(&scopes, ctx.is_listed_admin()?)));
+            }
+            _ => ensure!(ctx.is_listed_admin()?, Fault::FORBIDDEN),
         }
         match field {
             "queueState" => Ok(json!(r.queue_state().await?)),
             "crashes" => Ok(json!(r.crashes())),
-            "validateDocument" => {
-                let _slot = self.limit(ctx)?;
-                let key = DocumentKey::new(
-                    text(args, "documentId")?,
-                    args["branch"].as_str().unwrap_or("main"),
-                );
-                ctx.outline(&key).await?;
-                Ok(json!(r.validate_document(&key).await?))
-            }
             "storageHealth" => Ok(report::storage_health(r).await),
             "attachmentInfo" => {
                 let Some(cache) = &self.cache else {

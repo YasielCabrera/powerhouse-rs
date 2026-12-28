@@ -37,6 +37,7 @@ faults! {
     EXCESSIVE_RESHUFFLE = "ExcessiveReshuffleError",
     FORBIDDEN = "FORBIDDEN",
     GROUP_IN_USE = "GroupInUseError",
+    HISTORY_TOO_LARGE = "HISTORY_TOO_LARGE",
     INTERNAL = "INTERNAL_SERVER_ERROR",
     INVALID_OPERATION_TIMESTAMP = "InvalidOperationTimestampError",
     INVALID_SIGNATURE = "InvalidSignatureError",

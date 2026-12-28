@@ -468,3 +468,109 @@ async fn an_administrator_checks_compacts_and_rebuilds_a_running_server() -> Res
     }
     server.stop().await
 }
+
+const DENIED: &str = "Forbidden: insufficient permissions to read this document";
+
+fn check(document: &str) -> String {
+    format!(
+        r#"{{inspection{{validateDocument(documentId:"{document}")
+           {{documentId isConsistent keyframeIssues}}}}}}"#
+    )
+}
+fn account(config: &Config, address: &str) -> Result<String> {
+    let key = AppKey::generate();
+    let claims = Claims {
+        address: address.into(),
+        app_key: key.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    config.node.credentials()?.grant(&claims, None)?;
+    Ok(key.bearer(address, "eip155", 1, now(), 120, None)?)
+}
+
+#[tokio::test]
+async fn a_reader_checks_a_document_and_nobody_else_does() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.node.examples = true;
+    config.node.data_dir = temp.path().into();
+    config.server.port = 0;
+    config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    config.authorization.protected_by_default = true;
+    let admin = "0x000000000000000000000000000000000000a001";
+    let reader = "0x000000000000000000000000000000000000b002";
+    config.authorization.admins = vec![admin.into()];
+    let (admin, bearer) = (account(&config, admin)?, account(&config, reader)?);
+    let server = Switchboard::start(config).await?;
+    let graph = |bearer| Graph {
+        url: server.url(),
+        bearer,
+    };
+    let (admin, other) = (graph(admin), graph(bearer));
+    let made = r#"mutation{Sprint{createDocument(name:"Plan"){id}}}"#;
+    let made = admin.query(made).await?;
+    let id = made["Sprint"]["createDocument"]["id"]
+        .as_str()
+        .context("no document")?;
+
+    for document in [id, "missing"] {
+        let refused = other.send("", &check(document), true).await?;
+        let error = &refused["errors"][0];
+        assert_eq!(error["extensions"]["code"], "FORBIDDEN", "{refused}");
+        assert_eq!(error["message"], DENIED);
+    }
+    let grant = format!(
+        r#"mutation{{grantDocumentPermission(documentId:"{id}",userAddress:"{reader}",permission:READ){{permission}}}}"#
+    );
+    admin.query(&grant).await?;
+    let found = other.query(&check(id)).await?;
+    let found = &found["inspection"]["validateDocument"];
+    let sound = json!({"documentId":id,"isConsistent":true,"keyframeIssues":[]});
+    assert_eq!(*found, sound);
+    // Everything about the server itself stays with the administrators.
+    let queue = "{inspection{queueState{totalPending}}}";
+    let refused = other.send("", queue, true).await?;
+    assert_eq!(refused["errors"][0]["extensions"]["code"], "FORBIDDEN");
+    server.stop().await
+}
+
+#[tokio::test]
+async fn a_listed_administrator_reads_the_state_of_an_open_server() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.node.examples = true;
+    config.node.data_dir = temp.path().into();
+    config.server.port = 0;
+    config.server.inspection_calls_per_minute = 1;
+    let admin = "0x000000000000000000000000000000000000a001";
+    config.authorization.admins = vec![admin.into()];
+    let bearer = account(&config, admin)?;
+    let server = Switchboard::start(config).await?;
+    let graph = Graph {
+        url: server.url(),
+        bearer,
+    };
+    let queue = "{inspection{queueState{totalPending} info{access{admin}}}}";
+    let state = graph.query(queue).await?;
+    assert_eq!(state["inspection"]["queueState"]["totalPending"], 0);
+    assert_eq!(state["inspection"]["info"]["access"]["admin"], true);
+    let refused = graph.send("", queue, false).await?;
+    assert_eq!(refused["errors"][0]["extensions"]["code"], "FORBIDDEN");
+
+    let client = &server.app.runtime.client;
+    let plan = client.create_named(ph_examples::SPRINT, "Plan").await?;
+    let query = check(&plan.header.id);
+    // Only an administrator has no limit.
+    for _ in 0..3 {
+        graph.query(&query).await?;
+    }
+    let first = graph.send("", &query, false).await?;
+    assert!(first["errors"].is_null(), "{first}");
+    let second = graph.send("", &query, false).await?;
+    let error = &second["errors"][0]["extensions"];
+    assert_eq!(error["code"], "TOO_MANY_REQUESTS", "{second}");
+    assert!(error["retryAfterMs"].as_u64() > Some(0), "{second}");
+    server.stop().await
+}
