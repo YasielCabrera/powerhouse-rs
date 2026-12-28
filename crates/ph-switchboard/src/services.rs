@@ -958,6 +958,15 @@ impl Installation {
         }
         let channels = background::Channels::new(host.sync.clone());
         tasks.push(Arc::new(Duties::one(channels, changes)));
+        if config.node.channel_retention_days > 0 {
+            let days = u64::from(config.node.channel_retention_days);
+            let silent = background::Silent {
+                sync: host.sync.clone(),
+                age: std::time::Duration::from_secs(days * 24 * 60 * 60),
+                place: Default::default(),
+            };
+            tasks.push(Arc::new(Duties::one(silent, changes)));
+        }
         // A desktop app has its own way to connect a drive.
         let remotes = if place.connects {
             let peers = config.peers.iter().chain(&declared);

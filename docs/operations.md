@@ -1015,6 +1015,12 @@ The operation log keeps every signed operation. The records beside it stay small
 - A receipt names the operations that its job added to the log, and does not store them again. Receipts of an earlier version keep their copies until they expire. If you return to an earlier version, it shows no operations for the receipts of this one. The operations themselves are in the log.
 - Only the server, Connect and a `Runtime` of `Builder::open` delete receipts by themselves. An app that uses a `Reactor` without a `Runtime` calls `prune_receipts` itself. An app that [assembles its `Runtime`](applications.md#start-without-a-disk-or-processes) calls the [background work](applications.md#call-the-background-work) of the runtime. Without these calls, all receipts stay.
 
+**The channel of a client that is gone is deleted after 90 days without an exchange.** Set another number of days with `node.channelRetentionDays` or `PH_CHANNEL_RETENTION_DAYS`. `0` keeps every channel. A server looks for such channels after it starts and then once a day. Several servers with one store share this work.
+
+- A client that returns later registers again by itself, also a TypeScript client. It gets the history of its drive once more and skips what it has. Its own offline edits arrive as before.
+- A channel stays while operations that it received wait for a repair, and until its client confirms an [erasure](#erase-documents).
+- Channels to servers that this one follows stay until you remove them.
+
 **After an upgrade from a version without this section, clean up once.** Such a version stored the address of every signer again in each saved state, and it kept every receipt. The store opens as it is and gives the same results. It becomes smaller when you stop the server and run this command, or [run it with `--url`](#maintain-a-running-server):
 
 ```sh
@@ -1130,7 +1136,7 @@ No request failed, and no subscriber missed a change. In the second half of the 
 **What grows with the server**
 
 - **Clients.** Each change goes to every subscriber, so five changes per second and 100 subscribers are 500 messages per second. This is a large part of the work above.
-- **Channels.** The server keeps the channel of each client that ever synchronized, as in TypeScript, because the client can return. A channel needs about 3 KB in the store for a drive with 20 documents, also while many operations wait for the client. `/metrics`, `/operations` and the export of metrics count them in memory: the first request reads all channels, and then one request in ten minutes. Between servers with one store it is one request in each minute, so `powerhouse_sync_holds` can be a minute old there. `syncHolds` and the inspector read all channels each time: 0.2 seconds for 10,000 channels. `syncHolds` reads one page after the other. The inspector and an erasure hold all channels until they answer.
+- **Channels.** The server keeps the channel of each client for [90 days after its last exchange](#storage-growth-and-cleanup), because the client can return. A channel needs about 3 KB in the store for a drive with 20 documents, also while many operations wait for the client. `/metrics`, `/operations` and the export of metrics count them in memory: the first request reads all channels, and then one request in ten minutes. Between servers with one store it is one request in each minute, so `powerhouse_sync_holds` can be a minute old there. `syncHolds` and the inspector read all channels each time: 0.2 seconds for 10,000 channels. `syncHolds` reads one page after the other. The inspector and an erasure hold all channels until they answer.
 - **New documents, links and permissions.** Each one makes the channels of its own drive look through that drive once at the next exchange. The channels of a drive with a group do so after each such change in any drive. In a Worker, all channels do so after a change of the permissions of a document that has children. Ordinary edits do not.
 - **Edits of others during an exchange.** An exchange ends after it took everything that the server had ten times, although there is more by then. The next exchange takes the rest.
 - **A replica that opens** gets the whole history of its drive. 100 clients that open 50 documents each at the same moment wait 4 to 5 seconds.

@@ -186,6 +186,10 @@ pub struct Channel {
     pub(crate) created: BTreeSet<String>,
     #[serde(default)]
     pub(crate) source: Option<String>,
+    /// The end of the log when the client registered. What it sent before that
+    /// came through a channel that is gone, and the client can have lost it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) opened_at: u64,
     /// The list of the channels of the drive has it. An earlier version leaves
     /// this out, and then the next save adds the channel again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -347,6 +351,7 @@ impl Channel {
             was_held: BTreeSet::new(),
             created: BTreeSet::new(),
             source: None,
+            opened_at: 0,
             listed: false,
             revision: 0,
         })

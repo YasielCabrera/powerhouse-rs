@@ -1,6 +1,7 @@
 // TypeScript clients keep their channel while the server behind the address is
 // replaced: with an older copy of its data, a new Rust server or a Rust server
-// after a TypeScript one. Also a long offline backlog in one push.
+// after a TypeScript one. Also a long offline backlog in one push, and a client
+// that returns after the server removed its channel.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -8,6 +9,7 @@ import { createServer } from "node:net";
 import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { requestStop } from "@powerhousedao/host-core";
@@ -57,9 +59,14 @@ function track<T extends { close: () => Promise<void> }>(peer: T): T {
 }
 
 let configs = 0;
-async function startRust(data: string, port: number, peers: object[] = []) {
+async function startRust(
+  data: string,
+  port: number,
+  peers: object[] = [],
+  settings: object = {},
+) {
   const path = join(dir, `server-${configs++}.json`);
-  const node = { dataDir: data, examples: true };
+  const node = { dataDir: data, examples: true, ...settings };
   await writeFile(path, JSON.stringify({ node, server: { port }, peers }));
   const proc = spawn(
     process.env.PH_SWITCHBOARD ?? "target/debug/ph-switchboard",
@@ -300,7 +307,68 @@ async function backlog() {
   await server.close();
 }
 
-const parts = { restoredAndNew, afterTypeScript, backlog };
+/** The server removed the channel of a client that was away for 91 days. */
+async function longAway() {
+  const port = await freePort();
+  const data = join(dir, "away");
+  let server = await startRust(data, port, [], { channelRetentionDays: 0 });
+  const drive = await server.create("lab/drive");
+  const id = await server.create("lab/sprint", drive);
+  await server.setGoal(id, "before");
+  const client = track(await startConnect(server.url, drive));
+  await until(
+    async () => (await goalAt(client, id)) === "before",
+    "the first download",
+  );
+  await talk(client, server, id, "known");
+  await server.close();
+
+  const channels = () => {
+    // A removed record leaves a row with "null".
+    const db = new DatabaseSync(join(data, "reactor.sqlite3"));
+    const table =
+      "ph_store_kv WHERE namespace='sync.channel' AND payload<>'null'";
+    const all = db.prepare(`SELECT entry_key, payload FROM ${table}`).all();
+    return { db, all };
+  };
+  const { db, all } = channels();
+  assert.equal(all.length, 1);
+  const away = 91 * 24 * 60 * 60 * 1000;
+  for (const { entry_key: key, payload } of all) {
+    const channel = JSON.parse(String(payload));
+    channel.lastExchangeAt -= away;
+    channel.peerReceivedAt -= away;
+    db.prepare(
+      "UPDATE ph_store_kv SET payload=? WHERE namespace='sync.channel' AND entry_key=?",
+    ).run(JSON.stringify(channel), key);
+  }
+  db.close();
+
+  // Nobody asks at this address, so the client stays away.
+  server = await startRust(data, 0);
+  await until(() => {
+    const { db, all } = channels();
+    db.close();
+    return all.length === 0;
+  }, "the end of the channel");
+  const added = await server.create("lab/sprint", drive);
+  await server.setGoal(added, "meanwhile");
+  await server.close();
+
+  server = await startRust(data, port);
+  await until(
+    async () => (await goalAt(client, added)) === "meanwhile",
+    "the new document",
+    60_000,
+  );
+  await talk(client, server, id, "back again");
+  await same(client, server, id);
+  console.log("PASS  A TypeScript client whose channel the server removed");
+  await client.close();
+  await server.close();
+}
+
+const parts = { restoredAndNew, afterTypeScript, backlog, longAway };
 try {
   const only = process.argv[2];
   for (const [name, part] of Object.entries(parts))

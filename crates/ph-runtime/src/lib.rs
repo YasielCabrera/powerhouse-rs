@@ -204,6 +204,10 @@ pub struct Config {
     pub model_limits: ModelLimits,
     /// Days to keep the receipt of a finished job. 0 keeps every receipt.
     pub job_retention_days: u32,
+    /// Days to keep the channel of a client that does not synchronize any more.
+    /// A client that returns later gets the history of its drive again. 0 keeps
+    /// every channel.
+    pub channel_retention_days: u32,
     /// Minutes to remember the documents of a client after its last exchange.
     /// Its next exchange after that reads the whole drive once. A smaller
     /// number needs less memory when many clients come and go. Only a server
@@ -263,6 +267,7 @@ impl Default for Config {
             limits: Default::default(),
             model_limits: Default::default(),
             job_retention_days: 7,
+            channel_retention_days: 90,
             channel_cache_minutes: 10,
             state_cache_mb: 32,
             record_cache_mb: None,
