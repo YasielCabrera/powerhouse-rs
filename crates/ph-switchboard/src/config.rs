@@ -618,6 +618,9 @@ pub struct Attachments {
     pub max_open_reservations: u32,
     /// Bytes that one account can store. 0 turns the limit off.
     pub max_account_bytes: u64,
+    /// Bytes that all callers without an account can store together on an
+    /// `OPEN` server. 0 turns the limit off.
+    pub max_anonymous_bytes: u64,
     /// Bytes of all files together. 0 turns the limit off.
     pub max_total_bytes: u64,
     /// Remove a file after this many days without a document that uses it.
@@ -637,6 +640,7 @@ impl Default for Attachments {
             reservation_ttl_seconds: 3600,
             max_open_reservations: 1000,
             max_account_bytes: 0,
+            max_anonymous_bytes: ph_attachments::ANONYMOUS_BYTES,
             max_total_bytes: 0,
             unused_days: 0,
         }

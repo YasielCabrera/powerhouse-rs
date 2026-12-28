@@ -38,10 +38,42 @@ pub enum Error {
     NoStorage,
     #[error("too many open reservations, at most {0} for one account")]
     TooManyReservations(usize),
-    #[error("no room for attachments, at most {limit} bytes {}", if *.of_account { "for one account" } else { "on this server" })]
-    StorageFull { of_account: bool, limit: u64 },
+    #[error("No room for attachments. {}", .of.advice(*.limit))]
+    StorageFull { of: Room, limit: u64 },
     #[error("forbidden")]
     Forbidden,
+}
+
+/// What has no room for another file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    Account,
+    /// Everybody without an account together.
+    Anonymous,
+    Server,
+}
+impl Room {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Account => "account",
+            Self::Anonymous => "anonymous",
+            Self::Server => "server",
+        }
+    }
+    fn advice(self, limit: u64) -> String {
+        let (whose, advice, setting) = match self {
+            Self::Account => ("One account", "Ask", "maxAccountBytes"),
+            Self::Anonymous => (
+                "All callers without an account together",
+                "Sign in, or ask",
+                "maxAnonymousBytes",
+            ),
+            Self::Server => ("All accounts together", "Ask", "maxTotalBytes"),
+        };
+        format!(
+            "{whose} can store {limit} bytes here. {advice} the operator to raise attachments.{setting}."
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

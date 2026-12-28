@@ -146,7 +146,7 @@ impl Service {
         }
         let bytes = length.or(options.size_bytes).unwrap_or(0);
         let account = account(user);
-        let limit = match self.counts_bytes() {
+        let limit = match self.counts_bytes(Some(&account)) {
             true => {
                 let others = self.ordered(&account).await?;
                 self.rest(user, bytes, others).await?.min(self.max_bytes)
@@ -291,7 +291,7 @@ impl Service {
             ensure!(!ordered.ended, Error::Missing);
             let (revision, pending) = self.reserved(id).await?;
             ensure!(size <= self.max_bytes, Error::TooLarge);
-            if self.counts_bytes() {
+            if self.counts_bytes(Some(&account(&pending.owner))) {
                 self.rest(&pending.owner, size, (0, 0)).await?;
             }
             pending.check(size, hash)?;

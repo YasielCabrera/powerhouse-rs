@@ -1254,6 +1254,7 @@ impl Attachments {
         service.ttl_seconds = self.reservation_ttl_seconds;
         service.max_open_reservations = self.max_open_reservations;
         service.max_account_bytes = self.max_account_bytes;
+        service.max_anonymous_bytes = self.max_anonymous_bytes;
         service.max_total_bytes = self.max_total_bytes;
         service.unused_days = self.unused_days;
     }
