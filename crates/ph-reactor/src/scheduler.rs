@@ -1,6 +1,10 @@
 //! Process-local scheduling. Durable queues and revision guards remain the
 //! authority when a second process takes over or a worker is cancelled.
-use crate::{DocumentKey, Event, JobStatus, QUEUE, Reactor, jobs::Queue};
+use crate::{
+    DocumentKey, Event, JobStatus, QUEUE, Reactor,
+    jobs::{MAX_RETRY_DELAY, Queue},
+    refusal::is_short,
+};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,6 +20,9 @@ use tokio::sync::{AcquireError, Mutex as Gate, MutexGuard, OwnedSemaphorePermit,
 // No queues are stored in the lock table. The fixed number of stripes
 // bounds memory even for a long-running server with many deleted keys.
 const STRIPES: usize = 256;
+/// The first pause of a worker after the store failed. Each one is twice as
+/// long as the one before.
+const RETRY: Duration = Duration::from_millis(100);
 fn stripe(key: &str) -> usize {
     let mut h = DefaultHasher::new();
     key.hash(&mut h);
@@ -33,6 +40,8 @@ pub(crate) struct Scheduler {
     /// The jobs that run now. The store has them as pending, because a job
     /// that did not end starts again after a crash in both cases.
     running: Mutex<BTreeSet<String>>,
+    /// The jobs whose last commit had no answer, in their order.
+    unsure: Mutex<BTreeMap<DocumentKey, Vec<String>>>,
     queues: [Gate<()>; STRIPES],
     jobs: [Gate<()>; STRIPES],
     merged: AtomicUsize,
@@ -75,6 +84,7 @@ impl Scheduler {
             pending: Mutex::default(),
             busy: Mutex::default(),
             running: Mutex::default(),
+            unsure: Mutex::default(),
             projection: Arc::new(Semaphore::new(1)),
             queues: std::array::from_fn(|_| Gate::new(())),
             jobs: std::array::from_fn(|_| Gate::new(())),
@@ -103,6 +113,33 @@ impl Scheduler {
     }
     fn jobs_now(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
         self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn unsure_now(&self) -> std::sync::MutexGuard<'_, BTreeMap<DocumentKey, Vec<String>>> {
+        self.unsure.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Nobody knows whether the store has the end of this job, or its
+    /// publication failed. The next run of the document looks at it first.
+    pub fn unsure(&self, key: &DocumentKey, id: &str) {
+        let mut unsure = self.unsure_now();
+        let jobs = unsure.entry(key.clone()).or_default();
+        if !jobs.iter().any(|job| job == id) {
+            jobs.push(id.to_owned());
+        }
+    }
+    pub fn next_unsure(&self, key: &DocumentKey) -> Option<String> {
+        self.unsure_now().get(key)?.first().cloned()
+    }
+    pub fn sure(&self, key: &DocumentKey, id: &str) {
+        let mut unsure = self.unsure_now();
+        if let Some(jobs) = unsure.get_mut(key) {
+            jobs.retain(|job| job != id);
+            if jobs.is_empty() {
+                unsure.remove(key);
+            }
+        }
+    }
+    pub fn unsure_documents(&self) -> Vec<DocumentKey> {
+        self.unsure_now().keys().cloned().collect()
     }
     /// Whether a worker of this process looks after this document now.
     pub fn follows(&self, key: &DocumentKey) -> bool {
@@ -287,9 +324,26 @@ impl Reactor {
         };
         let reactor = self.clone();
         let worker = async move {
+            let mut pause = RETRY;
             loop {
-                if let Err(error) = reactor.run(&key).await {
-                    tracing::error!(%error,"reactor worker stopped, durable input retained");
+                match reactor.run(&key).await {
+                    Ok(_) => pause = RETRY,
+                    // Without the right to write, the recovery after the outage
+                    // does the rest.
+                    Err(error) if is_short(&error) && reactor.store().writable() => {
+                        let document = &key.document_id;
+                        if pause == RETRY {
+                            tracing::warn!(%error, document, "the store failed, so the writes of a document wait and run again");
+                        } else {
+                            tracing::debug!(%error, document, "the store still fails");
+                        }
+                        ph_rt::time::sleep(pause).await;
+                        pause = (pause * 2).min(MAX_RETRY_DELAY);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::error!(%error,"reactor worker stopped, durable input retained");
+                    }
                 }
                 if !flight.again() {
                     break;

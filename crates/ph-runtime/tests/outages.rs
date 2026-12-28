@@ -4,7 +4,10 @@ use crate::records;
 use anyhow::Result;
 use outage::{Outage, WRITER};
 use ph_runtime::{Builder, Config, Runtime, Writer};
-use ph_sdk::{Action, Admission};
+use ph_sdk::{
+    Action, Admission, Reactor,
+    reactor::{Event, JobStatus},
+};
 use ph_store::{Commit, Store, StoreError};
 use serde_json::json;
 use std::{
@@ -205,6 +208,97 @@ async fn an_accepted_write_runs_after_an_outage_between_two_renewals() -> Result
     assert!(!node.lost().is_cancelled());
     node.close().await?;
     Ok(())
+}
+
+/// The lease stays, and nothing else notices these failures.
+#[tokio::test]
+async fn an_accepted_write_ends_after_one_failed_read() -> Result<()> {
+    let store = Outage::new();
+    let mut config = Config::in_memory();
+    config.lease_ms = 60_000;
+    config.record_cache_mb = Some(0);
+    let node = Builder::new(config).store(store.clone()).open().await?;
+    let sprint = node.client.create_named(ph_examples::SPRINT, "Team");
+    let key = sprint.await?.key();
+    // Only the worker reads this record.
+    *store.unread.lock().unwrap() = ("reactor.input", 1);
+    let goal = Action::new("SET_GOAL", json!({"goal": "later"}));
+    let job = node.reactor().submit(&key, vec![goal]).await?;
+    let document = timeout(LIMIT, job.document()).await??;
+    assert_eq!(document.state["global"]["goal"], "later");
+    assert_eq!(store.unread.lock().unwrap().1, 0);
+    assert!(!node.regained().has_changed()?);
+    node.close().await
+}
+
+/// A group is published in a commit of its own.
+#[tokio::test]
+async fn a_write_becomes_readable_after_its_publication_failed() -> Result<()> {
+    for lost in [false, true] {
+        let store = Outage::new();
+        let node = open_for(&store, 60_000).await?;
+        let reactor = node.reactor();
+        let kind = ph_policy::GROUP_DOCUMENT_TYPE;
+        let group = reactor.create(kind, Default::default()).await?;
+        let key = group.document().await?.key();
+        let mut events = reactor.subscribe();
+        match lost {
+            true => store.lose("reactor.view"),
+            false => *store.unwritten.lock().unwrap() = ("reactor.view", 1),
+        }
+        let member = Action::new("ADD_MEMBER", json!({"address": "0x1"}));
+        let job = reactor.submit(&key, vec![member]).await?;
+        timeout(LIMIT, job.readable()).await??.ensure_applied()?;
+        assert!(store.is_silent(None));
+        assert_eq!(store.unwritten.lock().unwrap().1, 0);
+        let told = async {
+            let (mut change, mut ready) = (false, false);
+            while !(change && ready) {
+                match events.recv().await? {
+                    // Nobody knows what the commit without an answer changed.
+                    Event::Missed => change |= lost,
+                    Event::Document { key: other, .. } => change |= !lost && other == key,
+                    Event::Job { id, status, .. } => {
+                        ready |= id == job.id && status == JobStatus::ReadReady
+                    }
+                    _ => {}
+                }
+            }
+            anyhow::Ok(())
+        };
+        timeout(LIMIT, told).await??;
+        node.close().await?;
+    }
+    Ok(())
+}
+
+/// The clock of this test runs ahead when nothing else is left to do.
+#[tokio::test(start_paused = true)]
+async fn a_worker_asks_a_store_that_stays_away_less_and_less() -> Result<()> {
+    let store = Outage::new();
+    let reactor = Reactor::builder(ph_examples::registry()?)
+        .store(store.clone())
+        .build()?;
+    let sprint = reactor.create(ph_examples::SPRINT, Default::default());
+    let key = sprint.await?.document().await?.key();
+    *store.unread.lock().unwrap() = ("reactor.input", usize::MAX);
+    let goal = Action::new("SET_GOAL", json!({"goal": "later"}));
+    let job = reactor.submit(&key, vec![goal]).await?;
+    let asked = || usize::MAX - store.unread.lock().unwrap().1;
+    sleep(Duration::from_secs(60)).await;
+    assert!((10..=20).contains(&asked()), "{}", asked());
+    assert!(reactor.is_busy());
+    // Without the right to write, the recovery goes on with the job.
+    store.fenced.store(true, SeqCst);
+    sleep(Duration::from_secs(10)).await;
+    assert!(!reactor.is_busy());
+    let before = asked();
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!(asked(), before);
+    store.fenced.store(false, SeqCst);
+    store.unread.lock().unwrap().1 = 0;
+    reactor.recover().await?;
+    job.readable().await?.ensure_applied()
 }
 
 #[tokio::test]

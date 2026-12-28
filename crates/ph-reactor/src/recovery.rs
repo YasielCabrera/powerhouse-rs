@@ -71,6 +71,9 @@ impl Reactor {
         for key in recovery.waiting {
             self.start(key);
         }
+        for key in self.0.scheduler.unsure_documents() {
+            self.start(key);
+        }
         recovery.count
     }
     /// Like [`Reactor::recover`] for the start of a host, which must not wait
@@ -255,7 +258,7 @@ impl Reactor {
         let (ended, delay) = self.run_ready(&job.key(), false).await?;
         Ok((ended, delay.map(|_| job.key())))
     }
-    async fn publish_unfinished(&self, id: &str) -> Result<()> {
+    pub(crate) async fn publish_unfinished(&self, id: &str) -> Result<()> {
         let error = match self.project(id).await {
             Ok(()) => return Ok(()),
             Err(error) if refusal::is_passing(&error) => return Err(error),
