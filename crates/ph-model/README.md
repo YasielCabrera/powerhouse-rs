@@ -60,7 +60,7 @@ assert_eq!(m.definition()["formatVersion"], 1);
 
 ## Execution and evolution
 
-`Model::reduce` receives one scoped JSON value, a complete action, and a context object. `ReducerContext::document` exposes the caller's context, which may include `header`, `state`, `initialState` and `operation`. Code shared with TypeScript should depend on the selected scope and the action since the TypeScript DSL supplies those to the reducer. Keep reducers independent of clocks, randomness, service calls and mutable process globals.
+A reducer gets the state of its scope, its typed input and a `ReducerContext`, as in TypeScript. `ReducerContext::action` is the signed action, with its ID, timestamp and signer. A reducer cannot read the rest of the document, such as its header or another scope, so it gives the same state on a server, in Connect and in an npm package. Put what a reducer needs into the input of the operation. `Model::reduce` also takes the scopes of the document, because the host of a JavaScript model needs them. A Rust reducer never gets them. Keep reducers independent of clocks, randomness, service calls and mutable process globals.
 
 A successful transition owns its state and any emitted signals. Use `ctx.signal(Signal::CreateChildDocument { ... })` for typed child operations. Only the live executor should apply effects. Discard them during replay. A rejected transition never publishes a draft or signals. Typed records retain unrecognized state fields across unchanged projections. Keep a stable string `id` on list records whose extra fields must follow a reorder.
 

@@ -38,7 +38,7 @@ The guest owns its memory and a request buffer. Call `prepare(len)` and copy UTF
 | Method | Request fields | Result |
 | --- | --- | --- |
 | `describe` | None | `abi` and ordered `models` with `version`, `definition` and optional upgrade source `from` |
-| `reduce` | `index`, scoped `state`, `action`, `context` | Scoped `state` and ordered `dispatches` |
+| `reduce` | `index`, scoped `state`, `action` | Scoped `state` and ordered `dispatches` |
 | `upgrade` | `index`, `document`, `action` | One migrated full document |
 | `validateState` | `index`, `scope`, `state` | `true` or a validation error |
 | `validateInput` | `index`, `scope`, `actionType`, `input` | `true` or a validation error |

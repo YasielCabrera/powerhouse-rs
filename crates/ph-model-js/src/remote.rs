@@ -9,7 +9,9 @@
 //! A placeholder can lead the job to a call that it does not make with the real
 //! state. So each call is compared with the one that was answered, and an answer
 //! to another call is thrown away and asked for again.
-use crate::{Calls, bind_calls, change::Change, decode_reply, valid_input, valid_scalars};
+use crate::{
+    Calls, bind_calls, change::Change, decode_reply, other_scopes, valid_input, valid_scalars,
+};
 use ph_model::{
     Model, ModelError, Result, Transition, Value, json,
     run::{Answers, Run, Script},
@@ -151,8 +153,6 @@ struct Open {
     size: usize,
     steps: Vec<(u64, Vec<Place>)>,
     texts: String,
-    /// The header of the last step.
-    header: Option<Value>,
     /// The steps whose state is not as JavaScript writes it.
     odd: Vec<bool>,
     small: bool,
@@ -377,9 +377,6 @@ impl Calls for Distant {
         context: &Value,
     ) -> Result<Transition> {
         self.play(|chain| {
-            let own = action["scope"]
-                .as_str()
-                .filter(|scope| *scope != "document");
             // The states, in the order of their names in the step.
             let (from, odd) = chain.place(state);
             let mut places = vec![from];
@@ -388,28 +385,9 @@ impl Calls for Distant {
             (index, "reduce").hash(&mut hasher);
             let own_action = seed.digest(action).0;
             own_action.hash(&mut hasher);
-            let fields = context.as_object();
-            for (name, value) in fields.into_iter().flatten() {
-                name.hash(&mut hasher);
-                match (name.as_str(), value) {
-                    ("state", Value::Object(scopes)) => {
-                        for (scope, state) in
-                            scopes.iter().filter(|(name, _)| Some(name.as_str()) != own)
-                        {
-                            scope.hash(&mut hasher);
-                            places.push(chain.place(state).0);
-                        }
-                    }
-                    ("initialState", value) => places.push(chain.place(value).0),
-                    ("operation", Value::Object(fields)) => {
-                        // It has the action once more.
-                        for (name, value) in fields.iter().filter(|(name, _)| *name != "action") {
-                            name.hash(&mut hasher);
-                            feed(value, &mut hasher, &mut false);
-                        }
-                    }
-                    (_, value) => feed(value, &mut hasher, &mut false),
-                }
+            for (scope, state) in other_scopes(context, action) {
+                scope.hash(&mut hasher);
+                places.push(chain.place(state).0);
             }
             let digest = hasher.finish();
             if let Some(mut reply) = chain.next(digest, &places)? {
@@ -460,39 +438,9 @@ impl Calls for Distant {
                 if odd {
                     step.insert("whole".into(), json!(true));
                 }
-                let mut rest = Map::new();
-                for (name, value) in fields.into_iter().flatten() {
-                    match (name.as_str(), value) {
-                        ("state", Value::Object(scopes)) => {
-                            let scopes =
-                                scopes.iter().filter(|(name, _)| Some(name.as_str()) != own);
-                            let scopes =
-                                scopes.map(|(scope, state)| (scope.clone(), named(open, state)));
-                            step.insert("scopes".into(), Value::Object(scopes.collect()));
-                        }
-                        ("initialState", value) => {
-                            step.insert("initial".into(), named(open, value));
-                        }
-                        ("operation", Value::Object(fields)) => {
-                            let fields = fields.iter().filter(|(name, _)| *name != "action");
-                            let fields = fields.map(|(name, value)| (name.clone(), value.clone()));
-                            step.insert("operation".into(), Value::Object(fields.collect()));
-                        }
-                        ("header", Value::Object(header)) => {
-                            let (changed, gone) = open.header(header);
-                            step.insert("header".into(), Value::Object(changed));
-                            if !gone.is_empty() {
-                                step.insert("gone".into(), json!(gone));
-                            }
-                        }
-                        (_, value) => {
-                            rest.insert(name.clone(), value.clone());
-                        }
-                    }
-                }
-                if !rest.is_empty() {
-                    step.insert("rest".into(), Value::Object(rest));
-                }
+                let scopes = other_scopes(context, action);
+                let scopes = scopes.map(|(scope, state)| (scope.clone(), named(open, state)));
+                step.insert("scopes".into(), Value::Object(scopes.collect()));
                 if let Place::Value(digest) = from {
                     let text = open.known.get(&digest).and_then(|n| open.values.get(*n));
                     open.small = text.is_some_and(|text| text.len() <= SMALL);
@@ -542,24 +490,6 @@ impl Calls for Distant {
         })
     }
 }
-impl Open {
-    /// What changed in the header since the last step.
-    fn header(&mut self, header: &Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
-        let before = self.header.take();
-        let before = before.as_ref().and_then(Value::as_object);
-        let old = |name: &String| before.and_then(|before| before.get(name));
-        let changed = header
-            .iter()
-            .filter(|(name, value)| old(name) != Some(value));
-        let changed = changed.map(|(name, value)| (name.clone(), value.clone()));
-        let gone = before.into_iter().flat_map(Map::keys);
-        let gone = gone.filter(|name| !header.contains_key(*name)).cloned();
-        let change = (changed.collect(), gone.collect());
-        self.header = Some(Value::Object(header.clone()));
-        change
-    }
-}
-
 /// The numbers of the values are different in each chain. So nobody can look
 /// for two actions with the same number, and get the answer of one for the
 /// other.

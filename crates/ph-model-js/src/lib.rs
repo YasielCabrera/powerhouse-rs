@@ -232,26 +232,17 @@ fn host_models<E: Engine + 'static>(host: Arc<Host<E>>) -> Result<Vec<Model>> {
         .collect())
 }
 
-/// The context without the state that the request has already. `runtime.mjs`
-/// puts `state` in its place, also in packages that contain an older copy. It
-/// reads the `document` scope from the context, so that one stays.
-fn without_state(context: &Value, scope: &Value) -> Value {
-    let (Value::Object(fields), Some(scope)) = (context, scope.as_str()) else {
-        return context.clone();
-    };
-    let mut rest = serde_json::Map::new();
-    for (name, value) in fields {
-        let value = match value {
-            Value::Object(scopes) if name == "state" && scope != "document" => scopes
-                .iter()
-                .filter(|(name, _)| *name != scope)
-                .map(|(name, state)| (name.clone(), state.clone()))
-                .collect(),
-            other => other.clone(),
-        };
-        rest.insert(name.clone(), value);
-    }
-    Value::Object(rest)
+/// The scopes that the request does not have already. `runtime.mjs` puts
+/// `state` in its place, also in packages that contain an older copy. It reads
+/// the `document` scope from the context, so that one stays.
+fn other_scopes<'a>(
+    context: &'a Value,
+    action: &Value,
+) -> impl Iterator<Item = (&'a String, &'a Value)> + use<'a> {
+    let own = action["scope"].as_str().filter(|own| *own != "document");
+    let own = own.map(str::to_owned);
+    let scopes = context["state"].as_object().into_iter().flatten();
+    scopes.filter(move |(name, _)| Some(*name) != own.as_ref())
 }
 
 /// Runs the functions of the models of one package.
@@ -279,9 +270,11 @@ impl<F: Fn(Value) -> Result<Value> + Send + Sync + 'static> Calls for Direct<F> 
         action: &Value,
         context: &Value,
     ) -> Result<Transition> {
+        let scopes = other_scopes(context, action);
+        let scopes = scopes.map(|(name, state)| (name.clone(), state.clone()));
         let response = (self.0)(json!({
             "method": "reduce", "index": index, "state": state, "action": action,
-            "context": without_state(context, &action["scope"])
+            "context": {"state": Value::Object(scopes.collect())}
         }))?;
         serde_json::from_value(response)
             .map_err(|e| ModelError::Host(format!("invalid reducer response: {e}")))

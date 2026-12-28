@@ -620,13 +620,11 @@ impl<'a> Replay<'a> {
             let reduced = if runs_apart(self.registry, &doc.header.document_type) {
                 model.reduce(&doc.state[&a.scope], &action, &Value::Null)
             } else {
-                // A state can be large, so the context borrows both.
-                let mut context = json!({"header":doc.header,"operation":op});
+                // A state can be large, so the context borrows it.
+                let mut context = json!({});
                 context["state"] = doc.state.take();
-                context["initialState"] = doc.initial_state.take();
                 let reduced = model.reduce(&context["state"][&a.scope], &action, &context);
                 doc.state = context["state"].take();
-                doc.initial_state = context["initialState"].take();
                 reduced
             };
             match reduced {

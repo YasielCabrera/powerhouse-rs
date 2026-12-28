@@ -403,8 +403,10 @@ impl Model {
         Ok(op)
     }
 
-    /// Inputs and outputs are scoped states. Context may carry the complete
-    /// document header, state, and operation when the host has them.
+    /// Inputs and outputs are scoped states. The context can have the scopes of
+    /// the document in `state`. Only the host of a JavaScript model reads them,
+    /// because the state of a TypeScript reducer has all scopes. No reducer of
+    /// [`ModelBuilder`] gets the context.
     pub fn reduce(&self, state: &Value, action: &Value, context: &Value) -> Result<Transition> {
         let scope = contract::field(action, "scope")?;
         let kind = contract::field(action, "type")?;

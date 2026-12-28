@@ -191,9 +191,9 @@ fn embedded(guest: Arc<Guest>, description: Value) -> Result<Vec<Model>> {
         let mut model = Model::new(
             descriptor.definition,
             descriptor.version,
-            move |state, action, context| {
+            move |state, action, _| {
                 let response = runner.invoke(json!({
-                    "method":"reduce","index":index,"state":state,"action":action,"context":context
+                    "method":"reduce","index":index,"state":state,"action":action
                 }))?;
                 serde_json::from_value::<Transition>(response).map_err(fault)
             },

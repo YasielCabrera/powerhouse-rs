@@ -43,8 +43,6 @@ pub enum Signal {
 pub struct ReducerContext<'a> {
     /// The signed action, with its ID, timestamp and context.
     pub action: &'a Value,
-    /// The document before this action.
-    pub document: &'a Value,
     dispatches: Vec<Value>,
 }
 
@@ -404,14 +402,13 @@ impl Declaration {
     ) {
         self.types.add_auxiliary();
         let fields = I::fields(&mut self.types, Usage::Input);
-        let reduce = Arc::new(move |state: &Value, action: &Value, context: &Value| {
+        let reduce = Arc::new(move |state: &Value, action: &Value, _: &Value| {
             let mut next: S = decode_state(state)?;
             let before =
                 serde_json::to_value(&next).map_err(|e| ModelError::Host(e.to_string()))?;
             let input: I = decode_input(&action["input"])?;
             let mut ctx = ReducerContext {
                 action,
-                document: context,
                 dispatches: vec![],
             };
             reduce(&mut next, input, &mut ctx)?;
