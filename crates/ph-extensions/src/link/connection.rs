@@ -380,8 +380,10 @@ impl Connection {
             let refusal = ph_api::Refusal::of(&error);
             answer["error"] = json!(refusal.to_string());
             answer["code"] = json!(refusal.code());
-            if let Some(job) = refusal.extensions().get("jobId") {
-                answer["jobId"] = job.clone();
+            if let Some(known) = ph_api::unconfirmed(&error) {
+                for (name, value) in known.fields() {
+                    answer[name] = value;
+                }
             }
         }
         self.send(id, call, answer).await?;
@@ -578,8 +580,8 @@ impl Connection {
                         return Err(anyhow::anyhow!(e));
                     }
                     if let Some(code) = result["server"].as_str() {
-                        let job = result["jobId"].as_str();
-                        return Err(ph_api::Refusal::returned(e, code, job).into());
+                        let known = ph_api::Unconfirmed::read(&result);
+                        return Err(ph_api::Refusal::returned(e, code, known).into());
                     }
                     if !has_caller(&request) {
                         let name = self

@@ -55,7 +55,7 @@ hmac = { workspace = true, optional = true }
 rustix = { version = "1", features = ["process"], optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 ph-examples = { path="../ph-examples" }
 ph-store-sqlite = { path="../ph-store-sqlite" }
 async-graphql.workspace = true

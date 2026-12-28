@@ -25,7 +25,7 @@ mod moves;
 mod rows;
 mod stored;
 pub use caller::Right;
-pub(crate) use creation::{New, creation_job};
+pub(crate) use creation::New;
 use stored::{POLICY, Reach, Stored};
 
 /// A narrow request-scoped service for package hosts. Implementations must
@@ -859,6 +859,7 @@ impl Host {
             operation: Default::default(),
             handover: None,
             caller: None,
+            accepted: Default::default(),
             indexes: None,
             models: self.reactor.registry(),
             identity,
@@ -1285,6 +1286,7 @@ pub struct RequestContext {
     pub(crate) handover: Option<Arc<crate::http::large::Handover>>,
     /// Who opened a network stream, for the limits of one caller.
     pub(crate) caller: Option<String>,
+    pub(crate) accepted: crate::unconfirmed::Accepted,
     indexes: Option<(crate::WeakApi, std::collections::BTreeSet<String>)>,
     models: Arc<ph_sdk::Registry>,
     pub(crate) host: Host,
@@ -1673,7 +1675,9 @@ impl RequestContext {
     }
     pub async fn create(&self, model: &str, options: ph_sdk::Creation) -> Result<Document> {
         let handle = self.create_handle(model, options).await?;
-        self.require(&handle.key).await
+        let id = std::slice::from_ref(&handle.key.document_id);
+        let created = self.require(&handle.key).await;
+        created.map_err(|error| Kept::with_created(error, id))
     }
     pub async fn create_handle(
         &self,
@@ -1701,6 +1705,7 @@ impl RequestContext {
         let job = handle.readable().await;
         let job = job.map_err(|error| Kept::with_lost(error, &handle.id))?;
         job.ensure_applied()?;
+        self.accepted.document(&handle.key.document_id, &handle.id);
         Ok(handle)
     }
     pub async fn grant(&self, id: &str, user: &str, level: PermissionLevel) -> Result<()> {
@@ -1820,7 +1825,10 @@ impl RequestContext {
             if actions.iter().any(|a| a.kind == "CREATE_DOCUMENT") {
                 return self.submit_creation(key, actions, admission).await;
             }
-            self.host.reactor.submit_as(&key, actions, admission).await
+            let reactor = &self.host.reactor;
+            let handle = reactor.submit_as(&key, actions, admission).await?;
+            self.accepted.job(&handle.id);
+            Ok(handle)
         };
         submitted.await.map_err(|error| as_asked(error, key))
     }

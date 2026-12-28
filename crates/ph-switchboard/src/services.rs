@@ -1151,7 +1151,8 @@ impl Installation {
                 // answer such as "not found" is not final.
                 let status = result.status();
                 let failed = status.is_client_error() || status.is_server_error();
-                if answers && failed && !store.writable() {
+                let wrote = result.extensions().get::<package_http::Wrote>();
+                if answers && failed && wrote.is_none() && !store.writable() {
                     return refuse();
                 }
                 result

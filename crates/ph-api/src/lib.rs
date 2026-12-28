@@ -50,6 +50,7 @@ mod scalars;
 mod shared;
 mod text;
 mod trust;
+mod unconfirmed;
 mod unions;
 mod variables;
 mod weight;
@@ -66,7 +67,7 @@ pub use drives::{DriveGraph, is_drive};
 pub use engine::{
     Api, ApiBuilder, Consequence, Events, FailedJob, FieldRequest, GraphChange, Kept, NOT_WRITABLE,
     Refusal, STORE_MOVED, STORE_UNAVAILABLE, Subgraph, WRITE_UNCONFIRMED, WeakApi,
-    store_unavailable, unconfirmed, undecided,
+    store_unavailable, undecided,
 };
 pub use headers::Headers;
 pub use http::large::{Bodies, Large, Moves, StoredBody};
@@ -89,3 +90,4 @@ pub use serde_json::{Value, json};
 pub use shared::shared_types;
 pub use text::{parse_query, parse_schema};
 pub use trust::{ANY, Address, Trust};
+pub use unconfirmed::{Unconfirmed, unconfirmed};

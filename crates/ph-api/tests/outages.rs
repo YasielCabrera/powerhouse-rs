@@ -3,7 +3,7 @@ use crate::common;
 use crate::outage;
 use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
-use outage::{Ended, Outage};
+use outage::{Ended, Fate, Outage};
 use ph_api::{
     ApiBuilder, FieldRequest, Host, Identity, ModelGraph, RequestContext, Subgraph, Value,
     async_trait, json,
@@ -302,5 +302,251 @@ async fn a_write_whose_end_nobody_knows_names_its_job() -> Result<()> {
         let document = ctx.require(&DocumentKey::main(&id)).await?;
         assert_eq!(document.revision("global"), 1);
     }
+    Ok(())
+}
+
+/// Any resolver that reads after it wrote, in the same field or below it.
+struct Reads(Arc<Outage>);
+#[async_trait]
+impl Subgraph for Reads {
+    fn name(&self) -> &str {
+        "reads"
+    }
+    fn sdl(&self) -> &str {
+        "type Mutation { newDocument(fenced: Boolean!): String newNote(fenced: Boolean!): Note }
+         type Note { id: String text: String }
+         type Query { reads: String }"
+    }
+    fn custom_field(&self, parent: &str, field: &str) -> bool {
+        (parent, field) == ("Note", "text")
+    }
+    async fn resolve(&self, ctx: &RequestContext, request: FieldRequest) -> Result<Value> {
+        if request.field == "text" {
+            let id = request.parent["id"].as_str().context("no note")?;
+            let note = ctx.require(&DocumentKey::main(id)).await?;
+            return Ok(json!(note.header.name));
+        }
+        let handle = ctx.create_handle(ph_examples::SPRINT, sprint()).await?;
+        match request.arguments["fenced"] == true {
+            true => self.0.fenced.store(true, SeqCst),
+            false => self.0.down.store(true, SeqCst),
+        }
+        if request.field == "newNote" {
+            return Ok(json!({"id": handle.key.document_id}));
+        }
+        Ok(json!(ctx.require(&handle.key).await?.header.id))
+    }
+}
+
+/// The store takes the write and goes away before the server reads again. No
+/// answer may let the client send the whole write a second time.
+#[tokio::test]
+async fn each_write_that_the_store_took_is_named_after_an_outage() -> Result<()> {
+    let store = Outage::new();
+    let reactor = common::builder(ph_examples::registry()?).store(store.clone());
+    let host = Host::open(reactor.build()?);
+    let ctx = host.request(Identity::default());
+    let registry = ph_examples::registry()?;
+    let model = registry.latest(ph_examples::SPRINT).context("no model")?;
+    let api = ApiBuilder::new(host.clone())
+        .graph(ModelGraph::new(model)?)?
+        .graph(Reads(store.clone()))?
+        .build()?;
+    let id = ctx.create(ph_examples::SPRINT, sprint()).await?.header.id;
+    let parents = [
+        ctx.create(ph_examples::SPRINT, sprint()).await?.header.id,
+        ctx.create(ph_examples::SPRINT, sprint()).await?.header.id,
+        ctx.create(ph_examples::SPRINT, sprint()).await?.header.id,
+    ];
+    let task = format!(
+        r#"{{id:"a",type:"ADD_TASK",scope:"global",timestampUtcMs:"{}",input:{{id:"1",title:"Once"}}}}"#,
+        ph_wire::timestamp()
+    );
+    let execute = format!(r#"executeAsync(documentIdOrSlug:"{id}",actions:[{task}]){{id}}"#);
+    let empty = format!(
+        r#"createEmptyDocument(documentType:"{}"){{id}}"#,
+        ph_examples::SPRINT
+    );
+    let under = |parent: &str| {
+        let parent = format!(r#"parentIdOrSlug:"{parent}""#);
+        format!(r#"Sprint{{createDocument(name:"New",{parent}){{id}}}}"#)
+    };
+    let relate = format!(
+        r#"addRelationship(sourceIdOrSlug:"{}",targetIdOrSlug:"{id}",relationshipType:"child"){{id}}"#,
+        parents[2]
+    );
+    // Whether the error names a job, and how many new documents.
+    for (field, fate, named) in [
+        (execute, Some(("ADD_TASK", Fate::Last)), (true, 0)),
+        (empty, Some(("CREATE_DOCUMENT", Fate::Last)), (true, 0)),
+        (
+            under(&parents[0]),
+            Some(("ADD_RELATIONSHIP", Fate::Last)),
+            (true, 1),
+        ),
+        (
+            under(&parents[1]),
+            Some(("ADD_RELATIONSHIP", Fate::Refused)),
+            (false, 1),
+        ),
+        (relate, Some(("ADD_RELATIONSHIP", Fate::Last)), (true, 0)),
+        ("newDocument(fenced:false)".into(), None, (false, 1)),
+        ("newDocument(fenced:true)".into(), None, (false, 1)),
+    ] {
+        *store.fate.lock().unwrap() = fate;
+        let query = format!("mutation{{{field}}}");
+        let answer = api.execute("", Identity::default(), query.as_str()).await?;
+        store.heal();
+        let error = answer.errors.first().context("an answer without a store")?;
+        let error = serde_json::to_value(error)?;
+        let extensions = &error["extensions"];
+        assert_eq!(extensions["code"], "WRITE_UNCONFIRMED", "{field}: {error}");
+        let job = extensions["jobId"].as_str();
+        let new = extensions["documentIds"].as_array();
+        let new: Vec<_> = new
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!((job.is_some(), new.len()), named, "{field}: {error}");
+        let text = error["message"].as_str().context("no text")?;
+        assert!(
+            job.into_iter()
+                .chain(new.clone())
+                .all(|id| text.contains(id)),
+            "{text}"
+        );
+        // The store has all of that.
+        if let Some(job) = job {
+            let handle = host.reactor.handle(job).await?;
+            let written = tokio::time::timeout(Duration::from_secs(20), handle.document());
+            written.await??;
+        }
+        for id in new {
+            ctx.require(&DocumentKey::main(id)).await?;
+        }
+    }
+    let children = async |n: usize| -> Result<usize> {
+        let parent = ctx.require(&DocumentKey::main(&parents[n])).await?;
+        Ok(parent.relationships.len())
+    };
+    assert_eq!(
+        [children(0).await?, children(1).await?, children(2).await?],
+        [1, 0, 1]
+    );
+
+    // A write that certainly did not reach the store can be sent again.
+    store.judge("SET_GOAL", Fate::Refused);
+    let goal = format!(
+        r#"mutation{{Sprint{{setGoal(documentIdOrSlug:"{id}",input:{{goal:"Ship"}}){{id}}}}}}"#
+    );
+    let answer = api.execute("", Identity::default(), goal.as_str()).await?;
+    store.heal();
+    let error = serde_json::to_value(&answer.errors)?;
+    assert_eq!(
+        error[0]["extensions"]["code"], "STORE_UNAVAILABLE",
+        "{error}"
+    );
+    let answer = api.execute("", Identity::default(), goal.as_str()).await?;
+    assert!(answer.errors.is_empty(), "{:?}", answer.errors);
+    Ok(())
+}
+
+/// The status belongs to the whole answer, and some clients repeat a request
+/// that gets 503. So the error of a field names what the others wrote.
+#[tokio::test]
+async fn an_error_names_what_the_other_fields_of_the_operation_wrote() -> Result<()> {
+    let store = Outage::new();
+    let reactor = common::builder(ph_examples::registry()?).store(store.clone());
+    let host = Host::open(reactor.build()?);
+    let ctx = host.request(Identity::default());
+    let api = ApiBuilder::new(host.clone())
+        .graph(Reads(store.clone()))?
+        .build()?;
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/graphql", socket.local_addr()?);
+    tokio::spawn(axum::serve(socket, ph_api::router(api)).into_future());
+    let client = reqwest::Client::new();
+    let ask = async |query: &str| -> Result<(u16, Value)> {
+        let request = client.post(&url).json(&json!({ "query": query }));
+        let answer = request.send().await?;
+        let status = answer.status().as_u16();
+        store.heal();
+        Ok((status, answer.json().await?))
+    };
+
+    // The first field is done, and the one below it finds no store.
+    for fenced in [false, true] {
+        let query = format!("mutation{{newNote(fenced:{fenced}){{id text}}}}");
+        let (status, answer) = ask(&query).await?;
+        let extensions = &answer["errors"][0]["extensions"];
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(extensions["code"], "WRITE_UNCONFIRMED", "{answer}");
+        let id = &answer["data"]["newNote"]["id"];
+        assert!(id.is_string(), "{answer}");
+        assert_eq!(extensions["documentIds"], json!([id]), "{answer}");
+    }
+
+    // The error of the second field is all that the client gets.
+    let id = ctx.create(ph_examples::SPRINT, sprint()).await?.header.id;
+    let task = format!(
+        r#"{{id:"a",type:"ADD_TASK",scope:"global",timestampUtcMs:"{}",input:{{id:"1",title:"Once"}}}}"#,
+        ph_wire::timestamp()
+    );
+    let add = format!(r#"a:executeAsync(documentIdOrSlug:"{id}",actions:[{task}]){{id}}"#);
+    let rename = format!(r#"b:renameDocument(documentIdOrSlug:"{id}",name:"New"){{id}}"#);
+    store.judge("SET_NAME", Fate::Refused);
+    let (status, answer) = ask(&format!("mutation{{{add} {rename}}}")).await?;
+    let extensions = &answer["errors"][0]["extensions"];
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(extensions["code"], "WRITE_UNCONFIRMED", "{answer}");
+    let job = extensions["jobId"].as_str().context("no job")?;
+    let handle = host.reactor.handle(job).await?;
+    let written = tokio::time::timeout(Duration::from_secs(20), handle.document());
+    assert_eq!(written.await??.revision("global"), 1);
+
+    // An event stream has no such status, but the same error.
+    let request = client.post(&url).header("accept", "text/event-stream");
+    let query = "mutation{newNote(fenced:false){id text}}";
+    let request = request.json(&json!({ "query": query }));
+    let events = request.send().await?.text().await?;
+    store.heal();
+    assert!(events.contains("WRITE_UNCONFIRMED"), "{events}");
+
+    // Another operation has its own.
+    store.judge("SET_NAME", Fate::Refused);
+    let (status, answer) = ask(&format!("mutation{{{rename}}}")).await?;
+    let code = &answer["errors"][0]["extensions"]["code"];
+    assert_eq!(
+        (status, code),
+        (503, &json!("STORE_UNAVAILABLE")),
+        "{answer}"
+    );
+    Ok(())
+}
+
+/// The same for an application that calls the server directly.
+#[tokio::test]
+async fn a_direct_write_names_its_job_after_an_outage() -> Result<()> {
+    let store = Outage::new();
+    let reactor = common::builder(ph_examples::registry()?).store(store.clone());
+    let ctx = Host::open(reactor.build()?).request(Identity::default());
+    let source = ctx.create(ph_examples::SPRINT, sprint()).await?.key();
+    let target = ctx.create(ph_examples::SPRINT, sprint()).await?.key();
+
+    store.judge("CREATE_DOCUMENT", Fate::Last);
+    let created = ctx.create(ph_examples::SPRINT, sprint()).await;
+    store.heal();
+    let error = created.err().context("a document without a store")?;
+    let known = ph_api::unconfirmed(&error).context("not named")?;
+    assert!(known.job_id.is_some(), "{error:#}");
+
+    store.judge("ADD_RELATIONSHIP", Fate::Last);
+    let added = ctx.relationship(&source, &target, "child", "ADD_RELATIONSHIP", None);
+    let added = added.await;
+    store.heal();
+    let error = added.err().context("a relationship without a store")?;
+    let known = ph_api::unconfirmed(&error).context("not named")?;
+    assert!(known.job_id.is_some(), "{error:#}");
     Ok(())
 }

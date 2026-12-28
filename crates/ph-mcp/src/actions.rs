@@ -122,6 +122,10 @@ async fn file(
     let Err(error) = ctx.link_drafts(drive, actions, drafts).await else {
         return ctx.require(&DocumentKey::main(id)).await;
     };
+    if ph_api::unconfirmed(&error).is_some() {
+        // It names the document and the job already.
+        return Err(error);
+    }
     if Fault::JOB_TIMEOUT.caused(&error) || is_outage(&error) {
         // The drive can still take the document, so it has to stay.
         let mut error = ToolError::of(&error);

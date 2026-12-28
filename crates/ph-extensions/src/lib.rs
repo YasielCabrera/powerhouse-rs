@@ -23,6 +23,9 @@ mod link;
 mod network;
 #[cfg(feature = "native")]
 mod node;
+#[cfg(test)]
+#[path = "../../ph-runtime/tests/common/outage.rs"]
+mod outage;
 mod plugin;
 pub use plugin::{NodePlugin, PluginServices, Replay};
 mod subgraph;

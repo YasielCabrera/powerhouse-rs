@@ -3,10 +3,11 @@ use crate::http::{
     room::{Answer, Held, NoAnswer, Ticket},
 };
 use crate::{
-    Host, Identity, OperationKind, ReactorGraph, RequestContext, Scalars,
+    Host, Identity, OperationKind, ReactorGraph, RequestContext, Scalars, Unconfirmed,
     arguments::Inputs,
     info::{self, Types},
     scalars::{Checks, Owners},
+    unconfirmed,
 };
 use anyhow::{Context, Result, ensure};
 use async_graphql::{
@@ -26,7 +27,7 @@ use futures::{Stream, StreamExt};
 use ph_identity::IdentityError;
 use ph_model::{DomainError, ModelError};
 use ph_policy::PolicyError;
-use ph_reactor::{Failure, ModelUnavailable, Observation, Unanswered};
+use ph_reactor::{Failure, ModelUnavailable, Observation};
 use ph_signing::SignatureError;
 use ph_store::StoreError;
 use ph_wire::{Fault, Weight};
@@ -411,7 +412,7 @@ impl Api {
         request: Request,
         origin: Option<String>,
     ) -> Result<Response> {
-        let mut ctx = self.host.request(identity);
+        let mut ctx = self.host.request(identity).one_request();
         ctx.origin = origin;
         Ok(self.schema(route)?.execute(request.data(ctx)).await)
     }
@@ -728,7 +729,12 @@ fn context(
     catalog: &Catalog,
     owner: &Owner,
 ) -> async_graphql::Result<(RequestContext, FieldRequest)> {
-    let mut context = ctx.data::<RequestContext>()?.clone();
+    let caller = ctx.data::<RequestContext>()?;
+    let mut context = match OperationKind::of(ctx) {
+        // It can stay open for days, and each event has its own answer.
+        OperationKind::Subscription => caller.one_request(),
+        _ => caller.within_request(),
+    };
     if let Some(headers) = ctx.data_opt::<crate::Headers>() {
         context.headers = headers.clone();
     }
@@ -736,7 +742,9 @@ fn context(
     context.handover = ctx.data_opt::<Arc<Handover>>().cloned();
     // A large push begins with this check, and then runs in many pieces.
     if context.handover.is_none() {
-        context.valid().map_err(graphql_error)?;
+        // An earlier field of the operation can have written.
+        let valid = context.valid();
+        valid.map_err(|error| graphql_error(context.with_accepted(error)))?;
     }
     let (selection, info) = match catalog.types.as_ref().filter(|_| owner.graph.needs_info()) {
         Some(types) => {
@@ -801,7 +809,8 @@ const INTERNAL: &str = "INTERNAL_SERVER_ERROR";
 /// The server has no lease of its store now. HTTP answers have the status 503.
 pub const STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
 /// The server lost its store during a write. The write can be done, so a client
-/// must not simply repeat it. `jobId` has the job to look for.
+/// must not simply repeat it. `jobId` has the job to look for, and `documentIds`
+/// the new documents.
 pub const WRITE_UNCONFIRMED: &str = "WRITE_UNCONFIRMED";
 /// Why a write is refused while the server has no lease on its store.
 pub const NOT_WRITABLE: &str = "The server cannot check permissions or write now, because it lost the connection to its store. Try again later.";
@@ -841,14 +850,9 @@ impl Refusal {
     pub fn extensions(&self) -> &serde_json::Map<String, Value> {
         &self.extensions
     }
-    fn unconfirmed(job: &str) -> Self {
-        let mut refusal = Self::new(
-            WRITE_UNCONFIRMED,
-            format!(
-                "The server lost the connection to its store, so it does not know whether this write is done. When the server answers again, look for the job {job} first, for example with the query jobStatus. Send the write again only if there is no such job or if it failed."
-            ),
-        );
-        refusal.extensions.insert("jobId".into(), json!(job));
+    pub(crate) fn unconfirmed(known: &Unconfirmed) -> Self {
+        let mut refusal = Self::new(WRITE_UNCONFIRMED, known.text());
+        refusal.extensions.extend(known.fields());
         refusal
     }
     /// The same failure with a text that says more.
@@ -864,9 +868,9 @@ impl Refusal {
         if let Some(refusal) = error.downcast_ref::<Self>() {
             return refusal.clone();
         }
-        if let Some(job) = unconfirmed(error) {
-            tracing::warn!("nobody knows the end of the job {job}: {error:#}");
-            return Self::unconfirmed(job);
+        if let Some(known) = unconfirmed(error) {
+            tracing::warn!("nobody knows the end of a write, {known:?}: {error:#}");
+            return Self::unconfirmed(&known);
         }
         let mut chain = error.chain();
         if let Some(to) = chain.find_map(|cause| match cause.downcast_ref()? {
@@ -964,23 +968,23 @@ impl Refusal {
         }
     }
     /// An error of this server that comes back through package code. A failed
-    /// job has the name of its fault instead of a code. `job` is the one that a
-    /// client has to look for.
-    pub fn returned(message: String, code: &str, job: Option<&str>) -> Self {
+    /// job has the name of its fault instead of a code. `known` is what a client
+    /// has to look for.
+    pub fn returned(message: String, code: &str, known: Option<Unconfirmed>) -> Self {
         if let Some(fault) = Fault::named(code) {
             let named = message.strip_prefix(code);
             let detail = named.and_then(|text| text.strip_prefix(": "));
             return Self::of(&fault.because(detail.unwrap_or(&message)).into());
         }
-        let known = ["NOT_FOUND", "OPERATION_REJECTED"].contains(&code);
-        let code = if known || SERVER_CODES.contains(&code) {
+        let own = ["NOT_FOUND", "OPERATION_REJECTED"].contains(&code);
+        let code = if own || SERVER_CODES.contains(&code) {
             code
         } else {
             INTERNAL
         };
         let mut refusal = Self::new(code, message);
-        if let Some(job) = job {
-            refusal.extensions.insert("jobId".into(), json!(job));
+        if let Some(known) = known {
+            refusal.extensions.extend(known.fields());
         }
         refusal
     }
@@ -1134,15 +1138,6 @@ pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
         }
         _ => None,
     })
-}
-/// The job of a write whose end nobody knows, because the store went away. A
-/// caller must look for this job before it writes again.
-pub fn unconfirmed(error: &anyhow::Error) -> Option<&str> {
-    if let Some(unanswered) = error.downcast_ref::<Unanswered>() {
-        return Some(&unanswered.job);
-    }
-    store_unavailable(error)?;
-    error.downcast_ref::<Kept>()?.job.as_deref()
 }
 /// The code and the text of an answer to a caller whom nobody can check now.
 /// The credential can still be valid, so the client must keep it.
@@ -1433,10 +1428,17 @@ fn field(
                     // see. A write that is done stays done, wherever its field is,
                     // and nobody repeats it because of a field below it.
                     let sure = result.is_ok() && mutation;
-                    if !sure && !session.host.reactor.store().writable() {
-                        let refusal = Refusal::new(STORE_UNAVAILABLE, NOT_WRITABLE.into());
-                        return Err(graphql_error(refusal.into()));
-                    }
+                    let result = if sure || session.host.reactor.store().writable() {
+                        result
+                    } else {
+                        // Only an error about a write of this caller stays.
+                        let own = result.err();
+                        let own = own.filter(|error| unconfirmed(error).is_some());
+                        Err(own.unwrap_or_else(|| {
+                            StoreError::LeaseLost("before the answer".into()).into()
+                        }))
+                    };
+                    let result = result.map_err(|error| session.with_accepted(error));
                     let place = Place {
                         graph: graph.as_ref(),
                         parent,

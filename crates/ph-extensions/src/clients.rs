@@ -217,12 +217,19 @@ pub(crate) async fn documents(
     }
     Ok(found)
 }
+/// One call of package code. Its error names what the store already has for the
+/// whole request, also if this call only reads.
 pub(crate) async fn service(
     ctx: &RequestContext,
     op: &Value,
     args: &Value,
     write: bool,
 ) -> Result<Value> {
+    let ctx = ctx.within_request();
+    let done = perform(&ctx, op, args, write).await;
+    done.map_err(|error| ctx.with_accepted(error))
+}
+async fn perform(ctx: &RequestContext, op: &Value, args: &Value, write: bool) -> Result<Value> {
     ctx.valid()?;
     if let Some(token) = args.get("consistencyToken").filter(|v| !v.is_null()) {
         ctx.consistent(&serde_json::from_value(token.clone())?)
@@ -466,5 +473,39 @@ pub(crate) async fn service(
         method if method.starts_with("drive.") => drives::service(ctx, method, args, write).await,
         other if write => writes::service(ctx, other, args).await,
         _ => bail!(Fault::FORBIDDEN.because("unsupported service or operation outside a mutation")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outage::{Fate, Outage};
+    use ph_api::{Host, Identity};
+    use ph_sdk::{Creation, Reactor};
+
+    /// A processor writes and does not wait for the job, but its call reads
+    /// the job once.
+    #[tokio::test]
+    async fn a_call_names_the_write_that_the_store_took_before_an_outage() -> Result<()> {
+        let store = Outage::new();
+        let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+        let ctx = Host::open(reactor.build()?).request(Identity::default());
+        let sprint = ctx.create(ph_examples::SPRINT, Creation::default());
+        let id = sprint.await?.header.id;
+        let goal = json!({"type":"SET_GOAL","scope":"global","input":{"goal":"Ship"}});
+        let args = json!({"id":id,"actions":[goal],"accepted":true});
+        let mut errors = vec![];
+        for fate in [Fate::Refused, Fate::Last] {
+            store.judge("SET_GOAL", fate);
+            let done = service(&ctx, &json!("execute"), &args, true).await;
+            store.heal();
+            errors.push(done.err().context("an answer without a store")?);
+        }
+        assert_eq!(ph_api::unconfirmed(&errors[0]), None);
+        let known = ph_api::unconfirmed(&errors[1]).context("not named")?;
+        let job = known.job_id.context("no job")?;
+        let known = service(&ctx, &json!("getJobStatus"), &json!({"id":job}), false).await?;
+        assert_eq!(known["documentId"], json!(id));
+        Ok(())
     }
 }
