@@ -139,7 +139,21 @@ strip = "debuginfo"
 # The Worker must be small, because the platform limits its size.
 [profile.worker]
 inherits = "dist"
+opt-level = "z"
 strip = "debuginfo"
+
+# Models in WebAssembly, hashes and signatures of P-256 need the most time.
+[profile.worker.package.wasmi]
+opt-level = "s"
+
+[profile.worker.package.sha2]
+opt-level = "s"
+
+[profile.worker.package.p256]
+opt-level = "s"
+
+[profile.worker.package.crypto-bigint]
+opt-level = "s"
 
 # QuickJS runs the models of packages. For speed it may be a bit larger.
 [profile.worker.package.rquickjs-sys]

@@ -897,15 +897,17 @@ The server works without them, and only their downloads fail until you have copi
 
 ## Size and speed
 
-`npm run build:worker` writes `worker.js`, `ph_worker.wasm` and `quickjs.wasm` into `target/worker`, and the static files into its folder `assets`. It prints the versions of its tools and the sizes. It does not use `wasm-opt`.
+`npm run build:worker` writes `worker.js`, `ph_worker.wasm` and `quickjs.wasm` into `target/worker`, and the static files into its folder `assets`. It prints the versions of its tools and the sizes. **The platform accepts a Worker of up to 10 MB with gzip**, and this one has 7.5 MB.
+
+The [profile `worker`](../Cargo.toml) compiles for the smallest size (`opt-level = "z"`). The two engines of models, SHA-256 and the arithmetic of P-256 keep another level, because they need most of the processor time. That saves about 0.9 MB, and an edit, a start and a model of a package take less than 5% longer. The build does not use `wasm-opt`: with `-Oz`, the program is 12% smaller, but not with gzip, and the build takes 12 minutes longer.
 
 The build fails if the size with gzip is more than 10% above the one in [numbers.json](../crates/ph-worker/numbers.json). The test of the edits fails if the rows of an edit are more than 20% above that file. If a change needs more, write the new numbers into the file in the same pull request, and say why.
 
 | Part | Size | With gzip |
 | --- | --- | --- |
-| The program | 20.8 MB | 7.2 MB |
+| The program | 20.1 MB | 7.0 MB |
 | The engine of JavaScript | 1.4 MB | 0.5 MB |
-| `worker.js` | 0.06 MB | 0.02 MB |
+| `worker.js` | 0.15 MB | 0.05 MB |
 
 The scripts of the explorer are 0.7 MB with gzip. They are static files, so they do not count for the size of the Worker.
 
