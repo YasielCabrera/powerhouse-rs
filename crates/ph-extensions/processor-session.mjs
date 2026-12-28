@@ -200,7 +200,7 @@ export function processorSession({ create, call, batches }) {
       const part = operations.slice(0, size);
       const end = size === operations.length ? last : ordinal(part.at(-1));
       const range = { first: part.length ? ordinal(part[0]) : last, last: end };
-      const { error, late } = await batches.run(
+      const { error, late, conflict } = await batches.run(
         { ...mark, ...range },
         async () => {
           if (part.length) await processor.onOperations(part);
@@ -213,7 +213,7 @@ export function processorSession({ create, call, batches }) {
         sizes.set(processor, Math.ceil(size / 2));
         throw error;
       }
-      if (error) return failure(error);
+      if (error) return { ...failure(error), conflict };
       operations.splice(0, size);
     } while (operations.length);
     return { delivered: total };

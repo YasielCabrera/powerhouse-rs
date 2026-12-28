@@ -203,8 +203,9 @@ function tablesSession() {
 /** For `processorSession`. */
 const tableBatches = {
   position: (position) => reached(tables().position(position)),
-  /** Run a handler. Gives its error, and `late` if fewer operations can help.
-   * Fails if the database is not there now. */
+  /** Run a handler. Gives its error, with `late` if fewer operations can help,
+   * and with `conflict` if the same ones can succeed at once. Fails if the
+   * database is not there now. */
   async run(position, work) {
     const scope = local.getStore();
     const batch = (scope.batch = new Batch(position));
@@ -220,7 +221,8 @@ const tableBatches = {
     }
     const { failure } = batch;
     if (failure && unavailable.has(failure)) throw failure;
-    if (CONFLICTS.includes(failed?.error?.code)) throw failed.error;
+    if (CONFLICTS.includes(failed?.error?.code))
+      return { ...failed, conflict: true };
     if (failure) return { error: failure, late: true };
     return failed ?? {};
   },

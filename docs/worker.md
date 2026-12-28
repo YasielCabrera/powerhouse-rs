@@ -756,7 +756,8 @@ A separate class of the Worker, `Tables`, has the connections, so the rows do no
 - Transactions in `onOperations` are parts of this one. Only one of them runs at a time. Inside of it use only its own object: a statement of `relationalDb` would wait for its end, and fails after 15 seconds. Only the first statement can choose the isolation level, and `read only` has no effect.
 - If a delivery takes longer than 30 seconds, the processor gets its operations again, in smaller parts. A single operation that takes longer stops the processor, as each error does.
 - Effects outside of the tables, such as a message to another service, can still happen twice. A delivery without any statement writes no position.
-- While the database does not answer, the processor waits, and gets the operations later. The same happens after a deadlock with another transaction, or a failed serialization.
+- While the database does not answer, the processor waits, and gets the operations later.
+- After a deadlock with another transaction, or a failed serialization, the processor gets the operations again at once. If that fails too, it waits like [other work after an error](#the-alarm).
 
 **The tables are not in a backup of the store**, and they do not move with it. [Back them up](operations.md#back-up-the-tables-of-packages) in PostgreSQL. After a restore, or after you take the object back to an earlier moment, [clear and replay](operations.md#inspect-retry-and-replay-processors) each processor with tables. Without this, the tables can have operations twice, or miss some. Only if the same object went back, and its tables have more operations than it has, does the processor stop with an error that says this. When you uninstall a package, its tables stay.
 

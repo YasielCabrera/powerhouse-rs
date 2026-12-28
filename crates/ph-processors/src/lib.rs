@@ -9,7 +9,7 @@ mod earlier;
 mod every;
 pub use drives::RecordStatus;
 mod factory;
-pub use factory::{DriveFactory, FactoryHost, HandlerFailed};
+pub use factory::{DriveFactory, FactoryHost, HandlerFailed, TablesConflict};
 mod handover;
 pub use handover::{Handover, Installation, Succession};
 mod inspection;

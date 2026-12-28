@@ -9,7 +9,8 @@ use ph_rt::async_trait;
 use std::{collections::BTreeSet, time::Duration};
 
 /// The handlers of one factory. A handler that throws is an answer,
-/// `{"error": message}`. An `Err` means that the host cannot run it now: the
+/// `{"error": message}`. With `"conflict": true` it is a [`TablesConflict`],
+/// and not the fault of the handler. An `Err` means that the host cannot run it now: the
 /// record is not parked, and the delivery is tried again.
 #[async_trait]
 pub trait FactoryHost: Send + Sync {
@@ -54,6 +55,18 @@ impl std::fmt::Display for HandlerFailed {
     }
 }
 impl std::error::Error for HandlerFailed {}
+
+/// Another transaction was in the way of the one that has the rows of a
+/// delivery. The database took all of it back, and usually takes it when it
+/// comes again.
+#[derive(Debug)]
+pub struct TablesConflict(pub String);
+impl std::fmt::Display for TablesConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another transaction was in the way: {}", self.0)
+    }
+}
+impl std::error::Error for TablesConflict {}
 
 pub struct DriveFactory {
     pub(crate) types: BTreeSet<String>,
