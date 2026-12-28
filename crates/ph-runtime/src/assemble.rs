@@ -256,6 +256,7 @@ async fn assemble(parts: Parts) -> Result<Runtime> {
     let settings = cfg.reactor(reactor)?;
     let trust = trust.unwrap_or_else(|| {
         Arc::new(authority::Trust {
+            own: claims.clone(),
             local: cfg.renown_directory.as_ref().map(|_| credentials.clone()),
             strict: cfg.require_credentials,
             enforced: settings.replay.auth_enforcement,

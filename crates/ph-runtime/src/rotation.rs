@@ -163,7 +163,8 @@ impl Config {
         }
         let old = AppKey::open_or_create(self.key_path())?;
         let abandoned =
-            ph_reactor::managed_only_by(store, old.did(), &super::device_address(&old)).await?;
+            ph_reactor::managed_only_by(store, old.did(), &ph_identity::device_address(old.did()))
+                .await?;
         ensure!(
             abandon || abandoned.is_empty(),
             "{} protected documents would be lost, because only the current key can manage them: {}. First give an account full access to each one. Read \"Replace a leaked key\" in docs/operations.md",

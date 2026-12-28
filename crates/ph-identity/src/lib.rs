@@ -42,7 +42,7 @@ pub use authorization::{
     Authorization, AuthorizationPolicy, DocumentPermissions, GrantRecord, PermissionLevel,
     local_owner,
 };
-pub use bearer::{Claims, TokenRules, verify_bearer, websocket_authorization};
+pub use bearer::{Claims, TokenRules, device_address, verify_bearer, websocket_authorization};
 #[cfg(feature = "renown-http")]
 pub use console::{CONSOLE_LIMIT, ConsoleError, ConsoleLogin, Person, RENOWN};
 pub use credentials::{Credentials, IssuedCredentials};

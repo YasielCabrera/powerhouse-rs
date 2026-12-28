@@ -1,9 +1,9 @@
 //! Who a server is and whom it accepts: its key, its account and its
 //! credentials. The key is a secret of the platform or a file. The rest is in
 //! files or in the store.
-use crate::{AppKey, Claims, Config, Credentials, Store, device_address, handover};
+use crate::{AppKey, Claims, Config, Credentials, Store, handover};
 use anyhow::Result;
-use ph_identity::{stored_account, verify_issued_credential};
+use ph_identity::{device_address, stored_account, verify_issued_credential};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -57,7 +57,10 @@ impl Config {
     pub(crate) fn local_account(&self, key: &AppKey) -> Claims {
         // A private local account label, not an assertion of wallet ownership.
         // No peer accepts its address without separate credential evidence.
-        let address = self.actor.clone().unwrap_or_else(|| device_address(key));
+        let address = self
+            .actor
+            .clone()
+            .unwrap_or_else(|| device_address(key.did()));
         Claims {
             address,
             app_key: key.did().into(),

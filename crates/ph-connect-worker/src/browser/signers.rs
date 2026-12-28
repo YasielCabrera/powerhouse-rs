@@ -114,13 +114,6 @@ impl Signers {
     fn asked(&self) -> std::sync::MutexGuard<'_, Asked> {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// An application key without an account signs for an address that follows
-    /// from the key. No wallet can have it, so there is nothing to ask.
-    fn is_guest(claims: &Claims) -> bool {
-        claims
-            .address
-            .eq_ignore_ascii_case(&super::guest_address(&claims.app_key))
-    }
     async fn saved(&self, slot: &str, claims: &Claims) -> Result<Option<Claims>> {
         let saved = self.store.get(PROOFS, slot).await?.value;
         let known = saved.and_then(|proof| self.issued.record(&proof).ok());
@@ -152,7 +145,7 @@ impl SignerTrust for Signers {
         if claims.same_binding(&self.own) {
             return Ok(Some(claims.address));
         }
-        if Self::is_guest(&claims) {
+        if claims.is_device() {
             return self.refuse(IdentityError::NotAdmitted);
         }
         let Some(service) = self.service else {
