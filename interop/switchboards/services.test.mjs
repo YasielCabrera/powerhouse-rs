@@ -79,6 +79,7 @@ export const tests = [
       own: true,
       not: "fleet",
       because: "The start is also refused with `privacy`",
+      one: "The settings `privacy`, `authorization.ownerClaim`",
     },
     async ({ kind, server }) => {
       const data = Buffer.from(`A file of ${Math.random()}`);

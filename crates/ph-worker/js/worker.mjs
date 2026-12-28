@@ -10,6 +10,7 @@ import { Isolates } from "../../ph-extensions/isolate-host.mjs";
 import { Busy, Files, receive } from "./files.mjs";
 import { instance } from "./instance.js";
 import * as log from "./log.mjs";
+import { direct, forget, names, others, route } from "./objects.mjs";
 import { missingPage } from "./page.mjs";
 import module from "./ph_worker.wasm";
 import quickjs from "./quickjs.wasm";
@@ -156,7 +157,9 @@ export class Switchboard extends DurableObject {
       this.exports = exports;
       const settings = JSON.stringify(env.PH_CONFIG ?? {});
       this.#processes = companion(env, name);
+      const { home, ...objects } = others(env, ctx.id, named(env));
       const host = {
+        ...objects,
         sockets: ctx
           .getWebSockets()
           .filter((socket) => socket.readyState === WebSocket.OPEN)
@@ -185,7 +188,12 @@ export class Switchboard extends DurableObject {
         alarm: alarm ?? undefined,
         files: env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name),
         uploads:
-          env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name, "packages"),
+          env.PH_ATTACHMENTS &&
+          new Files(
+            env.PH_ATTACHMENTS,
+            objects.objects > 1 ? home : name,
+            "packages",
+          ),
         segments:
           env.PH_ATTACHMENTS && new Files(env.PH_ATTACHMENTS, name, "segments"),
         renewed: false,
@@ -230,6 +238,13 @@ export class Switchboard extends DurableObject {
     if (moved) {
       // The new server has the store since then, and both would take changes.
       const message = `The store moved to ${moved}. Move it back with \`ph-rs cloud move\` first.`;
+      log.error(message);
+      return () => unavailable("SERVER_CANNOT_RETURN", message, "60", { to });
+    }
+    if (names(this.env, named(this.env)).length > 1) {
+      // One after the other, they could end at different moments.
+      const message =
+        "The stores of several objects cannot go back together. Deploy the newer version again.";
       log.error(message);
       return () => unavailable("SERVER_CANNOT_RETURN", message, "60", { to });
     }
@@ -296,6 +311,16 @@ export class Switchboard extends DurableObject {
   /** `Gateway` asks this. The program has the rules for the addresses. */
   refusal(url, network) {
     return this.server.refusal(url, network);
+  }
+
+  /** Another object asks this, or the Worker in front, where a drive is. The
+   * platform gives this method to nobody else. */
+  async ask(question) {
+    if (this.#returns || (await this.#restores()))
+      throw Error("the object has no store at the moment");
+    const answer = await this.#during(() => this.server.answer(question));
+    this.#work();
+    return answer;
   }
 
   /** The Worker in front asks this for the configuration of the Connect site.
@@ -635,22 +660,38 @@ export async function forward(request, env, name, ctx) {
   headers.set("x-forwarded-proto", url.protocol.slice(0, -1));
   const objects = env.SWITCHBOARD;
   try {
-    const id = objects.idFromName(name);
-    const found = await site.answer(request, env, name, () =>
-      objects.get(id).configuration(),
-    );
-    if (found) return found;
-    const object = objects.get(id);
+    const ids = names(env, name).map((name) => objects.idFromName(name));
+    let id = ids[0];
+    const chosen = ids.length > 1 && direct(url, ids);
+    if (chosen instanceof Response) return chosen;
+    if (chosen) {
+      id = ids[chosen.object];
+      url.pathname = chosen.path;
+      request = new Request(url, request);
+    } else {
+      const found = await site.answer(request, env, name, () =>
+        objects.get(id).configuration(),
+      );
+      if (found) return found;
+      if (ids.length > 1) {
+        const to = await route(request, url, headers, objects, ids);
+        if (to instanceof Response) return to;
+        id = ids[to];
+      }
+    }
     const bucket = env.PH_ATTACHMENTS;
     if (bucket && FILES[request.method]?.path.test(url.pathname)) {
       const files = new Files(bucket, id.toString());
       const answer = file(objects, id, request, headers, files);
       // The object also has to know it if the client left.
       ctx.waitUntil(answer.catch(() => {}));
+      if ((await answer).status === 404) forget(url, headers);
       return await answer;
     }
+    const object = objects.get(id);
     // The bodies are streams in both directions.
     const answer = await object.fetch(new Request(request, { headers }));
+    if (answer.status === 421 || answer.status === 404) forget(url, headers);
     const ticket = answer.headers.get(STREAM);
     if (!ticket) return answer;
     if (!known(answer.headers)) return updates();
@@ -689,8 +730,10 @@ export async function forward(request, env, name, ctx) {
   }
 }
 
+/** The name of the first object. It comes from the deployment, and never from a
+ * caller. */
+const named = (env) => env.PH_SWITCHBOARD_NAME || "switchboard";
+
 export default {
-  /** The name comes from the deployment, and never from a caller. */
-  fetch: (request, env, ctx) =>
-    forward(request, env, env.PH_SWITCHBOARD_NAME || "switchboard", ctx),
+  fetch: (request, env, ctx) => forward(request, env, named(env), ctx),
 };

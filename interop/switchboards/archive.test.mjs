@@ -17,7 +17,7 @@ const read = (data) =>
 export const tests = [
   [
     "Only an administrator reads or restores an archive",
-    { own: true },
+    { own: true, one: "A backup has one object." },
     async ({ server }) => {
       const id = await server.create();
       await server.edit(id, "Stays");
@@ -52,7 +52,7 @@ export const tests = [
   ],
   [
     "Edits during an archive are complete in it or absent",
-    {},
+    { one: "A backup has one object." },
     async ({ server }) => {
       const ids = await Promise.all([1, 2, 3].map(() => server.create()));
       const accepted = new Map(ids.map((id) => [id, []]));

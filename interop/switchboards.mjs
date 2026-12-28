@@ -3,12 +3,14 @@
 //   node interop/switchboards.mjs --kind native|worker|fleet [part of a name]
 //     [--pooler pgbouncer|stand-in]   between a fleet and its PostgreSQL
 //     [--image NAME]   the fleet of a new project for Vercel, with Docker
+//     [--objects NUMBER]   the Durable Objects of a Worker
 //     [--without "part of a name"]   leaves out these tests
 //   PH_TOKEN=... node interop/switchboards.mjs --kind url --url http://...
 // Each file exports `tests`: a name, options and the test. The options are
 // - `own`: it needs a server of its own or a second account.
 // - `only` and `because`: the one host that it is for, and the difference.
 // - `not` and `because`: the one host that it is not for, and the difference.
+// - `one`: why a Worker with several objects cannot pass it.
 import assert from "node:assert/strict";
 import { globSync } from "node:fs";
 import { basename } from "node:path";
@@ -25,6 +27,7 @@ const { values, positionals } = parseArgs({
     url: { type: "string" },
     pooler: { type: "string" },
     image: { type: "string" },
+    objects: { type: "string" },
     without: { type: "string", multiple: true },
   },
 });
@@ -37,6 +40,12 @@ for (const [name, variable] of [
     assert.equal(kind, "fleet", `only a fleet has --${name}`);
     process.env[variable] = values[name];
   }
+const secrets = { ...SECRETS };
+if (values.objects) {
+  assert.equal(kind, "worker", "only a Worker has --objects");
+  secrets.PH_SWITCHBOARD_OBJECTS = values.objects;
+  process.env.PH_TEST_OBJECTS = values.objects;
+}
 const folder = fileURLToPath(new URL("switchboards/", import.meta.url));
 const failures = [];
 let [passed, skipped] = [0, 0];
@@ -65,15 +74,16 @@ const server = await start({
   url,
   token: process.env.PH_TOKEN,
   settings: settings(kind),
-  secrets: SECRETS,
+  secrets,
 });
-const run = async (name, { only, not, because, own }, test) => {
+const run = async (name, { only, not, because, own, one }, test) => {
   // This counts for all hosts, so a wrong reason is never seen on only one.
   for (const host of [only, not].filter(Boolean)) {
     const hosts = ["native", "worker", "fleet"];
     assert(hosts.includes(host), `no host is ${host}`);
     allowed(because);
   }
+  if (one) allowed(one);
   if (positionals.length && !positionals.some((part) => name.includes(part)))
     return;
   if (values.without?.some((part) => name.includes(part))) return;
@@ -82,6 +92,10 @@ const run = async (name, { only, not, because, own }, test) => {
   if (unable || (only && only !== kind) || not === kind) {
     skipped++;
     return console.log(`skip ${name}: ${unable || because}`);
+  }
+  if (one && values.objects) {
+    skipped++;
+    return console.log(`skip ${name}: ${one}`);
   }
   const others = [];
   const context = {
@@ -92,7 +106,7 @@ const run = async (name, { only, not, because, own }, test) => {
       const next = await start({
         kind,
         settings,
-        secrets: SECRETS,
+        secrets,
         ...options,
       });
       others.push(next);

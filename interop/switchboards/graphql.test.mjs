@@ -259,7 +259,7 @@ export const tests = [
   ],
   [
     "The link of a drive",
-    {},
+    { one: "The answer of `/d/<drive>` has a GraphQL address with the drive" },
     async ({ server }) => {
       const id = await server.drive();
       const link = await server.json(`/d/${id}`);

@@ -39,7 +39,8 @@ const SETTINGS = {
 };
 /** The settings for this kind of server. */
 export function settings(kind) {
-  // Several servers with one store refuse it.
-  const { privacy, ...fleet } = SETTINGS;
-  return kind === "fleet" ? fleet : SETTINGS;
+  // Several servers with one store refuse it, and several objects too.
+  const { privacy, ...others } = SETTINGS;
+  const several = kind === "fleet" || process.env.PH_TEST_OBJECTS;
+  return several ? others : SETTINGS;
 }

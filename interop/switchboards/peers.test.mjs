@@ -161,7 +161,7 @@ export const tests = [
   ],
   [
     "The online client creates, edits, listens and connects again",
-    { own: true },
+    { own: true, one: "Open one for each drive" },
     async ({ start }) => {
       const server = await start({ node: { examples: true } });
       await server.publish();

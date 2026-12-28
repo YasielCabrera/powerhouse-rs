@@ -60,7 +60,7 @@ const attach = (server, id, hash) =>
 export const tests = [
   [
     "A file from its upload to its readers",
-    { own: true },
+    { own: true, one: "Needs the drive or `documentId` in its JSON" },
     async ({ server }) => {
       const data = randomBytes(100_000);
       const hash = sha256(data);
@@ -108,7 +108,7 @@ export const tests = [
   ],
   [
     "A file of an unknown size",
-    {},
+    { one: "Needs the drive or `documentId` in its JSON" },
     async ({ server }) => {
       const data = randomBytes(100_000);
       const [reserved, own] = await reserve(server);
@@ -120,7 +120,7 @@ export const tests = [
   ],
   [
     "Who can upload",
-    { own: true },
+    { own: true, one: "Needs the drive or `documentId` in its JSON" },
     async ({ server }) => {
       const authorization = await server.people.second.token();
       const file = { hash: sha256("file"), size: 4 };
@@ -134,7 +134,7 @@ export const tests = [
   ],
   [
     "The attachment client and the Reactor of TypeScript",
-    { own: true },
+    { own: true, one: "Needs the drive or `documentId` in its JSON" },
     async ({ start }) => {
       const open = { ...OPEN, node: { ...OPEN.node, systemModels: true } };
       const server = await start(open);
