@@ -103,7 +103,7 @@ async fn metrics_have_the_json_form_of_the_protocol() {
     let text = |key: &str, value: &str| json!({ "key": key, "value": { "stringValue": value } });
     let resource = &body["resourceMetrics"][0]["resource"]["attributes"];
     let version = text("service.version", env!("CARGO_PKG_VERSION"));
-    let name = text("service.name", "powerhouse-rs");
+    let name = text("service.name", "switchboard");
     assert_eq!(*resource, json!([text("tenant.id", "one"), name, version]));
 
     let mut jobs = metric(&body, "jobs").unwrap();

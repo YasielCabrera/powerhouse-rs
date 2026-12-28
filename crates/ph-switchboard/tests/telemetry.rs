@@ -65,12 +65,9 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
     config.node.examples = true;
     config.server.port = 0;
     config.node.data_dir = tmp.path().to_owned();
-    config.telemetry = Some(ph_telemetry::Options {
-        endpoint,
-        interval_ms: 60000,
-        service_name: "lab-instance".into(),
-        ..Default::default()
-    });
+    config.apply_environment(|name| {
+        (name == "OTEL_EXPORTER_OTLP_ENDPOINT").then(|| endpoint.clone())
+    })?;
     let sb = Switchboard::start(config).await?;
     let trace = "0123456789abcdef0011223344556677";
     let parent = "9876543210abcdef";
@@ -105,10 +102,14 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
         ] {
             ensure!(!payload.contains(private), "private data in telemetry")
         }
-        assert!(payload.contains("lab-instance"));
         match kind.as_str() {
             "metrics" => {
                 for r in ExportMetricsServiceRequest::decode(bytes.clone())?.resource_metrics {
+                    let server = r.resource.context("no resource")?.attributes;
+                    let name = server.into_iter().find(|a| a.key == "service.name");
+                    let name = name.and_then(|a| a.value?.value);
+                    let expected = any_value::Value::StringValue("switchboard".into());
+                    assert_eq!(name, Some(expected));
                     for scope in r.scope_metrics {
                         for metric in scope.metrics {
                             names.insert(metric.name);

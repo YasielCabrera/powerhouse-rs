@@ -1439,10 +1439,10 @@ A server sends nothing to another service by default. These settings start an ex
 | --- | --- |
 | `PH_OTEL_ENDPOINT`, `OTEL_EXPORTER_OTLP_ENDPOINT` | Sends metrics and traces to this OTLP/HTTP collector. The server adds `/v1/metrics` and `/v1/traces`. The first name wins |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `TEMPO_ENDPOINT` | Sends traces to this full URL, such as `http://tempo:4318/v1/traces`. The first name wins. Without a collector for metrics, only traces are sent |
-| `OTEL_SERVICE_NAME` | Name of the server in all exported data, `powerhouse-rs` by default |
+| `OTEL_SERVICE_NAME` | Name of the server in all exported data, `switchboard` by default as in TypeScript. If your dashboards or alerts look for another name, such as `powerhouse-rs`, set it here |
 | `OTEL_RESOURCE_ATTRIBUTES` | More attributes, as `key=value,key=value` with percent-encoded values |
 | `TENANT_ID`, `NODE_ENV` | Set `tenant.id` and `deployment.environment`. `OTEL_RESOURCE_ATTRIBUTES` wins. TypeScript exports `default` and `development` when they are not set, and Rust exports nothing |
-| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between two exports of metrics |
+| `OTEL_METRIC_EXPORT_INTERVAL` | Milliseconds between two exports of metrics, 5000 by default as in TypeScript |
 | `OTEL_SDK_DISABLED=true` | Stops the export of metrics and traces |
 | `SENTRY_DSN` | Reports failures to Sentry or a service with its protocol |
 | `SENTRY_ENV`, `SENTRY_RELEASE` | Environment and release in each report. The release is `powerhouse-rs@<version>` by default |
