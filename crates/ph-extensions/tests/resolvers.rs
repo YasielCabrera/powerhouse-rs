@@ -13,6 +13,7 @@ on_each_host! {
     a_nested_mutation_field_can_write_and_a_query_cannot,
     an_error_of_the_code_names_the_write_that_the_store_took,
     a_failed_call_names_what_an_earlier_call_wrote,
+    a_failed_call_names_the_write_of_an_error_that_the_code_caught,
     the_fields_of_one_operation_share_their_context,
     a_result_can_have_promises_methods_and_iterables,
     each_answer_of_a_method_has_its_own_arguments,
@@ -143,6 +144,27 @@ async fn a_failed_call_names_what_an_earlier_call_wrote(place: Place) -> Result<
         // The store took only one of the two other writes.
         assert_eq!(extensions["jobId"].is_string(), !strict, "{error}");
     }
+    fixture.graph.close().await
+}
+
+/// The store takes a new document, but the call that creates it fails.
+async fn a_failed_call_names_the_write_of_an_error_that_the_code_caught(
+    place: Place,
+) -> Result<()> {
+    let fixture = Fixture::open(place, "resolvers", "Resolvers").await?;
+    let created = r#"mutation { notes { create(name: "Old") } }"#;
+    let id = fixture.data(created).await?["notes"]["create"].take();
+    let query = format!("mutation {{ notes {{ createAndRead(id: {id}) }} }}");
+    fixture.store.judge("CREATE_DOCUMENT", Fate::Last);
+    let answer = fixture.api.execute("", Identity::default(), query.as_str());
+    let answer = answer.await?;
+    fixture.store.heal();
+    let error = answer.errors.first().context("a read without a store")?;
+    let error = serde_json::to_value(error)?;
+    let extensions = &error["extensions"];
+    assert_eq!(extensions["code"], "WRITE_UNCONFIRMED", "{error}");
+    let job = extensions["jobId"].as_str().context("no job")?;
+    fixture.api.host.reactor.handle(job).await?;
     fixture.graph.close().await
 }
 

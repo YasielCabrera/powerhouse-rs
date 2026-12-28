@@ -28,6 +28,7 @@ const typeDefs = `
   type Notes {
     create(name: String!): String! operation: String! again: Notes!
     replace(name: String!, strict: Boolean!): String!
+    createAndRead(id: String!): String!
   }
   type Tree implements Named {
     name: String! children: [Tree!]! first: Tree inches(size: Size!): Int!
@@ -127,6 +128,15 @@ const notes = {
       if (strict) throw error;
     }
     return (await read.get(documentId)).header.name;
+  },
+  createAndRead: async (_: unknown, { id }: { id: string }, ctx: Context) => {
+    const { read, write } = ctx.clients;
+    try {
+      await write.createEmpty(sprint, { name: "New" });
+    } catch {
+      // The document is not important.
+    }
+    return (await read.get(id)).header.name;
   },
   operation: (_: unknown, _args: unknown, _ctx: Context, info: Info) =>
     info.operation.operation,
