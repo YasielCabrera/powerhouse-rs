@@ -238,8 +238,9 @@ async fn quiet_subscription_outlives_deadline_and_drains_on_cancellation(
               const found=await clients.read.find({type:"lab/sprint"});
               yield {delayed:found.results.length};
               try {
+                const aborted=new Promise(resolve=>signal.addEventListener("abort",resolve,{once:true}));
                 await appendFile(options.ready,"waiting");
-                await new Promise(resolve=>signal.addEventListener("abort",resolve,{once:true}));
+                await aborted;
               } finally {
                 await appendFile(options.released,"closed");
               }
