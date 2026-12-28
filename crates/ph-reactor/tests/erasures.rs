@@ -5,8 +5,11 @@ use ph_reactor::{Action, Admission, Creation, DocumentKey, MemoryStore, Plan, Re
 use ph_store::{Commit, Entry};
 use ph_wire::Relationship;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
-use uuid::Uuid;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::Ordering::SeqCst},
+};
+use uuid::{NoContext, Timestamp, Uuid};
 
 const JOB: &str = "reactor.job";
 
@@ -74,6 +77,7 @@ async fn add_receipts(
     like: &DocumentKey,
     key: &DocumentKey,
     count: usize,
+    at: u64,
 ) -> Result<()> {
     let of = |row: &Entry| row.value["documentId"] == like.document_id.as_str();
     let found = rows(store, JOB).await?.into_iter().find(of);
@@ -81,12 +85,16 @@ async fn add_receipts(
     let mut batch = Commit::default();
     for _ in 0..count {
         let (_, mut job) = renamed(&found, like, key)?;
-        let id = Uuid::now_v7().to_string();
+        let id = Uuid::new_v7(Timestamp::from_unix(NoContext, at, 0)).to_string();
         job["id"] = json!(id);
         batch.put(JOB, id, job);
     }
     store.commit(batch).await?;
     Ok(())
+}
+fn now() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.unwrap().as_secs()
 }
 async fn receipts_of(store: &Watched, key: &DocumentKey) -> Result<usize> {
     let rows = rows(store, JOB).await?.into_iter();
@@ -147,8 +155,8 @@ async fn an_erasure_reads_the_receipts_once_and_in_pages() -> Result<()> {
         let key = create(&r, ph_examples::SPRINT).await?;
         let other = create(&r, ph_examples::SPRINT).await?;
         delete(&r, &key).await?;
-        add_receipts(&store, &other, &key, OWN).await?;
-        add_receipts(&store, &other, &other, others).await?;
+        add_receipts(&store, &other, &key, OWN, now()).await?;
+        add_receipts(&store, &other, &other, others, now()).await?;
         // The first commit of the erasure loses against another one.
         *store.rival.lock().unwrap() = Some(("reactor.head".into(), key.storage_key()));
         store.take_reads();
@@ -173,7 +181,7 @@ async fn a_stopped_erasure_goes_on_with_the_receipts() -> Result<()> {
     let (store, r) = open()?;
     let key = create(&r, ph_examples::SPRINT).await?;
     let other = create(&r, ph_examples::SPRINT).await?;
-    add_receipts(&store, &other, &other, 1000).await?;
+    add_receipts(&store, &other, &other, 1000, now() - 7200).await?;
     store.take_namespaces();
     while r.search_receipts(&key.document_id).await? {}
     assert!(store.take_namespaces()[JOB] >= 1000);
@@ -183,7 +191,9 @@ async fn a_stopped_erasure_goes_on_with_the_receipts() -> Result<()> {
 
     // It does not miss the jobs since then.
     delete(&r, &key).await?;
-    r.purge(&key.document_id).await?;
+    let read = erase(&store, &r, &key.document_id).await?;
+    // Only the last hour is read again.
+    assert!(read[JOB] < 100, "{read:?}");
     assert_eq!(receipts_of(&store, &key).await?, 0);
     assert!(!r.search_receipts(&key.document_id).await?);
     Ok(())
@@ -213,5 +223,43 @@ async fn an_erasure_keeps_the_list_of_a_batch_for_its_other_jobs() -> Result<()>
     delete(&r, &b).await?;
     r.purge(&b.document_id).await?;
     assert_eq!(rows(&store, "reactor.batch").await?.len(), 0);
+    Ok(())
+}
+
+/// A job names the documents that it wrote to only when it is finished.
+#[tokio::test]
+async fn an_erasure_finds_a_job_that_ended_after_the_search() -> Result<()> {
+    let (store, r) = open()?;
+    let key = create(&r, ph_examples::SPRINT).await?;
+    let other = create(&r, ph_examples::SPRINT).await?;
+    let input = json!({"documentId":key.document_id});
+    let deletion = Action::scoped("document", "DELETE_DOCUMENT", input);
+    // The store accepts the job and then fails for a moment.
+    store.commits.store(1, SeqCst);
+    let job = r.submit(&other, vec![deletion]).await?;
+    while r.search_receipts(&key.document_id).await? {}
+    let waiting = r.job(&job.id).await?.context("missing job")?;
+    assert!(!waiting.status.finished());
+    store.commits.store(usize::MAX, SeqCst);
+    job.readable().await?.ensure_applied()?;
+    r.purge(&key.document_id).await?;
+    assert_eq!(receipts_of(&store, &key).await?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn two_erasures_at_the_same_time_leave_no_receipt() -> Result<()> {
+    let (store, r) = open()?;
+    let key = create(&r, ph_examples::SPRINT).await?;
+    let other = create(&r, ph_examples::SPRINT).await?;
+    delete(&r, &key).await?;
+    for (key, count) in [(&other, 700), (&key, 700), (&other, 700)] {
+        add_receipts(&store, &other, key, count, now()).await?;
+    }
+    let id = &key.document_id;
+    let (first, second) = tokio::join!(r.purge(id), r.purge(id));
+    first?;
+    second?;
+    assert_eq!(receipts_of(&store, &key).await?, 0);
     Ok(())
 }
