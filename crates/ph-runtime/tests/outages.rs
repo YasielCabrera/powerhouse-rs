@@ -272,6 +272,66 @@ async fn a_write_becomes_readable_after_its_publication_failed() -> Result<()> {
     Ok(())
 }
 
+/// `Missed` ends every subscription of a client.
+#[tokio::test]
+async fn a_conflict_is_no_missed_change() -> Result<()> {
+    let store = Outage::new();
+    let node = open_for(&store, 60_000).await?;
+    let sprint = node.client.create_named(ph_examples::SPRINT, "Team");
+    let key = sprint.await?.key();
+    let mut events = node.reactor().subscribe();
+    *store.raced.lock().unwrap() = ("reactor.head", 1);
+    let mut jobs = vec![];
+    for goal in ["first", "second"] {
+        let goal = Action::new("SET_GOAL", json!({"goal": goal}));
+        let job = node.reactor().submit(&key, vec![goal]).await?;
+        timeout(LIMIT, job.readable()).await??.ensure_applied()?;
+        jobs.push(job.id.clone());
+    }
+    assert_eq!(store.raced.lock().unwrap().1, 0);
+    let mut ready = vec![];
+    while ready.last() != jobs.last() {
+        match timeout(LIMIT, events.recv()).await?? {
+            Event::Missed => anyhow::bail!("a subscriber missed nothing"),
+            Event::Job {
+                id,
+                status: JobStatus::ReadReady,
+                ..
+            } => ready.push(id),
+            _ => {}
+        }
+    }
+    assert_eq!(ready, jobs);
+    node.close().await
+}
+
+#[tokio::test]
+async fn a_job_goes_on_after_the_answer_for_the_one_before_was_lost() -> Result<()> {
+    let store = Outage::new();
+    let reactor = Reactor::builder(ph_examples::registry()?)
+        .store(store.clone())
+        .build()?;
+    let mut keys = vec![];
+    for _ in 0..2 {
+        let sprint = reactor.create(ph_examples::SPRINT, Default::default());
+        keys.push(sprint.await?.document().await?.key());
+    }
+    let plan = |name: &str, key: &ph_sdk::DocumentKey, after: &[&str]| {
+        serde_json::from_value(json!({
+            "key": name, "documentIdOrSlug": key.document_id, "scope": "global",
+            "actions": [Action::new("SET_GOAL", json!({"goal": name}))], "dependsOn": after,
+        }))
+    };
+    let plans = vec![plan("a", &keys[0], &[])?, plan("b", &keys[1], &["a"])?];
+    store.lose("reactor.head");
+    let batch = reactor.submit_batch(plans, Admission::Local).await?;
+    for (_, job) in &batch.jobs {
+        timeout(LIMIT, job.readable()).await??.ensure_applied()?;
+    }
+    assert!(store.is_silent(None));
+    Ok(())
+}
+
 /// The clock of this test runs ahead when nothing else is left to do.
 #[tokio::test(start_paused = true)]
 async fn a_worker_asks_a_store_that_stays_away_less_and_less() -> Result<()> {
@@ -298,7 +358,18 @@ async fn a_worker_asks_a_store_that_stays_away_less_and_less() -> Result<()> {
     store.fenced.store(false, SeqCst);
     store.unread.lock().unwrap().1 = 0;
     reactor.recover().await?;
-    job.readable().await?.ensure_applied()
+    job.readable().await?.ensure_applied()?;
+
+    // Nobody needs this Reactor any more.
+    store.unread.lock().unwrap().1 = usize::MAX;
+    let goal = Action::new("SET_GOAL", json!({"goal": "never"}));
+    drop((reactor.submit(&key, vec![goal]).await?, job));
+    sleep(Duration::from_secs(1)).await;
+    let closed = reactor.downgrade();
+    drop(reactor);
+    sleep(Duration::from_secs(10)).await;
+    assert!(closed.upgrade().is_none());
+    Ok(())
 }
 
 #[tokio::test]

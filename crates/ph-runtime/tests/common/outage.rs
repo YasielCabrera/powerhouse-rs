@@ -29,6 +29,8 @@ pub struct Outage<S = MemoryStore> {
     pub unread: Mutex<(&'static str, usize)>,
     /// So many commits to the namespace do not reach it.
     pub unwritten: Mutex<(&'static str, usize)>,
+    /// So many commits to the namespace find that another one was first.
+    pub raced: Mutex<(&'static str, usize)>,
     /// Milliseconds that a commit to the namespace `slow` needs to get there.
     pub delay: AtomicU64,
     /// How many commits this process sent.
@@ -56,6 +58,7 @@ impl<S: Store> Outage<S> {
             silent: Default::default(),
             unread: Default::default(),
             unwritten: Default::default(),
+            raced: Default::default(),
             delay: Default::default(),
             commits: Default::default(),
             reads: Default::default(),
@@ -178,6 +181,8 @@ impl<S: Store> Store for Outage<S> {
         self.commits.fetch_add(1, SeqCst);
         let names = batch.changes.iter().map(|(name, ..)| name.as_str());
         Self::fail(&self.unwritten, names)?;
+        let names = batch.changes.iter().map(|(name, ..)| name.as_str());
+        Self::fail(&self.raced, names).map_err(|_| StoreError::Conflict("raced".into()))?;
         if batch.changes.iter().any(|(name, ..)| name == "slow") {
             let delay = self.delay.load(SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;

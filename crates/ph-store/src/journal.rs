@@ -324,6 +324,9 @@ impl Store for JournalStore {
     fn moved_to(&self) -> Option<Arc<str>> {
         self.shared.durable.moved_to()
     }
+    fn writable(&self) -> bool {
+        self.shared.progress().is_ok_and(|p| p.lost.is_none())
+    }
     async fn healthy(&self) -> bool {
         self.shared.progress().is_ok_and(|p| p.lost.is_none())
     }
