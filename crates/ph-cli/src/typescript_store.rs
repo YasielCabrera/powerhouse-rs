@@ -1,6 +1,7 @@
 //! Loads the documents of a TypeScript Reactor. `import-desktop` and
 //! `import-server` share it. Node reads the store, because only the TypeScript
 //! packages can open a PGlite folder.
+use crate::import_folder::ImportFolder;
 use anyhow::{Context, Result, ensure};
 use ph_attachments::Header;
 use ph_identity::PermissionLevel;
@@ -13,7 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
 };
 
@@ -105,13 +106,19 @@ pub fn builder(config: Config) -> Builder {
         .trust(|action: &Action| Ok(Subject::from_verified_action(&json!(action)).address))
 }
 
+/// The place for the copy of the store and everything that an import reads from
+/// it.
+pub fn work_folder() -> Result<ImportFolder> {
+    ImportFolder::new_in(&std::env::temp_dir(), "ph-typescript-store-")
+}
+
 /// What the store held when Node read it. The store itself is closed again.
 pub struct Contents(PathBuf);
 impl Contents {
     /// `name` is the store in the words of the operator.
     pub fn read(
         sdk: &Option<PathBuf>,
-        work: &Path,
+        work: &ImportFolder,
         runtime: &Runtime,
         name: &str,
         mut request: Value,
@@ -122,14 +129,16 @@ impl Contents {
             .iter()
             .map(|m| json!({"id":m.id(),"version":m.version()}))
             .collect();
-        let output = work.join("records.jsonl");
+        let output = work.path().join("records.jsonl");
         fs::write(&output, "")?;
         request["output"] = json!(output);
-        let path = work.join("request.json");
+        request["work"] = json!(work.path());
+        let path = work.path().join("request.json");
         fs::write(&path, serde_json::to_vec(&request)?)?;
         let result = Command::new("node")
             .arg("crates/ph-cli/js/typescript-store.mjs")
             .arg(&path)
+            .stdin(work.in_use()?)
             .current_dir(crate::sdk::with_packages(sdk.as_deref())?)
             .output()
             .context("starting Node, which reads the TypeScript store")?;

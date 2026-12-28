@@ -2,7 +2,7 @@
 //! A trial finds each document that cannot move before the first write. A second
 //! run adds only what is missing, so a stopped run can continue.
 use crate::typescript_store::{
-    Contents, Document, Permissions, Record, Remote, about_store, builder, rebuild,
+    Contents, Document, Permissions, Record, Remote, about_store, builder, rebuild, work_folder,
 };
 use anyhow::{Context, Result, ensure};
 use clap::Args;
@@ -118,7 +118,7 @@ impl Options {
             settings.node.check_storage().await?;
         }
         let source = self.source()?;
-        let work = ph_identity::private::TemporaryFolder::new()?;
+        let work = work_folder()?;
 
         let mut trial = settings.node.clone();
         trial.postgres_env = None;
@@ -137,7 +137,7 @@ impl Options {
                 Some(contents) => Ok(contents),
                 None => {
                     let request = source.request.clone();
-                    Contents::read(&self.sdk, work.path(), &runtime, &source.name, request)
+                    Contents::read(&self.sdk, &work, &runtime, &source.name, request)
                 }
             };
             let tried = match read {

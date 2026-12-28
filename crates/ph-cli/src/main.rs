@@ -17,6 +17,7 @@ mod guest;
 mod host;
 mod hypercore;
 mod identity;
+mod import_folder;
 mod install;
 mod keyframes;
 mod maintenance;

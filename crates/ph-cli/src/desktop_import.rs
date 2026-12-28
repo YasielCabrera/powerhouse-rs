@@ -1,6 +1,9 @@
 //! Moves the documents of a TypeScript desktop app to the database of the Rust
 //! app that replaces it. All documents arrive, or none.
-use crate::typescript_store::{Contents, builder, rebuild};
+use crate::{
+    import_folder::ImportFolder,
+    typescript_store::{Contents, builder, rebuild, work_folder},
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use ph_runtime::{Config, Runtime};
@@ -57,17 +60,15 @@ impl Options {
             "{} exists, so this app has a Rust database already",
             target.display()
         );
-        let work = ph_identity::private::TemporaryFolder::new()?;
+        let work = work_folder()?;
         // On the same disk as the target, so that one rename publishes it.
-        let staging = tempfile::Builder::new()
-            .prefix("switchboard-import-")
-            .tempdir_in(&parent)?;
+        let staging = ImportFolder::new_in(&parent, "switchboard-import-")?;
         // A new folder is private. It keeps that under its last name.
         config.data_dir = staging.path().join("switchboard");
         config.forget_drives()?;
         let stage = Arc::new(MemoryStore::default());
         let trial = builder(config.clone()).store(stage.clone()).open().await?;
-        let read = self.read(&store, work.path(), &trial).await;
+        let read = self.read(&store, &work, &trial).await;
         let closed = trial.close().await;
         let report = read?;
         closed?;
@@ -85,7 +86,7 @@ impl Options {
             .with_context(|| format!("could not create {}", target.display()))?;
         Ok(report)
     }
-    async fn read(&self, store: &Path, work: &Path, trial: &Runtime) -> Result<Value> {
+    async fn read(&self, store: &Path, work: &ImportFolder, trial: &Runtime) -> Result<Value> {
         let reactor = trial.reactor();
         let request =
             json!({"store":{"folder":store},"program":"earlier app","place":"This version"});
