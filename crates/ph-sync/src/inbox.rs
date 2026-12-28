@@ -267,7 +267,7 @@ fn compare_states(state: &mut Channel, received: &[Row], stored: &[Operation]) {
     }
 }
 
-fn check_created_protocol(row: &Row) -> Result<()> {
+pub(crate) fn check_created_protocol(row: &Row) -> Result<()> {
     let action = &row.operation.action;
     if action.kind == "CREATE_DOCUMENT" {
         ph_wire::check_protocol(&action.input["protocolVersions"])?;

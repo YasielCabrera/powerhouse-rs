@@ -3,6 +3,7 @@
 //! the order in which they arrived. Those of the dead letter come first.
 use crate::{
     Channel, DeadLetter, HASH_MISMATCH, ProgressReceipt, Role, Row, SyncManager,
+    inbox::check_created_protocol,
     received::{pack, unpack},
 };
 use anyhow::{Context, Result};
@@ -347,8 +348,7 @@ impl SyncManager {
             }
         }
         if rows.is_empty() {
-            ch.ask_for_a_hold(id);
-            return Ok(());
+            return self.ask_for_a_hold(ch, id).await;
         }
         let retry = ch.quarantined.get(id).is_some_and(|entry| entry.retry);
         if retry {
@@ -360,7 +360,7 @@ impl SyncManager {
                 Some(failure) => rows = failure.rows,
             }
         }
-        ch.ask_for_a_hold(id);
+        self.ask_for_a_hold(ch, id).await?;
         let mut key = None;
         if let Some((name, mut known)) = last
             && Some(&name) != first.as_ref()
@@ -378,6 +378,30 @@ impl SyncManager {
         let mut batch = Commit::default();
         batch.put(QUARANTINE, key, pack(&rows)?);
         self.save(ch, batch).await
+    }
+    /// Whether this version can run a document that an earlier one refused. As in
+    /// TypeScript, its peer must not hold the document again. The waiting rows
+    /// follow at the next retry.
+    pub(crate) async fn is_stale(&self, ch: &Channel, letter: &DeadLetter) -> Result<bool> {
+        let id = &letter.document_id;
+        if letter.error_type != UNSUPPORTED || !ch.quarantined.contains_key(id) {
+            return Ok(false);
+        }
+        let first = self.parts(ch, Some(id), None).await?.into_iter().next();
+        let rows: Vec<Row> = first.map_or(Ok(vec![]), |part| unpack(part.value))?;
+        let created = rows
+            .iter()
+            .find(|row| row.operation.action.kind == "CREATE_DOCUMENT");
+        Ok(created.is_some_and(|row| check_created_protocol(row).is_ok()))
+    }
+    async fn ask_for_a_hold(&self, ch: &mut Channel, id: &str) -> Result<()> {
+        let refused = |d: &&DeadLetter| d.document_id == id && d.error_type == UNSUPPORTED;
+        if let Some(letter) = ch.dead_letters.iter().find(refused)
+            && !self.is_stale(ch, letter).await?
+        {
+            ch.ask_for_a_hold(id);
+        }
+        Ok(())
     }
     /// Apply the waiting rows of a document in their order. Without a result
     /// some of them still wait, and the dead letter names the reason.

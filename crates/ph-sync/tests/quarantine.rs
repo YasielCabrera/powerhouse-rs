@@ -655,19 +655,20 @@ async fn an_operation_without_a_readable_time_stops_only_its_document() -> Resul
     Ok(())
 }
 
+fn earlier(o: &mut ph_sdk::Operation) {
+    let input = &mut o.action.input;
+    if o.action.kind == "CREATE_DOCUMENT" && input["model"] == ph_examples::SPRINT {
+        input["protocolVersions"] = json!({"base-reducer":2,"signature":2});
+    }
+}
+async fn held(sync: &SyncManager, role: Role) -> Result<Vec<String>> {
+    Ok(sync.load(role, NAME).await?.holds.into_keys().collect())
+}
+
 /// As in TypeScript, the sender holds the document until the receiver announces
 /// something new. That is no failure for the sender.
 #[tokio::test]
 async fn a_document_of_an_unsupported_protocol_is_held_by_its_sender() -> Result<()> {
-    fn earlier(o: &mut ph_sdk::Operation) {
-        let input = &mut o.action.input;
-        if o.action.kind == "CREATE_DOCUMENT" && input["model"] == ph_examples::SPRINT {
-            input["protocolVersions"] = json!({"base-reducer":2,"signature":2});
-        }
-    }
-    let held = async |sync: &SyncManager, role| -> Result<Vec<String>> {
-        Ok(sync.load(role, NAME).await?.holds.into_keys().collect())
-    };
     let (host, server) = app()?;
     let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
     let (client, sync) = app()?;
@@ -724,6 +725,60 @@ async fn a_document_of_an_unsupported_protocol_is_held_by_its_sender() -> Result
     host.apply(&theirs, task("third")).await?;
     let result = next.sync(&remote, &usual, TIME).await?;
     assert_eq!(result.received, 0);
+    Ok(())
+}
+
+/// A server announces its new manifest before it tries the waiting documents
+/// again. Its earlier refusal must not hold them back once more.
+#[tokio::test]
+async fn an_upgrade_that_adds_a_protocol_ends_the_hold() -> Result<()> {
+    /// The rows that waited have the protocol that this version supports.
+    async fn upgraded(client: &Client, sync: &SyncManager) -> Result<SyncManager> {
+        let store = client.reactor().store();
+        for part in store.scan("sync.quarantine", "", None, 10).await? {
+            let rows = part.value.to_string();
+            let rows = rows.replace("\"base-reducer\":2", "\"base-reducer\":3");
+            let mut batch = ph_store::Commit::default();
+            batch.put("sync.quarantine", part.key, serde_json::from_str(&rows)?);
+            store.commit(batch).await?;
+        }
+        let mut manifest = sync.manifest().clone();
+        manifest.features.insert("example".into(), [1].into());
+        manifest.sequence += 1;
+        manifest.refresh();
+        SyncManager::new(client.reactor().clone()).with_manifest(manifest)
+    }
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let (client, sync) = app()?;
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let network = Tamper(peer(&server), earlier);
+    let theirs = add(&host, &hub, ph_examples::SPRINT, "Theirs").await?;
+    let ours = add(&client, &hub, ph_examples::SPRINT, "Ours").await?;
+    for _ in 0..2 {
+        sync.sync(&remote, &network, TIME).await?;
+    }
+    assert_eq!(held(&server, Role::Serve).await?, [&*theirs.document_id]);
+    assert_eq!(held(&sync, Role::Request).await?, [&*ours.document_id]);
+
+    let server = upgraded(&host, &server).await?;
+    let sync = upgraded(&client, &sync).await?;
+    for _ in 0..2 {
+        sync.sync(&remote, &peer(&server), TIME).await?;
+    }
+    assert_eq!(held(&server, Role::Serve).await?, [""; 0]);
+    assert_eq!(held(&sync, Role::Request).await?, [""; 0]);
+    server.recover().await?;
+    sync.recover().await?;
+    host.apply(&theirs, task("theirs")).await?;
+    client.apply(&ours, task("ours")).await?;
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let read = client.read().require(&theirs).await?;
+    assert_eq!(tasks(&read), ["theirs"]);
+    assert_eq!(tasks(&host.read().require(&ours).await?), ["ours"]);
+    assert_eq!(errors(&server, Role::Serve).await?, [""; 0]);
+    assert_eq!(errors(&sync, Role::Request).await?, [""; 0]);
     Ok(())
 }
 
