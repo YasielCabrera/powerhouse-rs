@@ -192,14 +192,11 @@ impl SyncManager {
             Some(basis) => basis.looked(),
             None => self.reactor.structure().await?,
         };
-        let erasures = self.reactor.erasures(looked).await?;
-        let handled = basis
-            .as_ref()
-            .map(|basis| basis.handled(ch, erasures.through));
+        let handled = basis.as_ref().map(|basis| basis.handled(ch));
         if let Some(basis) = basis.as_ref().filter(|basis| self.holds(ch, basis)) {
             // Nothing changed that decides which documents to exchange.
             if handled != ch.memo.markers {
-                self.queue_markers(ch, &erasures).await?;
+                self.queue_markers(ch, looked).await?;
             }
             if let Some((known, _)) = &mut ch.memo.documents {
                 known.clone_from(basis);
@@ -208,7 +205,7 @@ impl SyncManager {
             let (visible, walk) = self.visibility(ch).await?;
             ch.outbox
                 .retain(|p| p.marker || visible.get(&p.id).is_some_and(|s| s.contains(&p.scope)));
-            self.queue_markers(ch, &erasures).await?;
+            self.queue_markers(ch, looked).await?;
             ch.catch_up.retain(|k, _| visible.contains_key(k));
             for (id, scopes) in &visible {
                 if ch.progress.scanned > 0 && ch.visible.get(id) != Some(scopes) {
@@ -258,7 +255,11 @@ impl SyncManager {
         }
         let visible = ch.visible.clone();
         let since = ch.progress.scanned;
-        if since < head && !self.reactor.edited(since, |id| visible.contains_key(id)) {
+        if since < head
+            && !self
+                .reactor
+                .edited(looked, since, |id| visible.contains_key(id))
+        {
             ch.progress.scanned = head;
             return Ok(head);
         }

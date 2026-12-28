@@ -63,7 +63,8 @@ pub(crate) struct Memo {
 /// changes nothing in the same state.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Handled {
-    pub list: u64,
+    /// The epoch of the log and the last erasure in it.
+    erased: (u64, u64),
     revision: u64,
     access: AccessVersion,
 }
@@ -78,9 +79,9 @@ impl Basis {
     pub fn looked(&self) -> Looked {
         self.structure
     }
-    pub fn handled(&self, ch: &Channel, list: u64) -> Handled {
+    pub fn handled(&self, ch: &Channel) -> Handled {
         Handled {
-            list,
+            erased: (self.structure.epoch, self.structure.erased),
             revision: ch.revision,
             access: self.access,
         }
@@ -97,6 +98,7 @@ impl Shown {
     /// Whether the letters and everything that decides about them are the same.
     pub fn holds(&self, ch: &Channel, now: &Basis) -> bool {
         self.revision == ch.revision
+            && now.structure.epoch == self.basis.structure.epoch
             && now.structure.changed <= self.basis.structure.through
             && self.basis.rebuilds == now.rebuilds
             && self.basis.access == now.access
@@ -165,16 +167,17 @@ impl SyncManager {
             return false;
         };
         // The search saw everything up to there.
-        let through = then.structure.through;
+        let looked = then.structure;
         let same = then.rebuilds == now.rebuilds
+            && then.structure.epoch == now.structure.epoch
             && then.peer == now.peer
             && then.refused == now.refused
             && then.rejected == now.rejected;
         if walk.groups {
-            return same && now.structure.changed <= through && then.access == now.access;
+            return same && now.structure.changed <= looked.through && then.access == now.access;
         }
         let has = |id: &str| ch.visible.contains_key(id) || walk.others.contains(id);
-        same && !self.reactor.restructured(through, has)
+        same && !self.reactor.restructured(looked, has)
             && (then.access == now.access || !self.access.changed(then.access, &has))
     }
     /// Add the documents to a channel that was read from the store. False if

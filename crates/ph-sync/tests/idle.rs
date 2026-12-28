@@ -267,3 +267,151 @@ async fn a_server_with_another_manifest_or_without_the_channel_is_touched_again(
     assert!(sync.reactor().local().get(&file).await?.is_some());
     Ok(())
 }
+
+/// A server and a client that has what is there.
+struct Pair {
+    store: Arc<Watched>,
+    host: Client,
+    server: SyncManager,
+    drive: DocumentKey,
+    client: Client,
+    sync: SyncManager,
+}
+impl Pair {
+    async fn new() -> Result<Self> {
+        let store = watched();
+        let (host, server) = node(store.clone())?;
+        let server = server.with_purge_authorities([host.reactor().identity().did().into()])?;
+        let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+        let (client, sync) = node(Arc::new(MemoryStore::default()))?;
+        let sync = sync.with_purge_authorities([host.reactor().identity().did().into()])?;
+        let pair = Self {
+            store,
+            host,
+            server,
+            drive,
+            client,
+            sync,
+        };
+        pair.poll().await?;
+        Ok(pair)
+    }
+    async fn poll(&self) -> Result<()> {
+        let remote = Remote::drive("laptop", &self.drive.document_id);
+        let peer = self.server.peer(Subject::default());
+        self.sync.sync(&remote, &peer, TIME).await?;
+        Ok(())
+    }
+    async fn arrives(&self, host: &Client, file: &DocumentKey, text: &str) -> Result<()> {
+        host.apply(file, goal(text)).await?;
+        let new = add(host, &self.drive, text).await?;
+        self.poll().await?;
+        let copy = self.client.read().require(file).await?;
+        assert_eq!(copy.state[GLOBAL]["goal"], text);
+        assert!(self.client.read().get(&new).await?.is_some(), "{text}");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_channel_that_is_far_behind_gets_every_change() -> Result<()> {
+    let pair = Pair::new().await?;
+    let file = add(&pair.host, &pair.drive, "File").await?;
+    pair.arrives(&pair.host, &file, "first").await?;
+    // The changes in the drive are the oldest ones.
+    pair.host.apply(&file, goal("second")).await?;
+    let new = add(&pair.host, &pair.drive, "New").await?;
+    for part in 0..9 {
+        let mut batch = ph_store::Commit::default();
+        for n in 0..1000 {
+            batch.append(ph_store::Append {
+                stream: ph_store::Stream {
+                    document_id: format!("other-{part}-{n}"),
+                    branch: "main".into(),
+                    scope: "document".into(),
+                },
+                index: 0,
+                operation_id: format!("operation-{part}-{n}"),
+                payload: json!({"documentType":ph_examples::SPRINT}),
+                source_peer: None,
+            });
+        }
+        pair.store.commit(batch).await?;
+        // Another channel asks all the time.
+        pair.host.reactor().structure().await?;
+    }
+    pair.poll().await?;
+    let copy = pair.client.read().require(&file).await?;
+    assert_eq!(copy.state[GLOBAL]["goal"], "second");
+    assert!(pair.client.read().get(&new).await?.is_some());
+    pair.arrives(&pair.host, &file, "third").await
+}
+
+/// An erasure leaves a position without an operation.
+#[tokio::test]
+async fn a_gap_in_the_log_hides_no_change() -> Result<()> {
+    let pair = Pair::new().await?;
+    let file = add(&pair.host, &pair.drive, "File").await?;
+    let erased = add(&pair.host, &pair.drive, "Erased").await?;
+    pair.arrives(&pair.host, &file, "before").await?;
+    pair.host.delete(&erased, Propagation::Orphan).await?;
+    pair.host.apply(&file, goal("between")).await?;
+    let id = &erased.document_id;
+    let all = PurgeOptions::default();
+    pair.host.reactor().purge_with(id, all).await?;
+    pair.arrives(&pair.host, &file, "after").await?;
+    assert!(pair.sync.reactor().store().is_purged(id).await?);
+    pair.arrives(&pair.host, &file, "later").await
+}
+
+#[tokio::test]
+async fn a_failed_commit_hides_no_change() -> Result<()> {
+    let pair = Pair::new().await?;
+    let file = add(&pair.host, &pair.drive, "File").await?;
+    pair.arrives(&pair.host, &file, "before").await?;
+    // The change of the server fails, and then the save of the channel.
+    pair.store.commits.store(0, SeqCst);
+    assert!(add(&pair.host, &pair.drive, "Lost").await.is_err());
+    assert!(pair.host.apply(&file, goal("lost")).await.is_err());
+    pair.store.commits.store(usize::MAX, SeqCst);
+    pair.host.apply(&file, goal("kept")).await?;
+    let new = add(&pair.host, &pair.drive, "Kept").await?;
+    pair.store.commits.store(0, SeqCst);
+    assert!(pair.poll().await.is_err());
+    pair.store.commits.store(usize::MAX, SeqCst);
+    pair.poll().await?;
+    assert!(pair.client.read().get(&new).await?.is_some());
+    pair.arrives(&pair.host, &file, "after").await
+}
+
+/// A database can lose its last commits when another computer takes it over.
+/// The same positions of the log then get other operations.
+#[tokio::test]
+async fn a_store_that_goes_back_hides_no_change() -> Result<()> {
+    let pair = Pair::new().await?;
+    let file = add(&pair.host, &pair.drive, "File").await?;
+    pair.arrives(&pair.host, &file, "before").await?;
+    let older = MemoryStore::default();
+    older.restore(pair.store.export().await?).await?;
+    let elsewhere = pair.host.create_named(ph_examples::SPRINT, "Lost").await?;
+    for _ in 0..20 {
+        pair.host.apply(&elsewhere.key(), goal("lost")).await?;
+    }
+    pair.host.reactor().structure().await?;
+    let before = pair.store.head().await?;
+    let older: Arc<dyn Store> = Arc::new(older);
+    assert!(pair.store.other.set(older.clone()).is_ok());
+    pair.poll().await?;
+    let (other, _) = node(older)?;
+    other.apply(&file, goal("one of many")).await?;
+    let new = add(&other, &pair.drive, "New").await?;
+    let elsewhere = other.create_named(ph_examples::SPRINT, "More").await?;
+    while pair.store.head().await? <= before {
+        other.apply(&elsewhere.key(), goal("more")).await?;
+    }
+    pair.poll().await?;
+    assert!(pair.client.read().get(&new).await?.is_some());
+    let copy = pair.client.read().require(&file).await?;
+    assert_eq!(copy.state[GLOBAL]["goal"], "one of many");
+    pair.arrives(&other, &file, "after").await
+}

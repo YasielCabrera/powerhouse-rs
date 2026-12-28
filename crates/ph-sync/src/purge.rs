@@ -1,6 +1,6 @@
 use crate::{Channel, DeadLetter, Hold, Role, SyncManager, state::Pointer};
 use anyhow::{Result, ensure};
-use ph_reactor::{Erased, Erasures};
+use ph_reactor::{Erased, Looked};
 use ph_wire::{DOCUMENT, HoldReason, Refusal};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -87,10 +87,10 @@ impl SyncManager {
     }
 
     fn relevant(&self, ch: &Channel, record: &Erased) -> bool {
-        let id = &record.id;
+        let id = &*record.id;
         ch.filter.branch == "main"
-            && record.source_peer.as_ref() != Some(&ch.storage_key())
-            && (ch.filter.document_id.is_empty() || ch.filter.document_id.contains(id))
+            && record.source_peer.as_deref() != Some(&ch.storage_key())
+            && (ch.filter.document_id.is_empty() || ch.filter.document_id.iter().any(|d| d == id))
             && (ch.had(id)
                 || record.collections.contains(&ch.drive)
                     && (ch.role != Role::Serve
@@ -113,13 +113,14 @@ impl SyncManager {
             .collect())
     }
 
-    pub(crate) async fn queue_markers(&self, ch: &mut Channel, erasures: &Erasures) -> Result<()> {
+    pub(crate) async fn queue_markers(&self, ch: &mut Channel, looked: Looked) -> Result<()> {
+        let erasures = self.reactor.erasures(looked).await?;
         // Marker pointers are separate from the purged event stream. A peer
         // created after erasure needs the marker even with no new log event.
         let mut allowed = BTreeSet::new();
         let had = std::mem::take(&mut ch.owed);
         for record in &erasures.documents {
-            let id = record.id.as_str();
+            let id = &*record.id;
             // The permissions of the document are gone, so this channel
             // remembers that its peer needs the marker.
             if !ch.marker_acks.contains_key(id) && (had.contains(id) || ch.had(id)) {

@@ -5,7 +5,7 @@ use ph_store::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
     },
 };
@@ -15,6 +15,8 @@ use tokio::sync::Notify;
 /// process that crashes, and it lets other tasks run between two calls.
 pub struct Watched {
     inner: Arc<dyn Store>,
+    /// The store that took the place of the first one.
+    pub other: OnceLock<Arc<dyn Store>>,
     /// Every record and event that a read returned.
     read: AtomicUsize,
     /// How often a caller asked for records or events, also without a result.
@@ -91,6 +93,7 @@ impl Watched {
     pub fn new(inner: Arc<dyn Store>) -> Arc<Self> {
         Arc::new(Self {
             inner,
+            other: OnceLock::new(),
             read: AtomicUsize::new(0),
             asked: AtomicUsize::new(0),
             collections: AtomicUsize::new(0),
@@ -118,6 +121,9 @@ impl Watched {
             archive: AtomicU32::new(0),
             appended: AtomicU32::new(0),
         })
+    }
+    fn inner(&self) -> &Arc<dyn Store> {
+        self.other.get().unwrap_or(&self.inner)
     }
     /// The work since the last call.
     pub fn take(&self) -> Work {
@@ -190,7 +196,7 @@ impl Watched {
 impl AtOnce for Watched {
     fn lookup_now(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         self.ask();
-        let inner = self.inner.at_once().expect("a store in this process");
+        let inner = self.inner().at_once().expect("a store in this process");
         Ok(self.entries(namespace, inner.lookup_now(namespace, keys)?))
     }
     fn scan_now(
@@ -201,7 +207,7 @@ impl AtOnce for Watched {
         limit: u32,
     ) -> Result<Vec<Entry>> {
         self.ask();
-        let inner = self.inner.at_once().expect("a store in this process");
+        let inner = self.inner().at_once().expect("a store in this process");
         Ok(self.entries(namespace, inner.scan_now(namespace, prefix, after, limit)?))
     }
 }
@@ -209,7 +215,7 @@ impl AtOnce for Watched {
 #[async_trait]
 impl Store for Watched {
     fn at_once(&self) -> Option<&dyn AtOnce> {
-        self.inner.at_once().map(|_| self as _)
+        self.inner().at_once().map(|_| self as _)
     }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
         self.ask();
@@ -221,11 +227,11 @@ impl Store for Watched {
         if namespace == "reactor.head" && self.broken.swap(false, SeqCst) {
             return Err(StoreError::Backend("the connection broke".into()));
         }
-        self.inner.get(namespace, key).await
+        self.inner().get(namespace, key).await
     }
     async fn lookup(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         self.ask();
-        Ok(self.entries(namespace, self.inner.lookup(namespace, keys).await?))
+        Ok(self.entries(namespace, self.inner().lookup(namespace, keys).await?))
     }
     async fn scan(
         &self,
@@ -240,7 +246,7 @@ impl Store for Watched {
             true => limit.min(self.page.load(SeqCst)),
             false => limit,
         };
-        let rows = self.inner.scan(namespace, prefix, after, limit).await?;
+        let rows = self.inner().scan(namespace, prefix, after, limit).await?;
         let paused = |pause: &mut Pause| pause.namespace == namespace;
         let pause = self.pause.lock().unwrap().take_if(paused);
         if let Some(pause) = pause {
@@ -256,7 +262,7 @@ impl Store for Watched {
         limit: u32,
     ) -> Result<ph_store::Deleted> {
         self.ask();
-        self.inner.deleted(namespace, after, limit).await
+        self.inner().deleted(namespace, after, limit).await
     }
     async fn visit(
         &self,
@@ -269,17 +275,17 @@ impl Store for Watched {
             self.note(ranges[index].namespace, &entry.key);
             each(index, entry);
         };
-        self.inner.visit(ranges, &mut counted).await
+        self.inner().visit(ranges, &mut counted).await
     }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
         self.ask();
-        self.events(self.inner.stream(stream, from, limit).await?)
+        self.events(self.inner().stream(stream, from, limit).await?)
     }
     async fn place(&self, stream: &Stream, index: u64, id: &str) -> Result<Option<u64>> {
         self.ask();
-        let found = self.inner.place(stream, index, id).await?;
+        let found = self.inner().place(stream, index, id).await?;
         // The same answer as the one of a store without another way.
-        let event = self.inner.stream(stream, index, 1).await?;
+        let event = self.inner().stream(stream, index, 1).await?;
         let event = event
             .first()
             .filter(|event| event.index == index && event.operation_id == id);
@@ -289,15 +295,15 @@ impl Store for Watched {
     async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
         self.ask();
         self.logs.lock().unwrap().push(id.into());
-        self.events(self.inner.document(id, branch, after, limit).await?)
+        self.events(self.inner().document(id, branch, after, limit).await?)
     }
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
         self.ask();
-        self.inner.has_operations(id, branch, ids).await
+        self.inner().has_operations(id, branch, ids).await
     }
     async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
         self.ask();
-        self.events(self.inner.feed(after, limit).await?)
+        self.events(self.inner().feed(after, limit).await?)
     }
     async fn collection(
         &self,
@@ -312,16 +318,16 @@ impl Store for Watched {
         if self.slow.load(SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let rows = self.inner.collection(ids, branch, after, through, limit);
+        let rows = self.inner().collection(ids, branch, after, through, limit);
         Ok(self.rows(rows.await?))
     }
     async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
         self.ask();
-        Ok(self.rows(self.inner.events_at(ordinals).await?))
+        Ok(self.rows(self.inner().events_at(ordinals).await?))
     }
     async fn head(&self) -> Result<u64> {
         self.ask();
-        let head = self.inner.head().await?;
+        let head = self.inner().head().await?;
         if self.slow.load(SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -329,7 +335,7 @@ impl Store for Watched {
     }
     async fn is_purged(&self, document_id: &str) -> Result<bool> {
         self.ask();
-        self.inner.is_purged(document_id).await
+        self.inner().is_purged(document_id).await
     }
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
         tokio::task::yield_now().await;
@@ -343,10 +349,10 @@ impl Store for Watched {
             batch.guards.iter().any(guards)
         });
         if let Some((namespace, key)) = rival {
-            let row = self.inner.get(&namespace, &key).await?;
+            let row = self.inner().get(&namespace, &key).await?;
             let mut change = Commit::default();
             change.changes.push((namespace, key, row.value));
-            self.inner.commit(change).await?;
+            self.inner().commit(change).await?;
         }
         let left = |left: usize| left.checked_sub(1);
         if self.commits.try_update(SeqCst, SeqCst, left).is_err() {
@@ -362,7 +368,7 @@ impl Store for Watched {
             let changes = &batch.changes;
             changes.iter().any(|change| change.0 == *namespace)
         });
-        let receipt = self.inner.commit(batch).await?;
+        let receipt = self.inner().commit(batch).await?;
         if unanswered.is_some() {
             return Err(StoreError::Backend("the connection ended".into()));
         }
@@ -370,8 +376,8 @@ impl Store for Watched {
         if archive > 0 && self.appended.fetch_add(new, SeqCst) + new >= archive {
             self.appended.store(0, SeqCst);
             // A server does both in the background.
-            while self.inner.purge_rest().await? {}
-            archive_all(self.inner.as_ref()).await?;
+            while self.inner().purge_rest().await? {}
+            archive_all(self.inner().as_ref()).await?;
         }
         if appends && self.cut.swap(false, SeqCst) {
             self.broken.store(true, SeqCst);
@@ -384,31 +390,31 @@ impl Store for Watched {
         Ok(receipt)
     }
     fn space(&self) -> Option<ph_store::Space> {
-        self.inner.space()
+        self.inner().space()
     }
     fn segments(&self) -> Option<&dyn ph_store::segments::Segments> {
-        self.inner.segments()
+        self.inner().segments()
     }
     async fn purge_rest(&self) -> Result<bool> {
-        self.inner.purge_rest().await
+        self.inner().purge_rest().await
     }
     fn moved_to(&self) -> Option<Arc<str>> {
-        self.inner.moved_to()
+        self.inner().moved_to()
     }
     async fn begin_export(&self) -> Result<Box<dyn ph_store::Export + '_>> {
-        self.inner.begin_export().await
+        self.inner().begin_export().await
     }
     async fn begin_import(&self) -> Result<Box<dyn ph_store::Import + '_>> {
-        self.inner.begin_import().await
+        self.inner().begin_import().await
     }
     async fn export(&self) -> Result<Snapshot> {
-        self.inner.export().await
+        self.inner().export().await
     }
     async fn restore(&self, snapshot: Snapshot) -> Result<()> {
-        self.inner.restore(snapshot).await
+        self.inner().restore(snapshot).await
     }
     async fn now_ms(&self) -> Result<u64> {
-        Ok(self.inner.now_ms().await? - self.late.load(SeqCst))
+        Ok(self.inner().now_ms().await? - self.late.load(SeqCst))
     }
 }
 

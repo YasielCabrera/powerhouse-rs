@@ -17,6 +17,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+/// How many changed documents `touches` looks at.
+const LOOKS: usize = 256;
+
 /// What a head says about the grants that its document passes on.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Parent {
@@ -129,7 +132,8 @@ impl Limited {
         Ok(self.state()?.changed.now())
     }
     /// See `ParentIndex::touches`. This does not know the children of a document,
-    /// so one that can have some counts as a change of all documents.
+    /// so one that can have some counts as a change of all documents. So does a
+    /// long list, because each document can cost a read.
     pub fn touches(
         &self,
         since: u64,
@@ -140,7 +144,10 @@ impl Limited {
         let Some(changed) = state.changed.since(since) else {
             return Ok(true);
         };
-        let changed: Vec<_> = changed.map(str::to_owned).collect();
+        let changed: Vec<_> = changed.take(LOOKS + 1).map(str::to_owned).collect();
+        if changed.len() + rights.len() > LOOKS {
+            return Ok(true);
+        }
         for id in changed.iter().chain(rights) {
             if has(id) || self.parent(&mut state, id)?.linked {
                 return Ok(true);
