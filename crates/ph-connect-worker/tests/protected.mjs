@@ -28,7 +28,7 @@ const asUser = (wallet) => ({
 });
 const user = asUser(alice);
 const namespace = "wallet-" + randomUUID();
-let peer, browser, issued, session, proof;
+let peer, browser, issued, session, proof, visitor;
 let ttl = 3600,
   sent = 0,
   cookies = 0,
@@ -39,13 +39,18 @@ const server = createServer(async (req, res) => {
       const parts = [];
       for await (const chunk of req) parts.push(chunk);
       const { appKey } = JSON.parse(Buffer.concat(parts));
-      if (appKey !== session.key || !proof) {
+      // Each site has an application key of its own, so the account signs for
+      // the one that asks.
+      const credential = visitor
+        ? await sign(visitor, appKey)
+        : appKey === session.key && proof;
+      if (!credential) {
         res.writeHead(403);
         return res.end();
       }
       return res.end(
         JSON.stringify({
-          credential: proof,
+          credential,
           issued: [issued],
           strict: true,
           validUntil: Math.floor(Date.now() / 1000) + ttl,
@@ -98,23 +103,27 @@ async function clearsAccounts() {
   const open = async (wallet, at = site) => {
     await page.goto(origin);
     await page.waitForFunction(() => typeof boot === "function");
-    proof = wallet && (await sign(wallet, session.key));
-    const info = await page.evaluate(
+    visitor = wallet;
+    await page.evaluate(
       async ({ site, user }) => {
         const started = boot(site);
         while (!globalThis.port)
           await Promise.race([started, new Promise((r) => setTimeout(r, 10))]);
+        // The worker answers nothing else to a page whose account it refuses.
+        const refused = new Promise((_, reject) =>
+          port.addEventListener("message", ({ data }) => {
+            if (data?.k === "identity-rejected") reject(Error(data.reason));
+          }),
+        );
         port.postMessage({ k: "identity", user });
-        const info = await started;
+        await Promise.race([started, refused]);
         globalThis.kept = [];
         globalThis.session.router.on("storage-kept", ({ text }) =>
           kept.push(text),
         );
-        return info;
       },
       { site: at, user: wallet ? asUser(wallet) : null },
     );
-    session = { key: info.key };
   };
   const create = (name) =>
     page.evaluate(
