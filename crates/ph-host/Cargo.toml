@@ -25,6 +25,9 @@ tokio = { workspace = true, features = ["time"] }
 tempfile.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
 [[test]]
 name = "all"
 path = "tests/all.rs"

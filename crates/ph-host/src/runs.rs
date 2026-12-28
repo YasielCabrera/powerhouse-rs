@@ -151,7 +151,7 @@ impl Records {
         let lock = self.dir.join(format!(".{}.lock", record.host));
         let ended = status != "stale"
             && record.session().is_some()
-            && File::open(lock).is_ok_and(|lock| lock.try_lock().is_ok());
+            && File::open(lock).is_ok_and(|lock| lock.try_lock_shared().is_ok());
         if ended { "stale" } else { status }
     }
     fn all(&self) -> Result<Vec<Record>> {
@@ -173,24 +173,39 @@ impl Records {
     pub fn claim(&self, name: &str) -> Result<Lease> {
         self.path(name)?;
         fs::create_dir_all(&self.dir)?;
+        let lock = self.dir.join(format!(".{name}.lock"));
+        let known = lock.try_exists()?;
+        let free = || -> Result<()> {
+            if let Some(r) = self.get(name)? {
+                ensure!(r.project_name == self.project, "foreign run record");
+                // The lock of a Rust host is free, so that host ended. A new
+                // lock proves nothing.
+                ensure!(
+                    known && r.session().is_some() || !r.live(),
+                    "host already running"
+                );
+            }
+            Ok(())
+        };
+        if !known {
+            // A refused start must not leave a free lock behind.
+            free()?;
+        }
         let file = File::options()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.dir.join(format!(".{name}.lock")))?;
+            .open(lock)?;
         file.try_lock()
             .context("host already starting or running")?;
-        if let Some(r) = self.get(name)? {
-            ensure!(r.project_name == self.project, "foreign run record");
-            // This has the lock of a Rust host, so that host ended.
-            ensure!(r.session().is_some() || !r.live(), "host already running");
-        }
+        free()?;
         Ok(Lease {
             records: self.clone(),
             name: name.to_owned(),
             session: Uuid::new_v4(),
             _lock: file,
+            known,
             published: false,
         })
     }
@@ -203,7 +218,7 @@ impl Records {
         let r = self.get(name)?.context("host is not running")?;
         ensure!(r.project_name == self.project, "foreign run record");
         let session = r.session().context("use the owning host's stop command")?;
-        ensure!(r.live(), "stale run record");
+        ensure!(self.status(&r) != "stale", "stale run record");
         let flag = self.stop_file(name, session);
         match File::create_new(&flag) {
             Ok(_) => {}
@@ -431,6 +446,8 @@ pub struct Lease {
     name: String,
     session: Uuid,
     _lock: File,
+    /// The lock is older than this lease, see [`Records::claim`].
+    known: bool,
     published: bool,
 }
 impl Lease {
@@ -533,7 +550,7 @@ impl Lease {
         if let Some(existing) = self.records.get(&self.name)? {
             ensure!(
                 existing.project_name == self.records.project
-                    && (existing.session().is_some() || !existing.live()),
+                    && (self.known && existing.session().is_some() || !existing.live()),
                 "host ownership changed during startup"
             );
             if let Some(old) = existing.session() {
