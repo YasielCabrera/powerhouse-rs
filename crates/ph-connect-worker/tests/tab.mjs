@@ -75,6 +75,18 @@ globalThis.boot = async (
   return session.info;
 };
 
+// Asks the worker of the test, and waits for its answer.
+globalThis.ask = (k, answer, more) =>
+  new Promise((resolve) => {
+    const listen = ({ data }) => {
+      if (data?.k !== answer) return;
+      port.removeEventListener("message", listen);
+      resolve(data);
+    };
+    port.addEventListener("message", listen);
+    port.postMessage({ k, ...more });
+  });
+
 const until = async (ready) => {
   for (const end = performance.now() + 15000; ;) {
     const value = await ready().catch(() => undefined);

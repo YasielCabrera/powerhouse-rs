@@ -188,29 +188,126 @@ async function fill({ copies, size, broken, space }) {
       await tx.query("INSERT INTO ph_records VALUES ('test','broken','{')");
   });
 }
+// Events of about 1.5 KB, until their table has this size. Every edit adds to
+// this table. No Reactor can read them, so `mib: 0` removes them again.
+async function grow({ mib }) {
+  const { db } = host.journal;
+  const { rows } = await db.query(
+    "SELECT count(*)::int AS n FROM ph_events WHERE ordinal<0",
+  );
+  if (mib)
+    await db.query(
+      `INSERT INTO ph_events SELECT -n,'test',repeat(md5(n::text),45)
+       FROM generate_series($1::int+1,$2::int) n`,
+      [rows[0].n, mib * 640],
+    );
+  else await db.query("DELETE FROM ph_events WHERE ordinal<0");
+  await db.exec("CHECKPOINT");
+}
+// The memory of the worker, and what it wrote since the last question.
+let written = 0;
+const { put: store } = IDBObjectStore.prototype;
+IDBObjectStore.prototype.put = function (value, ...key) {
+  written += value.contents?.byteLength ?? value.byteLength ?? 0;
+  return store.call(this, value, ...key);
+};
+async function measure() {
+  const { FS, HEAPU8 } = host.journal.db.Module;
+  const size = ({ mode, contents }) =>
+    FS.isDir(mode)
+      ? Object.values(contents).reduce((sum, node) => sum + size(node), 0)
+      : (contents?.buffer?.byteLength ?? 0);
+  const { memory } = await ready;
+  const { rows } = await host.journal.db.query(
+    `SELECT to_regclass('ph_binary') IS NOT NULL AS moving,
+     (SELECT coalesce(sum(octet_length(body)),0) FROM ph_events)::float8 AS events`,
+  );
+  const numbers = {
+    ...rows[0],
+    reactor: memory.buffer.byteLength,
+    database: HEAPU8.byteLength + size(FS.lookupPath("/pglite").node),
+    written,
+  };
+  written = 0;
+  return numbers;
+}
+// Puts the first files where releases before the store of files had them.
+async function asEarlier({ files }) {
+  const { journal } = host;
+  await journal.db.exec(
+    "CREATE TABLE ph_binary(hash text PRIMARY KEY, header jsonb NOT NULL, content bytea NOT NULL)",
+  );
+  const { rows } = await journal.db.query(
+    "SELECT hash FROM ph_files ORDER BY hash LIMIT $1",
+    [files],
+  );
+  for (const { hash } of rows) {
+    const { header, content } = await journal.binary({ method: "get", hash });
+    await journal.transaction(async (tx) => {
+      await tx.query("INSERT INTO ph_binary VALUES ($1,$2,$3)", [
+        hash,
+        JSON.stringify(header),
+        content,
+      ]);
+      await tx.query("DELETE FROM ph_files WHERE hash=$1", [hash]);
+    });
+  }
+  await journal.db.exec("CHECKPOINT");
+}
+// The rows of a processor table of this size.
+async function projection({ mib }) {
+  const { db } = host.processors;
+  await db.query(
+    `CREATE TABLE IF NOT EXISTS large AS
+     SELECT repeat(md5(n::text),45) AS text FROM generate_series(1,${mib * 640}) n`,
+  );
+  const { rows } = await db.query(
+    "SELECT count(*)::int AS rows, pg_relation_size('large')::float8 AS size FROM large",
+  );
+  return rows[0];
+}
 // Refuses values as a browser without space does, until this worker ends.
-function limitSpace(values) {
+function limitSpace(values, table) {
   const { put } = IDBObjectStore.prototype;
   IDBObjectStore.prototype.put = function (...entry) {
-    if (values-- > 0) return put.apply(this, entry);
+    if ((table && this.name !== table) || values-- > 0)
+      return put.apply(this, entry);
     throw new DOMException("no space", "QuotaExceededError");
   };
 }
-// Writes this number of parts and one more, but never lets the browser finish.
-// So the worker ends in the middle of the change when its page closes.
-function neverFinish(parts) {
+// Never lets the browser finish the write that `last` chooses. So the worker
+// ends in the middle of the change when its page closes.
+function neverFinish(last) {
   const { put } = IDBObjectStore.prototype;
   IDBObjectStore.prototype.put = function (value, key) {
     const request = put.call(this, value, key);
-    if (!String(key).includes("\n") || parts-- !== 0) return request;
+    if (!last(this.name, String(key))) return request;
     const more = () => (this.count().onsuccess = more);
     more();
-    new BroadcastChannel("test-held").postMessage(parts);
+    new BroadcastChannel("test-held").postMessage("held");
     return request;
   };
 }
+// The first write of this table after the bytes of a file arrived.
+function holdFile(table) {
+  let arrived = false;
+  neverFinish((name) => {
+    arrived ||= name === "bytes";
+    return arrived && name === table;
+  });
+}
 if (searchParams.has("space")) limitSpace(Number(searchParams.get("space")));
-if (searchParams.has("hold")) neverFinish(Number(searchParams.get("hold")));
+if (searchParams.has("full")) limitSpace(0, searchParams.get("full"));
+if (searchParams.has("free")) {
+  const quota = Number(searchParams.get("free"));
+  StorageManager.prototype.estimate = async () => ({ quota, usage: 0 });
+}
+if (searchParams.has("hold")) {
+  // This number of parts and one more.
+  let parts = Number(searchParams.get("hold"));
+  neverFinish((_, key) => key.includes("\n") && parts-- === 0);
+}
+if (searchParams.has("hold-file")) holdFile(searchParams.get("hold-file"));
 // What the pages of a test asked the Reactor for, and the size of the answers.
 let tally = { calls: {}, bytes: 0 };
 if (searchParams.has("tally")) {
@@ -240,6 +337,18 @@ async function open(port) {
         () => port.postMessage({ k: "test-filled" }),
         (error) => port.postMessage({ k: "test-filled", error: String(error) }),
       );
+    if (e.data?.k === "test-grow") {
+      await grow(e.data);
+      port.postMessage({ k: "test-grown" });
+    }
+    if (e.data?.k === "test-earlier") {
+      await asEarlier(e.data);
+      port.postMessage({ k: "test-is-earlier" });
+    }
+    if (e.data?.k === "test-projection")
+      port.postMessage({ k: "test-projected", ...(await projection(e.data)) });
+    if (e.data?.k === "test-measure")
+      port.postMessage({ k: "test-measured", ...(await measure()) });
     if (e.data?.k === "test-purge") {
       purgeAtClose(e.data.id, e.data.type);
       port.postMessage({ k: "test-purged" });

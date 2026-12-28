@@ -225,6 +225,17 @@ try {
   );
   assert.ok((await rows()).length > 0);
   console.log("PASS a purged document leaves no projected rows");
+  // Chromium refuses a value of this size, so the file must be in parts.
+  const project = () =>
+    page.evaluate(() => ask("test-projection", "test-projected", { mib: 135 }));
+  const large = await project();
+  assert.ok(large.size > 130 * 1024 * 1024, `Only ${large.size} bytes`);
+  await leave("restart");
+  await open();
+  await pause();
+  assert.deepEqual(await project(), large);
+  assert.ok((await rows()).length > 0);
+  console.log("PASS a processor table of 135 MiB is kept");
   await leave("clearStorage");
   await open();
   await pause();
