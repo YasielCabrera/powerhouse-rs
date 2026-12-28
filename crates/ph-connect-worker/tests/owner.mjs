@@ -317,6 +317,12 @@ async function compareFiles() {
     () => FS.writeFile(made, "more"),
     () => FS.rename(made, renamed),
     () => FS.truncate(renamed, 2),
+    () => FS.writeFile(made, "over it"),
+    () => FS.rename(made, renamed),
+    () => {
+      FS.unlink(renamed);
+      FS.writeFile(renamed, "again");
+    },
     () => FS.unlink(renamed),
   ]) {
     await change();

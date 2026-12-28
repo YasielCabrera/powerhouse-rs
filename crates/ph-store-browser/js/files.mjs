@@ -85,6 +85,8 @@ export class ProfileFiles extends IdbFs {
   // A flush finds a changed file by its time alone, and PGlite does not set that
   // of a file that became shorter. So each change here has a time of its own,
   // also if the clock stands still or goes back.
+  // Another version of PGlite could write in a new way, which would lose changes
+  // without an error. Run the profile `browser` before you update it.
   #track({ MEMFS, IDBFS }) {
     const { dir, file } = MEMFS.ops_table;
     const [folders, nodes, streams] = [dir.node, file.node, file.stream];
