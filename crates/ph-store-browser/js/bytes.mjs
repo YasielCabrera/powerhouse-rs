@@ -58,6 +58,7 @@ export async function openBytes(namespace) {
 export function memoryBytes() {
   const files = new Map();
   return {
+    volatile: true,
     keys: async () => [...files.keys()],
     get: async (hash) => files.get(hash),
     put: async (hash, content) => void files.set(hash, content),

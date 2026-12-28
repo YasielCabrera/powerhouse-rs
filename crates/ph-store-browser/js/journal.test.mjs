@@ -7,6 +7,8 @@ import { appendFile, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
+// The browser keeps the bytes in a database of its own.
+const keptBytes = () => ({ ...memoryBytes(), volatile: false });
 const load = async (session) => {
   const saved = await session.load();
   saved.data.records = await session.page("records", []);
@@ -16,8 +18,7 @@ const load = async (session) => {
 test("PGlite commits are atomic, fenced and durable on reopen", async () => {
   const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
   const directory = join(temp, "db");
-  // The browser keeps these in a database of its own.
-  const bytes = memoryBytes();
+  const bytes = keptBytes();
   let session;
   try {
     session = await openJournal({ directory, lock: false, bytes });
@@ -108,7 +109,7 @@ test("the files of an earlier release move to their own store", async () => {
   const earlier = [file(1), file(2), file(3)];
   const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
   const directory = join(temp, "db");
-  const bytes = memoryBytes();
+  const bytes = keptBytes();
   const open = () => openJournal({ directory, lock: false, bytes });
   const has = async (session, file) => {
     const found = await session.binary({ method: "get", hash: file.hash });
@@ -152,6 +153,17 @@ test("the files of an earlier release move to their own store", async () => {
       session.binary({ method: "store", ...file(4) }),
       /AttachmentStorageFull/,
     );
+    // The browser needs no space for a file that it has.
+    for (const each of earlier) {
+      const kept = await session.binary({ method: "store", ...each });
+      assert.deepEqual(kept.header, each.header);
+    }
+    await session.close();
+    // Without a database for the bytes the table stays.
+    session = await openJournal({ directory, lock: false });
+    await session.moved;
+    const count = "SELECT count(*)::int AS files FROM ph_binary";
+    assert.equal((await session.db.query(count)).rows[0].files, 3);
     await session.close();
     // The next worker continues, and then the table is gone.
     bytes.put = put;
@@ -172,7 +184,7 @@ test("the files of an earlier release move to their own store", async () => {
 test("a file has its bytes and its header, or none of them", async () => {
   const temp = await mkdtemp(join(tmpdir(), "ph-pglite-"));
   const directory = join(temp, "db");
-  const bytes = memoryBytes();
+  const bytes = keptBytes();
   const open = () => openJournal({ directory, lock: false, bytes });
   const file = (hash) => ({
     method: "store",
@@ -196,6 +208,45 @@ test("a file has its bytes and its header, or none of them", async () => {
   } finally {
     await session?.close();
     await rm(temp, { recursive: true, force: true });
+  }
+});
+test("another copy of a file repairs one that nobody can read", async () => {
+  const db = new PGlite();
+  const bytes = keptBytes();
+  const session = await attachJournal(db, undefined, bytes);
+  const hash = "file";
+  const header = { hash, sizeBytes: 3 };
+  const content = new Uint8Array([1, 2, 3]);
+  const { get } = bytes;
+  const { warn } = console;
+  console.warn = () => {};
+  try {
+    const store = () =>
+      session.binary({ method: "store", hash, header, content });
+    const read = () => session.binary({ method: "get", hash });
+    await store();
+    await bytes.remove([hash]);
+    assert.equal(await read(), undefined);
+    await store();
+    assert.deepEqual((await read()).content, content);
+    // The browser cannot read what it has.
+    let damaged = true;
+    const { put } = bytes;
+    bytes.get = async (hash) => {
+      if (damaged) throw new Error("NotReadableError");
+      return get(hash);
+    };
+    bytes.put = async (...entry) => {
+      damaged = false;
+      return put(...entry);
+    };
+    assert.equal(await read(), undefined);
+    await store();
+    assert.deepEqual((await read()).content, content);
+  } finally {
+    console.warn = warn;
+    session.detach();
+    await db.close();
   }
 });
 test("unsupported schema fails without changing the owner", async () => {
