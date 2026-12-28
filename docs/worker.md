@@ -812,6 +812,7 @@ The object never waits for the code of a package. When it meets code for the fir
 A package that cannot start does not stop the server or other packages. **`/ready` names what is missing and still answers 200**, and the log has the reason:
 
 - A subgraph that fails is left out, and the rest of its package runs. If a processor, a job or a piece fails, all code of the package is set aside.
+- **The order in which packages start does not change the schema.** A subgraph can name a scalar of a package that starts later, or that you install later. `/ready` names it as left out until then. If two packages [conflict](operations.md#packages-that-fail-at-startup), the one whose name comes first in the alphabet is served, even if the other one started before it. A package comes after those whose models it requires, and the ones that an administrator installed come last.
 - A start may take 20 seconds.
 - The database keeps the failure, and the server does not try the code again before a pause is over. This is 5 seconds after the first failure, and it doubles up to half an hour. The next try then comes with the alarm. For a subgraph it comes with a later start of the object. Other files of the package are tried at once.
 - The documents of a package that cannot be read or checked are read-only, as after an uninstall. [The server tries it again](#install-a-package) by itself.
