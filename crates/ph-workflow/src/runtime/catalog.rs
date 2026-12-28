@@ -1,5 +1,5 @@
 use super::{
-    outputs::{self, nodes},
+    outputs::{self, Fields, nodes},
     *,
 };
 use crate::{
@@ -368,9 +368,12 @@ impl RuntimeGraph {
                 ("document-event", Some(document), Some(action)) => {
                     self.input_fields(document, action)
                 }
-                _ => vec![],
+                _ => Fields::default(),
             };
-            if let Some(tree) = outputs::reactor(kind, name, fields) {
+            if let Some(mut tree) = outputs::reactor(kind, name, fields.nodes) {
+                if fields.truncated {
+                    tree["truncated"] = json!(true);
+                }
                 return Ok(tree);
             }
         }
@@ -387,9 +390,9 @@ impl RuntimeGraph {
         })
     }
     /// The fields that the state of this document type has.
-    fn state_fields(&self, kind: &str) -> Vec<Value> {
+    fn state_fields(&self, kind: &str) -> Fields {
         let Some(docs) = &self.engine.documents else {
-            return vec![];
+            return Fields::default();
         };
         let registry = docs.registry();
         let fields = registry.latest(kind).map(|model| {
@@ -403,9 +406,9 @@ impl RuntimeGraph {
         fields.unwrap_or_default()
     }
     /// The fields that the input of this action has.
-    fn input_fields(&self, kind: &str, action: &str) -> Vec<Value> {
+    fn input_fields(&self, kind: &str, action: &str) -> Fields {
         let Some(docs) = &self.engine.documents else {
-            return vec![];
+            return Fields::default();
         };
         let registry = docs.registry();
         let fields = registry.latest(kind).and_then(|model| {
@@ -595,6 +598,9 @@ impl RuntimeGraph {
                             let sample = tested["sample"].take();
                             tested["nodes"] = json!(outputs::with_documents(&sample, 0, &shapes));
                             tested["sample"] = outputs::shape(sample, &shapes);
+                            if shapes.truncated.get() {
+                                tested["truncated"] = json!(true);
+                            }
                             Ok(tested)
                         }
                         Err(block) => self.output_tree(&block, &block["config"]),

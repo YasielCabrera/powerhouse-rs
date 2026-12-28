@@ -57,6 +57,20 @@ fn cut(name: &str) -> Cow<'_, str> {
         false => name.into(),
     }
 }
+/// The warnings that fit in the answer, and the number of the others.
+fn fitting(notes: impl IntoIterator<Item = String>, budget: &mut usize) -> (Vec<String>, usize) {
+    let (mut fitting, mut others) = (vec![], 0);
+    for note in notes {
+        match budget.checked_sub(note.len()) {
+            Some(rest) => {
+                *budget = rest;
+                fitting.push(note);
+            }
+            None => others += 1,
+        }
+    }
+    (fitting, others)
+}
 /// A port of a step, in a size that does not depend on its names.
 fn exit(step: &str, port: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -134,27 +148,16 @@ impl Unused {
     /// none if its step did leave on this port, for example because another
     /// version of its piece was installed then.
     fn notes(&self, view: &View, budget: &mut usize) -> Vec<String> {
-        let mut notes = vec![];
         if self.named.is_empty() {
-            return notes;
+            return vec![];
         }
         let records = view.run.steps.iter().chain(&view.latest);
         let taken = records.filter_map(|s| Some(exit(&s.step_id, s.port.as_deref()?)));
         let taken: BTreeSet<_> = taken.collect();
         let others = self.others.iter().filter(|left| !taken.contains(*left));
-        let mut rest = others.count();
-        for (left, note) in &self.named {
-            if taken.contains(left) {
-                continue;
-            }
-            match budget.checked_sub(note.len()) {
-                Some(bytes) => {
-                    *budget = bytes;
-                    notes.push(note.clone());
-                }
-                None => rest += 1,
-            }
-        }
+        let named = self.named.iter().filter(|(left, _)| !taken.contains(left));
+        let (mut notes, more) = fitting(named.map(|(_, note)| note.clone()), budget);
+        let rest = others.count() + more;
         if rest > 0 {
             notes.push(format!(
                 "Edges on ports that their blocks never take, not listed here: {rest}"
@@ -165,7 +168,7 @@ impl Unused {
 }
 impl View {
     /// `unused` has the warnings about edges that this run can never take.
-    fn runtime_record(&self, unused: &[String]) -> Result<Value> {
+    fn runtime_record(&self, unused: &[String], budget: &mut usize) -> Result<Value> {
         let run = &self.run;
         let mut steps = vec![];
         for step in &run.steps {
@@ -200,7 +203,13 @@ impl View {
                 format!("Step \"{key}\" ran {version}, a fallback for the version it pins")
             })
             .collect();
-        let warnings: Vec<_> = fallbacks.iter().chain(unused).collect();
+        let (mut warnings, others) = fitting(fallbacks, budget);
+        if others > 0 {
+            warnings.push(format!(
+                "Steps that ran a fallback version, not listed here: {others}"
+            ));
+        }
+        warnings.extend_from_slice(unused);
         let error_name = run.error_name.as_ref().or(self.error_name.as_ref());
         Ok(json!({
             "id":run.id,"runId":run.id,"workflowId":run.workflow_id,"workflowName":name,
@@ -217,7 +226,7 @@ impl Run {
     /// The answer of the runtime schema, with all steps that this value has. It
     /// has no warnings about the edges of the workflow.
     pub fn runtime_record(&self) -> Result<Value> {
-        View::of(self.clone()).runtime_record(&[])
+        View::of(self.clone()).runtime_record(&[], &mut { usize::MAX })
     }
     fn cursor(&self) -> Result<String> {
         Ok(B64.encode(serde_json::to_vec(&(iso(self.fired_at)?, &self.id))?))
@@ -299,7 +308,7 @@ impl RuntimeGraph {
     async fn record(&self, view: &View, flows: &mut Flows, budget: &mut usize) -> Result<Value> {
         let run = &view.run;
         if run.test_step.is_some() || !(run.status.terminal() || run.paused()) {
-            return view.runtime_record(&[]);
+            return view.runtime_record(&[], budget);
         }
         let unused = match flows.entry((run.workflow_id.clone(), run.revision.clone())) {
             Entry::Occupied(known) => known.into_mut(),
@@ -310,7 +319,8 @@ impl RuntimeGraph {
                 place.insert(unused.unwrap_or_default())
             }
         };
-        view.runtime_record(&unused.notes(view, budget))
+        let notes = unused.notes(view, budget);
+        view.runtime_record(&notes, budget)
     }
     /// A run, if the caller may see it.
     async fn visible(
@@ -376,7 +386,7 @@ impl RuntimeGraph {
             view.error_name = None;
             view.iterations = None;
             view.shrink_run(&mut budget)?;
-            return view.runtime_record(&[]);
+            return view.runtime_record(&[], &mut budget);
         }
         view.shrink_run(&mut budget)?;
         self.record(&view, &mut Flows::new(), &mut budget).await
@@ -591,6 +601,27 @@ mod tests {
         let notes = unused.notes(&view(&[]), &mut budget);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].ends_with("not listed here: 4096"));
+    }
+
+    #[test]
+    fn the_warnings_about_versions_are_part_of_the_answer() {
+        let mut view = view(&[["one", "next"], ["two", "next"]]);
+        for index in 0..2 {
+            view.run.steps.change(index).version_match = Some(VersionMatch::Fallback);
+        }
+        let notes = |budget: &mut usize| {
+            let record = view.runtime_record(&["about an edge".into()], budget);
+            record.unwrap()["warningNotes"].take()
+        };
+        let mut budget = ANSWER;
+        let all = notes(&mut budget);
+        let bytes = |at: usize| all[at].as_str().unwrap().len();
+        assert_eq!(budget, ANSWER - bytes(0) - bytes(1));
+        assert_eq!(all[2], "about an edge");
+        let mut budget = bytes(0);
+        let rest = "Steps that ran a fallback version, not listed here: 1";
+        assert_eq!(notes(&mut budget), json!([all[0], rest, "about an edge"]));
+        assert_eq!(budget, 0);
     }
 
     #[test]
