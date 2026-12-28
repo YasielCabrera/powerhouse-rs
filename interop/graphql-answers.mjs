@@ -1,6 +1,8 @@
 // Send the same requests to a TypeScript and a Rust server and compare what
 // the typed model endpoints store and answer.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { createClient } from "graphql-sse";
 import { reactorDriveDocumentModelModule } from "@powerhousedao/reactor-drive";
 import { initializeAuth } from "document-model";
 import { Intake } from "./intake.ts";
@@ -335,6 +337,53 @@ try {
   });
   console.log("PASS  the defaults for a document need a readable parent");
 
+  // A client can subscribe after the job ended.
+  await both(async (peer, i) => {
+    const { executeAsync } = await ask(
+      peer,
+      "r",
+      `mutation($id: String!, $actions: [ActionInput!]!) {
+        executeAsync(documentIdOrSlug: $id, actions: $actions) { id }
+      }`,
+      {
+        id: intake[i],
+        actions: [
+          {
+            id: randomUUID(),
+            type: "MARK",
+            scope: "global",
+            input: {},
+            timestampUtcMs: new Date().toISOString(),
+          },
+        ],
+      },
+    );
+    const { id: job } = executeAsync;
+    const final = ["READ_READY", "READ_MODELS_READY"];
+    const query = "query($id: String!) { jobStatus(jobId: $id) { status } }";
+    await until(async () => {
+      const { jobStatus } = await ask(peer, "r", query, { id: job });
+      assert(final.includes(jobStatus.status), jobStatus.status);
+      return true;
+    }, "the end of the job");
+    const client = createClient({
+      url: new URL("r/stream", peer.url).href,
+      retryAttempts: 0,
+    });
+    const events = client.iterate({
+      query:
+        "subscription($id: String!) { jobChanges(jobId: $id) { jobId status } }",
+      variables: { id: job },
+    });
+    const { value } = await events.next();
+    assert.equal(value.errors, undefined, JSON.stringify(value.errors));
+    assert.equal(value.data.jobChanges.jobId, job);
+    assert(final.includes(value.data.jobChanges.status));
+    await events.return();
+    client.dispose();
+  });
+  console.log("PASS  a finished job tells its status to a new subscriber");
+
   // The browser client recognizes a deleted document by the text of the error.
   // The TypeScript server would still answer with the state at the deletion.
   globalThis.window = new EventTarget();
@@ -393,3 +442,6 @@ try {
 } finally {
   for (const peer of active) await peer.close();
 }
+// The TypeScript server asks for the status of the job for ever, also after it
+// was closed.
+process.exit();

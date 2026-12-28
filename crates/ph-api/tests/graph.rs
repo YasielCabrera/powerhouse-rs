@@ -1,12 +1,13 @@
 use crate::common;
 use anyhow::{Result, ensure};
 use async_graphql::Variables;
+use futures::{FutureExt, Stream, StreamExt};
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, ModelGraph, Request, RequestContext, Subgraph,
     Value, async_trait, json,
 };
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
-use ph_sdk::{AUTH, Action, Client};
+use ph_sdk::{AUTH, Action, Admission, Client, Creation};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -418,6 +419,84 @@ async fn a_client_does_not_find_a_deleted_document_but_its_history_stays() -> Re
     let history = rest["documentOperations"]["items"].to_string();
     for kind in ["SET_NAME", "DELETE_DOCUMENT"] {
         assert!(history.contains(kind), "{history}");
+    }
+    Ok(())
+}
+
+async fn job_changes(
+    api: &Api,
+    who: &Identity,
+    id: &str,
+) -> Result<impl Stream<Item = Value> + Unpin + use<>> {
+    let query = "subscription($id:String!){jobChanges(jobId:$id){jobId status}}";
+    let request = Request::new(query).variables(Variables::from_json(json!({"id":id})));
+    let changes = api.subscribe("r", who.clone(), request).await?;
+    Ok(changes.map(|answer| json!(answer)["data"]["jobChanges"]["status"].clone()))
+}
+
+/// A client can subscribe after the job ended. The stream ends with the status
+/// that nothing follows.
+#[tokio::test]
+async fn a_subscriber_gets_the_status_of_a_job_now_and_at_its_end() -> Result<()> {
+    let api = api()?;
+    let reactor = &api.host.reactor;
+    let made = reactor.create(ph_examples::SPRINT, Creation::default());
+    let key = made.await?.document().await?.key();
+    let goal = Action::new("SET_GOAL", json!({"goal":"a"}));
+    // The job waits until somebody runs it.
+    let job = reactor.accept(&key, vec![goal], Admission::Local).await?;
+    let nobody = Identity::default();
+    let mut running = job_changes(&api, &nobody, &job.id).await?;
+    assert_eq!(running.next().await, Some(json!("PENDING")));
+    reactor.run(&key).await?;
+    job.readable().await?;
+    let rest: Vec<_> = running.collect().await;
+    assert_eq!(rest.last(), Some(&json!("READ_READY")), "{rest:?}");
+
+    let finished = job_changes(&api, &nobody, &job.id).await?;
+    let all: Vec<_> = finished.collect().await;
+    assert_eq!(all, ["READ_READY"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_of_a_hidden_document_tells_a_stranger_nothing() -> Result<()> {
+    let address = "0x000000000000000000000000000000000000aaaa";
+    let policy = AuthorizationPolicy::DocumentPermissions;
+    let host = Host::new(
+        common::memory(ph_examples::registry()?)?,
+        Authorization::new(policy, [], true),
+        Credentials::default(),
+    );
+    let app = AppKey::generate();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+    let claims = Claims {
+        address: address.into(),
+        app_key: app.did().into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        expires_at: None,
+    };
+    host.credentials.grant(&claims, None)?;
+    let owner = host.authenticate(Some(&app.bearer(address, "eip155", 1, now, 120, None)?))?;
+    let ctx = host.request(owner.clone());
+    let document = ctx.create(ph_examples::SPRINT, Creation::default()).await?;
+    let goal = Action::new("SET_GOAL", json!({"goal":"a"}));
+    let job = ctx.submit(&document.key(), vec![goal]).await?;
+    job.readable().await?;
+    let api = ApiBuilder::new(host).build()?;
+    let mut strange = job_changes(&api, &Identity::default(), &job.id).await?;
+    let mut own = job_changes(&api, &owner, &job.id).await?;
+    let mut seen = None;
+    while seen.is_none() {
+        assert_eq!(strange.next().now_or_never(), None);
+        seen = own.next().now_or_never();
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(seen, Some(Some(json!("READ_READY"))));
+    for _ in 0..100 {
+        assert_eq!(strange.next().now_or_never(), None);
+        tokio::task::yield_now().await;
     }
     Ok(())
 }
