@@ -74,11 +74,17 @@ impl Place {
             return Ok(PackageEntry::trusted(path, export, kind, options));
         }
         let store = Arc::new(MemoryStore::default());
-        let (entry, isolates) = self.isolate(path, export, kind, options, store)?;
+        // Equal packages share an isolate, and a test that opens one ends the
+        // calls of all others in it.
+        let own = Bridge::get().number().to_string();
+        let files = [("test.txt".into(), own)].into();
+        let (entry, isolates) = self.export(files, path, export, kind, options, store)?;
         isolates.begin();
         Ok(entry)
     }
-    /// The same on a host of its own, whose isolates cannot run yet.
+    /// An export on a host of its own, whose isolates cannot run yet. The same
+    /// path gives the same isolate again.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn isolate(
         self,
         path: &str,
@@ -87,15 +93,22 @@ impl Place {
         options: Value,
         store: Arc<dyn Store>,
     ) -> Result<(PackageEntry, Arc<IsolateHost>)> {
+        // Two tests can have the same code.
+        let files = [("source.txt".into(), path.into())].into();
+        self.export(files, path, export, kind, options, store)
+    }
+    fn export(
+        self,
+        mut files: BTreeMap<String, String>,
+        path: &str,
+        export: &str,
+        kind: &str,
+        options: Value,
+        store: Arc<dyn Store>,
+    ) -> Result<(PackageEntry, Arc<IsolateHost>)> {
         let bridge = Bridge::get();
         let companion = self == Self::Companion;
-        let mut files = bridge.bundle(path, !companion)?;
-        // Equal packages share an isolate, and two tests can have the same code.
-        files.insert("source.txt".into(), path.into());
-        if kind == "piece" {
-            // Their tests use the same file, and it has a state.
-            files.insert("test.txt".into(), bridge.number().to_string());
-        }
+        files.extend(bridge.bundle(path, !companion)?);
         let runs = match companion {
             true => Runs::Node,
             false => Runs::Isolate,
