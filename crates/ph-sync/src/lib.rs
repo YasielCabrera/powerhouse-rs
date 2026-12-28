@@ -267,10 +267,27 @@ impl SyncManager {
             "models": models,
         }))
     }
-    /// Whether a restored store must not have this line. Peers can know a later
-    /// manifest than an older copy has, so its next start announces a new one.
-    pub fn is_manifest(line: &Line) -> bool {
-        matches!(line, Line::Record(record) if record.namespace == GROUP)
+    /// Change the lines of a copy for the store that it is restored into. Peers
+    /// can know a later manifest than an older copy has, so its next start
+    /// announces a new one. They can also have confirmed or sent operations
+    /// that the copy does not have, see [`SyncManager::sync_after_restore`].
+    pub fn prepare_restore(lines: &mut Vec<Line>) -> ph_store::Result<()> {
+        lines.retain(|line| !matches!(line, Line::Record(record) if record.namespace == GROUP));
+        for line in lines {
+            if let Line::Record(record) = line
+                && record.namespace == STATE
+                && let Some(value) = &mut record.value
+            {
+                let broken = |e: serde_json::Error| StoreError::Invalid(e.to_string());
+                let mut channel: serde_json::Value =
+                    serde_json::from_str(value.get()).map_err(broken)?;
+                if channel["role"] == serde_json::json!(Role::Request) {
+                    channel["restored"] = true.into();
+                    *value = serde_json::value::to_raw_value(&channel).map_err(broken)?;
+                }
+            }
+        }
+        Ok(())
     }
     /// Whether another server with this store was faster, so that a request
     /// begins again with what that one stored. A TypeScript client gives up

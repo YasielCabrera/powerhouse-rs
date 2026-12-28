@@ -95,6 +95,10 @@ pub struct Channel {
     /// storage key remains stable for channel locks and echo suppression.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) replacement_id: Option<String>,
+    /// The store is a copy, and the peer was not asked since. It can have
+    /// confirmed or sent more than this state knows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) restored: bool,
     pub name: String,
     pub collection_id: String,
     pub drive: String,
@@ -296,6 +300,7 @@ impl Channel {
             role,
             id: t.id.clone(),
             replacement_id: None,
+            restored: false,
             name: t.name.clone(),
             collection_id: t.collection_id.clone(),
             drive: drive.into(),

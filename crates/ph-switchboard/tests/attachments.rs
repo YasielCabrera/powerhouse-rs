@@ -7,7 +7,7 @@ use ph_switchboard::{
     runtime::{Config as Local, Peer, Runtime},
     sdk::{Action, Subject, system_models},
 };
-use ph_sync::SyncManager;
+use ph_sync::{Role, SyncManager};
 use serde_json::json;
 use std::{
     net::SocketAddr,
@@ -34,6 +34,73 @@ async fn put(
 }
 fn add(name: &str, item: &str) -> Action {
     Action::new("ADD_FILE", json!({"name":name,"attachment":item}))
+}
+
+/// The peer knows more than an older copy of the store.
+#[tokio::test]
+async fn a_session_of_an_older_backup_gets_and_sends_every_edit() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.node.examples = true;
+    cfg.node.memory = true;
+    cfg.server.port = 0;
+    let sb = Switchboard::start(cfg).await?;
+    let host = &sb.app.runtime;
+    let root = host.client.create_named(system_models::DRIVE, "Team");
+    let root = root.await?;
+    let sprint = host.client.drive(&root.key());
+    let sprint = sprint
+        .create(ph_examples::SPRINT, "Plan", None)
+        .await?
+        .key();
+    let url = format!("{}/graphql/r", sb.url());
+    let mut peer = Peer::new("office", &url, &root.header.id);
+    peer.authenticated = true;
+    let task = |id: &str| Action::new("ADD_TASK", json!({"id":id,"title":id}));
+    let dir = tempfile::tempdir()?;
+    let (used, backup) = (dir.path().join("used"), dir.path().join("backup"));
+
+    for edit in ["before the backup", "after the backup"] {
+        let desktop = Runtime::open(Local::at(&used)).await?;
+        host.credentials.grant(&desktop.account, None)?;
+        let manager = SyncManager::new(desktop.reactor().clone());
+        let session = peer.session(&desktop, &manager, None)?;
+        session.sync(DEADLINE).await?;
+        desktop.client.apply(&sprint, task(edit)).await?;
+        session.sync(DEADLINE).await?;
+        // A normal start keeps the channel, and with it all positions.
+        let channel = manager.load(Role::Request, "office").await?.info();
+        assert_eq!(channel.replacement_id, None);
+        desktop.close().await?;
+        if edit == "before the backup" {
+            std::fs::create_dir(&backup)?;
+            for file in std::fs::read_dir(&used)? {
+                let file = file?;
+                if file.file_type()?.is_file() {
+                    std::fs::copy(file.path(), backup.join(file.file_name()))?;
+                }
+            }
+        }
+    }
+
+    let desktop = Runtime::open(Local::at(&backup)).await?;
+    let manager = SyncManager::new(desktop.reactor().clone());
+    let edit = task("after the restore");
+    desktop.client.apply(&sprint, edit).await?;
+    let session = peer.session(&desktop, &manager, None)?;
+    session.sync(DEADLINE).await?;
+    for client in [&host.client, &desktop.client] {
+        let doc = client.read().require(&sprint).await?;
+        let tasks = doc.state["global"]["tasks"].as_array().unwrap();
+        let mut ids: Vec<_> = tasks.iter().filter_map(|t| t["id"].as_str()).collect();
+        ids.sort_unstable();
+        let all = ["after the backup", "after the restore", "before the backup"];
+        assert_eq!(ids, all);
+    }
+    let again = session.sync(DEADLINE).await?;
+    assert_eq!((again.received, again.pushed), (0, 0));
+    desktop.close().await?;
+    sb.stop().await?;
+    Ok(())
 }
 
 #[tokio::test]

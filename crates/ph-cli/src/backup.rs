@@ -151,7 +151,7 @@ struct Moved<'a> {
 impl Export for Moved<'_> {
     async fn next(&mut self) -> ph_store::Result<Page> {
         let mut page = self.export.next().await?;
-        page.lines.retain(|line| !SyncManager::is_manifest(line));
+        SyncManager::prepare_restore(&mut page.lines)?;
         if !self.names {
             page.lines.retain(|line| match line {
                 Line::Record(record) => !NAMES.contains(&&*record.namespace),
