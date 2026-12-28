@@ -261,7 +261,6 @@ async fn relationship(ctx: &RequestContext, field: &str, args: &Value) -> Result
                 &["targetParentIdOrSlug", "targetParentIdentifier"],
             )?)
             .await?;
-        ensure!(from.key() != to.key(), "source and destination must differ");
         let (removed, added) = ctx
             .move_relationship(&from.key(), &to.key(), &target.key(), kind)
             .await?;
@@ -328,7 +327,8 @@ impl RequestContext {
         Ok(h)
     }
     /// Preflight removal before attaching a second parent. The two parent
-    /// streams have separate receipts, just like the TypeScript client.
+    /// streams have separate receipts, just like the TypeScript client. A move
+    /// that is already done succeeds again.
     pub async fn move_relationship(
         &self,
         from: &DocumentKey,
@@ -343,12 +343,10 @@ impl RequestContext {
         let from = self.require(from).await?;
         let to = self.outline(to).await?;
         let target = self.outline(target).await?;
-        ensure!(from.key() != to.key(), "source and destination must differ");
         let previous = from
             .relationships
             .iter()
-            .find(|e| e.target_id == target.header.id && e.relationship_type == kind)
-            .context("relationship not found")?;
+            .find(|e| e.target_id == target.header.id && e.relationship_type == kind);
         let remove =
             Relationship::new(&from.key(), &target.header.id, kind).action("REMOVE_RELATIONSHIP");
         self.admission(&from.key(), std::slice::from_ref(&remove))
@@ -359,9 +357,12 @@ impl RequestContext {
                 &target.key(),
                 kind,
                 "ADD_RELATIONSHIP",
-                Some(previous.metadata.clone()),
+                previous.map(|edge| edge.metadata.clone()),
             )
             .await?;
+        if from.key() == to.key() {
+            return Ok((added.clone(), added));
+        }
         let removed = self
             .relationship(
                 &from.key(),

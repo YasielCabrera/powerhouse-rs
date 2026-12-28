@@ -216,6 +216,33 @@ export async function examine(input) {
     out.multiple.push(await observe(h));
   out.retained = await write.isDocumentIdTaken(a);
   out.hidden = await collect(await read.find({ type: kind }), docId);
+  // Moves of a relationship that is not there, and to the same parent.
+  const [from, to, item] = await Promise.all(
+    ["From", "To", "Item"].map(async (name) => {
+      const handle = await write.createEmpty(kind, { name });
+      await handle.readable;
+      names.set(handle.documentId, name);
+      return handle.documentId;
+    }),
+  );
+  const parents = async () =>
+    (await read.getIncomingRelationshipEdges(item, "ref")).results.map(edge);
+  const absent = await write.moveRelationship(from, to, item, "ref");
+  out.absent = [await observe(absent.removed), await observe(absent.added)];
+  out.placed = await parents();
+  await write.updateRelationship(to, item, "ref", { number: 3 });
+  const again = await write.moveRelationship(from, to, item, "ref");
+  out.again = [await observe(again.removed), await observe(again.added)];
+  const same = await write.moveRelationship(to, to, item, "ref");
+  out.same = [
+    (await same.removed.readable).job.status,
+    (await same.added.readable).job.status,
+  ];
+  out.settled = await parents();
+  out.unknown = await write
+    .updateRelationship(from, item, "ref", { number: 4 })
+    .then(() => "accepted")
+    .catch((error) => error.name);
   return out;
 }
 

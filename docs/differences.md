@@ -310,6 +310,7 @@ For invalid requests, reads of missing documents and errors that a model declare
 | An empty ID, or one that is too long | `NOT_FOUND` | `BAD_USER_INPUT` | No document can have such an ID. |
 | `addRelationship` or `removeRelationship` with a missing target | Succeeds | `NOT_FOUND` | A relationship to nothing gives a parent a child that nobody can open. |
 | `updateRelationship` for a relationship that is not there | An error without a code of its own | `RelationshipNotFoundError` with the same reason | The client can tell it from a failure of the server. |
+| `moveRelationship` | Removes the relationship from the first parent, then adds it to the second one | Adds it first. With the same parent for both, it only adds | After an interruption between both, the document still has a parent. A repeated move completes it. |
 | `removeRelationship` from a document to itself | Succeeds | `OPERATION_REJECTED` | No such relationship can exist. |
 | `addRelationship` from a document to itself | `INTERNAL` | `OPERATION_REJECTED` | The document refuses it, not the server. |
 | An action with an unknown scope | Stored | `INTERNAL`, `Failed to execute actions: unknown scope` | No reducer and no permission rule covers such a scope. |

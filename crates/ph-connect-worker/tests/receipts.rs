@@ -199,6 +199,14 @@ async fn generic_parents_and_relationship_moves_keep_separate_job_destinations()
         s.client.read().edges(&right, false, None).await?[0].target_id,
         id
     );
+    // The first parent has no such relationship any more.
+    let update = json!([left.document_id, id, "child", {"order": 1}]);
+    let error = s.call("tab", "write.updateRelationship", update).await;
+    let error = error.unwrap_err().to_string();
+    assert!(error.starts_with("RelationshipNotFoundError"), "{error}");
+    let again = json!([left.document_id, right.document_id, id, "child"]);
+    s.call("tab", "write.moveRelationship", again).await?;
+    assert_eq!(s.client.read().edges(&right, false, None).await?.len(), 1);
     let deletion = written(&s, "write.deleteDocument", json!([id]), id, 2).await?;
     let job = s
         .call("tab", "read.waitForJob", json!([deletion["jobId"]]))
