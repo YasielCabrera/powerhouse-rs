@@ -1,7 +1,7 @@
 //! Calls of a page that have the answers of the TypeScript client.
 use anyhow::Result;
 use ph_connect_worker::Service;
-use ph_sdk::{Client, Creation, Reactor, system_models};
+use ph_sdk::{Action, Client, Creation, Reactor, system_models};
 use ph_store::MemoryStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -106,5 +106,31 @@ async fn a_list_of_ids_and_a_large_page_get_every_document() -> Result<()> {
         let page = find(json!([kind, null, paging])).await?;
         assert_eq!(count(&page), Some(150));
     }
+    Ok(())
+}
+
+/// The page does not wait for one call before it sends the next one.
+#[tokio::test]
+async fn undo_and_redo_take_turns() -> Result<()> {
+    let s = service()?;
+    let key = s.client.create_named(ph_examples::SPRINT, "Board").await?;
+    let key = key.key();
+    for goal in ["one", "two", "three"] {
+        let action = Action::new("SET_GOAL", json!({"goal":goal}));
+        s.client.apply(&key, action).await?;
+    }
+    let goal = async || {
+        let document = s.client.read().require(&key).await?;
+        anyhow::Ok(document.state["global"]["goal"].clone())
+    };
+    let args = json!([key.document_id, "global"]);
+    let undo = || write(&s, "write.undo", args.clone());
+    let (first, second) = tokio::join!(undo(), undo());
+    assert_ne!(first?["jobIds"], second?["jobIds"]);
+    assert_eq!(goal().await?, "one");
+    let (undone, redone) = tokio::join!(undo(), write(&s, "write.redo", args.clone()));
+    undone?;
+    redone?;
+    assert_eq!(goal().await?, "one");
     Ok(())
 }

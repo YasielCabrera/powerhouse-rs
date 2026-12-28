@@ -2,6 +2,23 @@ use super::*;
 use crate::jobs::{delivered, group, handle, job, settled};
 use ph_sdk::{Action, Admission, Creation, Plan, Propagation, Relationship, WriteHandle};
 use serde_json::Map;
+use std::sync::{Arc, PoisonError, Weak};
+
+type Turn = tokio::sync::Mutex<()>;
+/// Undo and redo of one scope take turns, as in TypeScript, because each one
+/// looks for its target after the write before it.
+#[derive(Default)]
+pub(crate) struct Retractions(Mutex<BTreeMap<(DocumentKey, String), Weak<Turn>>>);
+impl Retractions {
+    fn turn(&self, key: &DocumentKey, scope: &str) -> Arc<Turn> {
+        let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        let known = turns.entry((key.clone(), scope.to_owned())).or_default();
+        let turn = known.upgrade().unwrap_or_default();
+        *known = Arc::downgrade(&turn);
+        turn
+    }
+}
 
 fn action(value: &Value, identity: &ph_signing::Identity, guests_only: bool) -> Result<Action> {
     // Connect's addActionContext supplies a draft signer with no signatures.
@@ -176,6 +193,8 @@ impl Service {
             "undo" | "redo" => {
                 let key = key(&a[0], &a[2])?;
                 let scope = a[1].as_str().unwrap_or("global");
+                let turn = self.retractions.turn(&key, scope);
+                let _turn = turn.lock().await;
                 let targets = c.read().targets(&key, scope).await?;
                 // One edit, also of a group. An editor plans the undo of a group.
                 let target = match name {
@@ -184,7 +203,10 @@ impl Service {
                 };
                 let target = target.context("NoUndoRedoTargetError")?;
                 let retract = Action::scoped(scope, "RETRACT", json!({"target":target}));
-                (key, vec![retract])
+                let handle = c.execute(&key, vec![retract]).await?;
+                // The next one looks for its target after this write.
+                let _ = handle.readable().await;
+                return self.presented(call, handle).await;
             }
             "addRelationship" | "updateRelationship" | "removeRelationship" => {
                 let branch = if name == "removeRelationship" {
