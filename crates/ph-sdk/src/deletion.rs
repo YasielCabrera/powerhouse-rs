@@ -112,7 +112,7 @@ pub async fn deletion_plan(
 /// A folder owns its descendant files. A file selected alone is orphan-deleted.
 /// The caller's pages say what it may see, never a drive's raw state.
 pub async fn removal_plan(view: &View, drive: &DrivePages<'_>, id: &str) -> Result<Vec<Plan>> {
-    let items = crate::drives::below(drive, id).await?;
+    let items = crate::drives::removed(view, drive, id).await?;
     let root = items.first().context("NodeNotFoundError")?;
     let propagation = if root.kind == ph_drive::Kind::Folder {
         Propagation::Cascade
