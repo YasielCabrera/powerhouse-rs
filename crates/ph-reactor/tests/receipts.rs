@@ -134,6 +134,20 @@ async fn the_keys_of_an_earlier_version_go_away_once() -> Result<()> {
     assert!(place.is_done());
     // The command looks again, because the earlier version can have run.
     assert_eq!(r.compact(|| false).await?.markers, 120);
+
+    // The version before this one did not know the list of a batch.
+    let mut batch = Commit::default();
+    batch.put("reactor.settings", "swept", json!(true));
+    store.commit(batch).await?;
+    leave(&["reactor.batch", "reactor.input"]).await?;
+    for left in [30, 0] {
+        let (mut place, mut removed) = (Sweep::default(), 0);
+        while !place.is_done() {
+            removed += r.sweep_page(&mut place, 7).await?;
+        }
+        assert_eq!(removed, left);
+    }
+    assert_eq!(stored(&store, "reactor.batch").await?, [""; 0]);
     Ok(())
 }
 
