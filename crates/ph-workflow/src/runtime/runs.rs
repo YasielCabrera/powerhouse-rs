@@ -6,7 +6,11 @@ use crate::{
     index::{Feed, List, Place},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 pub(super) const HIDDEN: &str =
     "This run has data of a document that you cannot read, so only its status is shown";
@@ -42,8 +46,125 @@ fn routes(config: &Value, port: &str) -> bool {
         _ => true,
     }
 }
+/// The most edges that the warnings of a run name.
+const NAMED: usize = 20;
+/// The most bytes of a name in the warning about an edge.
+const NAME: usize = 100;
+
+fn cut(name: &str) -> Cow<'_, str> {
+    match name.len() > NAME {
+        true => format!("{}…", &name[..name.floor_char_boundary(NAME)]).into(),
+        false => name.into(),
+    }
+}
+/// A port of a step, in a size that does not depend on its names.
+fn exit(step: &str, port: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (step, port).hash(&mut hasher);
+    hasher.finish()
+}
+/// The edges of a workflow that leave on a port that their block never takes.
+/// The steps behind such an edge do not run, and the run can succeed.
+#[derive(Default)]
+struct Unused {
+    /// Where the first ones leave, with the sentence of TypeScript for each.
+    named: Vec<(u64, String)>,
+    /// Where the others leave.
+    others: Vec<u64>,
+}
+/// Those of each workflow and revision in one answer.
+type Flows = BTreeMap<(String, String), Unused>;
+impl Unused {
+    /// `ports_of` gives the ports of a block that is installed.
+    fn of(flow: &Definition, ports_of: impl Fn([&str; 4]) -> Option<Vec<String>>) -> Self {
+        let steps: BTreeMap<_, _> = flow.steps.iter().map(|s| (s.id.as_str(), s)).collect();
+        let mut known = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut unused = Self::default();
+        for edge in &flow.edges {
+            let trigger = flow.trigger.as_ref().filter(|t| t.id == edge.from);
+            let step = steps.get(edge.from.as_str()).copied();
+            let step = step.filter(|_| trigger.is_none());
+            let (key, block) = if let Some(t) = trigger {
+                let block = [&*t.piece_name, &*t.piece_version, &*t.trigger_name];
+                ("trigger", block)
+            } else if let Some(s) = step {
+                let block = [&*s.piece_name, &*s.piece_version, &*s.action_name];
+                (&*s.key, block)
+            } else {
+                continue;
+            };
+            let [piece, version, name] = block;
+            let kind = if step.is_some() { "action" } else { "trigger" };
+            let port = edge.port.as_str();
+            let takes = match step {
+                // A run goes on at this port of a step that is turned off.
+                Some(step) if step.skip == Some(true) && port == "next" => true,
+                Some(step) if step.is_core("router") => routes(&step.config, port),
+                _ => {
+                    let ports = known
+                        .entry(edge.from.as_str())
+                        .or_insert_with(|| ports_of([piece, version, name, kind]));
+                    ports
+                        .as_ref()
+                        .is_none_or(|ports| ports.iter().any(|own| own == port))
+                }
+            };
+            // Two edges can differ only in their conditions.
+            if takes || !seen.insert((edge.from.as_str(), edge.to.as_str(), port)) {
+                continue;
+            }
+            let left = exit(&edge.from, port);
+            if unused.named.len() == NAMED {
+                unused.others.push(left);
+                continue;
+            }
+            let target = steps.get(edge.to.as_str());
+            let target = target.map_or("trigger", |step| step.key.as_str());
+            let [key, target, port] = [key, target, port].map(cut);
+            let [piece, version, name] = block.map(cut);
+            let note = format!(
+                "Edge from \"{key}\" to \"{target}\" leaves on port \"{port}\", which {piece}@{version} {kind} \"{name}\" never takes"
+            );
+            unused.named.push((left, note));
+        }
+        unused
+    }
+    /// The warnings for one run, as far as they fit in its answer. An edge has
+    /// none if its step did leave on this port, for example because another
+    /// version of its piece was installed then.
+    fn notes(&self, view: &View, budget: &mut usize) -> Vec<String> {
+        let mut notes = vec![];
+        if self.named.is_empty() {
+            return notes;
+        }
+        let records = view.run.steps.iter().chain(&view.latest);
+        let taken = records.filter_map(|s| Some(exit(&s.step_id, s.port.as_deref()?)));
+        let taken: BTreeSet<_> = taken.collect();
+        let others = self.others.iter().filter(|left| !taken.contains(*left));
+        let mut rest = others.count();
+        for (left, note) in &self.named {
+            if taken.contains(left) {
+                continue;
+            }
+            match budget.checked_sub(note.len()) {
+                Some(bytes) => {
+                    *budget = bytes;
+                    notes.push(note.clone());
+                }
+                None => rest += 1,
+            }
+        }
+        if rest > 0 {
+            notes.push(format!(
+                "Edges on ports that their blocks never take, not listed here: {rest}"
+            ));
+        }
+        notes
+    }
+}
 impl View {
-    /// `unused` has the edges that this run can never take.
+    /// `unused` has the warnings about edges that this run can never take.
     fn runtime_record(&self, unused: &[String]) -> Result<Value> {
         let run = &self.run;
         let mut steps = vec![];
@@ -115,8 +236,6 @@ fn decode(s: &str) -> Result<(u64, String)> {
 
 /// Which documents the caller can read, for the time of one request.
 pub(super) type Known = BTreeMap<String, bool>;
-/// The edges that no run can take, by the ID and the revision of the workflow.
-type Unused = BTreeMap<(String, String), Vec<String>>;
 async fn opens(ctx: &RequestContext, id: &str, known: &mut Known) -> Result<bool> {
     if let Some(answer) = known.get(id) {
         return Ok(*answer);
@@ -174,67 +293,24 @@ impl RuntimeGraph {
     async fn may_see(&self, ctx: &RequestContext, run: &Run, known: &mut Known) -> Result<bool> {
         Ok(self.reads(ctx, &run.workflow_id).await? && self.sees_data(ctx, run, known).await?)
     }
-    /// A sentence of TypeScript for each edge on a port that its block never
-    /// takes. The steps behind such an edge do not run, and the run can succeed.
-    fn unused_edges(&self, flow: &Definition) -> Vec<String> {
-        let mut notes = vec![];
-        for edge in &flow.edges {
-            let trigger = flow.trigger.as_ref().filter(|t| t.id == edge.from);
-            let step = |id: &str| flow.steps.iter().find(|step| step.id == id);
-            let (key, block, config) = if let Some(t) = trigger {
-                let block = [&*t.piece_name, &*t.piece_version, &*t.trigger_name];
-                ("trigger", block, &Value::Null)
-            } else if let Some(s) = step(&edge.from) {
-                let block = [&*s.piece_name, &*s.piece_version, &*s.action_name];
-                (&*s.key, block, &s.config)
-            } else {
-                continue;
-            };
-            let [piece, version, name] = block;
-            let kind = if trigger.is_some() {
-                "trigger"
-            } else {
-                "action"
-            };
-            let port = &edge.port;
-            let takes = match (piece, name, kind) {
-                (CORE, "router", "action") => Some(routes(config, port)),
-                _ => {
-                    let ports = self.ports([piece, version, name, kind]);
-                    ports.map(|ports| ports.contains(port))
-                }
-            };
-            if takes == Some(false) {
-                let target = step(&edge.to).map_or("trigger", |step| step.key.as_str());
-                let note = format!(
-                    "Edge from \"{key}\" to \"{target}\" leaves on port \"{port}\", which {piece}@{version} {kind} \"{name}\" never takes"
-                );
-                // Two edges can differ only in their conditions.
-                if !notes.contains(&note) {
-                    notes.push(note);
-                }
-            }
-        }
-        notes
-    }
     /// The answer of the runtime schema for a run that the caller may see. As in
     /// TypeScript, only a run that waits or ended has warnings about its edges.
     /// A run whose definition the store no longer has gets none.
-    async fn record(&self, view: &View, unused: &mut Unused) -> Result<Value> {
+    async fn record(&self, view: &View, flows: &mut Flows, budget: &mut usize) -> Result<Value> {
         let run = &view.run;
         if run.test_step.is_some() || !(run.status.terminal() || run.paused()) {
             return view.runtime_record(&[]);
         }
-        let key = (run.workflow_id.clone(), run.revision.clone());
-        if let Some(notes) = unused.get(&key) {
-            return view.runtime_record(notes);
-        }
-        let flow = self.engine.pinned(run).await?;
-        let notes = flow.map(|flow| self.unused_edges(&flow.definition));
-        let notes = notes.unwrap_or_default();
-        let record = view.runtime_record(&notes);
-        unused.insert(key, notes);
-        record
+        let unused = match flows.entry((run.workflow_id.clone(), run.revision.clone())) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(place) => {
+                let flow = self.engine.pinned(run).await?;
+                let unused =
+                    flow.map(|flow| Unused::of(&flow.definition, |block| self.ports(block)));
+                place.insert(unused.unwrap_or_default())
+            }
+        };
+        view.runtime_record(&unused.notes(view, budget))
     }
     /// A run, if the caller may see it.
     async fn visible(
@@ -303,7 +379,7 @@ impl RuntimeGraph {
             return view.runtime_record(&[]);
         }
         view.shrink_run(&mut budget)?;
-        self.record(&view, &mut Unused::new()).await
+        self.record(&view, &mut Flows::new(), &mut budget).await
     }
     /// Whether the caller can read the workflow of a run, and it is in the
     /// requested drive. A document can have moved since the run.
@@ -358,12 +434,12 @@ impl RuntimeGraph {
         // One answer for each document of this request.
         let mut known = Known::new();
         let mut budget = ANSWER;
-        let mut unused = Unused::new();
+        let mut flows = Flows::new();
         if field == "run" {
             let (id, detail) = (text(a, "id")?, Detail::Iterations);
             let view = self.visible(ctx, id, detail, &mut budget, &mut known);
             return match view.await? {
-                Some(view) => self.record(&view, &mut unused).await,
+                Some(view) => self.record(&view, &mut flows, &mut budget).await,
                 None => Ok(Value::Null),
             };
         }
@@ -413,7 +489,7 @@ impl RuntimeGraph {
         let next = page.last().map(|view| view.run.cursor()).transpose()?;
         let mut rows = vec![];
         for view in &page {
-            rows.push(self.record(view, &mut unused).await?);
+            rows.push(self.record(view, &mut flows, &mut budget).await?);
         }
         if paging {
             Ok(json!({"items":rows,"hasPreviousPage":paged,"hasNextPage":more,"cursor":next}))
@@ -453,5 +529,92 @@ impl RuntimeGraph {
             .context("decision not persisted")?;
         let step = self.engine.waited_step(&resumed.id, w).await?;
         w.record_of(&resumed, &step)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every piece here leaves its blocks only on `true`.
+    fn unused(steps: &[Value], edges: &[[&str; 3]]) -> Unused {
+        let edges = edges.iter().enumerate();
+        let edges: Vec<_> = edges
+            .map(
+                |(n, [from, port, to])| json!({"id":n.to_string(),"from":from,"to":to,"port":port}),
+            )
+            .collect();
+        let flow = json!({"steps":steps,"edges":edges});
+        let flow: Definition = serde_json::from_value(flow).unwrap();
+        Unused::of(&flow, |_| Some(vec!["true".into()]))
+    }
+    fn step(key: &str, piece: &str, name: &str) -> Value {
+        json!({"id":key,"key":key,"pieceName":piece,"pieceVersion":"1.0.0","actionName":name})
+    }
+    /// A run whose steps left on these ports.
+    fn view(left: &[[&str; 2]]) -> View {
+        let steps = left.iter().map(|[id, port]| {
+            json!({"stepId":id,"key":id,"path":id,"pieceName":"mail","blockName":"send",
+                "status":"SUCCEEDED","input":null,"output":null,"port":port,"attempts":1,
+                "startedAt":1,"effect":"PURE","configHash":"","idempotencyKey":""})
+        });
+        let steps: Vec<_> = steps.collect();
+        let run = json!({"id":"run","workflowId":"flow","revision":"1","status":"SUCCEEDED",
+            "firedAt":1,"trigger":null,"steps":steps});
+        View::of(serde_json::from_value(run).unwrap())
+    }
+
+    #[test]
+    fn the_warnings_about_edges_have_a_limit() {
+        let mut one = step("one", "mail", "send");
+        one["pieceVersion"] = json!("1".repeat(1_000_000));
+        let ports: Vec<_> = (0..4096)
+            .map(|n| format!("{n}-{}", "é".repeat(500)))
+            .collect();
+        let edges: Vec<_> = ports
+            .iter()
+            .map(|port| ["one", port.as_str(), "two"])
+            .collect();
+        let unused = unused(&[one, step("two", "mail", "send")], &edges);
+        let mut budget = ANSWER;
+        let notes = unused.notes(&view(&[]), &mut budget);
+        assert_eq!(notes.len(), NAMED + 1);
+        let bytes: usize = notes[..NAMED].iter().map(String::len).sum();
+        assert!(bytes < NAMED * 500, "{bytes}");
+        assert_eq!(budget, ANSWER - bytes);
+        assert!(notes[0].starts_with("Edge from \"one\" to \"two\" leaves on port \"0-éé"));
+        assert!(notes[NAMED].ends_with("not listed here: 4076"));
+
+        // The rows of a list share one budget.
+        let mut budget = bytes + 10;
+        assert_eq!(unused.notes(&view(&[]), &mut budget).len(), NAMED + 1);
+        let notes = unused.notes(&view(&[]), &mut budget);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].ends_with("not listed here: 4096"));
+    }
+
+    #[test]
+    fn an_edge_that_a_run_took_has_no_warning() {
+        let steps = ["one", "two", "three"].map(|key| step(key, "mail", "send"));
+        let unused = unused(&steps, &[["one", "sent", "two"], ["two", "sent", "three"]]);
+        let count = |left: &[[&str; 2]]| {
+            let mut budget = ANSWER;
+            unused.notes(&view(left), &mut budget).len()
+        };
+        assert_eq!(count(&[]), 2);
+        assert_eq!(count(&[["one", "sent"], ["two", "next"]]), 1);
+        assert_eq!(count(&[["one", "sent"], ["two", "sent"]]), 0);
+    }
+
+    #[test]
+    fn a_step_that_is_turned_off_leaves_on_next() {
+        let edges = [["one", "next", "two"], ["one", "sent", "two"]];
+        for name in ["branch", "router", "send"] {
+            let mut one = step("one", CORE, name);
+            let two = step("two", "mail", "send");
+            assert_eq!(unused(&[one.clone(), two.clone()], &edges).named.len(), 2);
+            one["skip"] = json!(true);
+            assert_eq!(unused(&[one, two], &edges).named.len(), 1, "{name}");
+        }
     }
 }

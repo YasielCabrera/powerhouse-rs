@@ -64,7 +64,7 @@ The [differences from TypeScript](differences.md) are on a page of their own, wi
 - A workflow run that goes on after a pause or a restart gets the real values of its secrets and the documents that its steps read. Rust stores them encrypted until the run ends. TypeScript has only the history then, without these values, and fails the step. See [secrets in workflows](operations.md#secrets-in-workflows).
 - A run of a core webhook can be rerun in Rust when its only secrets were credential headers, because the steps got `[redacted]` for them the first time too. TypeScript refuses this rerun.
 - An approval, a delay or a wait for a webhook works in the body of a loop in Rust. TypeScript refuses it.
-- Rust finds the edges that a run can never take when somebody reads the run, and TypeScript when the run ends. So in Rust a finished run no longer has these warnings after the workflow or its installed pieces changed.
+- Rust finds the edges that a run can never take when somebody reads the run, and TypeScript when the run ends. Rust uses the version of the workflow that ran, but the pieces that are installed now. So after a change of these pieces, a finished run can have other warnings than before, or none.
 - Rust sorts the fields of an object by name. So a text that contains an object, such as the error of a condition or `{{trigger.payload}}` in a sentence, can have the fields in another order than in TypeScript.
 - Rust keeps the unfinished runs of a workflow that was removed until somebody with a grant or an administrator cancels them. TypeScript cancels such a run when it resumes. See [workflow changes](operations.md#change-a-workflow-that-has-unfinished-runs).
 
