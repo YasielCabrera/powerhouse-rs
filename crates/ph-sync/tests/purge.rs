@@ -1,8 +1,8 @@
 use anyhow::Result;
 use ph_reactor::{PurgeOptions, Reactor, Subject, validate_marker};
 use ph_sdk::{Client, GLOBAL, Propagation};
-use ph_sync::{Remote, Role, SyncManager};
-use std::time::Duration;
+use ph_sync::{LocalPeer, Remote, Role, SyncManager};
+use std::{sync::Mutex, time::Duration};
 const LIMIT: Duration = Duration::from_secs(6);
 fn node() -> Result<(Client, SyncManager)> {
     let r = Reactor::memory(ph_examples::registry()?)?;
@@ -151,5 +151,58 @@ async fn push_to_a_trusted_peer_and_hold_while_offline() -> Result<()> {
     assert_eq!(exchange.pushed, 1);
     assert!(client.marker_pending(&doc.header.id).await?.is_empty());
     assert!(a.reactor().store().is_purged(&doc.header.id).await?);
+    Ok(())
+}
+
+/// How many refusals each poll has.
+struct Polls(LocalPeer, Mutex<Vec<usize>>);
+#[async_trait::async_trait]
+impl ph_sync::Transport for Polls {
+    async fn touch(&self, input: ph_sync::Touch) -> Result<ph_sync::Touched> {
+        self.0.touch(input).await
+    }
+    async fn push(&self, page: Vec<ph_sync::Envelope>, revision: Option<String>) -> Result<bool> {
+        self.0.push(page, revision).await
+    }
+    async fn poll(&self, input: ph_sync::Poll) -> Result<ph_sync::Page> {
+        let refusals = input.refusals.as_ref().map_or(0, Vec::len);
+        self.1.lock().unwrap().push(refusals);
+        self.0.poll(input).await
+    }
+}
+
+/// A TypeScript server reads the first 100 of a poll and drops the others.
+#[tokio::test]
+async fn a_poll_has_no_more_refusals_than_typescript_reads() -> Result<()> {
+    let (a, hub) = node()?;
+    let (b, client) = node()?;
+    let drive = a.create_named(ph_examples::DRIVE, "shared").await?;
+    let remote = Remote::drive("peer", &drive.header.id);
+    let peer = Polls(hub.peer(Subject::default()), Mutex::default());
+    client.sync(&remote, &peer, LIMIT).await?;
+
+    let mut state = client.load(Role::Request, "peer").await?;
+    state.refusals = (0..150)
+        .map(|i| ph_wire::Refusal {
+            document_id: format!("erased-{i}"),
+            branch: "main".into(),
+            kind: Some("marker".into()),
+        })
+        .collect();
+    let mut batch = ph_store::Commit::default();
+    batch.put(
+        "sync.channel",
+        state.storage_key(),
+        serde_json::json!(state),
+    );
+    b.reactor().store().commit(batch).await?;
+    let client = SyncManager::new(b.reactor().clone());
+    peer.1.lock().unwrap().clear();
+    for _ in 0..3 {
+        client.sync(&remote, &peer, LIMIT).await?;
+    }
+    let polls = peer.1.lock().unwrap().clone();
+    let polls: Vec<_> = polls.into_iter().filter(|n| *n > 0).collect();
+    assert_eq!(polls, [100, 50]);
     Ok(())
 }

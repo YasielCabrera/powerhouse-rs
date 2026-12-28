@@ -28,6 +28,8 @@ impl Transport for LocalPeer {
         self.manager.poll(&self.subject, input).await
     }
 }
+/// The most refusals of one poll. An earlier version sends so many.
+const TAKEN_REFUSALS: usize = 128;
 /// A TypeScript peer finds a refused login by this text.
 pub(crate) fn hidden() -> Fault {
     Fault::FORBIDDEN.because("Forbidden: insufficient permissions to read this document")
@@ -217,7 +219,7 @@ impl SyncManager {
         }
         channel.ack(input.outbox_ack)?;
         channel.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
-        for refusal in input.refusals.into_iter().flatten().take(128) {
+        for refusal in input.refusals.into_iter().flatten().take(TAKEN_REFUSALS) {
             if refusal.kind.as_deref() == Some("marker") {
                 if refusal.branch == "main"
                     && (channel.marker_acks.remove(&refusal.document_id).is_some()

@@ -150,6 +150,9 @@ fn is_refusal(error: &anyhow::Error) -> bool {
 /// How long a peer can take to apply what it received, before the channel looks
 /// for a document that the peer holds back.
 const PATIENCE: Duration = Duration::from_secs(8);
+/// The most refusals of one poll, as `MAX_POLLED_REFUSALS` in TypeScript. A
+/// TypeScript server drops the ones after it.
+const MAX_POLLED_REFUSALS: usize = 100;
 /// How many times an exchange looks for news after it took everything that the
 /// peer had. Without a limit it would not end while others edit all the time.
 const ROUNDS: usize = 10;
@@ -474,12 +477,18 @@ impl SyncManager {
                 outbox_ack: ch.progress.processed,
                 outbox_latest: ch.progress.seen,
                 manifest_revision: Some(self.manifest().revision.clone()),
-                refusals: Some(ch.refusals.iter().take(128).cloned().collect()),
+                refusals: Some(
+                    ch.refusals
+                        .iter()
+                        .take(MAX_POLLED_REFUSALS)
+                        .cloned()
+                        .collect(),
+                ),
             };
             let page = transport.poll(poll).await?;
             result.polls += 1;
             budget.item();
-            let n = ch.refusals.len().min(128);
+            let n = ch.refusals.len().min(MAX_POLLED_REFUSALS);
             ch.refusals.drain(..n);
             let current = page.peer_manifest_revision.as_deref() == Some(&self.manifest().revision);
             if page.manifest_revision != announced
