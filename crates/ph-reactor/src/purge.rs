@@ -9,6 +9,7 @@ use crate::{
     index::Index,
     news::{Audience, Told},
     over_limit,
+    structure::Looked,
     unnamed::UNNAMED,
 };
 use anyhow::{Context, Result, ensure};
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{MutexGuard, PoisonError},
+    sync::{Arc, MutexGuard, PoisonError},
 };
 use uuid::{NoContext, Timestamp, Uuid};
 
@@ -89,6 +90,33 @@ impl PurgeRecord {
     }
 }
 
+/// What a channel needs to know about an erased document. The marker itself is
+/// in the [`PurgeRecord`].
+#[derive(Debug, Clone)]
+pub struct Erased {
+    pub id: String,
+    pub source_peer: Option<String>,
+    pub collections: BTreeSet<String>,
+    pub hidden: bool,
+}
+impl From<PurgeRecord> for Erased {
+    fn from(record: PurgeRecord) -> Self {
+        Self {
+            id: record.document_id().to_owned(),
+            source_peer: record.source_peer,
+            collections: record.collections,
+            hidden: record.hidden,
+        }
+    }
+}
+/// Every erased document of the store, in one list for all readers.
+#[derive(Debug, Default)]
+pub struct Erasures {
+    /// The list has every erasure up to this position of the log.
+    pub through: u64,
+    pub documents: Vec<Erased>,
+}
+
 /// Caller authority is a separate channel policy. A signature authenticates
 /// the marker's origin, never an unauthenticated request for an erasure.
 pub fn validate_marker(id: &str, operation: &Operation) -> Result<()> {
@@ -134,7 +162,7 @@ pub trait Erasure: Send + Sync {
 
 impl Reactor {
     /// Tell `watcher` about each erasure. Only the first one counts.
-    pub fn watch_erasures(&self, watcher: std::sync::Arc<dyn Erasure>) {
+    pub fn watch_erasures(&self, watcher: Arc<dyn Erasure>) {
         let _ = self.0.erasure.set(watcher);
     }
     pub async fn marker(&self, id: &str) -> Result<Option<PurgeRecord>> {
@@ -146,6 +174,28 @@ impl Reactor {
             .into_iter()
             .map(|e| serde_json::from_value(e.value).map_err(Into::into))
             .collect()
+    }
+    /// The erased documents at the time of this look or later. The store is read
+    /// again only after another erasure, which any server can have made.
+    pub async fn erasures(&self, looked: Looked) -> Result<Arc<Erasures>> {
+        let mut known = self.0.erasures.lock().await;
+        if let Some(known) = &*known
+            && known.through >= looked.erased
+        {
+            return Ok(known.clone());
+        }
+        let mut documents = vec![];
+        let mut after = Some(String::new());
+        while let Some(page) = self.next_entries(PURGED, &mut after).await? {
+            for entry in page {
+                let record: PurgeRecord = serde_json::from_value(entry.value)?;
+                documents.push(record.into());
+            }
+        }
+        let through = looked.through;
+        let list = Arc::new(Erasures { through, documents });
+        *known = Some(list.clone());
+        Ok(list)
     }
     pub async fn purge(&self, id: &str) -> Result<()> {
         self.purge_with(id, PurgeOptions::default()).await?;

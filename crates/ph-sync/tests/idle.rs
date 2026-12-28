@@ -2,7 +2,7 @@
 use crate::watched::Watched;
 use anyhow::Result;
 use async_trait::async_trait;
-use ph_reactor::{MemoryStore, Store};
+use ph_reactor::{MemoryStore, PURGED, PurgeOptions, Store};
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation, Reactor, Subject};
 use ph_sync::{
     Envelope, LocalPeer, Manifest, Page, Poll, Remote, Role, SyncManager, Touch, Touched, Transport,
@@ -114,6 +114,92 @@ async fn a_new_process_finds_what_happened_before_it() -> Result<()> {
         assert_eq!(copy.state[GLOBAL]["goal"], name);
         assert!(client.read().get(&new).await?.is_some());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_idle_poll_reads_no_erasure() -> Result<()> {
+    let store = watched();
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let erase = async |name: &str| {
+        let file = add(&host, &drive, name).await?;
+        host.delete(&file, Propagation::Orphan).await?;
+        let id = file.document_id;
+        let all = PurgeOptions::default();
+        host.reactor().purge_with(&id, all).await?;
+        anyhow::Ok(id)
+    };
+    let first = erase("First").await?;
+    let record = store.get(PURGED, &first).await?.value.expect("a record");
+    let mut batch = ph_store::Commit::default();
+    for n in 0..1000 {
+        let mut record = record.clone();
+        record["marker"]["action"]["input"]["documentId"] = json!(format!("other-{n}"));
+        record["collections"] = json!(["elsewhere"]);
+        batch.put(PURGED, format!("other-{n}"), record);
+    }
+    store.commit(batch).await?;
+    let (_, sync) = node(Arc::new(MemoryStore::default()))?;
+    let sync = sync.with_purge_authorities([host.reactor().identity().did().into()])?;
+    let remote = Remote::drive("laptop", &drive.document_id);
+    let peer = server.peer(Subject::default());
+    sync.sync(&remote, &peer, TIME).await?;
+    sync.sync(&remote, &peer, TIME).await?;
+    assert!(sync.reactor().store().is_purged(&first).await?);
+    store.take_namespaces();
+    sync.sync(&remote, &peer, TIME).await?;
+    assert_eq!(store.take_namespaces().get(PURGED), None);
+    // Another process of the server does not hear of the erasure at once.
+    let second = erase("Second").await?;
+    sync.sync(&remote, &peer, TIME).await?;
+    assert!(sync.reactor().store().is_purged(&second).await?);
+    assert!(server.marker_pending(&second).await?.is_empty());
+    Ok(())
+}
+
+/// The server cannot open the documents of the client.
+#[tokio::test]
+async fn an_idle_poll_costs_the_same_with_many_dead_letters() -> Result<()> {
+    let mut reads = vec![];
+    for files in [2, 40] {
+        let store = watched();
+        let mut models = ph_sdk::Registry::new();
+        models.register(ph_examples::drive()?)?;
+        let reactor = Reactor::builder(models).store(store.clone()).build()?;
+        let (host, server) = (Client::from(reactor.clone()), SyncManager::new(reactor));
+        let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+        let (client, sync) = node(Arc::new(MemoryStore::default()))?;
+        let remote = Remote::drive("laptop", &drive.document_id);
+        let peer = server.peer(Subject::default());
+        sync.sync(&remote, &peer, TIME).await?;
+        for n in 0..files {
+            add(&client, &drive, &format!("File {n}")).await?;
+        }
+        let known = async || {
+            let letters = sync.load(Role::Request, "laptop").await?.dead_letters;
+            anyhow::Ok(letters.len())
+        };
+        while known().await? < files {
+            sync.sync(&remote, &peer, TIME).await?;
+        }
+        for _ in 0..3 {
+            sync.sync(&remote, &peer, TIME).await?;
+        }
+        let mut poll = Poll {
+            channel_id: "laptop".into(),
+            manifest_revision: Some(sync.manifest().revision.clone()),
+            ..serde_json::from_value(json!({"channelId":"laptop","outboxAck":0,"outboxLatest":0}))?
+        };
+        let state = sync.load(Role::Request, "laptop").await?.info().progress;
+        (poll.outbox_ack, poll.outbox_latest) = (state.processed, state.seen);
+        peer.poll(poll.clone()).await?;
+        store.take_reads();
+        let page = peer.poll(poll).await?;
+        assert_eq!(page.dead_letters.len(), files);
+        reads.push(store.take_reads());
+    }
+    assert_eq!(reads[0], reads[1]);
     Ok(())
 }
 

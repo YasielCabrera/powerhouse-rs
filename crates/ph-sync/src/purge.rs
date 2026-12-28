@@ -1,6 +1,6 @@
 use crate::{Channel, DeadLetter, Hold, Role, SyncManager, state::Pointer};
 use anyhow::{Result, ensure};
-use ph_reactor::PurgeRecord;
+use ph_reactor::{Erased, Erasures};
 use ph_wire::{DOCUMENT, HoldReason, Refusal};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -86,11 +86,11 @@ impl SyncManager {
         Ok(self)
     }
 
-    fn relevant(&self, ch: &Channel, record: &PurgeRecord) -> bool {
-        let id = record.document_id();
+    fn relevant(&self, ch: &Channel, record: &Erased) -> bool {
+        let id = &record.id;
         ch.filter.branch == "main"
             && record.source_peer.as_ref() != Some(&ch.storage_key())
-            && (ch.filter.document_id.is_empty() || ch.filter.document_id.iter().any(|d| d == id))
+            && (ch.filter.document_id.is_empty() || ch.filter.document_id.contains(id))
             && (ch.had(id)
                 || record.collections.contains(&ch.drive)
                     && (ch.role != Role::Serve
@@ -103,6 +103,7 @@ impl SyncManager {
         let Some(record) = self.reactor.marker(id).await? else {
             anyhow::bail!("PurgeMarkerNotFoundError")
         };
+        let record = Erased::from(record);
         Ok(self
             .channels()
             .await?
@@ -112,13 +113,13 @@ impl SyncManager {
             .collect())
     }
 
-    pub(crate) async fn queue_markers(&self, ch: &mut Channel) -> Result<()> {
+    pub(crate) async fn queue_markers(&self, ch: &mut Channel, erasures: &Erasures) -> Result<()> {
         // Marker pointers are separate from the purged event stream. A peer
         // created after erasure needs the marker even with no new log event.
         let mut allowed = BTreeSet::new();
         let had = std::mem::take(&mut ch.owed);
-        for record in self.reactor.markers().await? {
-            let id = record.document_id();
+        for record in &erasures.documents {
+            let id = record.id.as_str();
             // The permissions of the document are gone, so this channel
             // remembers that its peer needs the marker.
             if !ch.marker_acks.contains_key(id) && (had.contains(id) || ch.had(id)) {
@@ -133,7 +134,7 @@ impl SyncManager {
             if ch.quarantined.remove(id).is_some() {
                 self.discard(ch, Some(id)).await?;
             }
-            if ch.marker_acks.contains_key(id) || !self.relevant(ch, &record) {
+            if ch.marker_acks.contains_key(id) || !self.relevant(ch, record) {
                 continue;
             }
             let supports = ch
@@ -185,7 +186,7 @@ impl SyncManager {
                 marker: true,
                 source: 0,
                 ordinal,
-                id: id.clone(),
+                id: id.to_owned(),
                 scope: DOCUMENT.into(),
                 sent: false,
                 taken: false,

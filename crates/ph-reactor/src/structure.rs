@@ -27,6 +27,8 @@ struct Seen {
     scanned: Option<u64>,
     /// The last event that is not only the edit of a content.
     changed: u64,
+    /// The last position without an event. An erasure leaves one.
+    missing: u64,
     /// The documents with such an event. A changed group is a doubt, because it
     /// can change who reads any other document.
     documents: Changed,
@@ -43,6 +45,7 @@ impl Seen {
     fn miss(&mut self, at: u64) {
         self.doubt(at);
         self.edits.doubt_at(at);
+        self.missing = at;
     }
 }
 
@@ -54,6 +57,8 @@ pub struct Looked {
     /// The last event up to there that can change who reads any document or
     /// what belongs to any drive.
     pub changed: u64,
+    /// The position up to which an erasure can have happened.
+    pub erased: u64,
 }
 
 enum Effect {
@@ -117,6 +122,7 @@ impl Reactor {
         Some(Looked {
             through,
             changed: seen.changed,
+            erased: seen.missing,
         })
     }
     async fn look(&self, head: u64) -> Result<Looked> {

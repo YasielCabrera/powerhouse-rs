@@ -55,6 +55,52 @@ pub(crate) struct Walk {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Memo {
     pub documents: Option<(Basis, Arc<Walk>)>,
+    /// The erasures that the channel handled.
+    pub markers: Option<Handled>,
+    pub letters: Option<Shown>,
+}
+/// The state of a channel after it handled a list of erasures. The same list
+/// changes nothing in the same state.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Handled {
+    pub list: u64,
+    revision: u64,
+    access: AccessVersion,
+}
+/// The places of the dead letters that the client may hear of.
+#[derive(Clone, Debug)]
+pub(crate) struct Shown {
+    revision: u64,
+    basis: Basis,
+    pub places: Arc<Vec<usize>>,
+}
+impl Basis {
+    pub fn looked(&self) -> Looked {
+        self.structure
+    }
+    pub fn handled(&self, ch: &Channel, list: u64) -> Handled {
+        Handled {
+            list,
+            revision: ch.revision,
+            access: self.access,
+        }
+    }
+    pub fn shown(self, ch: &Channel, places: Arc<Vec<usize>>) -> Shown {
+        Shown {
+            revision: ch.revision,
+            basis: self,
+            places,
+        }
+    }
+}
+impl Shown {
+    /// Whether the letters and everything that decides about them are the same.
+    pub fn holds(&self, ch: &Channel, now: &Basis) -> bool {
+        self.revision == ch.revision
+            && now.structure.changed <= self.basis.structure.through
+            && self.basis.rebuilds == now.rebuilds
+            && self.basis.access == now.access
+    }
 }
 
 /// What this process knows about the stored state of a channel.
