@@ -255,6 +255,32 @@ fn an_edit_of_a_large_integer_counts_beside_a_whole_float() {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, ModelType)]
+struct Loose {
+    any: Value,
+    share: f64,
+}
+
+/// A field without a type can get an integer in the place of an equal float.
+#[test]
+fn an_integer_is_not_the_float_beside_it() {
+    let first = Loose {
+        any: json!(null),
+        share: 0.0,
+    };
+    let model = ModelBuilder::new("test/loose", "Loose", 1, first)
+        .global::<Empty>("Loose", "step", |state, _, _| {
+            state.any = json!((1u64 << 53) + 1);
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let action = json!({"type":"STEP","scope":"global","input":{}});
+    let state: Value = serde_json::from_str(r#"{"any":9007199254740992.0,"share":1}"#).unwrap();
+    let next = model.reduce(&state, &action, &Value::Null).unwrap().state;
+    assert_eq!(next.to_string(), r#"{"any":9007199254740993,"share":1}"#);
+}
+
 #[test]
 fn package_scalar_predicates_run_for_initial_values_inputs_and_outputs() {
     use ph_model::{Representation, Scalar};
