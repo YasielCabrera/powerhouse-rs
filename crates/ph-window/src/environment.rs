@@ -25,6 +25,9 @@ const FIXED: &[(&[&str], &str)] = &[
             "PH_SWITCHBOARD_ORIGINS",
             "PH_SWITCHBOARD_ALLOWED_HOSTS",
             "BASE_PATH",
+            "PH_SYNC_URL",
+            "PH_PLATFORM",
+            "PH_CONNECTION_SECONDS",
         ],
         "the app serves only its own window on this computer",
     ),
@@ -34,8 +37,16 @@ const FIXED: &[(&[&str], &str)] = &[
             "PH_SWITCHBOARD_DATABASE_URL",
             "DATABASE_URL",
             "PH_ATTACHMENT_STORAGE",
+            "PH_ALLOW_TYPESCRIPT_DATABASE",
+            "PH_IDENTITY_STORE",
+            "REACTOR_DB_ACQUIRE_TIMEOUT_MS",
+            "REACTOR_DB_POOL_SIZE_HOST",
         ],
         "the app keeps its data in its own folder",
+    ),
+    (
+        &["PH_INSTANCES", "PH_ROLE", "PH_LEASE_WAIT_MS"],
+        "the app is the only server of its data",
     ),
     (
         &[
@@ -171,11 +182,17 @@ pub fn apply(
     config.attachments.bucket = fixed.attachments.bucket;
     config.attachments.s3 = fixed.attachments.s3;
     config.attachments.directory = fixed.attachments.directory;
+    config.node.allow_typescript_database = fixed.node.allow_typescript_database;
     config.node.data_dir = fixed.node.data_dir;
+    config.node.identity_store = fixed.node.identity_store;
+    config.node.instances = fixed.node.instances;
     config.node.memory = fixed.node.memory;
+    config.node.postgres_acquire_timeout_ms = fixed.node.postgres_acquire_timeout_ms;
+    config.node.postgres_connections = fixed.node.postgres_connections;
     config.node.postgres_env = fixed.node.postgres_env;
     config.node.protocol = fixed.node.protocol;
     config.node.renown = fixed.node.renown;
+    config.node.role = fixed.node.role;
     let server = &mut config.server;
     server.host = fixed.server.host;
     server.port = fixed.server.port;
@@ -187,6 +204,10 @@ pub fn apply(
     server.allow_public_open = fixed.server.allow_public_open;
     server.metrics_address = fixed.server.metrics_address;
     server.inspection_admin = fixed.server.inspection_admin;
+    server.lease_wait_ms = fixed.server.lease_wait_ms;
+    server.sync_url = fixed.server.sync_url;
+    server.limits.platform = fixed.server.limits.platform;
+    server.limits.connection_seconds = fixed.server.limits.connection_seconds;
 
     if config.workflow_runtime == Some(false) {
         // The person turned automations off. The server would refuse to start
@@ -202,4 +223,164 @@ pub fn apply(
         config.error_reports = None;
     }
     Ok(notices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Context as _;
+    use serde_json::json;
+    use std::{cell::RefCell, collections::BTreeSet};
+
+    /// What a person may set for an installed app. Anything about the place of
+    /// the data, who can reach it, or other servers belongs in [`FIXED`].
+    const OPEN: &[&str] = &[
+        // How much the service may use, and how long it keeps it.
+        "MAX_SKIP_THRESHOLD",
+        "PH_CHANNEL_CACHE_MINUTES",
+        "PH_CHANNEL_RETENTION_DAYS",
+        "PH_JOB_RETENTION_DAYS",
+        "PH_KEYFRAMES",
+        "PH_RECORD_CACHE_MB",
+        "PH_STATE_CACHE_MB",
+        "REACTOR_PROJECTION_WORKER",
+        "REACTOR_WORKERS",
+        // Files.
+        "ATTACHMENT_DOWNLOAD_TARGET_MAX_TTL_SECONDS",
+        "PH_ATTACHMENT_ACCOUNT_MAX_BYTES",
+        "PH_ATTACHMENT_ANONYMOUS_MAX_BYTES",
+        "PH_ATTACHMENT_MAX_BYTES",
+        "PH_ATTACHMENT_MAX_OPEN_RESERVATIONS",
+        "PH_ATTACHMENT_TOTAL_MAX_BYTES",
+        "PH_ATTACHMENT_UNUSED_DAYS",
+        // Packages and models.
+        "PH_EXTENSION_CALL_SECONDS",
+        "PH_EXTENSION_IDLE_SECONDS",
+        "PH_EXTENSION_MAX_MESSAGE_BYTES",
+        "PH_EXTENSION_PROCESSOR_SECONDS",
+        "PH_EXTENSION_WORKER_MEMORY_MB",
+        "PH_MODEL_CALL_SECONDS",
+        "PH_MODEL_MAX_MESSAGE_BYTES",
+        "PH_MODEL_WORKER_MEMORY_MB",
+        "PH_STRICT_EXTENSIONS",
+        // Workflows. The first name stops the start on purpose, so that no
+        // secret gets another key than the person chose.
+        "PH_SECRETS_MASTER_KEY",
+        "PH_WORKFLOWS_DOCUMENTS",
+        "PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES",
+        "PH_WORKFLOWS_ENABLED",
+        "PH_WORKFLOWS_MAX_QUEUED_FIRINGS",
+        "PH_WORKFLOWS_PIECE_MAX_FILE_BYTES",
+        "PH_WORKFLOWS_POLL_INTERVAL_MS",
+        "PH_WORKFLOWS_RUNS_IN_FLIGHT",
+        "PH_WORKFLOWS_RUN_RETENTION_DAYS",
+        "PH_WORKFLOWS_WEBHOOK_RECONCILE_MS",
+        "PH_WORKFLOWS_WEBHOOK_TIMEOUT_MS",
+        "PH_WORKFLOWS_WORKER_MAX_REQUESTS",
+        "PH_WORKFLOWS_WORKER_MEMORY_MB",
+        // Parts of the API that follow the permissions of the app.
+        "DOCUMENT_MODEL_SUBGRAPHS_ENABLED",
+        "INSPECTION_ENABLED",
+        "MCP_ENABLED",
+        "PH_ANALYTICS_ENABLED",
+        "PH_INSPECTION_CALLS_PER_MINUTE",
+        "PH_MCP_ALLOW_WRITES",
+        // Erasure needs an administrator and a secret. Without them the app
+        // does not start, because a person who asked for it must not believe
+        // that it is on.
+        "PH_PRIVACY_DEADLINE_DAYS",
+        "PH_PRIVACY_ENABLED",
+        "PH_PRIVACY_INTERVAL_MS",
+        "PH_PRIVACY_MARKER_GRACE_DAYS",
+        "PH_PRIVACY_PURGE_TIMEOUT_MINUTES",
+        // Where reports go, and what they say about this computer.
+        "NODE_ENV",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "OTEL_METRIC_EXPORT_INTERVAL",
+        "OTEL_RESOURCE_ATTRIBUTES",
+        "OTEL_SDK_DISABLED",
+        "OTEL_SERVICE_NAME",
+        "PH_OTEL_ENDPOINT",
+        "SENTRY_DSN",
+        "SENTRY_ENV",
+        "SENTRY_RELEASE",
+        "TEMPO_ENDPOINT",
+        "TENANT_ID",
+        // The shell itself sets this folder in each app.
+        "PH_USER_DATA_DIR",
+    ];
+
+    #[test]
+    fn each_variable_of_the_server_is_fixed_or_open() -> Result<()> {
+        // With these parts, the server asks for all of their variables.
+        let settings = json!({
+            "privacy": {},
+            "telemetry": {"endpoint": "https://collector.example.org"},
+            "errorReports": {"dsn": "https://key@errors.example.org/1"},
+        });
+        let server = || serde_json::from_value::<Config>(settings.clone());
+        let asked = RefCell::new(BTreeSet::new());
+        server()?.environment_notices(|name| {
+            asked.borrow_mut().insert(name.to_owned());
+            None
+        })?;
+        let asked = asked.into_inner();
+        for name in ["PH_INSTANCES", "PH_PRIVACY_INTERVAL_MS", "SENTRY_RELEASE"] {
+            assert!(asked.contains(name), "the server does not ask for {name}");
+        }
+        let fixed = |name: &str| FIXED.iter().any(|(names, _)| names.contains(&name));
+        let mut unknown = vec![];
+        for name in &asked {
+            // It says so itself about a variable that only TypeScript has.
+            let ignored = server()?
+                .environment_notices(|other| (other == name).then(|| "x".into()))
+                .is_ok_and(|notices| {
+                    let notice = format!("{name} has no effect on this server");
+                    notices.iter().any(|found| found.starts_with(&notice))
+                });
+            if !(fixed(name) || ignored || OPEN.contains(&name.as_str())) {
+                unknown.push(name);
+            }
+        }
+        assert!(
+            unknown.is_empty(),
+            "decide for an installed app, and add these to FIXED or OPEN: {unknown:?}"
+        );
+        let gone: Vec<_> = OPEN.iter().filter(|name| !asked.contains(**name)).collect();
+        assert!(gone.is_empty(), "the server does not ask for {gone:?}");
+        let both: Vec<_> = OPEN.iter().filter(|name| fixed(name)).collect();
+        assert!(both.is_empty(), "these are fixed: {both:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_fixed_variable_changes_nothing() -> Result<()> {
+        let mut config = Config::default();
+        let before = serde_json::to_value(&config)?;
+        let set = [
+            ("PH_INSTANCES", "many"),
+            ("PH_ROLE", "requests"),
+            ("PH_IDENTITY_STORE", "store"),
+            ("PH_LEASE_WAIT_MS", "60000"),
+            ("PH_ALLOW_TYPESCRIPT_DATABASE", "true"),
+            ("REACTOR_DB_POOL_SIZE_HOST", "3"),
+            ("REACTOR_DB_ACQUIRE_TIMEOUT_MS", "7"),
+            ("PH_SYNC_URL", "https://sync.example.org"),
+            ("PH_PLATFORM", "vercel"),
+            ("PH_CONNECTION_SECONDS", "9"),
+        ];
+        let notices = apply(&mut config, None, false, &|name| {
+            let found = set.iter().find(|(key, _)| *key == name)?;
+            Some(found.1.to_owned())
+        })?;
+        assert_eq!(serde_json::to_value(&config)?, before);
+        for (name, _) in set {
+            let found = notices.iter().find(|notice| notice.starts_with(name));
+            let notice = found.with_context(|| format!("no notice for {name}"))?;
+            assert!(notice.contains("has no effect in this app"), "{notice}");
+        }
+        assert_eq!(notices.len(), set.len());
+        Ok(())
+    }
 }

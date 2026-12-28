@@ -102,6 +102,10 @@ async fn an_environment_cannot_move_or_open_the_app() -> Result<()> {
         ("RENOWN_SOURCE", "other"),
         ("ADMINS", OTHER),
         ("PH_SWITCHBOARD_ADMINS", OTHER),
+        // For a server that shares its work with others.
+        ("PH_INSTANCES", "many"),
+        ("PH_ROLE", "requests"),
+        ("PH_IDENTITY_STORE", "store"),
     ];
     let service = app.start(&hostile).await?;
     assert_eq!(service.address(), ([127, 0, 0, 1], app.port).into());

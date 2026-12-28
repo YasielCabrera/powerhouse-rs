@@ -550,7 +550,7 @@ An app with `signIn` reads `settings.json` in its data folder at each start. The
 
 `memory.mainMb`, `memory.pgliteWorkerMb`, `concurrency.workflowRuns`, `registryUrl` and `telemetry.diagnostics` tune the TypeScript service. The log names each of them that the file contains, because they have no effect here.
 
-The service also reads the [variables of the server](operations.md#execution-and-service-settings) from the environment. Some settings stay as the publisher built them, whatever the environment contains: the address and port, the data folder and database, the site, the replay rules, the permissions and the administrators. The log names each variable that has no effect. The sign-in page alone selects the administrator.
+The service also reads the [variables of the server](operations.md#execution-and-service-settings) from the environment. Some settings stay as the publisher built them, whatever the environment contains: the address and port, the data folder and database, the form in which the account is stored, the site, the replay rules, the permissions and the administrators. An app is also always the only server of its data, so the variables for [several servers](operations.md#several-servers-with-one-store) do nothing. The log names each variable that has no effect. `PH_RENOWN_PRIVATE_KEY` and `PH_ACCOUNT_CREDENTIAL` do have an effect: they replace the signing key and the account of the app. The sign-in page alone selects the administrator.
 
 ### Limits of the published shell
 
