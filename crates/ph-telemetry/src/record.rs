@@ -53,6 +53,22 @@ impl<T: Traces> Record<T> {
     fn jobs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Life>> {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner())
     }
+    /// The first report of a job has its start and the request that caused it.
+    fn begin(&self, id: &str) {
+        let mut jobs = self.jobs();
+        // Bounded correlation state. Recovery never fabricates a missing
+        // in-process duration for a pre-restart admission.
+        if jobs.len() >= 16384 {
+            jobs.retain(|_, j| j.started.elapsed() < Duration::from_secs(300))
+        }
+        if jobs.len() < 16384 {
+            jobs.entry(id.to_owned()).or_insert_with(|| Life {
+                parent: Context::current(),
+                started: Instant::now(),
+                written: None,
+            });
+        }
+    }
     fn span(
         &self,
         name: &'static str,
@@ -93,26 +109,12 @@ impl<T: Traces> Observer for Record<T> {
                 m.refusals.add(1, &labels);
                 m.event("SIGNATURE_REFUSED");
             }
+            Observation::Begun { id } => self.begin(id),
             Observation::Job { id, status } => match status {
                 JobStatus::Pending => {
                     m.enqueued.add(1, &[]);
                     m.event("JOB_PENDING");
-                    let mut jobs = self.jobs();
-                    // Bounded correlation state. Recovery never fabricates a
-                    // missing in-process duration for a pre-restart admission.
-                    if jobs.len() >= 16384 {
-                        jobs.retain(|_, j| j.started.elapsed() < Duration::from_secs(300))
-                    }
-                    if jobs.len() < 16384 {
-                        jobs.insert(
-                            id.to_owned(),
-                            Life {
-                                parent: Context::current(),
-                                started: Instant::now(),
-                                written: None,
-                            },
-                        );
-                    }
+                    self.begin(id);
                 }
                 JobStatus::Running => {
                     m.dequeued.add(1, &[]);

@@ -7,7 +7,7 @@ use ph_identity::{
 };
 use ph_reactor::{
     Action, Admission, Audience, Changed, Document, DocumentKey, PURGED, PurgeRecord, Reactor,
-    Subject, View, Window, WriteHandle,
+    Subject, Unanswered, View, Window, WriteHandle,
 };
 use ph_rt::time::{SystemTime, UNIX_EPOCH};
 use ph_store::{Commit, StoreError};
@@ -1819,16 +1819,43 @@ impl RequestContext {
         Ok(Admission::LocalFor(self.subject.clone()))
     }
     pub async fn submit(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {
+        self.send(key, actions, false).await
+    }
+    /// For a request that answers when the job ended, see
+    /// [`ph_sdk::Reactor::submit_awaited`].
+    pub async fn submit_awaited(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<Action>,
+    ) -> Result<WriteHandle> {
+        self.send(key, actions, true).await
+    }
+    async fn send(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<Action>,
+        awaited: bool,
+    ) -> Result<WriteHandle> {
         let submitted = async {
-            let key = self.host.reactor.resolve(key).await?;
+            let reactor = &self.host.reactor;
+            let key = reactor.resolve(key).await?;
             let admission = self.admission(&key, &actions).await?;
             if actions.iter().any(|a| a.kind == "CREATE_DOCUMENT") {
                 return self.submit_creation(key, actions, admission).await;
             }
-            let reactor = &self.host.reactor;
-            let handle = reactor.submit_as(&key, actions, admission).await?;
-            self.accepted.job(&handle.id);
-            Ok(handle)
+            let submitted = match awaited {
+                true => reactor.submit_awaited(&key, actions, admission).await,
+                false => reactor.submit_as(&key, actions, admission).await,
+            };
+            let job = match &submitted {
+                Ok(handle) => Some(&handle.id),
+                // The store can have it.
+                Err(error) => error.downcast_ref::<Unanswered>().map(|lost| &lost.job),
+            };
+            if let Some(job) = job {
+                self.accepted.job(job);
+            }
+            submitted
         };
         submitted.await.map_err(|error| as_asked(error, key))
     }
@@ -1848,7 +1875,7 @@ impl RequestContext {
         written.map_err(|error| Kept::with_lost(error, &done.id))
     }
     async fn applied(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {
-        let handle = self.submit(key, actions).await?;
+        let handle = self.submit_awaited(key, actions).await?;
         let job = handle.readable().await;
         let job = job.map_err(|error| Kept::with_lost(error, &handle.id))?;
         job.ensure_applied().map_err(|error| as_asked(error, key))?;

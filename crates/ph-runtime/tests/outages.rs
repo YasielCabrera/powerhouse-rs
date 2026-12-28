@@ -476,9 +476,9 @@ async fn stored_revision(store: &Outage) -> u64 {
     store.inner.get("test", "value").await.unwrap().revision
 }
 
-/// One commit accepts the job, and one has its result.
+/// One commit has the job and its result.
 #[tokio::test]
-async fn an_edit_needs_two_commits_and_few_reads() -> Result<()> {
+async fn an_edit_needs_one_commit_and_few_reads() -> Result<()> {
     let store = Outage::new();
     let node = open_for(&store, 60_000).await?;
     let made = node
@@ -502,7 +502,7 @@ async fn an_edit_needs_two_commits_and_few_reads() -> Result<()> {
         edit(&format!("Name {n}")).await?;
     }
     let after = count();
-    assert_eq!(after.0 - before.0, 20);
+    assert_eq!(after.0 - before.0, 10);
     assert!(after.1 - before.1 <= 40, "{}", after.1 - before.1);
     node.close().await
 }

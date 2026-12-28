@@ -1,6 +1,7 @@
 //! All integration tests of this crate in one program, which links once.
 
 mod ahead;
+mod at_once;
 mod check;
 mod crashes;
 mod decided;

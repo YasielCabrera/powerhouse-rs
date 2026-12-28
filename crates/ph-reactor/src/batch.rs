@@ -1,4 +1,7 @@
-use crate::{Action, Admission, DocumentKey, Job, Reactor, WriteHandle};
+use crate::{
+    Action, Admission, DocumentKey, Job, Reactor, WriteHandle,
+    jobs::{BatchMeta, Known},
+};
 use anyhow::{Context, Result, ensure};
 use ph_wire::Fault;
 use ph_wire::validate_name;
@@ -295,7 +298,9 @@ impl Reactor {
         let handles = self
             .enqueue(
                 inputs,
-                Some(keys.iter().map(|key| ids[key].clone()).collect()),
+                Some(Known::new(BatchMeta::of(
+                    keys.iter().map(|key| ids[key].clone()).collect(),
+                ))),
             )
             .await?;
         Ok(Batch {

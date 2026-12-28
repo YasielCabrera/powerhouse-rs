@@ -11,6 +11,11 @@ pub enum Observation<'a> {
         code: &'static str,
         scheme: &'static str,
     },
+    /// The caller of this job waits while it runs. The other reports about it
+    /// follow when the store has it.
+    Begun {
+        id: &'a str,
+    },
     /// Temporary correlation handle only. Never use an ID as a metric label.
     Job {
         id: &'a str,

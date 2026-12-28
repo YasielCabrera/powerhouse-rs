@@ -463,10 +463,10 @@ async fn perform(ctx: &RequestContext, op: &Value, args: &Value, write: bool) ->
                 .iter()
                 .map(action)
                 .collect::<Result<Vec<_>>>()?;
-            let handle = ctx.submit(&key(args)?, actions).await?;
             if args["accepted"] == true {
-                return accepted(&handle).await;
+                return accepted(&ctx.submit(&key(args)?, actions).await?).await;
             }
+            let handle = ctx.submit_awaited(&key(args)?, actions).await?;
             receipt(ctx, args, handle).await
         }
         "taken" if write => Ok(json!(ctx.is_taken(&key(args)?).await?)),

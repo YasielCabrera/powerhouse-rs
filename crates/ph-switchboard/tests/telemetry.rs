@@ -80,6 +80,17 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
     let id = result["data"]["Sprint"]["createDocument"]["id"]
         .as_str()
         .with_context(|| format!("failed to create {result}"))?;
+    // The caller of this one waits, so it runs without a queue.
+    let second = "0123456789abcdef0011223344556688";
+    let query = format!(
+        r#"mutation{{Sprint{{setGoal(documentIdOrSlug:"{id}",input:{{goal:"private-canary"}}){{id}}}}}}"#
+    );
+    let answer = reqwest::Client::new().post(format!("{}/graphql", sb.url()));
+    let answer = answer.header("traceparent", format!("00-{second}-{parent}-01"));
+    let answer = answer.json(&serde_json::json!({ "query": query }));
+    let answer = answer.send().await?.error_for_status()?;
+    let answer: serde_json::Value = answer.json().await?;
+    ensure!(answer["errors"].is_null(), "{answer}");
     let telemetry = sb.app.telemetry.as_ref().context("telemetry")?;
     telemetry
         .record()
@@ -91,6 +102,7 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
     let _ = listener.await;
     let mut names = BTreeSet::new();
     let mut spans = vec![];
+    let mut shortest = BTreeMap::new();
     for (kind, bytes) in log.lock().unwrap().iter() {
         let payload = String::from_utf8_lossy(bytes);
         for private in [
@@ -112,6 +124,11 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
                     assert_eq!(name, Some(expected));
                     for scope in r.scope_metrics {
                         for metric in scope.metrics {
+                            if let Some(Data::Histogram(times)) = metric.data {
+                                let times = times.data_points.iter().filter_map(|p| p.min);
+                                let least = times.fold(f64::INFINITY, f64::min);
+                                shortest.insert(metric.name.clone(), least);
+                            }
                             names.insert(metric.name);
                         }
                     }
@@ -127,6 +144,9 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
             _ => anyhow::bail!("unknown signal"),
         }
     }
+    let least = |name: &str| shortest.get(name).copied().context(name.to_owned());
+    // The whole time of a job contains its execution.
+    assert!(least("reactor.job.total.duration")? >= least("reactor.executor.job.duration")?);
     for name in [
         "reactor.queue.jobs.enqueued",
         "reactor.queue.jobs.completed",
@@ -140,17 +160,19 @@ async fn binary_otlp_exports_post_commit_metrics_and_related_spans_with_no_docum
     ] {
         ensure!(names.contains(name), "missing {name}, got {names:?}");
     }
-    let http = spans
-        .iter()
-        .find(|s| s.name == "POST switchboard")
-        .context("missing HTTP span")?;
-    assert_eq!(hex::encode(&http.trace_id), trace);
-    assert_eq!(hex::encode(&http.parent_span_id), parent);
-    for name in ["reactor.executor.job", "reactor.readmodel.index"] {
-        let span = spans.iter().find(|s| s.name == name).context(name)?;
-        assert_eq!(hex::encode(&span.trace_id), trace);
-        assert_eq!(span.parent_span_id, http.span_id);
-        assert!(span.end_time_unix_nano >= span.start_time_unix_nano);
+    for trace in [trace, second] {
+        let find = |name: &str| {
+            let mut own = spans.iter().filter(|s| hex::encode(&s.trace_id) == trace);
+            let span = own.find(|s| s.name == name);
+            span.with_context(|| format!("no {name} in {trace}"))
+        };
+        let http = find("POST switchboard")?;
+        assert_eq!(hex::encode(&http.parent_span_id), parent);
+        for name in ["reactor.executor.job", "reactor.readmodel.index"] {
+            let span = find(name)?;
+            assert_eq!(span.parent_span_id, http.span_id);
+            assert!(span.end_time_unix_nano >= span.start_time_unix_nano);
+        }
     }
     Ok(())
 }

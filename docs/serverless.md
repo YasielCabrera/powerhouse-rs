@@ -119,7 +119,7 @@ This page has no prices, because they change. Read them at the provider: [Worker
 | The plan | A server needs Workers Paid, also if nobody uses it |
 | Requests | Each request and each alarm. Messages over a WebSocket count too, but less |
 | The time that an object is awake | Everything that wakes it often, or does not let it rest for 10 seconds: [an open Connect with a synchronized drive](worker.md#typescript-clients), a peer with [a small `idleMs`](worker.md#other-switchboards), a trigger that [polls each minute](worker.md#pieces-of-workflows), a scraper of the metrics, a [subscription of a package](worker.md#subscriptions-while-the-object-sleeps). With several objects, each one counts |
-| Rows of the database | Each edit writes [about 24 rows](worker.md#size-and-speed), and processors and indexes add more |
+| Rows of the database | Each edit writes [about 16 rows](worker.md#size-and-speed), and processors and indexes add more |
 | The size of the database and of the bucket | The history, which only grows, and the attachments |
 | The container | Its time, if you have [a companion](worker.md#code-that-needs-node). It ends five minutes after the last connection |
 | PostgreSQL | Another provider, only for the tables of packages |

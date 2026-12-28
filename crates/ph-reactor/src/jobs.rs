@@ -1,9 +1,17 @@
 use crate::execution::Head;
 use crate::{
     Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
-    Operation, PROJECT, QUEUE, Reactor, State, Subject, admission::Input, conflict, is_outage,
-    news::Told, over_limit, readonly::is_unavailable, receipts::Logged, refusal, scheduler::Unsure,
-    states::Kept, wait,
+    Operation, PROJECT, QUEUE, Reactor, State, Subject,
+    admission::Input,
+    conflict, is_outage,
+    news::Told,
+    over_limit,
+    readonly::is_unavailable,
+    receipts::Logged,
+    refusal,
+    scheduler::{Direct, Unsure},
+    states::Kept,
+    wait,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
@@ -90,6 +98,14 @@ pub struct BatchMeta {
     pub batch_id: String,
     pub batch_job_ids: Arc<[String]>,
 }
+impl BatchMeta {
+    pub(crate) fn of(ids: Vec<String>) -> Self {
+        Self {
+            batch_id: Uuid::now_v7().to_string(),
+            batch_job_ids: ids.into(),
+        }
+    }
+}
 // Every receipt exposes the original batch in admission order. Store its
 // immutable list once, in the same transaction as the jobs, and release it
 // when the last receipt is purged. Single jobs and old stores stay inline.
@@ -134,6 +150,16 @@ impl Job {
     pub fn is_submitted_by(&self, subject: &Subject) -> bool {
         let accounts = self.submitter.as_ref().zip(subject.address.as_ref());
         accounts.is_some_and(|(own, other)| own.eq_ignore_ascii_case(other))
+    }
+    /// The new job number `n` of a batch.
+    pub(crate) fn of(input: &Input, meta: &BatchMeta, n: usize) -> Self {
+        let id = meta.batch_job_ids[n].clone();
+        let mut job = Self::pending(id, &input.key, meta.clone());
+        if meta.batch_job_ids.len() > 1 {
+            job.meta.batch_job_ids = Arc::default();
+        }
+        job.submitter = input.submitter.clone();
+        job
     }
     fn pending(id: String, key: &DocumentKey, meta: BatchMeta) -> Self {
         Self {
@@ -274,7 +300,7 @@ fn now_ms() -> i64 {
 }
 
 /// What one turn of a queue did.
-enum Turn {
+pub(crate) enum Turn {
     /// No job of this queue can run now.
     Idle,
     /// The first job ended.
@@ -285,10 +311,20 @@ enum Turn {
     Asks,
 }
 
+/// A job that nothing holds up any more.
+pub(crate) struct Begun<'a> {
+    pub job: Job,
+    /// The stored job. Zero for a job that is in no queue, see `at_once`.
+    pub revision: u64,
+    pub input: &'a Input,
+    pub queues: BTreeMap<String, DocumentKey>,
+}
+
 /// A job that ended and is still the first of its queues.
 struct Finished<'a> {
     id: &'a str,
-    /// The stored job that this result replaces.
+    /// The stored job that this result replaces. Zero for a job that is in no
+    /// queue.
     revision: u64,
     /// The queue of the worker.
     key: &'a DocumentKey,
@@ -417,6 +453,24 @@ const LOST_ANSWER: [u32; 5] = [50, 100, 200, 400, 800];
 /// nobody else can use the queues meanwhile.
 const LOST_ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
+/// The IDs of new jobs that somebody chose before.
+pub(crate) struct Known<'a> {
+    pub batch: BatchMeta,
+    /// The store did not answer to a commit with these jobs.
+    pub lost: Option<anyhow::Error>,
+    /// The attempt to run the only job without a queue.
+    pub direct: Option<&'a Direct>,
+}
+impl Known<'_> {
+    pub fn new(batch: BatchMeta) -> Self {
+        Self {
+            batch,
+            lost: None,
+            direct: None,
+        }
+    }
+}
+
 /// New jobs for one commit.
 struct Offer<'a> {
     jobs: &'a [Job],
@@ -425,6 +479,7 @@ struct Offer<'a> {
     /// The IDs of the jobs for each queue.
     grouped: &'a BTreeMap<String, Vec<String>>,
     affected: &'a BTreeSet<String>,
+    direct: Option<&'a Direct>,
 }
 /// What the store said to new jobs. With an error in its place, it certainly
 /// does not have them.
@@ -526,14 +581,14 @@ impl Reactor {
     pub(crate) async fn enqueue(
         &self,
         inputs: Vec<Input>,
-        ids: Option<Vec<String>>,
+        known: Option<Known<'_>>,
     ) -> Result<Vec<WriteHandle>> {
         self.settle_held().await?;
         let _admission = self.0.model_gate.read().await;
         let keys = inputs.iter().flat_map(Input::queues);
         let _entering = self.enter(keys.map(|key| key.document_id))?;
         let ahead = self.ahead();
-        let handles = ahead.reserve(inputs, ids).await?;
+        let handles = ahead.reserve(inputs, known).await?;
         // The queue is free again. Later jobs can be in the same write.
         match ahead.settle().await {
             Err(error) if refusal::is_unknown(&error) => {
@@ -545,7 +600,7 @@ impl Reactor {
     /// Give the actions that this process just made a place behind everything
     /// that is stored or waits, so that they only append. The caller holds the
     /// queues. The result has the latest time for each of them.
-    async fn follow_queues(
+    pub(crate) async fn follow_queues(
         &self,
         inputs: &mut [Input],
         queues: &BTreeMap<String, (u64, Queue)>,
@@ -561,6 +616,7 @@ impl Reactor {
                 let slot = key.storage_key();
                 let known = newest.get(&slot).copied();
                 let known = known.or_else(|| queues.get(&slot)?.1.newest);
+                let known = known.max(self.0.scheduler.newest(&slot));
                 let own = actions.iter().all(|action| action.own_time().is_some());
                 let last = match own {
                     true => {
@@ -591,29 +647,24 @@ impl Reactor {
     async fn reserve(
         &self,
         mut inputs: Vec<Input>,
-        ids: Option<Vec<String>>,
+        known: Option<Known<'_>>,
     ) -> Result<Vec<WriteHandle>> {
-        let ids =
-            ids.unwrap_or_else(|| inputs.iter().map(|_| Uuid::now_v7().to_string()).collect());
-        let meta = BatchMeta {
-            batch_id: Uuid::now_v7().to_string(),
-            batch_job_ids: ids.into(),
-        };
+        let Known {
+            batch: meta,
+            mut lost,
+            direct,
+        } = known.unwrap_or_else(|| {
+            let ids = inputs.iter().map(|_| Uuid::now_v7().to_string());
+            Known::new(BatchMeta::of(ids.collect()))
+        });
         let index = (meta.batch_job_ids.len() > 1).then(|| BatchIndex {
             ids: meta.batch_job_ids.clone(),
             remaining: meta.batch_job_ids.len(),
         });
-        let mut stored = meta.clone();
-        if index.is_some() {
-            stored.batch_job_ids = Arc::default();
-        }
         let jobs: Vec<_> = inputs
             .iter()
-            .zip(meta.batch_job_ids.iter())
-            .map(|(i, id)| Job {
-                submitter: i.submitter.clone(),
-                ..Job::pending(id.clone(), &i.key, stored.clone())
-            })
+            .enumerate()
+            .map(|(n, input)| Job::of(input, &meta, n))
             .collect();
         let mut grouped = BTreeMap::<String, Vec<String>>::new();
         let mut affected = BTreeSet::new();
@@ -638,13 +689,25 @@ impl Reactor {
             index: index.as_ref().map(|index| (&meta.batch_id, index)),
             grouped: &grouped,
             affected: &affected,
+            direct,
         };
+        let sent = lost.is_some();
         let mut accepted = false;
         for _ in 0..MAX_TRIES {
-            match self.offer(&offer, &mut inputs).await? {
+            let offered = match lost.take() {
+                Some(error) => Offered::Lost(error),
+                None => self.offer(&offer, &mut inputs).await?,
+            };
+            match offered {
                 Offered::Accepted => {}
+                // An attempt to run it at once stored it.
+                Offered::Raced if self.has(&jobs).await? => {}
                 Offered::Raced => continue,
-                Offered::Lost(error) => self.offer_again(&offer, &mut inputs, error).await?,
+                Offered::Lost(error) => {
+                    let again =
+                        self.offer_again(&offer, &mut inputs, error, sent && direct.is_some());
+                    again.await?
+                }
             }
             accepted = true;
             break;
@@ -671,12 +734,13 @@ impl Reactor {
         Ok(self.store().get(JOB, &first.id).await?.value.is_some())
     }
     /// Send jobs again whose commit got no answer. It succeeds when the store
-    /// has them.
+    /// has them. `direct` is true if the first commit had no queue.
     async fn offer_again(
         &self,
         offer: &Offer<'_>,
         inputs: &mut [Input],
         mut lost: anyhow::Error,
+        direct: bool,
     ) -> Result<()> {
         let again = async {
             for pause in LOST_ANSWER {
@@ -696,9 +760,11 @@ impl Reactor {
                         // The first commit can have arrived after the look, and
                         // its own jobs then fill the queue. If it did not, it
                         // cannot arrive any more, because the queue or the
-                        // document is no longer what it expects.
+                        // document is no longer what it expects. But a commit
+                        // without a queue can.
                         Err(error) => match self.has(offer.jobs).await {
                             Ok(true) => return Some(Ok(())),
+                            Ok(false) if direct => return None,
                             Ok(false) => return Some(Err(error)),
                             Err(error) => error,
                         },
@@ -719,6 +785,23 @@ impl Reactor {
         }
         Err(Unanswered::of(lost, offer.jobs.first().map(|job| &job.id)))
     }
+    /// Every new job of these documents changes their fence. It covers a pending
+    /// create on a previously unseen branch. The eraser reads it before it
+    /// checks the queues on all branches and looks for receipts.
+    async fn stage_admission(
+        &self,
+        documents: &BTreeSet<String>,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        self.stage_profile(batch).await?;
+        for id in documents {
+            ensure!(!self.store().is_purged(id).await?, Fault::purged(id));
+            batch
+                .guard(crate::PURGED, id, 0)
+                .put(crate::ADMISSIONS, id, json!(true));
+        }
+        Ok(())
+    }
     /// Send new jobs to the store.
     async fn offer(&self, offer: &Offer<'_>, inputs: &mut [Input]) -> Result<Offered> {
         let &Offer {
@@ -726,26 +809,27 @@ impl Reactor {
             index,
             grouped,
             affected,
+            direct,
         } = offer;
         let mut batch = Commit::default();
-        self.stage_profile(&mut batch).await?;
         if let Some((id, index)) = index {
             batch.guard(BATCH, id, 0).put(BATCH, id, json!(index));
         }
-        // This fence covers a pending create on a previously unseen branch.
-        // The eraser reads it before checking queues on all branches.
-        for id in affected {
-            ensure!(!self.store().is_purged(id).await?, Fault::purged(id));
-            batch
-                .guard(crate::PURGED, id, 0)
-                .put(crate::ADMISSIONS, id, json!(true));
-        }
+        self.stage_admission(affected, &mut batch).await?;
         let mut queues = BTreeMap::new();
         for key in grouped.keys() {
             let (rev, current) = self.record::<Queue>(QUEUE, key).await?;
             queues.insert(key.clone(), (rev, current.unwrap_or_default()));
         }
-        let newest = self.follow_queues(inputs, &queues).await?;
+        // The jobs that wait now came after the attempt to run this one, and
+        // follow its time. In front of all of them, it cannot wait for a job
+        // that waits for it.
+        let busy = queues.values().any(|(_, queue)| !queue.jobs.is_empty());
+        let first = direct.filter(|_| busy).and_then(Direct::newest);
+        let newest = match &first {
+            Some(newest) => newest.clone(),
+            None => self.follow_queues(inputs, &queues).await?,
+        };
         for (key, (rev, mut queue)) in queues {
             let additions = &grouped[&key];
             let (waiting, most) = (queue.jobs.len(), self.config().queue_capacity);
@@ -757,8 +841,13 @@ impl Reactor {
                     most
                 )
             );
-            queue.jobs.extend(additions.iter().cloned());
-            queue.newest = newest.get(&key).copied().or(queue.newest);
+            match first.is_some() {
+                true => additions
+                    .iter()
+                    .for_each(|id| queue.jobs.push_front(id.clone())),
+                false => queue.jobs.extend(additions.iter().cloned()),
+            }
+            queue.newest = newest.get(&key).copied().max(queue.newest);
             batch.guard(QUEUE, &key, rev).put(QUEUE, &key, json!(queue));
         }
         for (job, input) in jobs.iter().zip(inputs.iter()) {
@@ -906,8 +995,8 @@ impl Reactor {
         // The same job can be first on multiple queues. Recovery and
         // normal workers must avoid reducing it concurrently in one host.
         let _job = self.0.scheduler.job(&id).await;
-        let (mut job_revision, job) = self.record::<Job>(JOB, &id).await?;
-        let mut job = job.ok_or_else(raced)?;
+        let (revision, job) = self.record::<Job>(JOB, &id).await?;
+        let job = job.ok_or_else(raced)?;
         if job.status.finished() {
             return Err(raced().into());
         }
@@ -945,6 +1034,32 @@ impl Reactor {
         if let Some(job) = self.enter_job(&id).await? {
             let _ = watched.set(job);
         }
+        let begun = Begun {
+            job,
+            revision,
+            input: &input,
+            queues,
+        };
+        self.carry_out(key, turn, join, begun).await
+    }
+
+    /// Run a job and store its end. A job without a queue does not end if it
+    /// has to wait for something.
+    pub(crate) async fn carry_out(
+        &self,
+        key: &DocumentKey,
+        turn: tokio::sync::SemaphorePermit<'_>,
+        join: bool,
+        begun: Begun<'_>,
+    ) -> Result<Turn> {
+        let Begun {
+            mut job,
+            revision: mut job_revision,
+            input,
+            queues,
+        } = begun;
+        let id = job.id.clone();
+        let queued = job_revision > 0;
         let running = self.0.scheduler.run(&id);
         if job.status == JobStatus::Pending {
             job.status = JobStatus::Running;
@@ -957,7 +1072,10 @@ impl Reactor {
                     .put(JOB, &id, json!(job));
                 job_revision = self.store().commit(begin).await?.revisions[0];
             }
-            job.notify(self);
+            // The store has to know a job before anybody hears of it.
+            if queued {
+                job.notify(self);
+            }
         }
         // With several processes, the topic of the permissions does this.
         let receipt = input.creation.as_ref().and_then(|c| c.receipt.as_ref());
@@ -974,8 +1092,14 @@ impl Reactor {
         if let Some(answers) = &self.3 {
             answers.begin();
         }
-        let decided = self.execute_input(&input, &mut job, &mut batch, &mut made);
-        let decided = decided.await;
+        let decided = self.execute_input(input, &mut job, &mut batch, &mut made);
+        let decided = match queued {
+            true => decided.await,
+            false => match ph_rt::time::timeout(self.at_once_limit(), decided).await {
+                Ok(decided) => decided,
+                Err(_) => return Ok(Turn::Idle),
+            },
+        };
         // Whatever the job did without them does not count.
         if self.3.as_ref().is_some_and(|answers| answers.asks()) {
             return Ok(Turn::Asks);
@@ -1026,6 +1150,9 @@ impl Reactor {
                     Err(err) => err,
                 };
                 if job.retry(&err, self.config()) {
+                    if !queued {
+                        return Ok(Turn::Idle);
+                    }
                     return self
                         .postpone(&id, job, job_revision, started, worker.0)
                         .await;
@@ -1051,7 +1178,7 @@ impl Reactor {
             }
             Err(err) => {
                 if refusal::is_down(&err) {
-                    let others = queues.into_values().chain(input.successors);
+                    let others = queues.into_values().chain(input.successors.clone());
                     let unsure = Unsure {
                         id,
                         others: others.filter(|other| other != key).collect(),
@@ -1076,6 +1203,15 @@ impl Reactor {
         for target in wake {
             self.start(target);
         }
+        if !queued {
+            for status in [JobStatus::Pending, JobStatus::Running] {
+                self.emit(Event::Job {
+                    id: id.clone(),
+                    key: job.key(),
+                    status,
+                });
+            }
+        }
         self.observe(crate::Observation::Executed {
             id: &id,
             worker: worker.0,
@@ -1098,7 +1234,7 @@ impl Reactor {
             && self.projections_enabled()
             && let Err(err) = self.publish_committed(&id, turn).await
         {
-            if refusal::is_short(&err) || refusal::is_down(&err) {
+            if !queued || refusal::is_short(&err) || refusal::is_down(&err) {
                 let unsure = Unsure {
                     id,
                     others: vec![],
@@ -1106,7 +1242,11 @@ impl Reactor {
                 };
                 self.0.scheduler.unsure(key, unsure);
             }
-            return Err(err);
+            // The store has the job, so its caller must not send it again. The
+            // worker of the document publishes it.
+            if queued {
+                return Err(err);
+            }
         }
         Ok(Turn::Done)
     }
@@ -1197,10 +1337,15 @@ impl Reactor {
             queues,
         } = finished;
         let receipt = job.receipt(&batch)?;
-        batch
-            .guard(JOB, *id, *revision)
-            .forget(INPUT, *id)
-            .put(JOB, *id, receipt);
+        batch.guard(JOB, *id, *revision).put(JOB, *id, receipt);
+        if *revision == 0 {
+            let documents = queues.values().map(|key| key.document_id.clone());
+            self.stage_admission(&documents.collect(), &mut batch)
+                .await?;
+            let receipt = self.commit_heads(batch, &[]).await?;
+            return Ok((BTreeSet::new(), receipt.ordinals));
+        }
+        batch.forget(INPUT, *id);
         let raced = || raced(id);
         let mut wake = BTreeSet::new();
         // A new append during reduction changes the queue revision,

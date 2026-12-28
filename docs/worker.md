@@ -921,7 +921,7 @@ These numbers are from 2026-12-26 on a Mac with an Apple processor and `workerd`
 | Signed edit | 2.5 ms for half of them, 3.5 ms for 95% |
 | Query of one document | 0.6 ms and 0.8 ms |
 | Memory of the program | 17 MB after the very first start, 17.5 MB after 1,000 edits. After a later start 9 MB, and 15.4 MB with 20,000 protected documents |
-| Rows of the database for one edit, with the work after it | 24 written and 51 read, and 2 changes of the alarm |
+| Rows of the database for one edit, with the work after it | 16 written and 41 read, and 2 changes of the alarm. If the client gets the ID of the job and does not wait for its end, 24 and 48 |
 | Rows of the database for one open subscription | None, or 1 when it opens and 1 when it ends if it is larger than 16 KB |
 | Upload and download of 90 MB | The memory of the program grows by 0.1 MB |
 | Rows of the database for one file | Reservation: 8 written and 8 read. Upload: 14 and 20. Download: 2 and 16 |

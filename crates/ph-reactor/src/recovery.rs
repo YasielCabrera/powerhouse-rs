@@ -138,9 +138,13 @@ impl Reactor {
             self.pause_queue();
             return Ok(0);
         }
+        let writable = || self.store().writable();
+        self.0.scheduler.direct_ended(writable).await;
         let mut recovery = Recovery::default();
         while !self.recover_page(&mut recovery, PAGE, &|| false).await? {}
         self.pause_queue();
+        // One can have begun meanwhile.
+        self.0.scheduler.direct_ended(writable).await;
         Ok(recovery.count)
     }
     /// A document whose job cannot run keeps its queue, and the others go on.
