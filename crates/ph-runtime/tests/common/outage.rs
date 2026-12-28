@@ -25,6 +25,10 @@ pub struct Outage<S = MemoryStore> {
     /// The next commit to this namespace reaches the database, and its answer
     /// is lost.
     pub silent: Mutex<Option<&'static str>>,
+    /// So many reads of a record in the namespace do not reach the database.
+    pub unread: Mutex<(&'static str, usize)>,
+    /// So many commits to the namespace do not reach it.
+    pub unwritten: Mutex<(&'static str, usize)>,
     /// Milliseconds that a commit to the namespace `slow` needs to get there.
     pub delay: AtomicU64,
     /// How many commits this process sent.
@@ -50,6 +54,8 @@ impl<S: Store> Outage<S> {
             broken: Default::default(),
             fenced: Default::default(),
             silent: Default::default(),
+            unread: Default::default(),
+            unwritten: Default::default(),
             delay: Default::default(),
             commits: Default::default(),
             reads: Default::default(),
@@ -62,6 +68,17 @@ impl<S: Store> Outage<S> {
     }
     pub fn is_silent(&self, namespace: Option<&str>) -> bool {
         *self.silent.lock().unwrap() == namespace
+    }
+    fn fail<'a>(
+        failing: &Mutex<(&'static str, usize)>,
+        mut names: impl Iterator<Item = &'a str>,
+    ) -> Result<()> {
+        let (name, left) = &mut *failing.lock().unwrap();
+        if *left == 0 || !names.any(|other| other == *name) {
+            return Ok(());
+        }
+        *left -= 1;
+        Err(StoreError::Backend("connection reset".into()))
     }
     fn connect(&self) -> Result<&S> {
         if self.down.load(SeqCst) {
@@ -89,6 +106,7 @@ impl<S: Store> AtOnce for Outage<S> {
     fn lookup_now(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         let inner = self.connect()?.at_once();
         let inner = inner.expect("a store in this process");
+        Self::fail(&self.unread, [namespace].into_iter())?;
         inner.lookup_now(namespace, keys)
     }
     fn scan_now(
@@ -120,6 +138,7 @@ impl<S: Store> Store for Outage<S> {
     }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
         self.reads.fetch_add(1, SeqCst);
+        Self::fail(&self.unread, [namespace].into_iter())?;
         self.connect()?.get(namespace, key).await
     }
     async fn scan(
@@ -157,6 +176,8 @@ impl<S: Store> Store for Outage<S> {
     }
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
         self.commits.fetch_add(1, SeqCst);
+        let names = batch.changes.iter().map(|(name, ..)| name.as_str());
+        Self::fail(&self.unwritten, names)?;
         if batch.changes.iter().any(|(name, ..)| name == "slow") {
             let delay = self.delay.load(SeqCst);
             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;

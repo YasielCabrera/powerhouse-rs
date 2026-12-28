@@ -255,7 +255,7 @@ impl Job {
     }
 }
 
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+pub(crate) const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 fn now_ms() -> i64 {
     ph_rt::time::SystemTime::now()
@@ -659,6 +659,7 @@ impl Reactor {
     }
     async fn run_turns(&self, key: &DocumentKey, asks: bool) -> Result<(usize, Option<Duration>)> {
         self.verify_profile().await?;
+        self.report_unsure(key).await?;
         let answers = self.3.clone().unwrap_or_default();
         let mut place = None;
         let mut count = 0;
@@ -896,7 +897,13 @@ impl Reactor {
                 self.store_finished(&finished, &job, Commit::default())
                     .await?
             }
-            stored => stored?,
+            Err(err) => {
+                if is_outage(&err) {
+                    self.0.scheduler.unsure(key, &id);
+                }
+                return Err(err);
+            }
+            Ok(stored) => stored,
         };
         if let Some(document) = &created {
             self.adopt_creation(document).await;
@@ -930,9 +937,39 @@ impl Reactor {
         }
         job.notify(self);
         if job.status.written() && self.projections_enabled() {
-            self.publish_committed(&id, turn).await?;
+            if let Err(err) = self.publish_committed(&id, turn).await {
+                if refusal::is_short(&err) {
+                    self.0.scheduler.unsure(key, &id);
+                }
+                return Err(err);
+            }
         }
         Ok(Turn::Done)
+    }
+
+    /// Go on with the jobs of this document whose last commit had no answer.
+    /// They can have left the queue already, so nobody else looks at them.
+    async fn report_unsure(&self, key: &DocumentKey) -> Result<()> {
+        while let Some(id) = self.0.scheduler.next_unsure(key) {
+            let (_, job) = self.record::<Job>(JOB, &id).await?;
+            match job {
+                Some(job) if job.status == JobStatus::WriteReady => {
+                    if self.projections_enabled() {
+                        self.publish_unfinished(&id).await?;
+                    }
+                }
+                // The commit reached the store, and nobody heard of it.
+                Some(job) if job.status.finished() => {
+                    job.notify(self);
+                    if job.status == JobStatus::ReadReady {
+                        self.emit(Event::Missed);
+                    }
+                }
+                _ => {}
+            }
+            self.0.scheduler.sure(key, &id);
+        }
+        Ok(())
     }
 
     /// Fail a job that did not end, without running it. It is the first of its

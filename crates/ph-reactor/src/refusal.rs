@@ -25,6 +25,13 @@ pub fn is_outage(error: &anyhow::Error) -> bool {
 pub(crate) fn is_passing(error: &anyhow::Error) -> bool {
     is_outage(error) || Fault::REACTOR_BUSY.caused(error)
 }
+/// Whether the same work can succeed soon, and nobody has to act first.
+pub(crate) fn is_short(error: &anyhow::Error) -> bool {
+    let store = error.downcast_ref::<StoreError>();
+    store.is_some_and(|error| matches!(error, StoreError::Backend(_) | StoreError::Conflict(_)))
+        || crate::distant::is_away(error)
+        || Fault::REACTOR_BUSY.caused(error)
+}
 /// Whether the store refused the data itself.
 pub(crate) fn is_refused(error: &anyhow::Error) -> bool {
     error.is::<StoreError>() && !is_outage(error)
