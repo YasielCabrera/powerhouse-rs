@@ -69,6 +69,11 @@ type Session = {
   modelGraphs?: boolean;
   indexDrives?: boolean;
 };
+/** What installed packages add. */
+type Packages = {
+  scalars: Parameters<GraphQLManager["init"]>[3];
+  subgraphs: Parameters<GraphQLManager["registerSubgraphInstance"]>[0][];
+};
 const DOCUMENT_DRIVE = "powerhouse/document-drive";
 async function build(
   scheme: ChannelScheme,
@@ -235,6 +240,7 @@ export async function startServer(
   session?: Session,
   manifests: Manifests = [],
   indexDrives?: boolean,
+  packages?: Packages,
 ) {
   // Apollo Gateway otherwise enables environment detection and metrics export.
   process.env.APOLLO_TELEMETRY_DISABLED = "true";
@@ -356,7 +362,12 @@ export async function startServer(
     await manager.init(
       [ReactorSubgraph],
       authService ? createAuthFetchMiddleware(authService) : undefined,
+      undefined,
+      packages?.scalars,
     );
+    for (const subgraph of packages?.subgraphs ?? [])
+      await manager.registerSubgraphInstance(subgraph, "graphql");
+    if (packages) await manager.updateRouter();
     const drive = await (await write.createEmpty(driveType)).document();
     const driveId = drive.header.id;
     const url = "http://127.0.0.1:" + port + "/graphql/r";

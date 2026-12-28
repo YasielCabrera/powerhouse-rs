@@ -181,7 +181,7 @@ pub(super) fn state_declarations(prefix: &str, spec: &Value) -> Result<Projectio
     project_for(prefix, spec, false)
 }
 
-pub(super) fn scalar_catalog() -> BTreeSet<String> {
+pub(crate) fn scalar_catalog() -> BTreeSet<String> {
     CATALOG.split_whitespace().map(str::to_owned).collect()
 }
 

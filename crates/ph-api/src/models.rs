@@ -13,6 +13,7 @@ use ph_model::Model;
 use ph_reactor::{Action, Creation, DocumentKey};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+pub(crate) use types::scalar_catalog;
 
 pub struct ModelGraph {
     model: Model,
@@ -70,7 +71,7 @@ pub(crate) fn document_types(registry: &ph_model::Registry) -> Result<DocumentTy
         type SignerUser {{ address: String! chainId: Int! networkId: String! }}
     "#
     );
-    let mut scalars = types::scalar_catalog();
+    let mut scalars = scalar_catalog();
     let mut abstracts = Abstracts::new();
     for model in registry.registered() {
         if registry.latest(model.id()).map(Model::version) != Some(model.version()) {

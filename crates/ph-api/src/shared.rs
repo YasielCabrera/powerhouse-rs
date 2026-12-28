@@ -3,7 +3,9 @@
 //! server without packages serves the same schema as before.
 use crate::{
     FieldRequest, RequestContext, Subgraph,
-    models::{DocumentTypes, concrete_type, document_types},
+    engine::label,
+    models::{DocumentTypes, concrete_type, document_types, scalar_catalog},
+    scalars::Owners,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use apollo_compiler::ast::{Definition, Document};
@@ -31,6 +33,14 @@ fn printed(sdl: String) -> Result<Vec<Definition>> {
     Document::parse(sdl, "shared.graphql")
         .map(|document| document.definitions)
         .map_err(|e| anyhow!("{}", e.errors))
+}
+/// The definitions that `sdl` does not have itself.
+pub(crate) fn missing(shared: &str, sdl: &str) -> Result<String> {
+    let own = definitions(sdl)?.into_iter().filter(|def| !def.extend);
+    let own: BTreeSet<_> = own.map(|def| def.name.node.to_string()).collect();
+    let new = |def: &Definition| def.name().is_none_or(|name| !own.contains(name.as_str()));
+    let shared = printed(shared.to_owned())?.into_iter().filter(new);
+    Ok(shared.map(|def| format!("{def}\n")).collect())
 }
 fn is_scalar(def: &TypeDefinition) -> bool {
     matches!(def.kind, TypeKind::Scalar)
@@ -94,9 +104,45 @@ pub(crate) fn custom_fields(types: &str, graph: &dyn Subgraph) -> Result<Vec<Str
 pub(crate) struct Shared {
     known: BTreeMap<String, TypeDefinition>,
     printed: Vec<Definition>,
+    /// The scalars that packages export.
+    scalars: BTreeSet<String>,
     types: Arc<DocumentTypes>,
 }
 impl Shared {
+    /// Let the schemas of packages name these scalars. The first subgraph in
+    /// the order of their names decides about a name.
+    pub fn admit(&mut self, graphs: &[Arc<dyn Subgraph>]) -> Result<Owners> {
+        let reserved = scalar_catalog();
+        let mut owners = Owners::new();
+        for graph in graphs {
+            for def in printed(graph.sdl().to_owned())? {
+                let Some(name) = def.name().map(ToString::to_string) else {
+                    continue;
+                };
+                let refuse = |reason: &str| {
+                    let graph = label(graph.as_ref());
+                    tracing::warn!("the scalar {name} of {graph} is not used: {reason}");
+                };
+                let known = self.known.get(&name);
+                if is_builtin(&name) || reserved.contains(&name) {
+                    refuse("this server has a scalar of that name");
+                } else if known.is_some_and(|def| !is_scalar(def)) {
+                    refuse("an installed model has a type of that name");
+                } else if let Some(other) = owners.get(&name) {
+                    refuse(&format!("{} has it already", label(other.as_ref())));
+                } else {
+                    self.printed.retain(|other| other.name() != def.name());
+                    let own = definitions(&def.to_string())?;
+                    self.known
+                        .extend(own.into_iter().map(|def| (name.clone(), def)));
+                    self.printed.push(def);
+                    owners.insert(name, graph.clone());
+                }
+            }
+        }
+        self.scalars = owners.keys().cloned().collect();
+        Ok(owners)
+    }
     pub fn new(registry: &ph_model::Registry) -> Result<Self> {
         let types = document_types(registry)?;
         Ok(Self {
@@ -105,6 +151,7 @@ impl Shared {
                 .map(|def| (def.name.node.to_string(), def))
                 .collect(),
             printed: printed(types.sdl.clone())?,
+            scalars: BTreeSet::new(),
             types: Arc::new(types),
         })
     }
@@ -154,12 +201,14 @@ impl Shared {
                 (None, Some(name)) => (name, false),
                 (None, None) => break,
             };
-            if defined.contains(name.as_str()) || is_builtin(&name) {
+            // Whoever repeats a scalar gets its description too.
+            let own = defined.contains(name.as_str()) && !self.scalars.contains(&name);
+            if own || is_builtin(&name) {
                 continue;
             }
             let Some(def) = self.known.get(&name) else {
                 bail!(
-                    "subgraph {route} uses the type {name}, but neither its schema nor an installed model defines it"
+                    "subgraph {route} uses the type {name}, but neither its schema nor an installed model or package defines it"
                 );
             };
             if value && matches!(def.kind, TypeKind::Interface(_)) && expanded.insert(name.clone())

@@ -2,7 +2,8 @@
 //! resolves: the types of the result, and the operation of the client.
 use crate::{
     Subgraph,
-    arguments::{Inputs, named, substitute},
+    arguments::{Inputs, named},
+    scalars::{Given, substitute},
 };
 use async_graphql::{Name, dynamic::ResolverContext, indexmap::IndexMap};
 use async_graphql_parser::types::{
@@ -131,7 +132,7 @@ type Part<'a> = (&'a Field, BTreeSet<&'a str>);
 struct Around<'a, 'c> {
     ctx: &'a ResolverContext<'c>,
     inputs: &'a Inputs,
-    converts: &'a dyn Fn(&str) -> bool,
+    graph: &'a dyn Subgraph,
 }
 /// The object types of a schema, and those of each interface and union.
 #[derive(Default)]
@@ -187,13 +188,9 @@ impl Types {
         ctx: &ResolverContext<'_>,
         ty: &Type,
         inputs: &Inputs,
-        converts: &dyn Fn(&str) -> bool,
+        graph: &dyn Subgraph,
     ) -> (Value, Map<String, Value>) {
-        let around = Around {
-            ctx,
-            inputs,
-            converts,
-        };
+        let around = Around { ctx, inputs, graph };
         let (mut types, field) = (Map::new(), &ctx.item.node);
         let selection = self.select(&[named(ty)].into(), field, &around, &mut types);
         (selection, types)
@@ -271,8 +268,10 @@ impl Types {
                 }
             }
             let given = part.arguments.iter();
+            let env = ctx.query_env;
             let given = given.filter_map(|(name, value)| {
-                Some((name.node.clone(), substitute(ctx, &value.node)?))
+                let value = substitute(&env.operation.node, &env.variables, &value.node)?;
+                Some((name.node.clone(), value))
             });
             let given: IndexMap<Name, _> = given.collect();
             let mut result = json!({
@@ -283,8 +282,12 @@ impl Types {
             let inputs = around.inputs;
             result["arguments"] = match declared {
                 Some(declared) => {
-                    result["inputs"] = inputs.conversions(declared, around.converts);
-                    json!(inputs.object(declared, given.clone()).unwrap_or(given))
+                    let graph = around.graph;
+                    let converts = |leaf: &str| graph.converts(leaf);
+                    result["inputs"] = inputs.conversions(declared, &converts);
+                    let parsed = ctx.data_opt().map(|parsed| Given { parsed, graph });
+                    let read = inputs.object(declared, given.clone(), parsed.as_ref());
+                    json!(read.unwrap_or(given))
                 }
                 None => json!(given),
             };

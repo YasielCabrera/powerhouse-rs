@@ -14,6 +14,7 @@ mod models;
 mod packages;
 mod processors;
 mod resolvers;
+mod scalars;
 mod sharing;
 mod supervisor;
 mod support;

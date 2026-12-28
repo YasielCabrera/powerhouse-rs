@@ -508,6 +508,7 @@ if (profiles.has("interop")) {
     "reducer-cases.mjs",
     "reactor-api.mjs",
     "graphql-answers.mjs",
+    "package-answers.mjs",
     "document-changes.mjs",
     "clients.mjs",
     "drafts.mjs",

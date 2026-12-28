@@ -142,6 +142,7 @@ function choose(
     processor: "processors",
     plugin: "plugins",
     subgraph: "subgraphs",
+    scalars: "scalars",
     piece: "pieces",
     reactor: "reactor",
   }[kind];
@@ -391,6 +392,7 @@ async function addExtension(entry) {
     !selected ||
     ![
       "subgraph",
+      "scalars",
       "processor",
       "plugin",
       "job",

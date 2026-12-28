@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use futures::StreamExt;
-use ph_api::{Events, FieldRequest, OperationKind, Refusal, Subgraph};
+use ph_api::{Events, FieldRequest, OperationKind, Refusal, Scalars, Subgraph};
 use ph_processors::{FactoryHost, HandlerFailed};
 use ph_rt::{
     duty::{Budget, Changes, Duty, Next},
@@ -22,6 +22,8 @@ use tracing::Instrument;
 #[derive(Clone)]
 pub struct NodeGraph {
     attached: bool,
+    /// The entry with the scalars of its package.
+    scalars: bool,
     worker: Node,
     name: String,
     sdl: String,
@@ -38,9 +40,14 @@ impl NodeGraph {
         options: NodeOptions,
         setup: Option<ph_api::Host>,
     ) -> Result<Self> {
-        ensure!(entry.kind() == "subgraph", "expected a subgraph entry");
+        ensure!(
+            matches!(entry.kind(), "subgraph" | "scalars"),
+            "expected a subgraph entry"
+        );
+        let scalars = entry.kind() == "scalars";
         let worker = Node::open_with(entry, options, setup).await?;
-        Self::from_description(&worker, worker.description(), false)
+        let graph = Self::from_description(&worker, worker.description(), false)?;
+        Ok(Self { scalars, ..graph })
     }
     pub(crate) fn from_description(worker: &Node, d: &Value, attached: bool) -> Result<Self> {
         let name = d["name"]
@@ -56,6 +63,7 @@ impl NodeGraph {
         let leaves = serde_json::from_value(d["leaves"].clone()).unwrap_or_default();
         Ok(Self {
             attached,
+            scalars: false,
             worker: worker.clone(),
             name,
             sdl,
@@ -92,6 +100,9 @@ impl Subgraph for NodeGraph {
     }
     fn shared_types(&self) -> bool {
         true
+    }
+    fn scalars(&self) -> Option<&dyn Scalars> {
+        self.scalars.then_some(self as _)
     }
     fn custom_field(&self, parent: &str, field: &str) -> bool {
         self.fields.contains(&format!("{parent}.{field}"))
@@ -134,6 +145,28 @@ fn shown(error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<HandlerFailed>() {
         Ok(HandlerFailed(reason)) => Refusal::thrown(reason, Default::default()).into(),
         Err(error) => error,
+    }
+}
+#[async_trait]
+impl Scalars for NodeGraph {
+    async fn parse(
+        &self,
+        values: Vec<(String, Value)>,
+    ) -> Result<Vec<std::result::Result<Value, String>>> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "lowercase")]
+        enum Answer {
+            Value(Value),
+            Refused(String),
+        }
+        let request = json!({"method":"scalars","values":values});
+        let answers = self.worker.request(request, None, false).await;
+        let answers: Vec<Answer> = serde_json::from_value(answers.map_err(shown)?)?;
+        let answers = answers.into_iter().map(|answer| match answer {
+            Answer::Value(value) => Ok(value),
+            Answer::Refused(reason) => Err(reason),
+        });
+        Ok(answers.collect())
     }
 }
 pub struct NodeProcessor {

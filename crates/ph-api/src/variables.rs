@@ -1,12 +1,17 @@
 //! Variables as graphql-js checks them, before a resolver runs. async-graphql
 //! checks them where a query uses them, and accepts a missing one.
-use crate::http::large::Handover;
+use crate::{
+    http::large::Handover,
+    scalars::{Found, Owners, Uses},
+    weight::BAD_USER_INPUT,
+};
 use async_graphql::{
     Name, ServerError, Value, Variables,
     indexmap::IndexMap,
     registry::{MetaType, MetaTypeName, Registry},
 };
 use async_graphql_parser::types::OperationDefinition;
+use std::collections::BTreeSet;
 
 /// graphql-js stops after this many errors.
 pub(crate) const MAX_ERRORS: usize = 50;
@@ -19,15 +24,18 @@ pub(crate) fn check(
     variables: &Variables,
     registry: &Registry,
     handover: Option<&Handover>,
+    owners: &Owners,
+    uses: &Uses,
+    found: &mut Vec<Found>,
 ) -> Vec<ServerError> {
     let mut errors = vec![];
     for definition in &operation.variable_definitions {
         let (name, ty) = (&definition.node.name.node, &definition.node.var_type.node);
         let mut report = |reason: String| {
-            let text = shorten(format!("Variable \"${name}\" {reason}"), 2 * MAX_SHOWN);
+            let text = shorten(format!("Variable \"${name}\" {reason}"));
             errors.push(crate::weight::refusal(
                 text,
-                "BAD_USER_INPUT",
+                BAD_USER_INPUT,
                 Some(definition.pos),
             ));
         };
@@ -48,9 +56,24 @@ pub(crate) fn check(
                         .filter(|handover| handover.variable == name.as_str())
                         .map(|handover| handover.first),
                     faults: vec![],
+                    owners,
+                    own: uses.get(name),
+                    scalars: vec![],
                 };
                 input.value(&ty.to_string(), value);
                 input.faults.into_iter().for_each(&mut report);
+                found.extend(
+                    input
+                        .scalars
+                        .into_iter()
+                        .map(|(scalar, value, text)| Found {
+                            scalar,
+                            value,
+                            before: format!("Variable \"${name}\" {text}"),
+                            code: BAD_USER_INPUT,
+                            at: definition.pos,
+                        }),
+                );
             }
         }
         if errors.len() >= MAX_ERRORS {
@@ -69,6 +92,11 @@ struct Input<'a> {
     /// Where a piece of a push begins: its envelope, and the operation in it.
     first: Option<ph_sync::Place>,
     faults: Vec<String>,
+    owners: &'a Owners,
+    /// The scalars that only the code of a subgraph reads.
+    own: Option<&'a BTreeSet<String>>,
+    /// The values of package scalars, each with the begin of an error.
+    scalars: Vec<(String, serde_json::Value, String)>,
 }
 impl Input<'_> {
     /// The number of the first element of this list in the whole request.
@@ -93,13 +121,15 @@ impl Input<'_> {
     }
     fn refuse(&mut self, value: &Value, reason: String) {
         if self.faults.len() < MAX_ERRORS && !self.is_known() {
-            let at = match self.path.len() == self.root {
-                true => String::new(),
-                false => format!(" at \"{}\"", self.path),
-            };
-            let text = format!("got invalid value {}{at}; {reason}", shown(value));
-            self.faults.push(shorten(text, 2 * MAX_SHOWN));
+            self.faults.push(shorten(self.invalid(value) + &reason));
         }
+    }
+    fn invalid(&self, value: &Value) -> String {
+        let at = match self.path.len() == self.root {
+            true => String::new(),
+            false => format!(" at \"{}\"", self.path),
+        };
+        format!("got invalid value {}{at}; ", shown(value))
     }
     fn below(&mut self, step: &str, check: impl FnOnce(&mut Self)) {
         let length = self.path.len();
@@ -176,10 +206,22 @@ impl Input<'_> {
                     self.refuse(value, reason);
                 }
             }
+            _ if self.own.is_some_and(|own| own.contains(name)) => {}
             _ => {
-                if let Some(expected) = scalar(name, value) {
+                if name == "JSONObject" && !matches!(value, Value::Object(_)) {
+                    let reason = format!(
+                        "Expected type \"{name}\". {name} cannot represent non-object value: {}",
+                        text(value)
+                    );
+                    self.refuse(value, reason);
+                } else if let Some(expected) = scalar(name, value) {
                     let reason = format!("{name} cannot represent {expected}: {}", shown(value));
                     self.refuse(value, reason);
+                } else if self.owners.contains_key(name)
+                    && let Ok(json) = value.clone().into_json()
+                {
+                    let before = format!("{}Expected type \"{name}\". ", self.invalid(value));
+                    self.scalars.push((name.into(), json, before));
                 }
             }
         }
@@ -207,13 +249,16 @@ fn scalar(name: &str, value: &Value) -> Option<&'static str> {
             matches!(value, Value::String(_)) || number.is_some_and(|n| n.fract() == 0.0),
             "value",
         ),
-        "JSONObject" => (matches!(value, Value::Object(_)), "non-object value"),
         _ => return None,
     };
     (!accepted).then_some(reason)
 }
 
-fn shorten(mut text: String, limit: usize) -> String {
+/// Cut the text of an error.
+pub(crate) fn shorten(text: String) -> String {
+    cut(text, 2 * MAX_SHOWN)
+}
+fn cut(mut text: String, limit: usize) -> String {
     if text.len() > limit {
         text.truncate(text.floor_char_boundary(limit));
         text.push('…');
@@ -221,7 +266,23 @@ fn shorten(mut text: String, limit: usize) -> String {
     text
 }
 fn shown(value: &Value) -> String {
-    shorten(inspect(value, 0), MAX_SHOWN)
+    cut(inspect(value, 0), MAX_SHOWN)
+}
+/// A value as JavaScript puts it into a text.
+fn text(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::String(text) => text.clone(),
+        Value::Object(_) => "[object Object]".into(),
+        Value::List(items) => {
+            let items = items.iter().map(|item| match item {
+                Value::Null => String::new(),
+                item => text(item),
+            });
+            items.collect::<Vec<_>>().join(",")
+        }
+        value => value.to_string(),
+    }
 }
 /// A value as graphql-js shows it: only its outer part.
 fn inspect(value: &Value, depth: usize) -> String {

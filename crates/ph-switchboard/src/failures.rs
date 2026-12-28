@@ -37,12 +37,18 @@ impl Failures {
         tracing::error!("{omission}");
         self.omitted.add(omission);
     }
-    /// Leave out this subgraph, or stop with an error that names it.
-    pub fn leave_out(&self, package: &str, export: &str, error: anyhow::Error) -> Result<()> {
+    /// Leave out this subgraph or these scalars, or stop with an error that
+    /// names them.
+    pub fn leave_out(
+        &self,
+        package: &str,
+        (kind, export): (&str, &str),
+        error: anyhow::Error,
+    ) -> Result<()> {
         if self.strict {
-            return Err(error.context(format!("subgraph {export} of {package}")));
+            return Err(error.context(format!("{kind} {export} of {package}")));
         }
-        self.record(Omission::export(package, "subgraph", export, &error));
+        self.record(Omission::export(package, kind, export, &error));
         Ok(())
     }
     /// This server has nothing that could start the export.
@@ -72,7 +78,8 @@ impl Failures {
     }
     pub async fn close(&self, graph: &NodeGraph, error: anyhow::Error) -> Result<()> {
         let node = graph.node();
-        self.leave_out(node.package().unwrap_or_default(), node.export(), error)?;
+        let part = (node.kind(), node.export());
+        self.leave_out(node.package().unwrap_or_default(), part, error)?;
         if let Err(error) = graph.close().await {
             tracing::warn!("a subgraph that is left out did not stop: {error:#}");
         }

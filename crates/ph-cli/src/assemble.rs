@@ -484,6 +484,10 @@ impl Options {
                 continue;
             }
             let exports = host.inspect(&format!("./{}", item.path))?;
+            // Every export of the entry can be a scalar.
+            if item.kind == "scalars" {
+                continue;
+            }
             let root = item.export.split('.').next().context("missing export")?;
             ensure!(
                 exports.iter().any(|e| e.name == root),

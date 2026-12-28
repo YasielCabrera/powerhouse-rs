@@ -708,8 +708,8 @@ impl Installation {
             for export in started {
                 match export {
                     Export::Graph(_, Ok(graph)) => graphs.push(graph),
-                    Export::Graph(export, Err(e)) => {
-                        failures.leave_out(&package.name, &export, e)?;
+                    Export::Graph(part, Err(e)) => {
+                        failures.leave_out(&package.name, (&part.kind, &part.export), e)?;
                     }
                     Export::Processor(processor, timeout) => {
                         nodes.push(processor.node());

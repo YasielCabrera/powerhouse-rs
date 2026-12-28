@@ -39,5 +39,7 @@ pub(crate) const PART: &str = concat!(
     "\n",
     include_str!("../resolvers.mjs"),
     "\n",
+    include_str!("../scalars.mjs"),
+    "\n",
     include_str!("../extension.mjs"),
 );
