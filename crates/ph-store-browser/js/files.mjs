@@ -5,8 +5,8 @@
 import { IdbFs } from "@electric-sql/pglite";
 
 const MIB = 1024 * 1024;
-/** A smaller file stays one value, as in earlier releases. */
-export const splitAbove = 16 * MIB;
+/** A smaller file stays one value. */
+export const splitAbove = 2 * MIB;
 export const partSize = MIB;
 // An earlier release opens version 21 of the IndexedDB database. It cannot read
 // parts, so the first file in parts gives the database the next version.
@@ -15,25 +15,25 @@ const partKey = (path, index) => path + "\n" + String(index).padStart(6, "0");
 const partsOf = (path, from = 0) =>
   IDBKeyRange.bound(partKey(path, from), path + "\n~");
 
-// PGlite 0.3.15 looks for its connection under another name and leaves it open.
-// Until the worker ends, nobody could then delete or replace the database.
-export class BrowserFiles extends IdbFs {
-  async closeFs() {
-    this.pg.Module.FS.filesystems.IDBFS.dbs["/pglite/" + this.dataDir]?.close();
-    await super.closeFs();
-  }
-}
-
-// Writes all changed files in one IndexedDB transaction, or none of them.
-export class ProfileFiles extends BrowserFiles {
+// Writes all changed files in one IndexedDB transaction, or none of them. With
+// `onFault`, a failed write is the last one, and the owner has to open the
+// database again. Without it, the next write also has the changes of this one.
+export class ProfileFiles extends IdbFs {
   #open = false;
   // The files that the browser has in parts, by their path. Each one has its
-  // node in the memory, and the parts that changed since the last flush.
+  // node in the memory, and the parts that changed since the last flush. After
+  // a flush that failed, nobody knows its parts, so it is not `known`.
   #split = new Map();
   #hasLargeFile = false;
-  constructor(name, onFault = () => {}) {
+  constructor(name, onFault) {
     super(name);
     this.onFault = onFault;
+  }
+  // PGlite 0.3.15 looks for its connection under another name and leaves it
+  // open. Until the worker ends, nobody could then delete the database.
+  async closeFs() {
+    this.#connections["/pglite/" + this.dataDir]?.close();
+    await super.closeFs();
   }
   async initialSyncFs() {
     const { FS } = this.pg.Module;
@@ -137,7 +137,11 @@ export class ProfileFiles extends BrowserFiles {
       const size = contents?.byteLength ?? 0;
       let file = this.#split.get(path);
       if (file && file.node !== nodeOf(path)) {
-        files.delete(partsOf(path));
+        try {
+          files.delete(partsOf(path));
+        } catch (error) {
+          return written(error);
+        }
         this.#split.delete(path);
         file = undefined;
       }
@@ -150,7 +154,7 @@ export class ProfileFiles extends BrowserFiles {
       const count = Math.ceil(size / partSize);
       const all = () => Array.from({ length: count }, (_, index) => index);
       try {
-        for (const index of file?.changed ?? all()) {
+        for (const index of file?.known ? file.changed : all()) {
           if (index >= count) continue;
           const from = index * partSize;
           const part = contents.slice(from, from + partSize);
@@ -160,17 +164,26 @@ export class ProfileFiles extends BrowserFiles {
             written(request.error);
           };
         }
+        // A file can also become smaller.
+        files.delete(partsOf(path, count));
       } catch (error) {
         return written(error);
       }
-      // A file can also become smaller.
-      files.delete(partsOf(path, count));
-      this.#split.set(path, { node: nodeOf(path), changed: new Set() });
+      this.#remember(path, nodeOf(path));
       storeRemoteEntry(files, path, { ...rest, size }, written);
     };
     IDBFS.removeRemoteEntry = (files, path, done) => {
-      if (this.#split.delete(path)) files.delete(partsOf(path));
-      removeRemoteEntry(files, path, done);
+      try {
+        if (this.#split.has(path)) {
+          files.delete(partsOf(path));
+          // Without the node, its memory is free. The parts can still be there
+          // if this flush fails.
+          this.#split.set(path, { changed: new Set(), known: false });
+        }
+        removeRemoteEntry(files, path, done);
+      } catch (error) {
+        done(error);
+      }
     };
     IDBFS.loadRemoteEntry = (files, path, done) =>
       loadRemoteEntry(files, path, (error, entry) => {
@@ -200,10 +213,12 @@ export class ProfileFiles extends BrowserFiles {
       });
     IDBFS.storeLocalEntry = (path, { inParts, ...entry }, done) =>
       storeLocalEntry(path, entry, (error) => {
-        if (inParts && !error)
-          this.#split.set(path, { node: nodeOf(path), changed: new Set() });
+        if (inParts && !error) this.#remember(path, nodeOf(path));
         done(error);
       });
+  }
+  #remember(path, node) {
+    this.#split.set(path, { node, changed: new Set(), known: true });
   }
   // PGlite also writes while it opens. A file that is too large must become
   // smaller first, so nothing is written until the caller is ready.
@@ -220,16 +235,20 @@ export class ProfileFiles extends BrowserFiles {
       await super.syncToFs();
     } catch (cause) {
       const reason = [cause?.name, cause?.message].filter(Boolean).join(": ");
-      this.fault ??= new Error("StorageWriteFailed: " + reason, { cause });
-      this.onFault(this.fault);
-      throw this.fault;
+      const failure = new Error("StorageWriteFailed: " + reason, { cause });
+      for (const file of this.#split.values()) file.known = false;
+      if (this.onFault) {
+        this.fault ??= failure;
+        this.onFault(this.fault);
+      }
+      throw failure;
     }
   }
 }
 
 // PGlite has no autovacuum. Every commit replaces the record of a document,
 // so without this the old copies stay in the file until it reaches the limit.
-const cleaned = "ph_records,ph_events,ph_binary";
+const cleaned = "ph_records,ph_events";
 export async function reclaim(db) {
   const { rows } = await db.query(
     `SELECT greatest(pg_relation_size(oid),
