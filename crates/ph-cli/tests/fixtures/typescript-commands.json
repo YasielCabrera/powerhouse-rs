@@ -1,68 +1,759 @@
 {
   "ph-cli": {
-    "init": [],
-    "generate": [],
-    "generate all": [],
-    "generate document-model": [
-      "doc"
-    ],
-    "generate editor": [],
-    "generate app": [],
-    "generate processor": [],
-    "generate subgraph": [],
-    "generate piece": [],
-    "generate piece-action": [],
-    "generate piece-trigger": [],
-    "generate migration-file": [],
-    "generate connect-routes": [],
-    "generate desktop-shell": [],
-    "generate hosts": [],
-    "vetra": [],
-    "connect": [],
-    "connect studio": [],
-    "connect build": [],
-    "connect preview": [],
-    "connect config": [],
-    "build": [],
-    "publish": [],
-    "unpublish": [],
-    "access-token": [],
-    "registry-login": [],
-    "inspect": [
-      "is"
-    ],
-    "keyframes": [],
-    "list": [
-      "l"
-    ],
-    "mcp": [],
-    "migrate": [],
-    "model": [],
-    "model check": [],
-    "model inspect": [],
-    "switchboard": [
-      "reactor"
-    ],
-    "login": [],
-    "logout": [],
-    "install": [
-      "add",
-      "i"
-    ],
-    "uninstall": [
-      "remove"
-    ],
-    "run": [],
-    "host": [],
-    "host check": [],
-    "host export": []
+    "init": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--package-manager": { "short": "-p", "defaults": ["optional"] },
+        "--tag": { "short": "-t", "defaults": ["optional"] },
+        "--version": { "short": "-v", "defaults": ["optional"] },
+        "--remote-drive": { "short": "-r", "defaults": ["optional"] },
+        "--clone": { "short": null, "defaults": ["optional"] },
+        "--npm": { "short": null, "defaults": ["optional"] },
+        "--pnpm": { "short": null, "defaults": ["optional"] },
+        "--yarn": { "short": null, "defaults": ["optional"] },
+        "--bun": { "short": null, "defaults": ["optional"] },
+        "--dev": { "short": "-d", "defaults": ["optional"] },
+        "--staging": { "short": "-s", "defaults": ["optional"] },
+        "--rc": { "short": null, "defaults": ["optional"] },
+        "--next": { "short": null, "defaults": ["optional"] },
+        "--uniform-runners": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate": {
+      "aliases": [],
+      "options": {}
+    },
+    "generate all": {
+      "aliases": [],
+      "options": {
+        "--extract": { "short": "-x", "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate document-model": {
+      "aliases": ["doc"],
+      "options": {
+        "--document": { "short": "-d", "defaults": ["optional"] },
+        "--dir": { "short": null, "defaults": ["optional"] },
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--id": { "short": null, "defaults": ["optional"] },
+        "--extension": { "short": null, "defaults": ["optional"] },
+        "--all": { "short": "-a", "defaults": ["optional"] },
+        "--extract": { "short": "-x", "defaults": ["optional"] },
+        "--force": { "short": "-f", "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate editor": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--document-type": { "short": "-t", "defaults": ["optional"] },
+        "--document": { "short": "-d", "defaults": ["optional"] },
+        "--dir": { "short": null, "defaults": ["optional"] },
+        "--all": { "short": "-a", "defaults": ["optional"] },
+        "--extract": { "short": "-x", "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate app": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--document-types": { "short": "-t", "defaults": ["[...optional]"] },
+        "--document": { "short": "-d", "defaults": ["optional"] },
+        "--dir": { "short": null, "defaults": ["optional"] },
+        "--disable-drag-and-drop": {
+          "short": null,
+          "defaults": ["default: false"]
+        },
+        "--all": { "short": "-a", "defaults": ["optional"] },
+        "--extract": { "short": "-x", "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate processor": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--type": { "short": null, "defaults": ["default: analytics"] },
+        "--document-types": { "short": "-t", "defaults": ["default: "] },
+        "--apps": {
+          "short": null,
+          "defaults": ["default: switchboard,connect"]
+        },
+        "--document": { "short": "-d", "defaults": ["optional"] },
+        "--dir": { "short": null, "defaults": ["optional"] },
+        "--all": { "short": "-a", "defaults": ["optional"] },
+        "--extract": { "short": "-x", "defaults": ["optional"] },
+        "--skip-install": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate subgraph": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--document": { "short": "-d", "defaults": ["optional"] },
+        "--dir": { "short": null, "defaults": ["optional"] },
+        "--all": { "short": "-a", "defaults": ["optional"] },
+        "--extract": { "short": "-x", "defaults": ["optional"] },
+        "--force": { "short": "-f", "defaults": ["optional"] },
+        "--skip-install": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate piece": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--id": { "short": null, "defaults": ["optional"] },
+        "--auth": { "short": null, "defaults": ["default: custom"] },
+        "--description": { "short": null, "defaults": ["optional"] },
+        "--dir": { "short": null, "defaults": ["optional"] },
+        "--all": { "short": "-a", "defaults": ["optional"] },
+        "--skip-install": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate piece-action": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--piece": { "short": "-p", "defaults": ["optional"] },
+        "--require-reactor": { "short": null, "defaults": ["optional"] },
+        "--default-timeout-seconds": {
+          "short": null,
+          "defaults": ["optional"]
+        },
+        "--default-max-attempts": { "short": null, "defaults": ["optional"] },
+        "--skip-install": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate piece-trigger": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--piece": { "short": "-p", "defaults": ["optional"] },
+        "--strategy": { "short": null, "defaults": ["default: polling"] },
+        "--require-reactor": { "short": null, "defaults": ["optional"] },
+        "--skip-install": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate migration-file": {
+      "aliases": [],
+      "options": {
+        "--path": { "short": "-p", "defaults": [] },
+        "--schema-file": { "short": null, "defaults": ["optional"] },
+        "--skip-install": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate connect-routes": {
+      "aliases": [],
+      "options": {
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate desktop-shell": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--identifier": { "short": "-i", "defaults": ["optional"] },
+        "--force": { "short": "-f", "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "generate hosts": {
+      "aliases": [],
+      "options": {
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "vetra": {
+      "aliases": [],
+      "options": {
+        "--switchboard-port": { "short": null, "defaults": ["optional"] },
+        "--connect-port": { "short": null, "defaults": ["optional"] },
+        "--remote-drive": { "short": null, "defaults": ["optional"] },
+        "--drives-public-base": { "short": null, "defaults": ["optional"] },
+        "--db-path": { "short": null, "defaults": ["optional"] },
+        "--renown-namespace": { "short": null, "defaults": ["optional"] },
+        "--base": { "short": null, "defaults": ["optional"] },
+        "--log-level": {
+          "short": null,
+          "defaults": ["env: PH_CONNECT_LOG_LEVEL", "default: info"]
+        },
+        "--packages": {
+          "short": null,
+          "defaults": ["env: PH_PACKAGES", "optional"]
+        },
+        "--local-package": {
+          "short": null,
+          "defaults": ["env: PH_LOCAL_PACKAGE", "optional"]
+        },
+        "--default-drives-url": { "short": null, "defaults": ["optional"] },
+        "--drive-preserve-strategy": {
+          "short": null,
+          "defaults": ["default: preserve-by-url-and-detach"]
+        },
+        "--host": { "short": null, "defaults": ["optional"] },
+        "--watch-timeout": { "short": null, "defaults": ["default: 300"] },
+        "--https-key-file": { "short": null, "defaults": ["optional"] },
+        "--https-cert-file": { "short": null, "defaults": ["optional"] },
+        "--remote-drives": { "short": null, "defaults": ["[...optional]"] },
+        "--watch": { "short": "-w", "defaults": ["default: false"] },
+        "--logs": { "short": null, "defaults": ["default: false"] },
+        "--restart": { "short": null, "defaults": ["default: false"] },
+        "--disable-connect": { "short": null, "defaults": ["default: false"] },
+        "--interactive": { "short": null, "defaults": ["default: false"] },
+        "--ignore-local": { "short": null, "defaults": ["optional"] },
+        "--force": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--open": { "short": null, "defaults": ["optional"] },
+        "--cors": { "short": null, "defaults": ["optional"] },
+        "--strictPort": { "short": null, "defaults": ["optional"] },
+        "--print-urls": { "short": null, "defaults": ["default: true"] },
+        "--bind-cli-shortcuts": {
+          "short": null,
+          "defaults": ["default: true"]
+        },
+        "--https": { "short": null, "defaults": ["optional"] },
+        "--dev": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "connect": {
+      "aliases": [],
+      "options": {}
+    },
+    "connect studio": {
+      "aliases": [],
+      "options": {
+        "--port": { "short": null, "defaults": ["default: 3000"] },
+        "--renown-namespace": { "short": null, "defaults": ["optional"] },
+        "--base": { "short": null, "defaults": ["optional"] },
+        "--log-level": {
+          "short": null,
+          "defaults": ["env: PH_CONNECT_LOG_LEVEL", "default: info"]
+        },
+        "--packages": {
+          "short": null,
+          "defaults": ["env: PH_PACKAGES", "optional"]
+        },
+        "--local-package": {
+          "short": null,
+          "defaults": ["env: PH_LOCAL_PACKAGE", "optional"]
+        },
+        "--default-drives-url": { "short": null, "defaults": ["optional"] },
+        "--drive-preserve-strategy": {
+          "short": null,
+          "defaults": ["default: preserve-by-url-and-detach"]
+        },
+        "--host": { "short": null, "defaults": ["optional"] },
+        "--watch-timeout": { "short": null, "defaults": ["default: 300"] },
+        "--ignore-local": { "short": null, "defaults": ["optional"] },
+        "--force": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--open": { "short": null, "defaults": ["optional"] },
+        "--cors": { "short": null, "defaults": ["optional"] },
+        "--strictPort": { "short": null, "defaults": ["optional"] },
+        "--print-urls": { "short": null, "defaults": ["default: true"] },
+        "--bind-cli-shortcuts": {
+          "short": null,
+          "defaults": ["default: true"]
+        },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "connect build": {
+      "aliases": [],
+      "options": {
+        "--outDir": {
+          "short": null,
+          "defaults": ["default: .ph/connect-build/dist/"]
+        },
+        "--json": { "short": null, "defaults": ["optional"] },
+        "--renown-url": { "short": null, "defaults": ["optional"] },
+        "--renown-network-id": { "short": null, "defaults": ["optional"] },
+        "--renown-chain-id": { "short": null, "defaults": ["optional"] },
+        "--renown-namespace": { "short": null, "defaults": ["optional"] },
+        "--renown-switchboard-url": { "short": null, "defaults": ["optional"] },
+        "--allow-add-drive": { "short": null, "defaults": ["optional"] },
+        "--external-packages": { "short": null, "defaults": ["optional"] },
+        "--workflows": { "short": null, "defaults": ["optional"] },
+        "--remote-drives-enabled": { "short": null, "defaults": ["optional"] },
+        "--remote-drives-allow-add": {
+          "short": null,
+          "defaults": ["optional"]
+        },
+        "--remote-drives-allow-delete": {
+          "short": null,
+          "defaults": ["optional"]
+        },
+        "--local-drives-enabled": { "short": null, "defaults": ["optional"] },
+        "--local-drives-allow-add": { "short": null, "defaults": ["optional"] },
+        "--local-drives-allow-delete": {
+          "short": null,
+          "defaults": ["optional"]
+        },
+        "--packages-registry": { "short": null, "defaults": ["optional"] },
+        "--app-name": { "short": null, "defaults": ["optional"] },
+        "--home-background": { "short": null, "defaults": ["optional"] },
+        "--sentry-dsn": { "short": null, "defaults": ["optional"] },
+        "--sentry-env": { "short": null, "defaults": ["optional"] },
+        "--sentry-tracing-enabled": { "short": null, "defaults": ["optional"] },
+        "--favicon": { "short": null, "defaults": ["optional"] },
+        "--base": { "short": null, "defaults": ["optional"] },
+        "--log-level": {
+          "short": null,
+          "defaults": ["env: PH_CONNECT_LOG_LEVEL", "default: info"]
+        },
+        "--packages": {
+          "short": null,
+          "defaults": ["env: PH_PACKAGES", "optional"]
+        },
+        "--local-package": {
+          "short": null,
+          "defaults": ["env: PH_LOCAL_PACKAGE", "optional"]
+        },
+        "--default-drives-url": { "short": null, "defaults": ["optional"] },
+        "--drive-preserve-strategy": {
+          "short": null,
+          "defaults": ["default: preserve-by-url-and-detach"]
+        },
+        "--dynamic-base": { "short": null, "defaults": ["optional"] },
+        "--ignore-type-errors": {
+          "short": null,
+          "defaults": ["default: false"]
+        },
+        "--ignore-local": { "short": null, "defaults": ["optional"] },
+        "--force": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "connect preview": {
+      "aliases": [],
+      "options": {
+        "--port": { "short": null, "defaults": ["default: 4173"] },
+        "--outDir": {
+          "short": null,
+          "defaults": ["default: .ph/connect-build/dist/"]
+        },
+        "--base": { "short": null, "defaults": ["optional"] },
+        "--log-level": {
+          "short": null,
+          "defaults": ["env: PH_CONNECT_LOG_LEVEL", "default: info"]
+        },
+        "--packages": {
+          "short": null,
+          "defaults": ["env: PH_PACKAGES", "optional"]
+        },
+        "--local-package": {
+          "short": null,
+          "defaults": ["env: PH_LOCAL_PACKAGE", "optional"]
+        },
+        "--default-drives-url": { "short": null, "defaults": ["optional"] },
+        "--drive-preserve-strategy": {
+          "short": null,
+          "defaults": ["default: preserve-by-url-and-detach"]
+        },
+        "--host": { "short": null, "defaults": ["optional"] },
+        "--watch-timeout": { "short": null, "defaults": ["default: 300"] },
+        "--ignore-local": { "short": null, "defaults": ["optional"] },
+        "--force": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--open": { "short": null, "defaults": ["optional"] },
+        "--cors": { "short": null, "defaults": ["optional"] },
+        "--strictPort": { "short": null, "defaults": ["optional"] },
+        "--print-urls": { "short": null, "defaults": ["default: true"] },
+        "--bind-cli-shortcuts": {
+          "short": null,
+          "defaults": ["default: true"]
+        },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "connect config": {
+      "aliases": [],
+      "options": {
+        "--get": { "short": null, "defaults": ["optional"] },
+        "--dist-dir": { "short": null, "defaults": ["optional"] },
+        "--json": { "short": null, "defaults": ["optional"] },
+        "--renown-url": { "short": null, "defaults": ["optional"] },
+        "--renown-network-id": { "short": null, "defaults": ["optional"] },
+        "--renown-chain-id": { "short": null, "defaults": ["optional"] },
+        "--renown-namespace": { "short": null, "defaults": ["optional"] },
+        "--renown-switchboard-url": { "short": null, "defaults": ["optional"] },
+        "--allow-add-drive": { "short": null, "defaults": ["optional"] },
+        "--external-packages": { "short": null, "defaults": ["optional"] },
+        "--workflows": { "short": null, "defaults": ["optional"] },
+        "--remote-drives-enabled": { "short": null, "defaults": ["optional"] },
+        "--remote-drives-allow-add": {
+          "short": null,
+          "defaults": ["optional"]
+        },
+        "--remote-drives-allow-delete": {
+          "short": null,
+          "defaults": ["optional"]
+        },
+        "--local-drives-enabled": { "short": null, "defaults": ["optional"] },
+        "--local-drives-allow-add": { "short": null, "defaults": ["optional"] },
+        "--local-drives-allow-delete": {
+          "short": null,
+          "defaults": ["optional"]
+        },
+        "--packages-registry": { "short": null, "defaults": ["optional"] },
+        "--app-name": { "short": null, "defaults": ["optional"] },
+        "--home-background": { "short": null, "defaults": ["optional"] },
+        "--sentry-dsn": { "short": null, "defaults": ["optional"] },
+        "--sentry-env": { "short": null, "defaults": ["optional"] },
+        "--sentry-tracing-enabled": { "short": null, "defaults": ["optional"] },
+        "--base": { "short": null, "defaults": ["optional"] },
+        "--log-level": {
+          "short": null,
+          "defaults": ["env: PH_CONNECT_LOG_LEVEL", "default: info"]
+        },
+        "--default-drives-url": { "short": null, "defaults": ["optional"] },
+        "--drive-preserve-strategy": {
+          "short": null,
+          "defaults": ["default: preserve-by-url-and-detach"]
+        },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "build": {
+      "aliases": [],
+      "options": {
+        "--out-dir": { "short": null, "defaults": ["default: dist"] },
+        "--no-shared-deps": { "short": null, "defaults": ["default: false"] },
+        "--ignore-type-errors": {
+          "short": null,
+          "defaults": ["default: false"]
+        },
+        "--release": { "short": null, "defaults": ["default: false"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "publish": {
+      "aliases": [],
+      "options": {
+        "--registry": { "short": null, "defaults": ["optional"] },
+        "--require-approval": { "short": null, "defaults": ["default: false"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "unpublish": {
+      "aliases": [],
+      "options": {
+        "--registry": { "short": null, "defaults": ["optional"] },
+        "--yes": { "short": "-y", "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "access-token": {
+      "aliases": [],
+      "options": {
+        "--expiry": { "short": null, "defaults": ["default: 7d"] },
+        "--audience": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "registry-login": {
+      "aliases": [],
+      "options": {
+        "--registry": { "short": null, "defaults": ["optional"] },
+        "--expiry": { "short": null, "defaults": ["default: 30d"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "inspect": {
+      "aliases": ["is"],
+      "options": {
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "keyframes": {
+      "aliases": [],
+      "options": {
+        "--url": { "short": null, "defaults": ["optional"] },
+        "--token": { "short": null, "defaults": ["optional"] },
+        "--yes": { "short": null, "defaults": ["optional"] },
+        "--json": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "list": {
+      "aliases": ["l"],
+      "options": {
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "mcp": {
+      "aliases": [],
+      "options": {
+        "--project-dir": { "short": null, "defaults": ["optional"] },
+        "--start-timeout": { "short": null, "defaults": ["default: 120"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "migrate": {
+      "aliases": [],
+      "options": {
+        "--version": { "short": "-v", "defaults": ["optional"] },
+        "--subgraph": { "short": null, "defaults": ["[...optional]"] },
+        "--document-model": { "short": null, "defaults": ["[...optional]"] },
+        "--force": { "short": "-f", "defaults": ["optional"] },
+        "--subgraphs": { "short": null, "defaults": ["optional"] },
+        "--strict-resolvers": { "short": null, "defaults": ["optional"] },
+        "--document-models": { "short": null, "defaults": ["optional"] },
+        "--rename-conflicting-types": {
+          "short": null,
+          "defaults": ["optional"]
+        },
+        "--dry-run": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "model": {
+      "aliases": [],
+      "options": {}
+    },
+    "model check": {
+      "aliases": [],
+      "options": {
+        "--release": { "short": null, "defaults": ["default: false"] },
+        "--prepack": { "short": null, "defaults": ["default: false"] },
+        "--json": { "short": null, "defaults": ["default: false"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "model inspect": {
+      "aliases": [],
+      "options": {
+        "--json": { "short": null, "defaults": ["default: false"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "switchboard": {
+      "aliases": ["reactor"],
+      "options": {
+        "--https-key-file": { "short": null, "defaults": ["optional"] },
+        "--https-cert-file": { "short": null, "defaults": ["optional"] },
+        "--remote-drives": { "short": null, "defaults": ["[...optional]"] },
+        "--packages": {
+          "short": null,
+          "defaults": ["env: PH_PACKAGES", "optional"]
+        },
+        "--port": { "short": null, "defaults": ["default: 4001"] },
+        "--base-path": { "short": null, "defaults": ["optional"] },
+        "--keypair-path": { "short": null, "defaults": ["optional"] },
+        "--vetra-drive-id": { "short": null, "defaults": ["default: vetra"] },
+        "--db-path": { "short": null, "defaults": ["optional"] },
+        "--https": { "short": null, "defaults": ["optional"] },
+        "--dev": { "short": null, "defaults": ["optional"] },
+        "--ignore-local": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--use-identity": { "short": null, "defaults": ["optional"] },
+        "--require-identity": { "short": null, "defaults": ["optional"] },
+        "--migrate": { "short": null, "defaults": ["optional"] },
+        "--migrate-status": { "short": null, "defaults": ["optional"] },
+        "--reset": { "short": null, "defaults": ["optional"] },
+        "--yes": { "short": "-y", "defaults": ["optional"] },
+        "--mcp": { "short": null, "defaults": ["default: true"] },
+        "--use-vetra-drive": { "short": null, "defaults": ["default: false"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "login": {
+      "aliases": [],
+      "options": {
+        "--renown-url": {
+          "short": null,
+          "defaults": [
+            "env: PH_CONNECT_RENOWN_URL",
+            "default: https://www.renown.id"
+          ]
+        },
+        "--timeout": { "short": null, "defaults": ["default: 300"] },
+        "--logout": { "short": null, "defaults": ["optional"] },
+        "--status": { "short": null, "defaults": ["optional"] },
+        "--show-did": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "logout": {
+      "aliases": [],
+      "options": {
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "install": {
+      "aliases": ["add", "i"],
+      "options": {
+        "--registry": { "short": null, "defaults": ["optional"] },
+        "--allow-build": { "short": null, "defaults": ["[...optional]"] },
+        "--package-manager": { "short": "-p", "defaults": ["optional"] },
+        "--local": { "short": null, "defaults": ["optional"] },
+        "--npm": { "short": null, "defaults": ["optional"] },
+        "--pnpm": { "short": null, "defaults": ["optional"] },
+        "--yarn": { "short": null, "defaults": ["optional"] },
+        "--bun": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "uninstall": {
+      "aliases": ["remove"],
+      "options": {
+        "--package-manager": { "short": "-p", "defaults": ["optional"] },
+        "--npm": { "short": null, "defaults": ["optional"] },
+        "--pnpm": { "short": null, "defaults": ["optional"] },
+        "--yarn": { "short": null, "defaults": ["optional"] },
+        "--bun": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "run": {
+      "aliases": [],
+      "options": {
+        "--explain": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--stop": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "host": {
+      "aliases": [],
+      "options": {}
+    },
+    "host check": {
+      "aliases": [],
+      "options": {
+        "--env": { "short": null, "defaults": ["optional"] },
+        "--verb": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "host export": {
+      "aliases": [],
+      "options": {
+        "--out": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    }
   },
   "ph-cmd": {
-    "init": [],
-    "use": [],
-    "update": [],
-    "self-update": [],
-    "setup-globals": [],
-    "use-local": []
+    "init": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--package-manager": { "short": "-p", "defaults": ["optional"] },
+        "--tag": { "short": "-t", "defaults": ["optional"] },
+        "--version": { "short": "-v", "defaults": ["optional"] },
+        "--remote-drive": { "short": "-r", "defaults": ["optional"] },
+        "--clone": { "short": null, "defaults": ["optional"] },
+        "--npm": { "short": null, "defaults": ["optional"] },
+        "--pnpm": { "short": null, "defaults": ["optional"] },
+        "--yarn": { "short": null, "defaults": ["optional"] },
+        "--bun": { "short": null, "defaults": ["optional"] },
+        "--dev": { "short": "-d", "defaults": ["optional"] },
+        "--staging": { "short": "-s", "defaults": ["optional"] },
+        "--rc": { "short": null, "defaults": ["optional"] },
+        "--next": { "short": null, "defaults": ["optional"] },
+        "--uniform-runners": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "use": {
+      "aliases": [],
+      "options": {
+        "--tag": { "short": "-t", "defaults": ["optional"] },
+        "--version": { "short": "-v", "defaults": ["optional"] },
+        "--skip-install": { "short": "-s", "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "update": {
+      "aliases": [],
+      "options": {
+        "--skip-install": { "short": "-s", "defaults": ["optional"] },
+        "--update-packages": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "self-update": {
+      "aliases": [],
+      "options": {
+        "--tag": { "short": "-t", "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "setup-globals": {
+      "aliases": [],
+      "options": {
+        "--name": { "short": "-n", "defaults": ["optional"] },
+        "--package-manager": { "short": "-p", "defaults": ["optional"] },
+        "--tag": { "short": "-t", "defaults": ["optional"] },
+        "--version": { "short": "-v", "defaults": ["optional"] },
+        "--remote-drive": { "short": "-r", "defaults": ["optional"] },
+        "--clone": { "short": null, "defaults": ["optional"] },
+        "--npm": { "short": null, "defaults": ["optional"] },
+        "--pnpm": { "short": null, "defaults": ["optional"] },
+        "--yarn": { "short": null, "defaults": ["optional"] },
+        "--bun": { "short": null, "defaults": ["optional"] },
+        "--dev": { "short": "-d", "defaults": ["optional"] },
+        "--staging": { "short": "-s", "defaults": ["optional"] },
+        "--rc": { "short": null, "defaults": ["optional"] },
+        "--next": { "short": null, "defaults": ["optional"] },
+        "--uniform-runners": { "short": null, "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    },
+    "use-local": {
+      "aliases": [],
+      "options": {
+        "--path": { "short": "-p", "defaults": ["optional"] },
+        "--skip-install": { "short": "-s", "defaults": ["optional"] },
+        "--debug": { "short": null, "defaults": ["optional"] },
+        "--help": { "short": "-h", "defaults": ["optional"] }
+      }
+    }
   }
 }
