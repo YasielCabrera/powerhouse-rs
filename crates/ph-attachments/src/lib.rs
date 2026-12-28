@@ -65,7 +65,7 @@ pub use ph_attachment_core::{
 /// another number.
 pub const ANONYMOUS_BYTES: u64 = 1024 * 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Pending {
     owner: Subject,
     reservation: Reservation,
@@ -75,6 +75,9 @@ struct Pending {
     /// need not name a document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     drive: Option<String>,
+    /// Until then somebody checks the file that came to the bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_until: Option<i64>,
 }
 /// How long a reservation lasts, by the clock of this server.
 struct TimeLeft {
@@ -242,6 +245,7 @@ impl Service {
             owner: user.clone(),
             direct,
             drive,
+            checked_until: None,
             reservation,
         };
         let id = &pending.reservation.reservation_id;

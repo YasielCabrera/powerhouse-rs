@@ -1,6 +1,8 @@
 //! Only reservation-scoped staging keys receive untrusted writes. A successful
 //! PUT has no Switchboard callback, so reads, retries and the background sweep
 //! settle reservations by validating the bytes before publishing metadata.
+//! One of them does it at a time. The bytes stay in the bucket: it knows their
+//! digest, or the server reads them once, and the bucket copies them.
 use super::{ACCESS, S3Config, SECRET, required};
 use crate::duty::{Page, earlier};
 use crate::{
@@ -9,15 +11,17 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::TryStreamExt;
 use hmac::{Hmac, Mac};
 use object_store::{
+    GetOptions, ObjectStore, ObjectStoreExt,
     aws::{AmazonS3, AmazonS3Builder},
     path::Path,
     prefix::PrefixStore,
     signer::Signer,
 };
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use ph_http::{Method, header};
+use ph_http::{Client, HeaderMap, HeaderName, Method, Request, StatusCode, header};
 use ph_store::Commit;
 use ph_wire::{millis_iso, parse_millis, timestamp};
 use serde_json::{Value, json};
@@ -26,6 +30,21 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use url::{Position, Url};
 
 const CHECKSUM: &str = "x-amz-checksum-sha256";
+const CHECKSUM_MODE: &str = "x-amz-checksum-mode";
+const COPY_SOURCE: &str = "x-amz-copy-source";
+const COPY_IF_MATCH: &str = "x-amz-copy-source-if-match";
+const METADATA: &str = "x-amz-metadata-directive";
+/// How long a request to the bucket can take. The copy of a large file needs
+/// some time.
+const PATIENCE: Duration = Duration::from_secs(300);
+/// How long an address is good that this server uses itself. The clocks of the
+/// server and of the bucket can differ so much.
+const OWN_TTL: Duration = Duration::from_secs(15 * 60);
+/// The attempts of a request, and the wait before the second one.
+const TRIES: u32 = 5;
+const PAUSE: Duration = Duration::from_millis(100);
+/// How long a reader waits for the check of somebody else.
+const WAIT: Duration = Duration::from_secs(30);
 const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -35,7 +54,24 @@ pub(crate) const CLEANUP: &str = "attachments.incoming";
 #[derive(Clone)]
 pub(crate) struct Direct {
     store: AmazonS3,
+    client: Arc<dyn Client>,
+    bucket: String,
     prefix: String,
+}
+/// A file in the bucket that nobody has checked.
+struct Arrived {
+    size: u64,
+    /// Changes with the bytes.
+    tag: String,
+    /// The digest that the bucket computed itself, if it does so.
+    sha256: Option<String>,
+}
+enum Copied {
+    Done,
+    /// The file is not the checked one any more.
+    Changed,
+    /// This provider does not copy with a condition.
+    Refused(StatusCode),
 }
 /// Sign an address that has the other parameters of AWS Signature Version 4
 /// again, with these headers next to its host.
@@ -95,11 +131,30 @@ fn unsigned(step: &'static str) -> Error {
     tracing::warn!("could not sign an address of S3 for the {step} of an attachment");
     Error::NoTarget(step)
 }
+/// The same for a request of this server to the bucket.
+fn failed(error: &anyhow::Error) -> anyhow::Error {
+    let status = error.downcast_ref::<ph_http::Error>();
+    let reason = match status {
+        Some(ph_http::Error::Timeout(_)) => "no answer in time",
+        Some(_) => "no connection",
+        None => "the request failed",
+    };
+    tracing::warn!("the bucket of the attachments failed: {reason}");
+    Error::NoStorage.into()
+}
 fn incoming(id: &str) -> String {
     format!("incoming/{id}")
 }
 
 impl Direct {
+    fn new(store: AmazonS3, bucket: &str, prefix: &str) -> Result<Self> {
+        Ok(Self {
+            store,
+            client: ph_http::open(ph_http::Options::within(PATIENCE))?,
+            bucket: bucket.into(),
+            prefix: prefix.into(),
+        })
+    }
     fn key(&self, path: &str) -> Path {
         Path::from(format!("{}/{}", self.prefix, path))
     }
@@ -136,9 +191,147 @@ impl Direct {
         headers: &BTreeMap<&str, String>,
     ) -> Result<Url> {
         let ttl = Duration::from_secs(ttl.into());
-        let url = self.store.signed_url(Method::PUT, key, ttl).await?;
+        self.signed(&Method::PUT, key, ttl, headers).await
+    }
+    async fn signed(
+        &self,
+        method: &Method,
+        key: &Path,
+        ttl: Duration,
+        headers: &BTreeMap<&str, String>,
+    ) -> Result<Url> {
+        let url = self.store.signed_url(method.clone(), key, ttl).await?;
         let credential = self.store.credentials().get_credential().await?;
-        sign(&Method::PUT, url, headers, &credential.secret_key)
+        sign(method, url, headers, &credential.secret_key)
+    }
+    /// The object store does not send these headers. Both requests can be
+    /// repeated without harm, and S3 asks for that when it is busy.
+    async fn send(
+        &self,
+        method: Method,
+        key: &Path,
+        headers: &BTreeMap<&str, String>,
+    ) -> Result<(StatusCode, HeaderMap)> {
+        let mut pause = PAUSE;
+        for attempt in 1.. {
+            let answer = self.send_once(method.clone(), key, headers).await;
+            let is_brief = match &answer {
+                Ok((status, _)) => {
+                    let busy = [StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS];
+                    let is_missing = *status == StatusCode::NOT_IMPLEMENTED;
+                    busy.contains(status) || status.is_server_error() && !is_missing
+                }
+                Err(error) => error.downcast_ref().is_some_and(ph_http::Error::is_outage),
+            };
+            if !is_brief || attempt >= TRIES {
+                return answer;
+            }
+            tokio::time::sleep(pause).await;
+            pause *= 3;
+        }
+        unreachable!("the last attempt returns")
+    }
+    async fn send_once(
+        &self,
+        method: Method,
+        key: &Path,
+        headers: &BTreeMap<&str, String>,
+    ) -> Result<(StatusCode, HeaderMap)> {
+        let url = self.signed(&method, key, OWN_TTL, headers).await?;
+        let is_copy = method == Method::PUT;
+        let mut request = Request::new(method, url);
+        for (name, value) in headers {
+            request = request.header(HeaderName::try_from(*name)?, value)?;
+        }
+        if is_copy {
+            // S3 wants the length of an empty body too.
+            request = request.header(header::CONTENT_LENGTH, "0")?;
+        }
+        let answer = self.client.send(request).await?;
+        let (mut status, headers) = (answer.status, answer.headers.clone());
+        if is_copy && status.is_success() {
+            // S3 answers before it copies, so a failure can come with status 200.
+            let text = answer.read(64 * 1024).await?;
+            if !String::from_utf8_lossy(&text).contains("CopyObjectResult") {
+                status = StatusCode::INTERNAL_SERVER_ERROR;
+            }
+        }
+        Ok((status, headers))
+    }
+    async fn arrived(&self, path: &str) -> Result<Option<Arrived>> {
+        let headers = BTreeMap::from([(CHECKSUM_MODE, "ENABLED".to_owned())]);
+        let answer = self.send(Method::HEAD, &self.key(path), &headers).await?;
+        let (status, headers) = answer;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        ensure!(status.is_success(), "HTTP {status}");
+        let field = |name: &str| headers.get(name)?.to_str().ok();
+        let size = field(header::CONTENT_LENGTH.as_str()).context("no size")?;
+        // The digest of a file in parts is not the one of its bytes.
+        let digest = field(CHECKSUM).and_then(|digest| STANDARD.decode(digest).ok());
+        Ok(Some(Arrived {
+            size: size.parse()?,
+            tag: field(header::ETAG.as_str()).context("no ETag")?.to_owned(),
+            sha256: digest.filter(|digest| digest.len() == 32).map(hex::encode),
+        }))
+    }
+    /// The digest of the bytes, or `None` if somebody replaced the file.
+    async fn digest(&self, path: &str, file: &Arrived) -> Result<Option<String>> {
+        let options = GetOptions::new().with_if_match(Some(file.tag.clone()));
+        let object = match self.store.get_opts(&self.key(path), options).await {
+            Err(
+                object_store::Error::NotFound { .. } | object_store::Error::Precondition { .. },
+            ) => {
+                return Ok(None);
+            }
+            object => object?,
+        };
+        let mut digest = Sha256::new();
+        let mut blocks = object.into_stream();
+        while let Some(block) = blocks.try_next().await? {
+            digest.update(&block);
+        }
+        Ok(Some(hex::encode(digest.finalize())))
+    }
+    /// The bucket copies the file, if it is still this one. A client can send
+    /// other bytes to its address at any moment. It could also have sent headers
+    /// that change what a browser makes of the file, so the copy gets its own.
+    async fn copy(&self, from: &str, file: &Arrived, header: &Header, to: &str) -> Result<Copied> {
+        let headers = BTreeMap::from([
+            (COPY_SOURCE, format!("/{}/{}", self.bucket, self.key(from))),
+            (COPY_IF_MATCH, file.tag.clone()),
+            (METADATA, "REPLACE".to_owned()),
+            (header::CONTENT_TYPE.as_str(), header.mime_type.clone()),
+        ]);
+        let (status, _) = self.send(Method::PUT, &self.key(to), &headers).await?;
+        match status {
+            StatusCode::NOT_FOUND | StatusCode::PRECONDITION_FAILED => return Ok(Copied::Changed),
+            status if status.is_client_error() || status == StatusCode::NOT_IMPLEMENTED => {
+                return Ok(Copied::Refused(status));
+            }
+            status => ensure!(status.is_success(), "HTTP {status}"),
+        }
+        // Some provider could ignore the condition.
+        if self.has(to, file, header).await? {
+            return Ok(Copied::Done);
+        }
+        self.store.delete(&self.key(to)).await?;
+        Ok(Copied::Changed)
+    }
+    /// Whether the copy has the bytes of the file that somebody checked.
+    async fn has(&self, path: &str, file: &Arrived, header: &Header) -> Result<bool> {
+        let Some(copy) = self.arrived(path).await? else {
+            return Ok(false);
+        };
+        if copy.size != header.size_bytes {
+            return Ok(false);
+        }
+        if let Some(digest) = &copy.sha256 {
+            return Ok(*digest == header.hash);
+        }
+        // With some keys of the provider, equal files have different tags.
+        Ok(copy.tag == file.tag || self.digest(path, &copy).await?.as_ref() == Some(&header.hash))
     }
     pub(crate) async fn download(&self, path: &str, ttl: u64) -> Result<Value> {
         let expires = millis_iso(parse_millis(&timestamp())? + i64::try_from(ttl)? * 1000)?;
@@ -172,31 +365,116 @@ impl Service {
             .with_endpoint(endpoint.as_str().trim_end_matches('/'))
             .build()
             .map_err(|_| anyhow::anyhow!("could not initialize S3 storage"))?;
-        let prefix = config.prefix.clone();
-        let objects = PrefixStore::new(store.clone(), prefix.as_str());
+        Self::in_bucket(reactor, store, bucket, &config.prefix)
+    }
+    fn in_bucket(
+        reactor: ph_sdk::Reactor,
+        store: AmazonS3,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<Self> {
+        let objects = PrefixStore::new(store.clone(), prefix);
         let mut objects = Objects::new(Arc::new(objects));
         objects.names = Names::Nested;
         objects.bucket = true;
         let mut s = Self::over(reactor, Arc::new(objects));
-        s.direct = Some(Direct { store, prefix });
+        s.direct = Some(Direct::new(store, bucket, prefix)?);
         Ok(s)
     }
 
+    /// Check a file that came to the bucket and publish it. `None` if it is not
+    /// there, if it was wrong, or if somebody else checks it now.
     pub(crate) async fn finish_direct(
         &self,
         pending: &Pending,
         revision: u64,
     ) -> Result<Option<Header>> {
+        let direct = self.direct.as_ref().context("no bucket")?;
+        let size = pending.reservation.options.size_bytes;
+        ensure!(
+            size.context("missing S3 upload size")? <= self.max_bytes,
+            Error::TooLarge
+        );
+        if pending.is_checked(self.reactor.store().now_ms().await? as i64) {
+            return Ok(None);
+        }
+        let path = incoming(&pending.reservation.reservation_id);
+        let file = direct
+            .arrived(&path)
+            .await
+            .map_err(|error| failed(&error))?;
+        let Some(file) = file else {
+            return Ok(None);
+        };
+        let (service, mut pending) = (self.clone(), pending.clone());
+        // A caller that goes away must not leave the lease behind.
+        let work = async move {
+            let Some(revision) = service.begin_check(&mut pending, revision).await? else {
+                return Ok(None);
+            };
+            let settled = service.settle_direct(&pending, revision, &file).await;
+            if !matches!(settled, Ok(Some(_))) {
+                service.end_check(&mut pending, revision).await;
+            }
+            settled
+        };
+        ph_rt::spawn(work).await.context("the check stopped")?
+    }
+    /// The file after the check of somebody else, or `None` if that takes long
+    /// or did not find the announced file.
+    pub(crate) async fn await_check(&self, id: &str, hash: &str) -> Result<Option<Header>> {
+        let store = self.reactor.store();
+        let start = tokio::time::Instant::now();
+        while start.elapsed() < WAIT {
+            let record = store.get(RESERVATION, id).await?.value;
+            let now = store.now_ms().await? as i64;
+            let pending = record.map(serde_json::from_value::<Pending>).transpose()?;
+            if pending.is_none_or(|pending| !pending.is_checked(now)) {
+                let header = store.get(HEADER, hash).await?.value;
+                let header = header.map(serde_json::from_value::<Header>).transpose()?;
+                return Ok(header.filter(|header| header.status == Status::Available));
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
+        Ok(None)
+    }
+    /// Take the lease of a reservation. Returns its new revision.
+    async fn begin_check(&self, pending: &mut Pending, revision: u64) -> Result<Option<u64>> {
+        let size = pending.reservation.options.size_bytes.unwrap_or(0);
+        // A copy has time to end, and a file can come at 1 MB for each second.
+        let time = PATIENCE.as_millis() as i64 + i64::try_from(size / 1000)?;
+        let now = self.reactor.store().now_ms().await? as i64;
+        pending.checked_until = Some(now + time);
+        self.save_check(pending, revision).await
+    }
+    /// The next look at the upload begins again.
+    async fn end_check(&self, pending: &mut Pending, revision: u64) {
+        pending.checked_until = None;
+        if let Err(error) = self.save_check(pending, revision).await {
+            tracing::debug!("the lease of an upload stays: {error:#}");
+        }
+    }
+    async fn save_check(&self, pending: &Pending, revision: u64) -> Result<Option<u64>> {
+        let mut batch = Commit::default();
+        batch.guard(RESERVATION, &pending.reservation.reservation_id, revision);
+        pending.save(&mut batch);
+        match self.reactor.store().commit(batch).await {
+            Err(error) if error.is_conflict() => Ok(None),
+            receipt => Ok(receipt?.revisions.first().copied()),
+        }
+    }
+    async fn settle_direct(
+        &self,
+        pending: &Pending,
+        revision: u64,
+        file: &Arrived,
+    ) -> Result<Option<Header>> {
         let r = &pending.reservation;
         let kind = &r.options;
         let hash = kind.client_hash.as_deref().context("missing S3 checksum")?;
         let size = kind.size_bytes.context("missing S3 upload size")?;
-        ensure!(size <= self.max_bytes, Error::TooLarge);
         let id = &r.reservation_id;
         let path = incoming(id);
-        let Some(object) = self.blobs.open(&path, None).await? else {
-            return Ok(None);
-        };
         let header = Header {
             hash: hash.to_owned(),
             mime_type: kind.mime_type.clone(),
@@ -216,27 +494,30 @@ impl Service {
             let mut batch = Commit::default();
             batch.guard(RESERVATION, id, revision);
             pending.remove(&mut batch);
-            if let Err(e) = store.commit(batch).await
-                && !e.is_conflict()
-            {
-                return Err(e.into());
-            }
+            match store.commit(batch).await {
+                // Another check has the reservation now, and needs the file.
+                Err(e) if e.is_conflict() => return Ok(None),
+                result => result?,
+            };
             let _ = self.blobs.delete(&path).await;
             Ok(None)
         };
-        let name = match self.store_verified(&header, object).await {
-            Ok(name) => name,
+        let name = match self.keep_arrived(&header, &path, file).await {
+            Ok(Some(name)) => name,
+            Ok(None) => return Ok(None),
             Err(e) if e.is::<archive::IntegrityError>() => return refuse().await,
             Err(e) => return Err(e),
         };
         let result = match self.publish(pending, revision, header, &name).await {
             Ok(v) => Some(v.header),
-            Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::Missing)) => store
-                .get(HEADER, hash)
-                .await?
-                .value
-                .map(serde_json::from_value)
-                .transpose()?,
+            Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::Missing)) => {
+                if self.has_reservation(id).await? {
+                    // Another check has it now, and needs the file.
+                    return Ok(None);
+                }
+                let header = store.get(HEADER, hash).await?.value;
+                header.map(serde_json::from_value).transpose()?
+            }
             Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::StorageFull { .. })) => {
                 return refuse().await;
             }
@@ -244,6 +525,39 @@ impl Service {
         };
         let _ = self.blobs.delete(&path).await;
         Ok(result)
+    }
+    /// Check the file and give it its place. `None` if it changed meanwhile.
+    async fn keep_arrived(
+        &self,
+        header: &Header,
+        path: &str,
+        file: &Arrived,
+    ) -> Result<Option<String>> {
+        let direct = self.direct.as_ref().context("no bucket")?;
+        let wrong = archive::IntegrityError("the file is not the announced one");
+        ensure!(file.size == header.size_bytes, wrong);
+        let digest = match &file.sha256 {
+            Some(digest) => Some(digest.clone()),
+            None => direct.digest(path, file).await.map_err(|e| failed(&e))?,
+        };
+        let Some(digest) = digest else {
+            return Ok(None);
+        };
+        let wrong = archive::IntegrityError("the file is not the announced one");
+        ensure!(digest == header.hash, wrong);
+        let place = self.blobs.place(&header.hash).context("no place")?;
+        let copied = direct.copy(path, file, header, &place).await;
+        match copied.map_err(|error| failed(&error))? {
+            Copied::Done => Ok(Some(place)),
+            Copied::Changed => Ok(None),
+            Copied::Refused(status) => {
+                tracing::debug!(%status, "the bucket does not copy, so the file goes through here");
+                let Some(object) = self.blobs.open(path, None).await? else {
+                    return Ok(None);
+                };
+                self.store_verified(header, object).await.map(Some)
+            }
+        }
     }
 
     // A signed URL can be reused until expiry, including after cancellation
@@ -286,6 +600,8 @@ impl Service {
 }
 
 #[cfg(test)]
+mod arrivals;
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::Options;
@@ -300,10 +616,7 @@ mod tests {
             .with_endpoint(endpoint)
             .with_allow_http(true)
             .build()?;
-        Ok(Direct {
-            store,
-            prefix: "tenant/a_b.c~d".into(),
-        })
+        Direct::new(store, "files", "tenant/a_b.c~d")
     }
     fn parameter(url: &Url, name: &str) -> Option<String> {
         let mut pairs = url.query_pairs();
@@ -406,10 +719,7 @@ mod tests {
             .with_endpoint("https://s3.example.org")
             .with_credentials(Arc::new(NoCredentials))
             .build()?;
-        service.direct = Some(Direct {
-            store: store.clone(),
-            prefix: "tenant".into(),
-        });
+        service.direct = Some(Direct::new(store.clone(), "files", "tenant")?);
         let mut objects = Objects::new(Arc::new(store));
         objects.bucket = true;
         service.blobs = Arc::new(objects);

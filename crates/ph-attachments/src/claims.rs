@@ -167,11 +167,14 @@ impl Service {
                 let pending: Pending = serde_json::from_value(value)?;
                 checks += 1;
                 #[cfg(feature = "s3")]
-                if pending.direct
-                    && self.direct.is_some()
-                    && let Some(header) = self.finish_direct(&pending, record.revision).await?
-                {
-                    return Ok(Some(header));
+                if pending.direct && self.direct.is_some() {
+                    let mut header = self.finish_direct(&pending, record.revision).await?;
+                    if header.is_none() {
+                        header = self.await_check(id, hash).await?;
+                    }
+                    if header.is_some() {
+                        return Ok(header);
+                    }
                 }
                 if !expired && found.is_none() {
                     found = Some(pending.header(hash)?);
@@ -296,6 +299,10 @@ impl Service {
 }
 
 impl Pending {
+    #[cfg(feature = "s3")]
+    pub(crate) fn is_checked(&self, now: i64) -> bool {
+        self.checked_until.is_some_and(|until| until > now)
+    }
     fn header(&self, hash: &str) -> Result<Header> {
         let r = &self.reservation;
         let options = &r.options;
