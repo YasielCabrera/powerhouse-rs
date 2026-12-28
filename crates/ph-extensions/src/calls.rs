@@ -1,5 +1,5 @@
 //! What the code of a package asks the server during a request, and the answers.
-use crate::{PieceHost, RequestContext, Result, Value, json};
+use crate::{PieceHost, RequestContext, Result, Value, clients::pieces::ReactorError, json};
 use anyhow::{Context, ensure};
 use futures::{Stream, future::poll_fn, task::AtomicWaker};
 use ph_sdk::{ChangeFeed, ChangeSearch, DocumentChange};
@@ -62,6 +62,17 @@ impl<'a> Services<'a> {
         };
         let caller = self.caller.map(RequestContext::caller_access).transpose()?;
         Ok(json!({"settings":ctx.access_settings()?,"caller":caller}))
+    }
+    /// The error of a call whose answer is too large, if a plain one would let
+    /// a workflow step write again.
+    pub(crate) fn oversized(
+        &self,
+        method: &str,
+        args: &Value,
+        answer: &Result<Value>,
+    ) -> Option<ReactorError> {
+        let answer = answer.as_ref().ok().filter(|_| self.of_piece)?;
+        crate::clients::pieces::oversized(method, args, answer)
     }
     /// Run a service call with the rights of the request that it belongs to.
     pub async fn serve(

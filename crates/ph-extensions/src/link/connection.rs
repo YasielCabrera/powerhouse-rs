@@ -226,8 +226,14 @@ impl Connection {
         Ok(())
     }
     /// Answer a service call. An answer that does not fit becomes the error
-    /// of that call. Returns whether it did fit.
-    async fn answer(&self, id: u64, call: u64, value: Value) -> Result<bool> {
+    /// of that call, by default one about a read. Returns whether it did fit.
+    async fn answer(
+        &self,
+        id: u64,
+        call: u64,
+        value: Value,
+        oversized: Option<ReactorError>,
+    ) -> Result<bool> {
         let mut packet = json!({"id":id,"call":call});
         // `json!` would copy the value, which can be a large document.
         packet["value"] = value;
@@ -235,7 +241,12 @@ impl Connection {
         let fits = frame.len() < self.wire().limit;
         if !fits {
             let error = "service answer too large, read fewer documents or operations";
-            frame = serde_json::to_vec(&json!({"id":id,"call":call,"error":error}))?;
+            let mut packet = json!({"id":id,"call":call,"error":error});
+            if let Some(error) = oversized {
+                packet["error"] = json!(error.to_string());
+                packet["code"] = json!(error.name);
+            }
+            frame = serde_json::to_vec(&packet)?;
         }
         self.write(id, call, frame).await?;
         Ok(fits)
@@ -352,9 +363,10 @@ impl Connection {
         call: u64,
         method: &str,
         value: Result<Value>,
+        oversized: Option<ReactorError>,
     ) -> Result<bool> {
         let error = match value {
-            Ok(value) => return self.answer(id, call, value).await,
+            Ok(value) => return self.answer(id, call, value, oversized).await,
             Err(error) => error,
         };
         let mut answer = json!({"id":id,"call":call});
@@ -390,7 +402,7 @@ impl Connection {
                     Packet::Call(packet, budget) => (packet, budget),
                     Packet::Overflow(call) => {
                         let error = anyhow::anyhow!("too many service calls wait at once");
-                        let _ = connection.respond(id, call, "", Err(error)).await;
+                        let _ = connection.respond(id, call, "", Err(error), None).await;
                         continue;
                     }
                     Packet::Answer(_) => return,
@@ -402,7 +414,7 @@ impl Connection {
                 let value = services.serve(connection.package(), &method, &mut packet["args"]);
                 let value = value.await;
                 // The process may have ended in the meantime.
-                let _ = connection.respond(id, call, &method, value).await;
+                let _ = connection.respond(id, call, &method, value, None).await;
             }
         });
     }
@@ -544,10 +556,11 @@ impl Connection {
                     let value = services
                         .serve(self.package(), &method, &mut result["args"])
                         .await;
-                    oversized |= !self.respond(id, call, &method, value).await?;
+                    let error = services.oversized(&method, &result["args"], &value);
+                    oversized |= !self.respond(id, call, &method, value, error).await?;
                     continue;
                 };
-                oversized |= !self.answer(id, call, value).await?;
+                oversized |= !self.answer(id, call, value, None).await?;
             } else {
                 if let Some(heap) = result["heap"].as_u64() {
                     self.heap.store(heap, Ordering::Relaxed);
