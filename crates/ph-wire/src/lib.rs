@@ -6,10 +6,34 @@ use serde_json::Value;
 use sha1::{Digest, Sha1};
 use uuid::Uuid;
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static HASHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// The bytes that this thread hashed for states since the last call. For a
+/// test about the work of a write.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn take_hashed() -> usize {
+    HASHED.take()
+}
+#[derive(Default)]
+struct StateSum(Sha1);
+impl StateSum {
+    fn update(&mut self, bytes: impl AsRef<[u8]>) {
+        #[cfg(debug_assertions)]
+        HASHED.set(HASHED.get().wrapping_add(bytes.as_ref().len()));
+        self.0.update(bytes);
+    }
+    fn finish(self) -> String {
+        STANDARD.encode(self.0.finalize())
+    }
+}
 /// Powerhouse's state checksum is over sorted JSON of the selected scope.
 pub fn state_hash(global: &Value) -> Result<String> {
-    let bytes = serde_json_canonicalizer::to_vec(global)?;
-    Ok(STANDARD.encode(Sha1::digest(bytes)))
+    let mut sum = StateSum::default();
+    sum.update(serde_json_canonicalizer::to_vec(global)?);
+    Ok(sum.finish())
 }
 /// The `state_hash` of a state whose list `key` is elsewhere, as one canonical
 /// text for each item. It needs no copy of the list.
@@ -23,7 +47,7 @@ pub fn state_hash_with<'a>(
     names.retain(|name| *name != key);
     names.push(key);
     names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    let mut sum = Sha1::new();
+    let mut sum = StateSum::default();
     for (n, name) in names.into_iter().enumerate() {
         sum.update(if n == 0 { "{" } else { "," });
         sum.update(serde_json_canonicalizer::to_vec(&name)?);
@@ -40,7 +64,7 @@ pub fn state_hash_with<'a>(
         }
     }
     sum.update("}");
-    Ok(STANDARD.encode(sum.finalize()))
+    Ok(sum.finish())
 }
 
 /// Shared's deriveOperationId uses the first 32 hex characters.
