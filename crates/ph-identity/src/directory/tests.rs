@@ -245,6 +245,36 @@ fn many_accounts_with_all_that_they_can_use_leave_space_for_another() {
 }
 
 #[test]
+fn a_refused_sign_in_removes_nothing() {
+    let case = Case::new();
+    let mut issued = Issued::default();
+    for number in 0..50 {
+        let (account, end) = match number {
+            0..40 => (2, i64::MAX),
+            _ => (1, case.now - WEEK),
+        };
+        let mut record = case.record(&other_account(account), &app(number), end);
+        record.revoked = number % 2 == 1;
+        issued.insert(urn(number), record);
+    }
+    // The app of this sign-in has an ended credential.
+    let record = case.record(&other_account(1), &app(48), case.now + WEEK);
+    let each = BTreeMap::from([(urn(50), &record)]);
+    let each = serde_json::to_vec(&each).unwrap().len();
+    // An account must leave as much space as it uses.
+    let mut sign_in = |space: usize| {
+        let result = issued.issue(urn(50), record.clone(), Some(space * each), case.now);
+        (result, issued.len())
+    };
+    let (refused, count) = sign_in(41);
+    assert!(matches!(refused, Err(IdentityError::DirectoryFull)));
+    assert_eq!(count, 50);
+    let (accepted, count) = sign_in(43);
+    accepted.unwrap();
+    assert!(count < 50, "{count}");
+}
+
+#[test]
 fn an_account_cannot_take_the_space_of_the_others() {
     let case = Case::new();
     let server = Credentials::default()
