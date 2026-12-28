@@ -31,6 +31,13 @@ const age = (host, days) =>
     const forget = `DELETE FROM ph_store_kv
       WHERE namespace IN ('runtime.segments', 'runtime.duties')`;
     database.exec(forget);
+    // The index of the files reads the log each hour.
+    database
+      .prepare(
+        `UPDATE ph_store_kv SET payload = ?
+          WHERE namespace = 'attachments.names.position' AND entry_key = 'feed'`,
+      )
+      .run(JSON.stringify({ at: head }));
     database
       .prepare(
         `INSERT INTO ph_store_kv(namespace, entry_key, revision, payload)
@@ -80,12 +87,15 @@ async function history(server, id) {
   }
   return all.map((item) => JSON.stringify(item)).sort();
 }
-/** The operations of an archive in their order. */
-async function backup(host) {
+async function archive(host) {
   const answer = await host.fetch("/operator/archive");
   assert.equal(answer.status, 200);
   const all = gunzipSync(Buffer.from(await answer.arrayBuffer())).toString();
-  const lines = all.trim().split("\n");
+  return all.trim().split("\n");
+}
+/** The operations of an archive in their order. */
+async function backup(host) {
+  const lines = await archive(host);
   const { end } = JSON.parse(lines.at(-1));
   const events = lines.filter((line) => line.startsWith('{"event"'));
   assert.equal(events.length, end.events);
@@ -120,6 +130,8 @@ await renown(async (url, address, token, { first }) => {
     const id = await host.create({ parent: drive });
     const gone = await host.create();
     const SECRET = "Only in this document";
+    const FILE = "ab".repeat(32);
+    await host.query(EDIT, { id, actions: rename(`v1:${FILE}`) });
     for (let part = 0; part < 4; part++) {
       const names = Array.from({ length: 300 }, (_, n) => `${part} ${n}`);
       const actions = names.flatMap(rename);
@@ -177,9 +189,22 @@ await renown(async (url, address, token, { first }) => {
     const names = host.server.bucket.names().join();
     assert(!names.includes(id) && !names.includes(gone));
 
+    // An earlier version did not note which documents name a file.
+    host.databases((database) => {
+      database.exec(`DELETE FROM ph_store_kv WHERE namespace IN
+        ('attachments.names', 'attachments.names.position',
+          'attachments.references', 'runtime.duties')`);
+      return [];
+    });
     await host.start();
     assert.deepEqual(await history(host, id), before);
     assert.deepEqual(await backup(host), all);
+    await until("the file of an old operation", async () => {
+      const records = (await archive(host)).filter((line) =>
+        line.includes('"namespace":"attachments.names"'),
+      );
+      return records.some((line) => line.includes(FILE) && line.includes(id));
+    });
     const [name] = files(host);
     for (const path of [name, `files/${name}`, `attachments/${name}`]) {
       const answer = await host.fetch("/" + path);
