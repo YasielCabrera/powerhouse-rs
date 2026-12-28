@@ -31,7 +31,7 @@ impl Transport for Refuses {
     async fn poll(&self, input: Poll) -> Result<Page> {
         self.0.poll(input).await
     }
-    async fn push(&self, _: Vec<Envelope>, _: Option<String>) -> Result<bool> {
+    async fn push(&self, _: &[Envelope], _: Option<String>) -> Result<bool> {
         bail!("Forbidden: no access with Bearer zq7.def-123 at http://a:zq7@c/r?jwt=zq7")
     }
 }

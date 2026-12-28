@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use ph_http::{Client, Options, Request, header};
 use ph_rt::async_trait;
 use ph_sync::{Envelope, Page, Poll, Touch, Touched, Transport};
-use serde::de::DeserializeOwned;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use url::Url;
@@ -206,13 +206,9 @@ impl Graphql {
     }
     async fn fetch(
         &self,
-        body: Option<Value>,
+        mut request: Request,
         limit: usize,
     ) -> Result<(http::StatusCode, Vec<u8>)> {
-        let mut request = match body {
-            Some(body) => Request::post(self.url.clone()).json(&body)?,
-            None => Request::get(self.url.clone()),
-        };
         request.timeout = self.timeout;
         if let Some(auth) = &self.authorization {
             request = request.header(header::AUTHORIZATION, &auth()?)?;
@@ -236,7 +232,7 @@ impl Graphql {
     pub async fn request<T: DeserializeOwned>(
         &self,
         document: &str,
-        variables: Value,
+        variables: impl Serialize,
         field: &str,
     ) -> Result<T> {
         let parse = |bytes: &[u8]| serde_json::from_slice(bytes);
@@ -245,16 +241,21 @@ impl Graphql {
     async fn ask<T: DeserializeOwned>(
         &self,
         document: &str,
-        variables: Value,
+        variables: impl Serialize,
         field: &str,
         parse: impl FnOnce(&[u8]) -> serde_json::Result<Value>,
     ) -> Result<T> {
-        let (status, bytes) = self
-            .fetch(
-                Some(json!({"query":document,"variables":variables})),
-                MAX_BODY,
-            )
-            .await?;
+        #[derive(Serialize)]
+        struct Question<'a, T> {
+            query: &'a str,
+            variables: T,
+        }
+        // A push can be large. Only its text stays during the request.
+        let request = Request::post(self.url.clone()).json(&Question {
+            query: document,
+            variables,
+        })?;
+        let (status, bytes) = self.fetch(request, MAX_BODY).await?;
         let failure = |text| Refused {
             status: status.as_u16(),
             code: None,
@@ -316,9 +317,17 @@ impl Transport for Graphql {
         self.ask(POLL, json!(input), "pollSyncEnvelopes", depth::parse_page)
             .await
     }
-    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
-        let envelopes: Vec<_> = envelopes.iter().map(Envelope::transport_value).collect();
-        let variables = json!({"envelopes":envelopes,"peerManifestRevision":revision});
+    async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Push<T> {
+            envelopes: Vec<T>,
+            peer_manifest_revision: Option<String>,
+        }
+        let variables = Push {
+            envelopes: envelopes.iter().map(Envelope::transport).collect(),
+            peer_manifest_revision: revision,
+        };
         self.request(PUSH, variables, "pushSyncEnvelopes").await
     }
 }

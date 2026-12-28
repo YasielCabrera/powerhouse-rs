@@ -8,6 +8,7 @@ mod late;
 mod local;
 mod log;
 mod owners;
+mod parts;
 mod passes;
 mod peers;
 mod purge;

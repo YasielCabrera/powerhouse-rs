@@ -1,5 +1,5 @@
 //! What a user sees about each document that this side replicates.
-use crate::{Channel, Envelope, INBOX, Role, SyncManager, inbox::Part};
+use crate::{Channel, Envelope, INBOX, Role, SyncManager, inbox::Part, received::unpack};
 use anyhow::Result;
 use ph_reactor::DocumentKey;
 use serde::Serialize;
@@ -167,7 +167,7 @@ impl SyncManager {
         }
         let mut after = None;
         while let Some(part) = store.scan(INBOX, &prefix, after.as_deref(), 1).await?.pop() {
-            if let Ok(part) = serde_json::from_value::<Part>(part.value) {
+            if let Ok(part) = unpack::<Part>(part.value) {
                 add(part.envelopes);
             }
             after = Some(part.key);

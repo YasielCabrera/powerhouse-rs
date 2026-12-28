@@ -63,7 +63,7 @@ impl<T: Transport> Transport for Stoppable<T> {
     async fn poll(&self, input: Poll) -> Result<Page> {
         self.unless_stopped(self.inner.poll(input)).await
     }
-    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
         self.unless_stopped(self.inner.push(envelopes, revision))
             .await
     }

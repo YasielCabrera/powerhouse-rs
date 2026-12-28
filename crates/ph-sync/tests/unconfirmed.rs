@@ -154,7 +154,7 @@ impl Transport for Server {
             dead_letters: state.failed.iter().map(letter).collect(),
         })
     }
-    async fn push(&self, envelopes: Vec<Envelope>, _: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], _: Option<String>) -> Result<bool> {
         let mut state = self.state();
         state.pushes += 1;
         let mut ids = envelopes.iter().map(|e| &e.rows()[0].context.document_id);

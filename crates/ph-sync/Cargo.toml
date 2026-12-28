@@ -35,3 +35,8 @@ tracing-subscriber.workspace = true
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+# It counts the memory of the process, so it is a program of its own.
+[[test]]
+name = "memory"
+path = "tests/memory.rs"

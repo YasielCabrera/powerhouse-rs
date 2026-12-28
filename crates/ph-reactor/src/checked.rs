@@ -93,30 +93,38 @@ impl Reactor {
     }
     /// Check the signatures of a page on all executors. `verify_received` then
     /// has its answers. It still decides about each row.
-    pub async fn check_page<'a>(&self, rows: impl Iterator<Item = &'a Row>) -> Result<()> {
+    pub async fn check_page(&self, rows: &[&Row]) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let rows = rows.map(|row| (row.context.key(), row.operation.action.clone()));
-            let rows: Vec<_> = rows.collect();
-            let mut tasks = vec![];
-            let mut rows = rows.into_iter().peekable();
-            while rows.peek().is_some() {
-                let chunk: Vec<_> = rows.by_ref().take(CHUNK).collect();
-                let reactor = self.clone();
-                tasks.push(self.compute(move || {
-                    for (key, action) in &chunk {
-                        if let Some(question) = question(key, action) {
-                            let answer = reactor.0.checked.ask(key, action);
-                            reactor.0.checked.keep(question, answer);
+            use futures::{TryStreamExt, stream::FuturesUnordered};
+            // A page can be large, so only the tasks that run have a copy.
+            let mut chunks = rows.chunks(CHUNK);
+            let mut tasks = FuturesUnordered::new();
+            loop {
+                while tasks.len() < self.0.config.executors * 2 {
+                    let Some(rows) = chunks.next() else {
+                        break;
+                    };
+                    let copy = |row: &&Row| (row.context.key(), row.operation.action.clone());
+                    let chunk: Vec<_> = rows.iter().map(copy).collect();
+                    let reactor = self.clone();
+                    tasks.push(self.compute(move || {
+                        for (key, action) in &chunk {
+                            if let Some(question) = question(key, action) {
+                                let answer = reactor.0.checked.ask(key, action);
+                                reactor.0.checked.keep(question, answer);
+                            }
                         }
-                    }
-                    Ok(())
-                }));
+                        Ok(())
+                    }));
+                }
+                if tasks.try_next().await?.is_none() {
+                    break;
+                }
             }
-            futures::future::try_join_all(tasks).await?;
         }
         #[cfg(target_arch = "wasm32")]
-        drop(rows);
+        let _ = rows;
         Ok(())
     }
 }

@@ -1,4 +1,8 @@
-use crate::{Channel, DeadLetter, Hold, Role, SyncManager, queue::Pointer};
+use crate::{
+    Channel, DeadLetter, Hold, Role, SyncManager,
+    queue::Pointer,
+    received::{pack, unpack},
+};
 use anyhow::{Result, ensure};
 use ph_reactor::{DocumentKey, Erased, Erasures, Looked};
 use ph_wire::{DOCUMENT, HoldReason, Refusal};
@@ -402,10 +406,10 @@ impl SyncManager {
                 let Some(last) = parts.last() else { break };
                 after = Some(last.key.clone());
                 for part in parts {
-                    let mut stored: crate::inbox::Part = serde_json::from_value(part.value)?;
+                    let mut stored: crate::inbox::Part = unpack(part.value)?;
                     if scrub(&mut stored.envelopes, id) {
                         let mut batch = ph_store::Commit::default();
-                        batch.put(crate::INBOX, &part.key, serde_json::to_value(stored)?);
+                        batch.put(crate::INBOX, &part.key, pack(&stored)?);
                         store.commit(batch).await?;
                     }
                 }

@@ -35,7 +35,7 @@ impl Transport for Offline {
     async fn poll(&self, _: Poll) -> Result<Page> {
         bail!("no route to host")
     }
-    async fn push(&self, _: Vec<Envelope>, _: Option<String>) -> Result<bool> {
+    async fn push(&self, _: &[Envelope], _: Option<String>) -> Result<bool> {
         bail!("no route to host")
     }
 }

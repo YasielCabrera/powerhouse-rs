@@ -392,7 +392,7 @@ impl ph_sync::Transport for Stop {
     async fn touch(&self, input: ph_sync::Touch) -> Result<ph_sync::Touched> {
         self.0.touch(input).await
     }
-    async fn push(&self, page: Vec<ph_sync::Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, page: &[ph_sync::Envelope], revision: Option<String>) -> Result<bool> {
         let result = self.0.push(page, revision).await;
         self.1.fetch_or(result.is_err(), Ordering::Relaxed);
         result
@@ -519,13 +519,10 @@ impl ph_sync::Transport for Tamper {
     async fn touch(&self, input: ph_sync::Touch) -> Result<ph_sync::Touched> {
         self.0.touch(input).await
     }
-    async fn push(
-        &self,
-        mut page: Vec<ph_sync::Envelope>,
-        revision: Option<String>,
-    ) -> Result<bool> {
+    async fn push(&self, page: &[ph_sync::Envelope], revision: Option<String>) -> Result<bool> {
+        let mut page = page.to_vec();
         self.change(&mut page);
-        self.0.push(page, revision).await
+        self.0.push(&page, revision).await
     }
     async fn poll(&self, input: ph_sync::Poll) -> Result<ph_sync::Page> {
         let mut page = self.0.poll(input).await?;
@@ -917,7 +914,7 @@ impl ph_sync::Transport for Unstorable {
     async fn touch(&self, input: ph_sync::Touch) -> Result<ph_sync::Touched> {
         self.peer.touch(input).await
     }
-    async fn push(&self, page: Vec<ph_sync::Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, page: &[ph_sync::Envelope], revision: Option<String>) -> Result<bool> {
         self.peer.push(page, revision).await
     }
     async fn poll(&self, input: ph_sync::Poll) -> Result<ph_sync::Page> {

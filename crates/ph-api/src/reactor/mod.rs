@@ -28,6 +28,9 @@ impl Subgraph for ReactorGraph {
         parent == "PHDocument" && field == "operations"
     }
     async fn resolve(&self, ctx: &RequestContext, req: FieldRequest) -> Result<Value> {
+        if (req.parent_type.as_str(), req.field.as_str()) == ("Mutation", "pushSyncEnvelopes") {
+            return mutation::push(ctx, req.arguments).await;
+        }
         match req.parent_type.as_str() {
             "Query" => query::resolve(ctx, &req.field, &req.arguments).await,
             "Mutation" => mutation::resolve(ctx, &req.field, &req.arguments, &req.selection).await,
@@ -140,7 +143,10 @@ pub(crate) fn parent(args: &Value) -> Result<Option<DocumentKey>> {
 }
 /// An argument with rules that its GraphQL type does not show.
 pub(crate) fn input<T: serde::de::DeserializeOwned>(value: &Value, name: &str) -> Result<T> {
-    serde_json::from_value(value.clone()).map_err(|error| {
+    owned_input(value.clone(), name)
+}
+fn owned_input<T: serde::de::DeserializeOwned>(value: Value, name: &str) -> Result<T> {
+    serde_json::from_value(value).map_err(|error| {
         let reason = format!("Invalid {name}: {error}");
         Fault::BAD_USER_INPUT.because(reason).into()
     })

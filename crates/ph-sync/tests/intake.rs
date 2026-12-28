@@ -205,7 +205,7 @@ async fn a_push_in_pages_equals_the_same_push_as_a_whole() -> Result<()> {
     for (name, push) in cases {
         let (host, whole, _) = server(&drive).await?;
         let peer = whole.peer(Subject::default());
-        let expected = ph_sync::Transport::push(&peer, push.clone(), None).await;
+        let expected = ph_sync::Transport::push(&peer, &push, None).await;
         let expected = expected.map_err(|error| format!("{error:#}"));
         let expected = (expected, result(&host, &whole, &keys).await?);
 
@@ -237,7 +237,7 @@ async fn a_push_that_ends_in_the_middle_leaves_nothing() -> Result<()> {
     let (keys, push) = edits().await?;
     let (host, whole, _) = server(&drive).await?;
     let peer = whole.peer(Subject::default());
-    assert!(ph_sync::Transport::push(&peer, push.clone(), None).await?);
+    assert!(ph_sync::Transport::push(&peer, &push, None).await?);
     let expected = result(&host, &whole, &keys).await?;
 
     let (host, _, steps) = server(&drive).await?;
@@ -410,7 +410,7 @@ async fn a_failed_large_push_does_not_remove_the_next_small_one() -> Result<()> 
     let rows = small[0].rows().len();
     store.fails.store(OPERATIONS, SeqCst);
     let peer = sync.peer(Subject::default());
-    let answer = ph_sync::Transport::push(&peer, small, None).await;
+    let answer = ph_sync::Transport::push(&peer, &small, None).await;
     store.fails.store(NOTHING, SeqCst);
     assert!(answer?);
     assert_eq!(count(&host, &keys).await?, 0);
@@ -476,7 +476,7 @@ async fn a_full_store_takes_no_new_documents() -> Result<()> {
     let peer = sync.peer(Subject::default());
     // The first envelope of the first document.
     let known = push[8..].to_vec();
-    assert!(ph_sync::Transport::push(&peer, known, None).await?);
+    assert!(ph_sync::Transport::push(&peer, &known, None).await?);
     while sync.apply_step().await?.is_some() {}
 
     store.fails.store(FULL, SeqCst);
@@ -493,7 +493,7 @@ async fn a_full_store_takes_no_new_documents() -> Result<()> {
 
     // The other documents go on, and the new ones of a peer wait.
     let rows: usize = push.iter().map(|envelope| envelope.rows().len()).sum();
-    ph_sync::Transport::push(&peer, push, None).await?;
+    ph_sync::Transport::push(&peer, &push, None).await?;
     while sync.apply_step().await?.is_some() {}
     assert!(count(&host, &keys[..1]).await? > rows / 3);
     assert_eq!(count(&host, &keys[1..]).await?, 0);

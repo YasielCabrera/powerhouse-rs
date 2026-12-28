@@ -190,10 +190,10 @@ impl Transport for Silent {
         }
         Ok(page)
     }
-    async fn push(&self, envelopes: Vec<Envelope>, revision: Option<String>) -> Result<bool> {
+    async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
         let id = |e: &Envelope| e.rows()[0].context.document_id.clone();
         let (stopped, rest): (Vec<_>, Vec<_>) =
-            envelopes.into_iter().partition(|e| id(e) == self.1);
+            envelopes.iter().cloned().partition(|e| id(e) == self.1);
         if !stopped.is_empty() {
             let mut reported = self.2.lock().unwrap();
             assert!(!*reported, "sent again while the peer holds the document");
@@ -201,7 +201,7 @@ impl Transport for Silent {
         }
         match rest.is_empty() {
             true => Ok(true),
-            false => self.0.push(rest, revision).await,
+            false => self.0.push(&rest, revision).await,
         }
     }
 }
