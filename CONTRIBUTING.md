@@ -20,7 +20,7 @@ This repository is an unofficial Rust port of [Powerhouse](https://github.com/po
 
 ## Checks on a pull request
 
-Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml). The `required` job passes only when all of these jobs passed, and a pull request needs it to merge.
+Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml). The `required` job passes only when all of these jobs passed, and a pull request needs it to merge. The last two run only for the changes in their row, and `required` accepts that they were left out.
 
 | Job | Run the same check locally |
 | --- | --- |
@@ -32,6 +32,11 @@ Every push to a pull request starts the [CI workflow](.github/workflows/ci.yml).
 | Switchboard in a Durable Object (alone, native programs) | `npm run verify -- cell` for both, or `cell-alone` and `cell-native`, each on its own machine |
 | Size and adapters of the Worker | `npm run verify -- bundle adapters` |
 | Build and test on Windows x64 | `npm run verify -- ph-cli`, `ph-switchboard`, `apps` and `crates`, each on its own machine |
+| TypeScript peers, for a change of the wire format, models, drives, sync, signatures, identity, policy, history, the Reactor, the API, `contracts/` or `interop/` | `npm run verify -- peers` |
+| PostgreSQL (stores), for a change of `ph-store`, `ph-store-pg` or `ph-runtime` | `npm run verify -- stores` |
+| PostgreSQL (databases), for the same crates, `ph-extensions` and `ph-switchboard` | `npm run verify -- databases` |
+
+Every pull request has some real TypeScript peers: a Switchboard, a Connect Reactor and the online client exchange documents with the native server in the job for the model hosts, and with the Worker in the job for the Durable Object. A change of the workflow, of `scripts/verify.mjs`, or of the `Cargo.toml` or a lockfile in the root folder starts all jobs.
 
 A pull request that changes the container image also starts the [container workflow](.github/workflows/container.yml). It is not part of `required`. Run `node scripts/container.mjs` for the same check. It needs Docker.
 
@@ -39,7 +44,7 @@ After the merge, the workflow also builds the workspace on macOS arm64. A pull r
 
 `npm test` runs the Rust tests and the model hosts together. The log of a test job contains the full output of every step, and names the failed ones.
 
-The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: live TypeScript peers, the reference source, PostgreSQL, the previous release, generated projects, browsers, [released Safari](docs/qualification.md#checks-with-released-browsers), desktop windows, the container image, the [installation from Git](docs/install.md) on a new computer, the advisories of the dependencies, and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover. The [installers workflow](.github/workflows/installers.yml) builds the desktop installers and [installs, uses and removes them](docs/qualification.md#installers) on Windows, Linux and an Intel Mac. Start it for a change of the packaging.
+The [nightly workflow](.github/workflows/nightly.yml) runs the profiles that are too slow for each push: all scripts with TypeScript peers, the reference source, all tests with PostgreSQL, the previous release, generated projects, browsers, [released Safari](docs/qualification.md#checks-with-released-browsers), desktop windows, the container image, the [installation from Git](docs/install.md) on a new computer, the advisories of the dependencies, and the core profile on macOS. It builds the TypeScript reference at the commit in `contracts/catalog.json`. A maintainer can also start it by hand from the Actions tab or with `gh workflow run nightly.yml --ref <branch>`. Do this for a change that only these profiles cover. The [installers workflow](.github/workflows/installers.yml) builds the desktop installers and [installs, uses and removes them](docs/qualification.md#installers) on Windows, Linux and an Intel Mac. Start it for a change of the packaging.
 
 ## API documentation
 
