@@ -1,7 +1,7 @@
 use super::*;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use ph_reactor::{Event, Job, JobStatus};
-use ph_sdk::{ChangeFeed, ChangeSearch};
+use ph_sdk::{ChangeFeed, ChangeSearch, DocumentChange};
 use std::time::Duration;
 use tokio::sync::broadcast::{Receiver, error::RecvError};
 
@@ -18,6 +18,22 @@ impl RequestContext {
                 yield event?;
             }
         }))
+    }
+    /// The events of such a subscription before [`Self::change`] reads the store
+    /// for them.
+    pub fn change_events(&self) -> Result<impl Stream<Item = Result<Event>> + Send + use<>> {
+        self.valid()?;
+        Ok(ph_sdk::change_events(self.view.reactor()))
+    }
+    /// What this principal sees of an event now.
+    pub async fn change(
+        &self,
+        search: &ChangeSearch,
+        event: Event,
+    ) -> Result<Option<DocumentChange>> {
+        let change = ph_sdk::project_change(&self.view, search, event).await?;
+        self.valid()?;
+        Ok(change)
     }
 }
 

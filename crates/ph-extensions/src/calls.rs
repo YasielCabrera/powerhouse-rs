@@ -1,9 +1,13 @@
 //! What the code of a package asks the server during a request, and the answers.
 use crate::{PieceHost, RequestContext, Result, Value, clients::pieces::ReactorError, json};
 use anyhow::{Context, ensure};
-use futures::{Stream, future::poll_fn, task::AtomicWaker};
-use ph_sdk::{ChangeFeed, ChangeSearch, DocumentChange};
-use std::{pin::Pin, sync::Mutex, task::Poll};
+use futures::{Stream, StreamExt, future::poll_fn, stream::BoxStream, task::AtomicWaker};
+use ph_sdk::{ChangeSearch, DocumentChange, Event};
+use std::{
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    task::Poll,
+};
 use tokio_stream::StreamMap;
 
 /// The requests that run for the caller in their context.
@@ -122,19 +126,27 @@ impl<'a> Services<'a> {
     }
 }
 
+/// An event for a listener, and what the listener wants to know about it.
+type Heard = (Arc<(RequestContext, ChangeSearch)>, Result<Event>);
+
 /// The changes of documents that one open subscription waits for.
+///
+/// The store is read for one of them at a time, and [`Self::next`] returns after
+/// that read. A listener in the middle of a read would keep a connection to the
+/// store while the package works on the change of another one, and that work can
+/// wait for the connection.
 #[derive(Default)]
 pub struct Listeners {
-    feeds: Mutex<StreamMap<u64, ChangeFeed>>,
+    feeds: Mutex<StreamMap<u64, BoxStream<'static, Heard>>>,
     waiting: AtomicWaker,
 }
 impl Listeners {
+    fn feeds(&self) -> MutexGuard<'_, StreamMap<u64, BoxStream<'static, Heard>>> {
+        self.feeds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
     fn update(&self, ctx: &RequestContext, method: &str, args: &Value) -> Result<Value> {
         let id = args["listener"].as_u64().context("invalid listener")?;
-        let mut feeds = self
-            .feeds
-            .lock()
-            .map_err(|_| anyhow::anyhow!("listener closed"))?;
+        let mut feeds = self.feeds();
         if method == "events.close" {
             feeds.remove(&id);
         } else {
@@ -144,7 +156,10 @@ impl Listeners {
                 "invalid subscription or listener limit exceeded"
             );
             let search = ChangeSearch::from_filters(&args["search"], &args["view"])?;
-            feeds.insert(id, ctx.changes(search)?);
+            let events = ctx.change_events()?;
+            let search = Arc::new((ctx.clone(), search));
+            let events = events.map(move |event| (search.clone(), event));
+            feeds.insert(id, events.boxed());
         }
         drop(feeds);
         self.waiting.wake();
@@ -152,18 +167,58 @@ impl Listeners {
     }
     /// The next change, with the number that the code gave its listener.
     pub async fn next(&self) -> Result<(u64, DocumentChange)> {
-        poll_fn(|cx| {
-            self.waiting.register(cx.waker());
-            let mut feeds = self.feeds.lock().unwrap_or_else(|e| e.into_inner());
-            if feeds.is_empty() {
-                return Poll::Pending;
+        loop {
+            let heard = poll_fn(|cx| {
+                self.waiting.register(cx.waker());
+                let mut feeds = self.feeds();
+                if feeds.is_empty() {
+                    return Poll::Pending;
+                }
+                Pin::new(&mut *feeds).poll_next(cx)
+            });
+            let (id, (search, event)) = heard.await.context("document feed closed")?;
+            let (ctx, search) = &*search;
+            let change = ctx.change(search, event?).await?;
+            // The code can have closed its listener meanwhile.
+            if let Some(change) = change.filter(|_| self.feeds().contains_key(&id)) {
+                return Ok((id, change));
             }
-            match Pin::new(&mut *feeds).poll_next(cx) {
-                Poll::Ready(Some((id, event))) => Poll::Ready(event.map(|e| (id, e))),
-                Poll::Ready(None) => Poll::Ready(Err(anyhow::anyhow!("document feed closed"))),
-                Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ph_api::{Host, Identity};
+    use ph_sdk::{Action, Reactor};
+    use ph_store::Store;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn the_other_listeners_keep_no_connection_after_a_change() -> Result<()> {
+        // It has one connection.
+        let store = Arc::new(ph_store_sqlite::SqliteStore::memory().await?);
+        let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+        let reactor = reactor.build()?;
+        let doc = reactor.create(ph_examples::SPRINT, Default::default());
+        let key = doc.await?.document().await?.key();
+        let ctx = Host::open(reactor.clone()).request(Identity::default());
+        let listeners = Listeners::default();
+        for listener in 0..8 {
+            listeners.update(&ctx, "events.open", &json!({"listener":listener}))?;
+        }
+        for goal in ["one", "two", "three"] {
+            let edit = Action::new("SET_GOAL", json!({"goal":goal}));
+            reactor.execute(&key, vec![edit]).await?.ensure_applied()?;
+            for _ in 0..8 {
+                listeners.next().await?;
+                // This is the work of the package.
+                let read = store.get("test", "a");
+                let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+                read.context("a listener keeps the connection")??;
             }
-        })
-        .await
+        }
+        Ok(())
     }
 }

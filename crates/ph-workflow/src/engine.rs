@@ -486,7 +486,17 @@ impl Engine {
                 result = &mut work => return Ok(result.ok()),
                 _ = self.ending.cancelled() => bail!("the server stops"),
                 _ = ph_rt::time::sleep(Duration::from_millis(self.limits.lease_ms / 3)) => {
-                    self.renew(lease).await?;
+                    // The work goes on. In the middle of a read it has a connection
+                    // to the store, and the renewal can wait for that.
+                    let mut renewal = std::pin::pin!(self.renew(lease));
+                    tokio::select! {
+                        biased;
+                        renewed = &mut renewal => renewed?,
+                        result = &mut work => {
+                            renewal.await?;
+                            return Ok(result.ok());
+                        }
+                    }
                 }
             }
         }
@@ -1465,5 +1475,40 @@ impl Engine {
             return Err(error);
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Builder, Limits};
+    use ph_store_sqlite::SqliteStore;
+
+    #[tokio::test]
+    async fn a_renewal_does_not_wait_for_a_read_of_the_work() -> Result<()> {
+        // It has one connection.
+        let store = Arc::new(SqliteStore::memory().await?);
+        let limits = Limits {
+            lease_ms: 1000,
+            ..Limits::default()
+        };
+        let engine = Builder::new(store.clone()).limits(limits).build()?;
+        let mut lease = store.acquire_lease("work", "test", 1000).await?;
+        let before = lease.expires_at_ms;
+        let reads = async || {
+            for _ in 0.. {
+                store.get("test", "a").await?;
+                if store.now_ms().await? > before {
+                    break;
+                }
+            }
+            anyhow::Ok(())
+        };
+        // One of them always reads.
+        let work = async { tokio::try_join!(reads(), reads(), reads()) };
+        let done = engine.holding(&mut lease, Duration::from_secs(10), work);
+        done.await?.context("the renewal waits for the work")??;
+        assert!(lease.expires_at_ms > before);
+        Ok(())
     }
 }

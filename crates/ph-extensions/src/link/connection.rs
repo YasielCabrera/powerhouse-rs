@@ -44,6 +44,22 @@ const STREAM_METHODS: [&str; 7] = [
 fn waits_for_others(method: &str, args: &Value) -> bool {
     method == "resource" && args["name"] == "attachments" && args["method"] == "begin"
 }
+/// Do `work` while the calls that wait go on. One that stands still can keep a
+/// connection to the store, and the work can wait for that.
+async fn beside<T>(
+    waiting: &mut FuturesUnordered<impl Future<Output = Result<bool>>>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let mut work = std::pin::pin!(work);
+    let mut failed = Ok(());
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return failed.and(done),
+            Some(sent) = waiting.next() => failed = failed.and(sent.map(drop)),
+        }
+    }
+}
 /// Other calls that one part of a package runs at once.
 const MAX_CALLS: usize = 128;
 /// The ended operations that one request names. The next one names the others,
@@ -550,7 +566,8 @@ impl Connection {
                 value=async{upload.as_mut().expect("checked upload").next().await},if read_call.is_some()=>{
                     if let Some(ctx)=context{ctx.valid()?}
                     let call = read_call.take().context("no HTTP read is active")?;
-                    self.send(id, call, json!({"id":id,"call":call,"value":value?})).await?;
+                    let sent = self.send(id, call, json!({"id":id,"call":call,"value":value?}));
+                    beside(&mut waiting, sent).await?;
                     continue
                 }
             };
@@ -578,7 +595,8 @@ impl Connection {
                 }
                 let value = if method.starts_with("http.") {
                     let stream = transfer.as_deref_mut().context("no HTTP body is active")?;
-                    stream.handle(&method, result["args"].take()).await?
+                    let work = stream.handle(&method, result["args"].take());
+                    beside(&mut waiting, work).await?
                 } else {
                     // TypeScript has no limit for checks, and a list asks
                     // once for each row. The deadline of the call applies.
@@ -599,14 +617,17 @@ impl Connection {
                         });
                         continue;
                     }
-                    let value = services
-                        .serve(self.package(), &method, &mut result["args"])
-                        .await;
-                    let error = services.oversized(&method, &result["args"], &value);
-                    oversized |= !self.respond(id, call, &method, value, error).await?;
+                    let work = async {
+                        let args = &mut result["args"];
+                        let value = services.serve(self.package(), &method, args).await;
+                        let error = services.oversized(&method, args, &value);
+                        self.respond(id, call, &method, value, error).await
+                    };
+                    oversized |= !beside(&mut waiting, work).await?;
                     continue;
                 };
-                oversized |= !self.answer(id, call, value, None).await?;
+                let answer = self.answer(id, call, value, None);
+                oversized |= !beside(&mut waiting, answer).await?;
             } else {
                 if let Some(heap) = result["heap"].as_u64() {
                     self.heap.store(heap, Ordering::Relaxed);
@@ -659,5 +680,29 @@ impl Connection {
             output => anyhow::anyhow!("its last output was: {output}")
                 .context(ph_api::Consequence(message)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_call_that_waits_goes_on_during_the_next_one() -> Result<()> {
+        let connections = Semaphore::new(1);
+        let call = async |ok: bool| {
+            let _connection = connections.acquire().await?;
+            tokio::task::yield_now().await;
+            ensure!(ok, "it failed");
+            Ok(true)
+        };
+        for ok in [true, false] {
+            let mut waiting = FuturesUnordered::from_iter([call(ok)]);
+            assert!(futures::poll!(waiting.next()).is_pending());
+            let work =
+                tokio::time::timeout(Duration::from_secs(10), beside(&mut waiting, call(true)));
+            assert_eq!(work.await?.is_ok(), ok);
+        }
+        Ok(())
     }
 }

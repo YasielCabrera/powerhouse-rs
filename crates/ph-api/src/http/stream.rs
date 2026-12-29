@@ -21,10 +21,11 @@ use ph_rt::time::{Instant, Interval, interval_at};
 use ph_sdk::CancellationToken;
 use std::{
     future::{pending, poll_fn},
+    pin::pin,
     sync::Arc,
     task::Poll,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 /// A silent event stream says that it is still alive after this time.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -385,9 +386,38 @@ fn written(events: impl Stream<Item = Payload> + Send + 'static) -> impl Stream<
         Ok(Event::default().event("complete").data(""))
     }))
 }
-/// Say that a silent stream is still alive.
+/// The same events from a task of their own. It makes the next one only when
+/// somebody asks for it, and then ends that also if nobody asks again.
+fn apart<T: Send + 'static>(
+    events: impl Stream<Item = T> + Send + 'static,
+) -> impl Stream<Item = T> + Send {
+    let (ask, mut asked) = mpsc::channel(1);
+    let (give, given) = mpsc::channel(1);
+    ph_rt::spawn(async move {
+        let mut events = pin!(events);
+        while asked.recv().await.is_some() {
+            let event = tokio::select! {
+                biased;
+                _ = give.closed() => return,
+                event = events.next() => event,
+            };
+            match event {
+                Some(event) => drop(give.send(event).await),
+                None => return,
+            }
+        }
+    });
+    stream::unfold((ask, given), async |(ask, mut given)| {
+        // It can have ended, and then nobody gives an event.
+        let _ = ask.send(()).await;
+        given.recv().await.map(|event| (event, (ask, given)))
+    })
+}
+/// Say that a silent stream is still alive. The client can get that in the
+/// middle of an event, and one that reads slowly would hold the event up there,
+/// with a connection to the store. So the events have a task of their own.
 fn kept_alive(events: impl Stream<Item = Written> + Send + 'static) -> impl Stream<Item = Written> {
-    let mut events = Box::pin(events);
+    let mut events = Box::pin(apart(events));
     async_stream::stream! {
         yield Ok(Event::default().comment("connected"));
         loop {
@@ -618,4 +648,34 @@ pub(super) async fn get_subgraph_query(
     RawQuery(raw): RawQuery,
 ) -> Response {
     query(api, &route, client, headers, raw, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[tokio::test(start_paused = true)]
+    async fn an_event_that_began_ends_without_the_client() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let count = made.clone();
+        let events = stream::repeat(()).then(move |()| {
+            let count = count.clone();
+            async move {
+                ph_rt::time::sleep(KEEP_ALIVE * 2).await;
+                count.fetch_add(1, SeqCst);
+                Ok(Event::default().data("news"))
+            }
+        });
+        let mut events = Box::pin(kept_alive(events));
+        // The greeting, and then a sign of life in the middle of the first event.
+        for _ in 0..2 {
+            assert!(events.next().await.is_some());
+            assert_eq!(made.load(SeqCst), 0);
+        }
+        // The client takes nothing more, so there is no second event.
+        ph_rt::time::sleep(KEEP_ALIVE * 9).await;
+        assert_eq!(made.load(SeqCst), 1);
+        assert!(events.next().await.is_some());
+    }
 }
