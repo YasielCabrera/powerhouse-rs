@@ -31,6 +31,8 @@ struct Holder {
     id: u64,
     bytes: usize,
     waits: bool,
+    /// Whether it had room at any time.
+    began: bool,
 }
 /// What one run has. It gives it back when this is dropped.
 pub(crate) struct Share {
@@ -49,6 +51,7 @@ impl Room {
             id,
             bytes: 0,
             waits: false,
+            began: false,
         });
         Share {
             room: self.clone(),
@@ -72,15 +75,17 @@ impl Share {
         let others = older.iter().chain(younger).map(|run| run.bytes);
         let others = others.fold(0, usize::saturating_add);
         let wanted = bytes.saturating_add(more);
-        // A run that has nothing yet lets the older ones go first, or a large
-        // one could wait as long as small ones come.
-        let yields = bytes == 0 && older.iter().any(|run| run.waits);
+        // A run that did not begin lets the older ones go first, or a large one
+        // could wait as long as small ones come.
+        let began = list[at].began;
+        let yields = !began && older.iter().any(|run| run.waits);
         let stuck = older.is_empty() && younger.iter().all(|run| run.waits);
         let fits = stuck || (!yields && others.saturating_add(wanted) <= limit);
         let now = Holder {
             id: self.id,
             bytes: if fits { wanted } else { bytes },
             waits: !fits,
+            began: began || fits,
         };
         let begins = now.waits && !list[at].waits;
         let before = std::mem::replace(&mut list[at], now).bytes;
@@ -114,9 +119,6 @@ impl Engine {
         stop: &CancellationToken,
     ) -> Result<bool> {
         loop {
-            let mut freed = std::pin::pin!(share.freed());
-            // It must hear of a run that ends after the look.
-            freed.as_mut().enable();
             if share.grow(bytes, more, self.limits.record_bytes) {
                 return Ok(true);
             }
@@ -130,10 +132,20 @@ impl Engine {
             }
             self.renew(lease).await?;
             let look = LOOK.min(Duration::from_millis(self.limits.lease_ms / 3));
-            tokio::select! {
-                () = freed => {}
-                () = stop.cancelled() => {}
-                () = ph_rt::time::sleep(look) => {}
+            let mut pause = std::pin::pin!(ph_rt::time::sleep(look));
+            // Others free some memory often. That needs no look at the store.
+            loop {
+                let mut freed = std::pin::pin!(share.freed());
+                // It must hear of a run that ends after this try.
+                freed.as_mut().enable();
+                if share.grow(bytes, more, self.limits.record_bytes) {
+                    return Ok(true);
+                }
+                tokio::select! {
+                    () = freed => {}
+                    () = stop.cancelled() => break,
+                    () = &mut pause => break,
+                }
             }
         }
     }
@@ -468,6 +480,33 @@ mod tests {
         assert_eq!(task.await??, Status::Succeeded);
         let most = bench.work.most.load(SeqCst);
         assert!(most > 10 * OUTPUT, "{most}");
+        Ok(())
+    }
+    /// The older one waits to read its history, so it has nothing yet.
+    #[tokio::test]
+    async fn a_new_run_does_not_pass_an_older_one_that_waits() -> Result<()> {
+        let bench = Bench::new();
+        let engine = bench.engine(usize::MAX, usize::MAX)?;
+        let older = stopped(&bench, &engine, "older").await?;
+
+        // Enough for the first one and the new one, but not for the older one.
+        let engine = bench.engine(7 * OUTPUT / 2, usize::MAX)?;
+        let (_, _, first) = start(&engine, "hold", "first", Value::Null).await?;
+        let taken = async || {
+            while engine.room.taken() <= 2 * OUTPUT {
+                tokio::task::yield_now().await
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(12), taken()).await?;
+        let (_, older) = drive(&engine, &older);
+        waiting(&engine, 1).await?;
+        let (id, _, new) = start(&engine, "hold", "new", Value::Null).await?;
+        waiting(&engine, 2).await?;
+        assert!(engine.get(&id).await?.steps.is_empty());
+        bench.work.gate.add_permits(2);
+        for task in [first, older, new] {
+            assert_eq!(task.await??, Status::Succeeded);
+        }
         Ok(())
     }
 }
