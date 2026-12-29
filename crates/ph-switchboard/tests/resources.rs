@@ -79,6 +79,9 @@ async fn packages_share_analytics_and_chunked_authorized_attachments() -> Result
     let hash =
         ph_attachments::parse_ref(upload.data.into_json()?["attachReport"].as_str().unwrap())?;
     assert_eq!(cache.stat(&hash).await?.size_bytes, 1200003);
+    let many = request("mutation{attachMany}").await?;
+    ensure!(many.errors.is_empty(), "{:?}", many.errors);
+    assert_eq!(many.data.into_json()?["attachMany"], 9);
     let abort = request("mutation{abortReport}").await?;
     ensure!(abort.errors.is_empty(), "{:?}", abort.errors);
     let hash = abort.data.into_json()?["abortReport"]

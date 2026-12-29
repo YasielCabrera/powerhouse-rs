@@ -1,5 +1,6 @@
 use crate::store::{self, over_all_forms};
 use anyhow::{Context, Result};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use ph_api::{Host, serve_router};
@@ -12,9 +13,10 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use store::{Form, TestStore};
+use tokio::time::{Instant, sleep};
 
 fn open(form: Form) -> Result<(Arc<TestStore>, Client, Service)> {
     let store = Arc::new(TestStore::default());
@@ -457,5 +459,86 @@ async fn many_downloads_write_the_time_of_the_last_use_once() -> Result<()> {
         assert_eq!(record.revision, before + 1);
         assert_ne!(record.value.context("no file")?["lastAccessedAtUtc"], old);
     }
+    Ok(())
+}
+
+/// The code of a package uploads for an account.
+struct Package {
+    service: Service,
+    streams: Streams,
+}
+impl Package {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            service: open(Form::Contents)?.2,
+            streams: Streams::of_accounts(),
+        })
+    }
+    async fn call(&self, user: &Subject, method: &str, input: Value) -> Result<Value> {
+        self.streams.write(&self.service, user, method, input).await
+    }
+    async fn begin(&self, user: &Subject) -> Result<Value> {
+        let options = json!({"fileName":"note.txt","mimeType":"text/plain"});
+        let id = self.call(user, "reserve", options).await?["reservationId"].clone();
+        self.call(user, "begin", json!({ "id": id })).await?;
+        Ok(id)
+    }
+    async fn send(&self, user: &Subject, id: &Value, bytes: usize) -> Result<Value> {
+        let data = STANDARD.encode(vec![b'x'; bytes]);
+        self.call(user, "chunk", json!({"id":id,"data":data})).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_account_leaves_places_for_another() -> Result<()> {
+    let package = Package::new()?;
+    let (first, second) = (user("0x01"), user("0x02"));
+    let mut open = vec![];
+    for _ in 0..4 {
+        open.push(package.begin(&first).await?);
+    }
+    let error = package.begin(&first).await.unwrap_err();
+    assert_eq!(error.to_string(), "attachment transfer busy");
+    let began = Instant::now();
+    package.begin(&second).await?;
+    assert_eq!(began.elapsed(), Duration::ZERO);
+    // The next one takes the place of an upload that ends.
+    let end = async {
+        sleep(Duration::from_secs(1)).await;
+        package.call(&first, "abort", json!({"id":open[0]})).await
+    };
+    let (next, end) = tokio::join!(package.begin(&first), end);
+    end?;
+    next?;
+    assert!(began.elapsed() < Duration::from_secs(2));
+    // Those without an account are no single person.
+    for _ in 0..8 {
+        package.begin(&Subject::default()).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_of_a_package_has_a_pace() -> Result<()> {
+    let package = Package::new()?;
+    let user = user("0x01");
+    let slow = package.begin(&user).await?;
+    let mut sent = 0;
+    while sent < 10 && package.send(&user, &slow, 1).await.is_ok() {
+        sent += 1;
+        sleep(Duration::from_secs(29)).await;
+    }
+    assert!(sent <= 3, "{sent}");
+    let end = package.call(&user, "finish", json!({ "id": slow })).await;
+    assert!(end.is_err());
+
+    // A slow line, for more than five minutes.
+    let steady = package.begin(&user).await?;
+    for _ in 0..6 {
+        sleep(Duration::from_secs(55)).await;
+        package.send(&user, &steady, 256 * 1024).await?;
+    }
+    let upload = package.call(&user, "finish", json!({ "id": steady }));
+    assert!(upload.await?["ref"].is_string());
     Ok(())
 }
