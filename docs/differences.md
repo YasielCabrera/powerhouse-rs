@@ -218,6 +218,7 @@ This table has the differences that you can notice first. [Workflows that differ
 | The MCP tools for workflows belong to the server. In TypeScript they belong to the assistant of Connect. `checkConnection` counts as a tool that writes | It gets `FORBIDDEN` without the setting | [Set `mcp.allowWrites`](operations.md#mcp-tools) |
 | A server never downloads a piece. TypeScript downloads the version that a block names, and also searches the public catalog of Activepieces | A block runs on the closest installed version, and `searchPieces` lists only installed pieces | [Approve the piece](packages.md#use-a-published-workflow-piece) |
 | The catalog of pieces needs a sign-in | An anonymous page gets `null` | Sign in |
+| A sign-in with OAuth2 ends with a page that names the connection and the account that started it. TypeScript stores the token at once | One more click for each sign-in | [Read the page](operations.md#sign-in-with-oauth2), then continue |
 | The secret of an OAuth app goes only to the hosts that the settings of the app list | The sign-in of a connection document fails for another host | List the token host of the provider |
 | A run has limits for its steps, and its loops fail at a limit | A very long loop stops | [See the limits](operations.md#conditions-dates-and-loops) |
 | An approval, a delay or a wait works inside a loop. TypeScript refuses it | Such a workflow does not run in TypeScript | Do not use it if the workflow must run on both |

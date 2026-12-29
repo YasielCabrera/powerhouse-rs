@@ -243,9 +243,11 @@ export const tests = [
         // The server can end before the person has agreed.
         await server.restart();
         const back = `${pathname}?state=${state}&code=a-code`;
-        const answer = await server.fetch(back, {
-          headers: { authorization: undefined },
-        });
+        const headers = { authorization: undefined };
+        const page = await server.fetch(back, { headers });
+        assert.match(await page.text(), /Finish the sign-in/);
+        assert.equal(asked.length, 0);
+        const answer = await server.fetch(back, { method: "POST", headers });
         assert.equal(answer.status, 200, await answer.text());
         assert.equal(asked[0].client_secret, CLIENT_SECRET);
         // Until the end of the token, one step may still use it while the

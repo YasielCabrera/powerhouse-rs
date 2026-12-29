@@ -462,7 +462,7 @@ async fn confirmation(
                 format!("{target}?{query}")
             };
             page.tone = "open";
-            page.form = Some((url("approve"), url("disapprove")));
+            page.form = Some(decision(&url("approve"), &url("disapprove")));
             page
         }
     };
@@ -525,12 +525,26 @@ impl Engine {
 fn clock(ms: u64) -> Result<String> {
     Ok(format!("{} UTC", iso(ms)?[..16].replace('T', " ")))
 }
-struct Page {
+/// The form of an approval.
+fn decision(approve: &str, disapprove: &str) -> String {
+    format!(
+        r#"<form method="post"><label for="reason">Reason (optional)</label>
+<textarea id="reason" name="reason" maxlength="{REASON_LENGTH}"></textarea>
+<div class="actions"><button type="submit" class="disapprove" formaction="{}">Disapprove</button>
+<button type="submit" class="approve" formaction="{}">Approve</button></div></form>"#,
+        escape(disapprove),
+        escape(approve)
+    )
+}
+pub(crate) struct Page {
     title: String,
     message: String,
-    tone: &'static str,
-    facts: Vec<(&'static str, String)>,
-    form: Option<(String, String)>,
+    pub tone: &'static str,
+    pub facts: Vec<(&'static str, String)>,
+    /// The HTML of the form.
+    pub form: Option<String>,
+    /// Another site that the answer to the form can send the browser to.
+    pub next: Option<String>,
 }
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -540,13 +554,14 @@ fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 impl Page {
-    fn new(title: &str, message: &str) -> Self {
+    pub(crate) fn new(title: &str, message: &str) -> Self {
         Self {
             title: title.into(),
             message: message.into(),
             tone: "closed",
             facts: vec![],
             form: None,
+            next: None,
         }
     }
     fn already() -> Self {
@@ -561,7 +576,7 @@ impl Page {
             "This request is no longer waiting for a response.",
         )
     }
-    fn answer(self, status: StatusCode) -> Response {
+    pub(crate) fn answer(self, status: StatusCode) -> Response {
         let facts = self
             .facts
             .iter()
@@ -572,16 +587,11 @@ impl Page {
         } else {
             format!("<dl>{facts}</dl>")
         };
-        let form = self.form.map_or(String::new(), |(approve, disapprove)| {
-            format!(
-                r#"<form method="post"><label for="reason">Reason (optional)</label>
-<textarea id="reason" name="reason" maxlength="{REASON_LENGTH}"></textarea>
-<div class="actions"><button type="submit" class="disapprove" formaction="{}">Disapprove</button>
-<button type="submit" class="approve" formaction="{}">Approve</button></div></form>"#,
-                escape(&disapprove),
-                escape(&approve)
-            )
-        });
+        let form = self.form.unwrap_or_default();
+        let next = self.next.map(|site| format!(" {site}")).unwrap_or_default();
+        let rules = format!(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'{next}; frame-ancestors 'none'; base-uri 'none'"
+        );
         let (title, message) = (escape(&self.title), escape(&self.message));
         let html = format!(
             r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -592,10 +602,7 @@ impl Page {
         );
         let headers = [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-            ),
+            (header::CONTENT_SECURITY_POLICY, rules.as_str()),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "no-store"),
             // The address of this page is the credential.

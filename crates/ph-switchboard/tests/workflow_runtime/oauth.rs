@@ -125,15 +125,18 @@ async fn durable_oauth_callback_pkce_owner_refresh_and_bound_credentials() -> Re
     let sb = build(cfg.clone()).start().await?;
     let a = endpoint(&sb, &admin);
     let callback = format!("{}{}", sb.url(), CALLBACK);
-    let go = || {
-        http.get(&callback)
-            .query(&[
-                ("state", state),
-                ("iss", origin.as_str()),
-                ("code", "authorization-only"),
-            ])
-            .send()
-    };
+    let answer = [
+        ("state", state),
+        ("iss", origin.as_str()),
+        ("code", "authorization-only"),
+    ];
+    let page = http.get(&callback).query(&answer).send().await?;
+    assert_eq!(page.status(), 200);
+    let page = page.text().await?;
+    assert!(page.contains("Team inbox"), "{page}");
+    assert!(page.contains(&A.to_lowercase()), "{page}");
+    assert!(events.try_recv().is_err());
+    let go = || http.post(&callback).query(&answer).send();
     let (x, y) = tokio::try_join!(go(), go())?;
     let mut codes = [x.status().as_u16(), y.status().as_u16()];
     codes.sort();
@@ -181,7 +184,7 @@ async fn durable_oauth_callback_pkce_owner_refresh_and_bound_credentials() -> Re
     let bad = a.call(SIGN_IN, json!({"url":callback})).await?;
     let bad_state = bad["startOAuth"]["state"].as_str().unwrap();
     let denied = http
-        .get(&callback)
+        .post(&callback)
         .query(&[
             ("state", bad_state),
             ("code", "abc"),
@@ -195,6 +198,34 @@ async fn durable_oauth_callback_pkce_owner_refresh_and_bound_credentials() -> Re
         "ERROR"
     );
     assert!(events.try_recv().is_err());
+
+    // With a page to go back to, the browser goes there after the answer.
+    let site = "http://127.0.0.1:4567";
+    let variables = json!({"url":callback,"back":format!("{site}/editor?tab=1")});
+    let asked = http
+        .post(format!("{}/graphql", sb.url()))
+        .bearer_auth(&admin)
+        .header("origin", site)
+        .json(&json!({"query":SIGN_IN,"variables":variables}));
+    let asked: Value = asked.send().await?.json().await?;
+    let state = asked["data"]["workflowRuntime"]["startOAuth"]["state"].as_str();
+    let state = state.with_context(|| asked.to_string())?;
+    let answer = [
+        ("state", state),
+        ("iss", origin.as_str()),
+        ("code", "second"),
+    ];
+    let page = http.get(&callback).query(&answer).send().await?;
+    assert_eq!(page.status(), 200);
+    // A browser applies the rule to the redirect as well.
+    let rules = page.headers()["content-security-policy"].to_str()?;
+    let form = format!("form-action 'self' {site};");
+    assert!(rules.contains(&form), "{rules}");
+    let done = http.post(&callback).query(&answer).send().await?;
+    assert_eq!(done.status(), 303);
+    let next = done.headers()["location"].to_str()?;
+    assert_eq!(next, format!("{site}/editor?tab=1&ph_oauth={state}"));
+    assert_eq!(events.try_recv()?["code"], "second");
     sb.stop().await?;
     let sb = build(cfg).start().await?;
     assert_eq!(

@@ -151,6 +151,8 @@ A piece is package code, so the section about packages applies. Its process gets
 
 A connection document can use an app of `workflowOauth.apps`. The secret of the app goes only to the hosts in `tokenHosts`.
 
+A sign-in with OAuth2 stores a token only after a click on a page that names the connection and the account that started the sign-in. The page cannot check who reads it. **Somebody who continues the sign-in of another person gives that person's connection the use of their own account.** The name of the connection comes from the people who can change it, so look at the address of the account.
+
 ### An address that a server calls
 
 A server sends requests to addresses that a document, a peer or a setting names: other Switchboards and their files, the Renown service, the model gateway, the licence service and the token address of an OAuth provider. The libraries for S3, for OpenTelemetry and for error reports send their own requests, only to the address that the operator set.
