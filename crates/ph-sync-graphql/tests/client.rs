@@ -176,6 +176,24 @@ async fn a_failed_request_tells_its_status_and_code() -> Result<()> {
     let refused = error.downcast_ref::<Refused>().unwrap();
     assert_eq!((refused.status, refused.code.as_deref()), (503, None));
 
+    // Only a client for a person reads the reason of an outage.
+    let busy = body.replace("FORBIDDEN", "SERVER_BUSY");
+    for (body, text) in [
+        (
+            busy.as_str(),
+            "GraphQL HTTP 503 Service Unavailable: SERVER_BUSY: no access",
+        ),
+        ("<p>later", "GraphQL HTTP 503 Service Unavailable"),
+    ] {
+        let answer = json_answer("503 Service Unavailable", body);
+        let (origin, _) = answering(answer).await?;
+        let peer = Graphql::new(&format!("{origin}/graphql/r"))?.with_reasons();
+        let answer = peer.request::<Value>("{value}", json!({}), "value").await;
+        let error = answer.expect_err("the answer was accepted");
+        assert_eq!(error.to_string(), text);
+        assert_eq!(error.downcast_ref::<Refused>().unwrap().status, 503);
+    }
+
     // The platform answers in place of the peer. Its number helps nobody.
     let answer = json_answer("404 Not Found", "error code: 1042\n");
     for error in [ask(answer.clone()).await?, discover(answer).await?] {
