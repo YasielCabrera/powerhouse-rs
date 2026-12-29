@@ -175,6 +175,9 @@ async fn fill(server: &Switchboard) -> Result<()> {
 async fn a_query_over_the_memory_store_ends_at_the_deadline() -> Result<()> {
     let mut config = memory();
     config.server.request_seconds = 2;
+    // A fast computer needs about ten times the deadline for this one.
+    config.server.limits.max_query_cost = u64::MAX;
+    let endless = listings(5_000);
     let server = Switchboard::start(config).await?;
     fill(&server).await?;
     let started = Instant::now();
@@ -185,7 +188,7 @@ async fn a_query_over_the_memory_store_ends_at_the_deadline() -> Result<()> {
         let status = Client::new().get(url).send().await?.status();
         Ok::<_, anyhow::Error>((status, started.elapsed()))
     };
-    let slow = graphql(&server, "/graphql", listings(400));
+    let slow = graphql(&server, "/graphql", endless.clone());
     let (response, (status, answered)) = tokio::try_join!(slow, health)?;
     refused(response, StatusCode::GATEWAY_TIMEOUT, "REQUEST_TIMEOUT").await?;
     let took = started.elapsed();
@@ -197,7 +200,7 @@ async fn a_query_over_the_memory_store_ends_at_the_deadline() -> Result<()> {
     let request = Client::new()
         .post(format!("{}/graphql/stream", server.url()))
         .header("accept", "text/event-stream")
-        .json(&listings(400));
+        .json(&endless);
     let events = tokio::time::timeout(Duration::from_secs(6), async {
         Ok::<_, anyhow::Error>(request.send().await?.text().await?)
     })
