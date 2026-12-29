@@ -1,6 +1,6 @@
 //! What the store has of a channel, and what the log gives again.
 use crate::watched::{Pause, Watched};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ph_reactor::{MemoryStore, Store};
 use ph_sdk::{Action, Client, DocumentKey, Propagation, Reactor, Subject};
 use ph_store::Commit;
@@ -865,5 +865,39 @@ async fn the_protocols_of_a_new_document_need_only_the_channels_of_its_drive() -
         assert_eq!(ask().await?["base-reducer"], 3);
     }
     assert_eq!(reads[0], reads[1]);
+    Ok(())
+}
+
+/// Then the list of the drives has no record of a channel that it made.
+#[tokio::test]
+async fn an_earlier_version_can_run_between_two_starts() -> Result<()> {
+    const DRIVES: &str = "sync.drive";
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (client, server) = node(store.clone())?;
+    let drive = client.create_named(ph_examples::DRIVE, "Drive").await?;
+    let drive = drive.key();
+    server.recover_channels().await?;
+    Laptop::open(&server, &drive).await?;
+    let mut state = store.get(CHANNEL, KEY).await?.value.context("no channel")?;
+    let fields = state.as_object_mut().context("no state")?;
+    fields.remove("listed").context("not listed")?;
+    let mut batch = Commit::default();
+    batch.put(CHANNEL, KEY, state);
+    // An unreleased version noted there that the list was complete.
+    batch.put(DRIVES, "complete", json!(true));
+    for entry in store.scan(DRIVES, &drive.document_id, None, 10).await? {
+        batch.delete(DRIVES, &entry.key);
+    }
+    store.commit(batch).await?;
+
+    let next = restart(&store, &server)?;
+    let collection = format!("drive.main.{}", drive.document_id);
+    for listed in [0, 1] {
+        let found = next.states_in(&collection).await?;
+        assert_eq!(found.len(), 1);
+        let records = store.scan(DRIVES, &drive.document_id, None, 10).await?;
+        assert_eq!(records.len(), listed);
+        next.recover_channels().await?;
+    }
     Ok(())
 }

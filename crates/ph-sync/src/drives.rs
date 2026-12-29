@@ -8,8 +8,6 @@ use std::sync::atomic::Ordering::Relaxed;
 
 /// One record for each channel, by its drive.
 pub(crate) const DRIVES: &str = "sync.drive";
-/// Tells that every channel has its record. No drive has this key.
-const COMPLETE: &str = "complete";
 const PAGE: u32 = 256;
 
 impl Channel {
@@ -18,29 +16,17 @@ impl Channel {
     }
 }
 impl SyncManager {
-    async fn drives_are_complete(&self) -> Result<bool> {
-        if !self.drives.load(Relaxed) {
-            let record = self.reactor.store().get(DRIVES, COMPLETE).await?;
-            self.drives.store(record.value.is_some(), Relaxed);
-        }
-        Ok(self.drives.load(Relaxed))
+    /// Whether each channel has its record. Only the pass of this start can tell
+    /// it. An earlier version can have run before, and it adds channels without
+    /// a record.
+    pub(crate) fn drives_are_complete(&self, complete: bool) {
+        self.drives.store(complete, Relaxed);
     }
-    /// Add the channels of an earlier version, page by page. `None` comes after
-    /// the last page.
-    pub(crate) async fn list_drives(&self, page: Option<&[Channel]>) -> Result<()> {
+    /// Add the channels of an earlier version.
+    pub(crate) async fn list_drives(&self, channels: &[Channel]) -> Result<()> {
         let mut batch = Commit::default();
-        match page {
-            // An earlier version can have been here again after the last page.
-            // It drops the field.
-            Some(channels) => {
-                for channel in channels.iter().filter(|ch| !ch.listed) {
-                    batch.put(DRIVES, channel.drive_key(), json!(true));
-                }
-            }
-            None if self.drives_are_complete().await? => {}
-            None => {
-                batch.put(DRIVES, COMPLETE, json!(true));
-            }
+        for channel in channels.iter().filter(|ch| !ch.listed) {
+            batch.put(DRIVES, channel.drive_key(), json!(true));
         }
         if !batch.changes.is_empty() {
             self.reactor.store().commit(batch).await?;
@@ -82,8 +68,8 @@ impl SyncManager {
         drive: &str,
         mut look: impl FnMut(Channel) -> bool,
     ) -> Result<()> {
-        if !self.drives_are_complete().await? {
-            // A start did not see all channels yet.
+        if !self.drives.load(Relaxed) {
+            // This start did not see all channels yet.
             let all = self.states_where(|channel| channel.drive == drive).await?;
             all.into_iter().all(look);
             return Ok(());
