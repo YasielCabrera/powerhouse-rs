@@ -27,7 +27,7 @@ use std::{
         Arc, LazyLock, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     sync::{Notify, watch},
@@ -71,6 +71,8 @@ const QUIET: Duration = Duration::from_secs(10);
 /// somebody did the background work, see [`has_worker`]. The instance itself
 /// comes back under a new name.
 const KEPT: Duration = ABSENT.saturating_mul(2);
+/// A start warns if its clock differs more than this from the database.
+const CLOCKS: Duration = Duration::from_secs(1);
 /// How often a lease is written again when another instance was faster.
 const TRIES: usize = 64;
 
@@ -105,6 +107,14 @@ fn raced(error: &StoreError) -> bool {
     }
 }
 
+/// How far a clock was from `now` at least, if it told the other two times
+/// before and after the question. A slow answer is no difference.
+fn apart(before: SystemTime, now: u64, after: SystemTime) -> Duration {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_millis(now);
+    let early = before.duration_since(now).unwrap_or_default();
+    early.max(now.duration_since(after).unwrap_or_default())
+}
+
 /// Become one of the instances, with a new name.
 pub(crate) async fn join(
     store: &dyn Store,
@@ -117,8 +127,16 @@ pub(crate) async fn join(
         Role::All | Role::Background => "",
     };
     let name = format!("{INSTANCES}{kind}{}", uuid::Uuid::new_v4());
-    for _ in 0..TRIES {
+    for attempt in 0..TRIES {
+        let asked = SystemTime::now();
         let now = store.now_ms().await?;
+        let apart = apart(asked, now, SystemTime::now());
+        if attempt == 0 && apart > CLOCKS {
+            tracing::warn!(
+                "the clock of this server and the clock of the database are {} ms apart. Servers with one database must agree within 5 seconds, or new edits can sort before earlier ones",
+                apart.as_millis()
+            );
+        }
         let lease = Lease {
             name: name.clone(),
             owner: owner.into(),
@@ -700,6 +718,16 @@ mod tests {
         async fn restore(&self, _: Snapshot) -> Result<()> {
             unimplemented!()
         }
+    }
+
+    #[test]
+    fn a_slow_answer_does_not_look_like_another_clock() {
+        let at = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let told = |now| apart(at(10_000), now, at(14_000)).as_millis();
+        assert_eq!(
+            [7_000, 10_000, 14_000, 16_000].map(told),
+            [3_000, 0, 0, 2_000]
+        );
     }
 
     #[tokio::test]

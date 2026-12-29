@@ -444,6 +444,16 @@ async function run(seed, work) {
 
     for (const [id, operations] of histories[0]) {
       const document = documents.get(id);
+      // A new action only appends, whichever server accepts it. Otherwise one
+      // that has its answer already would get another index.
+      const log = operations.map(({ action, index, skip }) => [
+        action.scope,
+        index,
+        action.input.name ?? action.type,
+        skip,
+      ]);
+      const moved = operations.some(({ skip }) => skip > 0);
+      assert(!moved, `${id} has actions that moved: ${JSON.stringify(log)}`);
       const edits = operations.filter(
         ({ action }) => action.scope === "global",
       );

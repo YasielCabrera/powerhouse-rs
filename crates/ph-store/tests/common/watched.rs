@@ -41,6 +41,8 @@ pub struct Watched {
     pub held: AtomicBool,
     /// Tells that such a commit waits.
     pub waiting: Notify,
+    /// The next commit that changes a record of this namespace waits.
+    pub gate: Mutex<Option<Pause>>,
     /// While true, a commit that adds events succeeds but does not answer.
     pub silent: AtomicBool,
     /// The next commit that changes a record of this namespace succeeds, but
@@ -75,7 +77,7 @@ pub struct Watched {
 }
 
 /// The next scan of this namespace tells `read` that it has its rows, and gives
-/// them back after `resume`. With `head`, the next question for the end of the
+/// them back after `resume`. A commit tells it before it begins. With `head`, the next question for the end of the
 /// log waits before it looks.
 #[derive(Clone)]
 pub struct Pause {
@@ -110,6 +112,7 @@ impl Watched {
             commits: AtomicUsize::new(usize::MAX),
             held: AtomicBool::new(false),
             waiting: Notify::new(),
+            gate: Mutex::default(),
             silent: AtomicBool::new(false),
             unanswered: Mutex::new(None),
             cut: AtomicBool::new(false),
@@ -356,6 +359,14 @@ impl Store for Watched {
         while self.held.load(SeqCst) && batch.changes.iter().any(view) {
             self.waiting.notify_one();
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let gate = self.gate.lock().unwrap().take_if(|gate| {
+            let changes = &mut batch.changes.iter();
+            changes.any(|change| change.0 == gate.namespace)
+        });
+        if let Some(gate) = gate {
+            gate.read.notify_one();
+            gate.resume.notified().await;
         }
         let rival = self.rival.lock().unwrap().take_if(|(namespace, key)| {
             let guards = |(n, k, _): &(String, String, u64)| n == namespace && k == key;
