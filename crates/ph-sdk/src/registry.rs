@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use ph_model::{Model, Registry};
 use ph_reactor::{ModelUnavailable, Reactor, ReadOnlyCount, ReadOnlyModel};
-use ph_store::{Commit, Store};
+use ph_store::{Commit, Store, feed_around};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -130,10 +130,15 @@ impl Used {
         loop {
             let page = left.map_or(1024, |left| left.min(BESIDE));
             let page = page.min(few.unwrap_or(page));
-            let items = store.feed(self.through, page).await?;
-            let done = items.len() < page as usize;
+            let (items, damaged) = feed_around(store, self.through, page).await?;
+            let done = items.len() + damaged.len() < page as usize;
+            for damage in damaged {
+                // Its document is not readable, so it needs no model.
+                tracing::error!("{damage}, so nobody knows which model it needs");
+                self.through = self.through.max(damage.position().unwrap_or_default());
+            }
             for item in items {
-                self.through = item.ordinal;
+                self.through = self.through.max(item.ordinal);
                 if item.stream.scope == crate::DOCUMENT {
                     self.record(&item.payload)?;
                 }

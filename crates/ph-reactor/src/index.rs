@@ -6,6 +6,7 @@ use crate::{
     Boxed, Document, DocumentKey, HEAD, MAX_TRIES, Reactor, VIEW,
     check::{ACCESS_LABEL, PAGES},
     conflict,
+    damage::{parse, unless_damaged},
     execution::Head,
     links::{Arrival, Linked, Published},
     over_limit,
@@ -15,7 +16,7 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ph_drive::{About, Child, Kind, Node, Step, Turn, document_drive::NodeChange};
 use ph_history::{DriveLayout, Edge, EdgeChange, Link, declared_node, record};
-use ph_store::{Commit, Entry, StoreError};
+use ph_store::{Commit, StoreError, lookup_around, scan_around};
 use ph_wire::{AUTH, GLOBAL, validate_name};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -129,6 +130,15 @@ pub(crate) struct Card {
     /// The drives that have rows about it. Each publication changes them too.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     drives: BTreeSet<String>,
+}
+impl Card {
+    /// Without the document, which its next publication adds.
+    pub fn of_drives(drives: BTreeSet<String>) -> Self {
+        Self {
+            drives,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -436,6 +446,8 @@ pub(crate) struct Index<'a> {
     /// What the entries of the names have, for each drive.
     turns: BTreeMap<String, BTreeMap<String, Turns>>,
     repaired: BTreeSet<String>,
+    /// Start again where an entry is damaged.
+    repair: bool,
 }
 
 impl<'a> Index<'a> {
@@ -448,7 +460,43 @@ impl<'a> Index<'a> {
             touched: BTreeSet::new(),
             turns: BTreeMap::new(),
             repaired: BTreeSet::new(),
+            repair: false,
         }
+    }
+    /// For a rebuild, which writes all entries of a document. Another change
+    /// would lose what a damaged entry had, so it gets an error.
+    pub fn repair(reactor: &'a Reactor) -> Self {
+        Self {
+            repair: true,
+            ..Self::new(reactor)
+        }
+    }
+    /// The entries with these names. A damaged one has no value.
+    async fn stored<T: DeserializeOwned>(
+        &self,
+        namespace: &str,
+        names: &[&str],
+    ) -> Result<BTreeMap<String, (u64, Option<T>)>> {
+        let mut found = BTreeMap::new();
+        for names in names.chunks(512) {
+            let store = self.reactor.store().as_ref();
+            let (rows, mut damaged) = match self.repair {
+                true => lookup_around(store, namespace, names).await?,
+                false => (store.lookup(namespace, names).await?, vec![]),
+            };
+            for row in rows {
+                match parse(namespace, &row.key, row.revision, row.value) {
+                    Err(StoreError::Damaged(damage)) if self.repair => damaged.push(*damage),
+                    value => drop(found.insert(row.key, (row.revision, Some(value?)))),
+                }
+            }
+            found.extend(
+                damaged
+                    .into_iter()
+                    .map(|row| (row.key, (row.revision, None))),
+            );
+        }
+        Ok(found)
     }
 
     /// The read view of a document changes. With all of its links as `repair`,
@@ -478,8 +526,8 @@ impl<'a> Index<'a> {
         if let Some((key, summary)) = new {
             let mut known = old.is_some_and(|old| old.0 == key && old.1 == summary);
             if known && repair.is_some() {
-                let stored = self.reactor.store().get(RECENT, &key).await?;
-                known = stored.value.as_ref() == Some(&summary);
+                let stored = self.reactor.value_or_null(RECENT, &key).await?;
+                known = stored.as_ref() == Some(&summary);
             }
             if !known {
                 batch.put(RECENT, key, summary);
@@ -524,10 +572,9 @@ impl<'a> Index<'a> {
             .into_iter()
             .filter(|name| !self.cards.contains_key(*name))
             .collect();
-        let found = self.reactor.found::<Card>(CARD, &missing).await?;
+        let found = self.stored::<Card>(CARD, &missing).await?;
         for (name, (revision, card)) in found {
-            self.cards
-                .insert(name, Staged::new(Some(revision), Some(card)));
+            self.cards.insert(name, Staged::new(Some(revision), card));
         }
         for name in missing {
             if !self.cards.contains_key(name) {
@@ -540,7 +587,8 @@ impl<'a> Index<'a> {
     }
     async fn load_drive(&mut self, name: &str) -> Result<()> {
         if !self.drives.contains_key(name) {
-            let (_, drive) = self.reactor.record(DRIVE, name).await?;
+            let drive = self.stored(DRIVE, &[name]).await?.remove(name);
+            let drive = drive.and_then(|(_, drive)| drive);
             self.drives.insert(name.into(), Staged::new(None, drive));
         }
         Ok(())
@@ -548,16 +596,17 @@ impl<'a> Index<'a> {
     /// A missing node needs no guard. A drive that adds it also writes the
     /// card of the document.
     async fn load_parts(&mut self, drive: &str, ids: BTreeSet<String>) -> Result<()> {
-        let parts = self.parts.entry(drive.into()).or_default();
         let prefix = format!("{}:", part_of(drive));
+        let parts = self.parts.entry(drive.into()).or_default();
         let missing = ids.into_iter().filter(|id| !parts.contains_key(id));
         let missing: Vec<_> = missing.collect();
         let keys: Vec<_> = missing.iter().map(|id| format!("{prefix}{id}")).collect();
         let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        let mut found = self.reactor.found::<Part>(NODE, &keys).await?;
+        let mut found = self.stored::<Part>(NODE, &keys).await?;
+        let parts = self.parts.entry(drive.into()).or_default();
         for (id, key) in missing.iter().zip(keys) {
             let staged = match found.remove(key) {
-                Some((revision, part)) => Staged::new(Some(revision), Some(part)),
+                Some((revision, part)) => Staged::new(Some(revision), part),
                 None => Staged::new(None, None),
             };
             parts.insert(id.clone(), staged);
@@ -584,7 +633,12 @@ impl<'a> Index<'a> {
         let declares = model == ph_drive::document_drive::ID;
         let inline = declares && !apart;
         let name = document.key().storage_key();
-        let (revision, old) = self.reactor.record::<Drive>(DRIVE, &name).await?;
+        let (revision, old) = match self.reactor.record::<Drive>(DRIVE, &name).await {
+            Err(ref error) if repair && let Some(damage) = crate::damage(error) => {
+                (damage.revision, None)
+            }
+            old => old?,
+        };
         let known = old.as_ref().filter(|old| old.model == *model && !repair);
         let whole = known.filter(|known| known.whole);
         if let Some(whole) = whole
@@ -673,11 +727,16 @@ impl<'a> Index<'a> {
             // Another replay, or a repair: every node starts again.
             let prefix = format!("{}:", part_of(&name));
             let parts = self.parts.entry(name.clone()).or_default();
-            for row in self.reactor.prefixed(NODE, &prefix).await? {
+            let (rows, damaged) = self.reactor.prefixed_around(NODE, &prefix).await?;
+            for row in rows {
                 let id = row.key[prefix.len()..].to_owned();
                 // A damaged entry is replaced below.
                 let part = serde_json::from_value(row.value).unwrap_or_default();
                 parts.insert(id, Staged::new(Some(row.revision), Some(part)));
+            }
+            for row in damaged {
+                let id = row.key[prefix.len()..].to_owned();
+                parts.insert(id, Staged::new(Some(row.revision), Some(Part::default())));
             }
             for staged in parts.values_mut() {
                 staged.new.get_or_insert_default().rows = Rows::default();
@@ -846,9 +905,8 @@ impl<'a> Index<'a> {
             batch.delete(DRIVE, &name);
             let prefix = format!("{}:", part_of(&name));
             for namespace in [NODE, NAME, ORDER] {
-                for row in self.reactor.prefixed(namespace, &prefix).await? {
-                    batch.delete(namespace, row.key);
-                }
+                let rows = self.reactor.delete_prefixed(namespace, &prefix, batch);
+                rows.await?;
             }
         }
         // Its drives keep the rows, and its nodes there lose their document. The
@@ -941,8 +999,11 @@ impl<'a> Index<'a> {
                 before.clear();
                 let start = format!("{prefix}:");
                 for namespace in [NAME, ORDER] {
-                    let rows = self.reactor.prefixed(namespace, &start).await?;
+                    let (rows, damaged) = self.reactor.prefixed_around(namespace, &start).await?;
                     before.extend(rows.iter().map(|row| (namespace, row.key.clone())));
+                    // One that stays is written again.
+                    let damaged = damaged.into_iter().map(|row| (namespace, row.key));
+                    before.extend(damaged.filter(|row| !after.contains(row)));
                     if namespace == NAME {
                         stored.extend(rows.into_iter().map(|row| (row.key, row.value)));
                     }
@@ -1005,7 +1066,8 @@ impl Reactor {
         let mut found = BTreeMap::new();
         for keys in keys.chunks(512) {
             for row in self.store().lookup(namespace, keys).await? {
-                found.insert(row.key, (row.revision, serde_json::from_value(row.value)?));
+                let value = parse(namespace, &row.key, row.revision, row.value)?;
+                found.insert(row.key, (row.revision, value));
             }
         }
         Ok(found)
@@ -1067,10 +1129,8 @@ impl Reactor {
         tracing::info!("preparing the pages of the stored drives");
         loop {
             let start = (!after.is_empty()).then_some(after.as_str());
-            let page = self.store().scan(HEAD, "", start, 64).await?;
-            let Some(last) = page.last() else { break };
-            let next = last.key.clone();
-            for row in page {
+            let page = self.scan_sound(HEAD, "", start, 64).await?;
+            for row in page.entries {
                 let Ok(head) = serde_json::from_value::<Head>(row.value) else {
                     // Its readers get an error, as before. Others still work.
                     tracing::error!("cannot prepare the pages of document {}", row.key);
@@ -1078,6 +1138,7 @@ impl Reactor {
                 };
                 while !self.prepare(&head.document).await? {}
             }
+            let Some(next) = page.next else { break };
             after = next;
             let mut batch = Commit::default();
             batch.put(SETTINGS, PREPARED, json!(after));
@@ -1109,7 +1170,7 @@ impl Reactor {
             let Some(value) = view.value else {
                 return Ok(true);
             };
-            let published = Published::parse(value)?;
+            let published = Published::read(&name, view.revision, value)?;
             batch.guard(VIEW, &name, view.revision);
             if let Some((key, summary)) = recent(&published) {
                 batch.put(RECENT, key, summary);
@@ -1145,23 +1206,22 @@ impl Reactor {
     /// that differ.
     pub(crate) async fn differing_pages(&self, name: &str) -> Result<Vec<&'static str>> {
         let mut found = vec![];
-        let store = self.store();
-        let head = store.get(HEAD, name).await?.value;
+        let head = self.value_or_null(HEAD, name).await?;
         if let Some(Ok(head)) = head.map(serde_json::from_value::<Head>)
-            && store.get(ACCESS, name).await?.value != Some(json!(Access::of(&head.document)))
+            && self.value_or_null(ACCESS, name).await? != Some(json!(Access::of(&head.document)))
         {
             found.push(ACCESS_LABEL);
         }
-        let view = store.get(VIEW, name).await?.value;
+        let view = self.value_or_null(VIEW, name).await?;
         let Some(Ok(view)) = view.map(Published::parse) else {
             return Ok(found);
         };
         let document = &view.document;
         let missing = match recent(&view) {
-            Some((key, summary)) => store.get(RECENT, &key).await?.value != Some(summary),
+            Some((key, summary)) => self.value_or_null(RECENT, &key).await? != Some(summary),
             None => false,
         };
-        let mut index = Index::new(self);
+        let mut index = Index::repair(self);
         let mut batch = Commit::default();
         let result = async {
             let links = self.slots_from(name, view.links, 0).await?;
@@ -1199,7 +1259,7 @@ impl Reactor {
             _ => key.to_owned(),
         };
         let from = if namespace == ACCESS { HEAD } else { VIEW };
-        let document = self.store().get(from, &name).await?.value;
+        let document = self.value_or_null(from, &name).await?;
         let right = match document {
             None => false,
             Some(view) if namespace == RECENT => match Published::parse(view) {
@@ -1218,15 +1278,17 @@ impl Reactor {
         let prefix = recent_prefix(&header.branch, Some(&header.document_type));
         let mut after = None;
         loop {
-            let rows = self.store().scan(RECENT, &prefix, after.as_deref(), 512);
-            let rows = rows.await?;
-            let own = |row: &&Entry| recent_id(&row.key) == Some(&header.id);
-            if let Some(row) = rows.iter().find(own) {
-                return Ok(entered(&row.key));
+            let store = self.store().as_ref();
+            let page = scan_around(store, RECENT, &prefix, after.as_deref(), 512).await?;
+            // Only the key has the time.
+            let keys = page.entries.iter().map(|row| &row.key);
+            let mut keys = keys.chain(page.damaged.iter().map(|row| &row.key));
+            if let Some(key) = keys.find(|key| recent_id(key) == Some(&header.id)) {
+                return Ok(entered(key));
             }
-            match rows.last() {
-                Some(last) => after = Some(last.key.clone()),
-                None => return Ok(None),
+            after = page.next;
+            if after.is_none() {
+                return Ok(None);
             }
         }
     }
@@ -1237,14 +1299,19 @@ impl Reactor {
         let owner = recent_owner(key);
         let name = owner.storage_key();
         for _ in 0..MAX_TRIES {
-            let view = self.store().get(VIEW, &name).await?;
+            let view = self.store().get(VIEW, &name).await;
+            let (view, damaged) = unless_damaged(view)?;
             if view.value.is_none()
-                && self.head(&owner).await?.1.is_some()
+                && matches!(
+                    self.sound_head(&owner).await?,
+                    (_, Some(_), _) | (_, _, true)
+                )
                 && let Some(time) = entered(key)
             {
                 return Ok(Some((owner, time)));
             }
-            if self.stray_page(RECENT, key, &Value::Null).await?.is_none() {
+            let stray = self.stray_page(RECENT, key, &Value::Null).await?;
+            if damaged || stray.is_none() {
                 return Ok(None);
             }
             let mut batch = Commit::default();

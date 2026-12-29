@@ -527,7 +527,10 @@ impl Host {
             let group = match self.reactor.group_page(&id, known).await? {
                 Some(page) => Some(Group::Present {
                     page,
-                    public: self.permissions.read(&Subject::default(), &id),
+                    public: crate::access::allows(
+                        &id,
+                        self.permissions.read(&Subject::default(), &id),
+                    ),
                 }),
                 None => {
                     let mark = self.reactor.marker(&id).await?;

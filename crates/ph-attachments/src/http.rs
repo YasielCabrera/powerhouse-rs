@@ -361,7 +361,9 @@ impl IntoResponse for Failure {
             None if ph_api::store_unavailable(&self.0).is_some() => {
                 (503, json!({"error":"The store is not available"}))
             }
-            None if let Some((code, text)) = ph_api::undecided(&self.0) => {
+            None if ph_sdk::reactor::damage(&self.0).is_none()
+                && let Some((code, text)) = ph_api::undecided(&self.0) =>
+            {
                 let answer = Json(json!({"error":text,"code":code}));
                 let headers = [(header::CACHE_CONTROL, "no-store")];
                 let status = StatusCode::SERVICE_UNAVAILABLE;

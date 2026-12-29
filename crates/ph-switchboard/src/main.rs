@@ -11,7 +11,7 @@ fn main() -> Result<()> {
     // The options can come from the environment, so the file must load before
     // they are read.
     unsafe { dotenv::load(Path::new("."))? };
-    serve(Options::parse())
+    serve(Options::parse()).map_err(ph_sdk::reactor::explained)
 }
 
 #[tokio::main]

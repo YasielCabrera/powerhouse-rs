@@ -2,7 +2,8 @@
 //! unreadable parents. A filtered listing can turn a shared file into an
 //! apparent orphan. Only authorized endpoints leave this module.
 use crate::{
-    DocumentKey, HEAD, MAX_TRIES, Reactor, View, execution::Head, links::Linked, over_limit,
+    DocumentKey, HEAD, MAX_TRIES, Reactor, View, damage::parse, execution::Head, links::Linked,
+    over_limit,
 };
 use anyhow::{Context, Result, ensure};
 use ph_wire::Fault;
@@ -44,7 +45,7 @@ impl Topology<'_> {
             self.live
                 .extend(chunk.iter().map(|key| (key.clone(), false)));
             for row in self.reactor.store().lookup(HEAD, &names).await? {
-                let head: Head = serde_json::from_value(row.value)?;
+                let head: Head = parse(HEAD, &row.key, row.revision, row.value)?;
                 let live = !head.document.deleted() && head.document.ready();
                 self.live.insert(head.document.key(), live);
             }

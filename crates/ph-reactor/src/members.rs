@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use ph_history::{Checkpoint, GroupMark, MemberChange, Membership};
 use ph_policy::{GROUP_DOCUMENT_TYPE, Groups, referenced_group_ids};
-use ph_store::{Commit, Keys, StoreError};
+use ph_store::{Commit, Keys, StoreError, lookup_around};
 use ph_wire::{AUTH, Fault, GLOBAL, Operation, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -542,7 +542,11 @@ impl Reactor {
                         })
                         .collect();
                     let names: Vec<_> = names.iter().map(String::as_str).collect();
-                    for row in self.store().lookup(HEAD, &names).await? {
+                    let store = self.store().as_ref();
+                    let (rows, damaged) = lookup_around(store, HEAD, &names).await?;
+                    // Its repair calculates it again.
+                    damaged.iter().for_each(|head| self.leave_out(head));
+                    for row in rows {
                         if stopped() {
                             return Ok(false);
                         }
@@ -603,11 +607,9 @@ impl Reactor {
         tracing::info!("preparing the groups of the stored documents for this version");
         let mut after: Option<String> = None;
         loop {
-            let page = self.store().scan(HEAD, "", after.as_deref(), 64).await?;
-            let Some(last) = page.last() else { break };
-            let next = last.key.clone();
+            let page = self.scan_sound(HEAD, "", after.as_deref(), 64).await?;
             let mut batch = Commit::default();
-            for row in page {
+            for row in page.entries {
                 let named = row.value["groups"].as_array();
                 if named.is_none_or(Vec::is_empty) {
                     continue;
@@ -629,7 +631,10 @@ impl Reactor {
                     result => result?,
                 };
             }
-            after = Some(next);
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
         }
         let mut after: Option<String> = None;
         // One by one, because an old record can be large.

@@ -1,4 +1,5 @@
 use crate::check::SavedRows;
+use crate::damage::parse;
 use crate::{
     ACCOUNTS, Boxed, ConsistencyToken, Document, DocumentKey, Edge, HEAD, History, Job, JobStatus,
     Projection, Reactor, ResultSet, Targets, admission::Input, links::Linked,
@@ -217,9 +218,12 @@ fn refuse_denied(key: &DocumentKey, op: &Operation, bindings: &SubjectBindings) 
 impl Reactor {
     pub(crate) async fn head(&self, key: &DocumentKey) -> Result<(u64, Option<Head>)> {
         self.verify_profile().await?;
-        let head = self.latest(HEAD, &key.storage_key()).await?;
-        let document = head.value.map(serde_json::from_value).transpose()?;
-        Ok((head.revision, document))
+        let name = key.storage_key();
+        let head = self.latest(HEAD, &name).await?;
+        let document = head
+            .value
+            .map(|value| parse(HEAD, &name, head.revision, value));
+        Ok((head.revision, document.transpose()?))
     }
     /// Internal, unfiltered physical history for trusted projection and sync
     /// adapters. Public application reads must go through `View`.

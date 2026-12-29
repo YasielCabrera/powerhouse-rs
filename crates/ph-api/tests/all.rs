@@ -8,6 +8,7 @@ mod arguments;
 mod common;
 mod composition;
 mod connections;
+mod damaged;
 mod drive_link;
 mod drives;
 mod generated;

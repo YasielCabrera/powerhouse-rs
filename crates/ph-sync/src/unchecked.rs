@@ -1,15 +1,16 @@
 //! Documents whose signer nobody could check, because the service that knows
-//! the accounts did not answer. Only these documents wait, and the channel
-//! tries them again by itself: soon at first, and then less often.
+//! the accounts did not answer, and documents with a damaged record. Only these
+//! documents wait, and the channel tries them again by itself: soon at first,
+//! and then less often.
 use crate::{
-    Channel, Role, SyncManager,
+    Channel, Role, SyncManager, Unrepaired,
     moves::door,
     quarantine::{Unsaved, temporary},
 };
 use anyhow::Result;
 use ph_reactor::{Answers, Questions, UnknownSigner};
 use ph_rt::time::{Duration, SystemTime, UNIX_EPOCH};
-use ph_wire::{parse_millis, timestamp};
+use ph_wire::{Fault, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -28,7 +29,8 @@ const DOCUMENTS: usize = 32;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Unchecked {
-    /// The same for all documents that wait for this signer.
+    /// The same for all documents that wait for this signer. It is empty if the
+    /// document waits for the repair of a record.
     signer: String,
     attempts: u32,
     next_attempt: i64,
@@ -42,9 +44,19 @@ impl Unchecked {
             next_attempt: now + seconds * SHORTEST,
         }
     }
+    /// Whether it waits for an answer, and not for a repair.
+    pub fn asks(&self) -> bool {
+        !self.signer.is_empty()
+    }
     /// `last` is what the document had before this failure.
     pub fn after(error: &anyhow::Error, last: Option<&Self>) -> Result<Option<Self>> {
-        let Some(UnknownSigner { signer, asked }) = error.downcast_ref() else {
+        let damaged = ph_reactor::damage(error).is_some() || Fault::RECORD_DAMAGED.caused(error);
+        let nobody = UnknownSigner {
+            signer: String::new(),
+            asked: true,
+        };
+        let unknown = error.downcast_ref().or(damaged.then_some(&nobody));
+        let Some(UnknownSigner { signer, asked }) = unknown else {
             return Ok(None);
         };
         let last = last.filter(|last| last.signer == *signer);
@@ -97,6 +109,14 @@ impl Timers {
     }
     pub fn forget(&self, key: &str) {
         self.channels().remove(key);
+    }
+    /// The others come before this channel.
+    fn put_off(&self, key: &str) -> Result<()> {
+        let at = now()? + MOST_SECONDS * SHORTEST;
+        if let Some(timer) = self.channels().get_mut(key) {
+            timer.at = at;
+        }
+        Ok(())
     }
     fn first(&self) -> Option<(String, Role, String, i64)> {
         let channels = self.channels();
@@ -293,6 +313,7 @@ impl SyncManager {
             Ok(tried) => return Ok(Some(tried)),
             // The process that changed the channel goes on with it.
             Err(error) if self.lost_race(&error) => self.timers.forget(&key),
+            Err(error) if error.is::<Unrepaired>() => self.timers.put_off(&key)?,
             Err(error) if temporary(&error) => return Err(error),
             Err(error) => {
                 self.timers.forget(&key);

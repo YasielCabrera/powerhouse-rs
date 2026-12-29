@@ -685,7 +685,7 @@ fn main() -> Result<()> {
         // The author of a package needs its output.
         ph_switchboard::log("warn,package=info");
     }
-    execute(options)
+    execute(options).map_err(ph_sdk::reactor::explained)
 }
 #[tokio::main]
 async fn execute(options: Options) -> Result<()> {

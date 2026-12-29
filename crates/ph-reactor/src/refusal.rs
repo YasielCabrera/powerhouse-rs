@@ -58,6 +58,7 @@ pub(crate) fn failure(error: anyhow::Error) -> anyhow::Error {
     match error.downcast_ref() {
         Some(StoreError::Purged(id)) => Fault::purged(id).into(),
         Some(StoreError::Invalid(limit)) => Fault::WRITE_REFUSED.because(limit).into(),
+        Some(StoreError::Damaged(_)) => Fault::RECORD_DAMAGED.into(),
         _ => error,
     }
 }

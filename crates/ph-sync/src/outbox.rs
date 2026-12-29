@@ -1,8 +1,9 @@
 use crate::{
-    Channel, Envelope, Hold, PAGE_BYTES, Role, Row, STATE, SyncManager,
+    Channel, Envelope, Hold, PAGE_BYTES, Role, Row, STATE, SyncManager, Unrepaired,
     erasures::Erasing,
     page_within,
     queue::Pointer,
+    undecided,
     visible::{Visible, Walk},
 };
 use anyhow::{Context, Result, ensure};
@@ -12,7 +13,7 @@ use ph_wire::HoldReason;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 /// The most operations that a poll keeps between the search and the answer.
@@ -79,9 +80,16 @@ impl Channel {
 impl SyncManager {
     async fn visibility(&self, ch: &mut Channel) -> Result<(Visible, Walk)> {
         let mut view = self.reactor.view(ch.owner.clone());
+        let unsure = Arc::new(Mutex::new(BTreeMap::new()));
         if ch.role == Role::Serve {
-            let permissions = self.access.clone();
-            view = view.with_permissions(move |actor, id| permissions.read(actor, id));
+            let (permissions, unsure) = (self.access.clone(), unsure.clone());
+            view = view.with_permissions(move |actor, id| {
+                permissions.read(actor, id).unwrap_or_else(|error| {
+                    let mut unsure = unsure.lock().unwrap_or_else(PoisonError::into_inner);
+                    unsure.insert(id.to_owned(), error);
+                    false
+                })
+            });
         }
         let branch = &ch.filter.branch;
         let selected: BTreeSet<_> = ch.filter.document_id.iter().collect();
@@ -94,7 +102,7 @@ impl SyncManager {
         }
         let mut previous = ch.visible.keys();
         let mut result = BTreeMap::new();
-        let mut groups = false;
+        let (mut groups, mut damaged) = (false, false);
         let mut deleted = BTreeSet::new();
         let mut retained = BTreeSet::new();
         // Expand the reachable graph first. Previously visible documents
@@ -125,15 +133,27 @@ impl SyncManager {
             for (key, doc) in view.replication_bases(&keys).await? {
                 let id = key.document_id;
                 groups |= doc.closed || doc.group;
+                if doc.leads {
+                    // Nobody knows what is still below it. A document that falls
+                    // out of the channel would never hear of its erasure.
+                    return Err(Unrepaired::error(format!("the record of {id} is damaged")));
+                }
+                damaged |= doc.damaged;
                 // Nobody can tell the state of a closed group.
                 if doc.deleted || doc.closed {
                     deleted.insert(id.clone());
                 }
-                if doc.closed {
+                // Only the damaged document told that it names this group.
+                let unnamed = previous_only && damaged && doc.group && !doc.deleted;
+                if doc.closed || doc.damaged || self.is_unreadable(&id) || unnamed {
                     // Nothing of it is sent now. The peer can still wait for
-                    // its deletion, and no other document leads there.
+                    // its deletion, and no other document leads there. Once
+                    // somebody can read it, the peer gets all of it again.
                     if ch.visible.contains_key(&id) && !ch.is_rejected(&id) {
                         result.insert(id, BTreeSet::new());
+                    }
+                    if !previous_only {
+                        queue.extend(doc.members);
                     }
                     continue;
                 }
@@ -182,6 +202,11 @@ impl SyncManager {
                     result.insert(id, doc.scopes);
                 }
             }
+        }
+        let unsure = std::mem::take(&mut *unsure.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut unsure = unsure.into_iter();
+        if let Some((_, error)) = unsure.find(|(id, _)| ch.visible.contains_key(id)) {
+            return Err(undecided(error));
         }
         for id in ch.holds.keys().filter(|id| !retained.contains(*id)) {
             ch.owed.insert(id.clone());
@@ -266,6 +291,14 @@ impl SyncManager {
     /// The same for a caller that sends the queue. It gets the new operations of
     /// a short queue, so that it does not read them again.
     async fn derive(&self, ch: &mut Channel, fresh: &mut Fresh) -> Result<u64> {
+        loop {
+            match self.derive_once(ch, fresh).await {
+                Err(error) if self.is_new_damage(&error) => {}
+                head => return head,
+            }
+        }
+    }
+    async fn derive_once(&self, ch: &mut Channel, fresh: &mut Fresh) -> Result<u64> {
         // Never use the permissions from this walk to emit edits that were
         // committed later. An arriving tail is picked up by the next page.
         let head = self.reactor.store().head().await?;
@@ -326,6 +359,11 @@ impl SyncManager {
         // Without room, some markers still wait for it.
         ch.memo.markers = handled.filter(|_| ch.outbox.len() < self.max_buffered);
         for id in ch.catch_up.keys().cloned().collect::<Vec<_>>() {
+            // Nothing of it is sent now, and it starts again after that.
+            if ch.visible.get(&id).is_some_and(BTreeSet::is_empty) {
+                ch.catch_up.remove(&id);
+                continue;
+            }
             let mut after = ch.catch_up[&id];
             while ch.outbox.len() < self.max_buffered {
                 let limit = (self.max_buffered - ch.outbox.len()).min(512);
@@ -362,7 +400,7 @@ impl SyncManager {
             return Ok(head);
         }
         // The look came after the head, so it knows every event up to there.
-        let has = |id: &str| visible.contains_key(id);
+        let has = |id: &str| visible.get(id).is_some_and(|scopes| !scopes.is_empty());
         let edited = self.reactor.edited(looked, since, has);
         let ids: Vec<&str> = match &edited {
             Some(ids) if ids.is_empty() => {
@@ -370,7 +408,11 @@ impl SyncManager {
                 return Ok(head);
             }
             Some(ids) => ids.iter().map(String::as_str).collect(),
-            None => visible.keys().map(String::as_str).collect(),
+            None => visible
+                .keys()
+                .map(String::as_str)
+                .filter(|id| has(id))
+                .collect(),
         };
         while ch.progress.scanned < head && ch.outbox.len() < self.max_buffered {
             let limit = (self.max_buffered - ch.outbox.len()).min(512);
@@ -435,6 +477,8 @@ impl SyncManager {
                 .map(|p| p.source)
                 .collect::<Vec<_>>();
             if !sources.is_empty() {
+                // This also finds an operation that got damaged after its event
+                // was queued. The caller tries again without the document.
                 let events = self.reactor.store().events_at(&sources).await?;
                 fresh.0.extend(events.into_iter().map(|e| (e.ordinal, e)));
             }

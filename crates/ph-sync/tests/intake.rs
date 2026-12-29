@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use ph_reactor::Config;
 use ph_sdk::{Action, Client, DocumentKey, Reactor, Subject};
 use ph_store::{
-    Commit, Entry, Event, Keys, MemoryStore, Receipt, Record, Snapshot, Space, Store, StoreError,
-    Stream, Visitor,
+    Commit, Damage, Entry, Event, Keys, MemoryStore, Receipt, Record, Snapshot, Space, Store,
+    StoreError, Stream, Visitor,
 };
 use ph_sync::{
     Access, Channel, Envelope, Place, Poll, Remote, Repair, Role, Row, Rows, SyncManager,
@@ -13,7 +13,7 @@ use ph_sync::{
 use ph_wire::Fault;
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
@@ -446,11 +446,11 @@ async fn a_step_waits_for_a_store_that_does_not_answer() -> Result<()> {
 #[derive(Default)]
 struct Ends(AtomicBool);
 impl Access for Ends {
-    fn read(&self, _: &Subject, _: &str) -> bool {
-        true
+    fn read(&self, _: &Subject, _: &str) -> Result<bool> {
+        Ok(true)
     }
-    fn write(&self, _: &Subject, _: &str, _: &str) -> bool {
-        !self.0.load(SeqCst)
+    fn write(&self, _: &Subject, _: &str, _: &str) -> Result<bool> {
+        Ok(!self.0.load(SeqCst))
     }
 }
 /// Without steps, the operations are stored before anybody can take the
@@ -468,6 +468,74 @@ async fn an_accepted_push_keeps_its_permission() -> Result<()> {
     access.0.store(true, SeqCst);
     while steps.apply_step().await?.is_some() {}
     assert_eq!(count(&host, &keys).await?, rows);
+    Ok(())
+}
+
+/// Nobody can decide, or only the owner of the server may write.
+#[derive(Default)]
+struct Unsure(AtomicBool);
+impl Access for Unsure {
+    fn read(&self, _: &Subject, _: &str) -> Result<bool> {
+        Ok(true)
+    }
+    fn write(&self, _: &Subject, _: &str, _: &str) -> Result<bool> {
+        let damage = Damage::new("reactor.head", "main:YQ", 1);
+        match self.0.load(SeqCst) {
+            true => Err(StoreError::from(damage).into()),
+            false => Ok(true),
+        }
+    }
+}
+/// The peer does not send them again, so a refusal would lose them.
+#[tokio::test]
+async fn an_accepted_push_waits_until_somebody_can_decide_about_it() -> Result<()> {
+    for has_waiting in [false, true] {
+        let drive = drive().await?;
+        let (keys, push) = edits().await?;
+        let rows: usize = push.iter().map(|envelope| envelope.rows().len()).sum();
+        let (host, _, steps) = server(&drive).await?;
+        let mut held = Held(push);
+        if has_waiting {
+            // Later edits already wait for the beginning of each document.
+            let mut later: Vec<_> = held.0.drain(..3).collect();
+            for envelope in &mut later {
+                envelope.depends_on = None;
+            }
+            let later = Held(later);
+            assert!(hand_over(&steps, &later.0, 100, &later).await?);
+            while steps.apply_step().await?.is_some() {}
+        }
+        let letters = async |sync: &SyncManager| {
+            let channel = sync.load(Role::Serve, CHANNEL).await?;
+            anyhow::Ok((channel.staged > 0, channel.dead_letters.len()))
+        };
+        let waiting = if has_waiting { 3 } else { 0 };
+        assert_eq!(letters(&steps).await?, (false, waiting));
+        assert!(hand_over(&steps, &held.0, 100, &held).await?);
+
+        // The next program checks the permissions again.
+        let access = Arc::new(Unsure::default());
+        access.0.store(true, SeqCst);
+        let next = SyncManager::new(host.reactor().clone()).with_steps();
+        let next = next.with_access(access.clone());
+        next.recover_channels().await?;
+        // The channels of others go on, so this is no error for all of them.
+        while next.apply_step().await?.is_some() {}
+        assert_eq!(letters(&next).await?, (true, waiting));
+        assert_eq!(count(&host, &keys).await?, 0);
+
+        access.0.store(false, SeqCst);
+        next.recover_channels().await?;
+        while next.apply_step().await?.is_some() {}
+        assert_eq!(letters(&next).await?, (false, 0));
+        // An edit that comes late writes the later ones again.
+        let mut actions = BTreeSet::new();
+        for key in &keys {
+            let log = log(&host, key).await?.into_iter();
+            actions.extend(log.map(|row| row.operation.action.id));
+        }
+        assert_eq!(actions.len(), rows);
+    }
     Ok(())
 }
 

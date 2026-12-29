@@ -113,6 +113,8 @@ For a host that takes no large request, `archive::Cutter` cuts an archive into p
 
 `StoreError::is_temporary` divides the errors. `Backend`, `Unwritten`, `Conflict`, `LeaseLost` and `Schema` can go away, so a caller can wait and try again. `Invalid` and `Purged` come again for the same request, so a caller must give it up.
 
+`Damaged` is a value that the store has and nobody can read, for example after a fault of the disk. It comes again too, until somebody writes the record. The error has the namespace, the key and the revision, which is enough to guard the record and to replace it. Its text names the document, if the record belongs to one. It leaves out all other keys, because a key can be a secret. A page with a damaged record fails as a whole. `scan_around`, `lookup_around` and `feed_around` return the others of the page, and the places of the damaged ones.
+
 Only `Backend` leaves the end of a commit open: the store can have it, although the caller got no answer. Look for the records of the commit before you send it again. After every other error, the store has nothing of the commit. If an adapter knows that a connection broke before the store could write, it gives `Unwritten` and not `Backend`.
 
 ## Portable limits

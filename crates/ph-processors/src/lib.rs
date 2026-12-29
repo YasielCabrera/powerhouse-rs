@@ -23,7 +23,7 @@ mod processor;
 mod projection;
 mod records;
 mod stored;
-pub use stored::stored_processors;
+pub use stored::{forget_damaged, stored_processors};
 mod timing;
 pub use anyhow::Result;
 pub use async_trait::async_trait;

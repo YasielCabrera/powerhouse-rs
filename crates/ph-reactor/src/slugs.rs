@@ -2,7 +2,11 @@
 //! each other. As in TypeScript, the last document that claims it gets it, and
 //! the first one keeps the text in its header. TypeScript counts the arrival.
 //! Here the time of the claim counts, so that all peers agree.
-use crate::{DocumentKey, HEAD, Reactor, SLUG, execution::Head};
+use crate::{
+    DocumentKey, HEAD, Reactor, SLUG,
+    damage::{parse, unless_damaged},
+    execution::Head,
+};
 use anyhow::{Result, ensure};
 use ph_store::{Append, Commit, Stream};
 use ph_wire::{Fault, HEADER, Operation, parse_millis};
@@ -28,13 +32,17 @@ impl Reactor {
         key.validate()?;
         let name = key.storage_key();
         let slug = self.latest(SLUG, &name).await?;
-        let id: Option<String> = slug.value.map(serde_json::from_value).transpose()?;
+        let id = slug
+            .value
+            .map(|value| parse::<String>(SLUG, &name, slug.revision, value));
+        let id = id.transpose()?;
         let Some(id) = id.filter(|id| *id != key.document_id) else {
             return Ok(key.clone());
         };
         // Only a slug needs the state, because most callers have an ID.
-        if let Some(head) = self.latest(HEAD, &name).await?.value {
-            let head: Head = serde_json::from_value(head)?;
+        let head = self.latest(HEAD, &name).await?;
+        if let Some(value) = head.value {
+            let head: Head = parse(HEAD, &name, head.revision, value)?;
             ensure!(
                 head.document.deleted() || !head.document.ready(),
                 Fault::AMBIGUOUS_IDENTIFIER.because(format!(
@@ -76,7 +84,7 @@ impl Reactor {
         if takes && client && (slug != key.document_id || previous.is_none()) {
             self.refuse_taken(key, slug, batch).await?;
         }
-        self.settle_slug(key, previous, current, batch).await
+        self.settle_slug(key, previous, current, false, batch).await
     }
     async fn refuse_taken(&self, key: &DocumentKey, slug: &str, batch: &mut Commit) -> Result<()> {
         let name = slug_key(slug, key);
@@ -102,11 +110,13 @@ impl Reactor {
         Ok(())
     }
     /// The same after a replay, also if the document did not change its slug.
+    /// With `repairs`, every document that claims a slug comes here.
     pub(crate) async fn settle_slug(
         &self,
         key: &DocumentKey,
         previous: Option<&Head>,
         current: &Head,
+        repairs: bool,
         batch: &mut Commit,
     ) -> Result<()> {
         let (before, after) = (previous.map_or("", claimed), claimed(current));
@@ -121,14 +131,22 @@ impl Reactor {
             return Ok(());
         }
         let slug = slug_key(after, key);
-        let (revision, holder) = self.record::<String>(SLUG, &slug).await?;
+        let (record, damaged) = unless_damaged(self.store().get(SLUG, &slug).await)?;
+        if damaged && !repairs {
+            // Nobody can tell who had it. A rebuild compares all claims.
+            return Ok(());
+        }
+        let (revision, holder) = (record.revision, record.value);
+        let holder: Option<String> = holder.map(serde_json::from_value).transpose()?;
         if holder.as_ref() == Some(&key.document_id) {
             return Ok(());
         }
         // An ID leads to its document also without this record.
         if let Some(holder) = holder.filter(|id| id != after) {
             let holder = DocumentKey::new(holder, &key.branch);
-            if let (_, Some(head)) = self.head(&holder).await?
+            // A damaged holder loses it, and compares both claims when somebody
+            // rebuilds it.
+            if let Some(head) = self.sound_head(&holder).await?.1
                 && claimed(&head) == after
                 && (after == key.document_id
                     || self.claim(&holder, &head, &[]).await?

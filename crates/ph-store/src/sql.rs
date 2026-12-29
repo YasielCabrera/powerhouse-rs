@@ -296,8 +296,17 @@ where
     fn text(&mut self, column: usize) -> Result<Option<String>> {
         Ok(self.0.try_get(column)?)
     }
+    fn stored(&mut self, column: usize) -> Result<Option<String>> {
+        match self.0.try_get(column) {
+            Err(sqlx::Error::ColumnDecode { .. }) => Ok(Some(String::new())),
+            text => Ok(text?),
+        }
+    }
     fn with_text(&mut self, column: usize, read: impl FnOnce(&str)) -> Result<()> {
-        read(self.0.try_get(column)?);
+        match self.0.try_get(column) {
+            Err(sqlx::Error::ColumnDecode { .. }) => read(""),
+            text => read(text?),
+        }
         Ok(())
     }
 }

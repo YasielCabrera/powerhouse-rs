@@ -6,6 +6,7 @@ use crate::{
     absent::Doomed,
     admission::Input,
     check_signature, conflict,
+    damage::parse,
     execution::{DISPATCH, Dispatch},
     index::Index,
     links::is_child,
@@ -15,7 +16,7 @@ use crate::{
     unnamed::UNNAMED,
 };
 use anyhow::{Context, Result, ensure};
-use ph_store::{Commit, Share};
+use ph_store::{Commit, Entry, Share, StoreError};
 use ph_wire::Fault;
 use ph_wire::{DOCUMENT, validate_name};
 use serde::{Deserialize, Serialize};
@@ -269,9 +270,24 @@ impl Reactor {
         let mut peers = BTreeSet::<Arc<str>>::new();
         let mut collections = BTreeSet::<Arc<BTreeSet<String>>>::new();
         let mut after = Some(String::new());
-        while let Some(page) = self.next_entries(PURGED, &mut after).await? {
-            for entry in page {
-                let record: PurgeRecord = serde_json::from_value(entry.value)?;
+        while let Some(from) = after {
+            let page = self.scan_sound(PURGED, "", Some(&from), 512).await?;
+            after = page.next;
+            for entry in page.entries {
+                let Entry {
+                    key,
+                    revision,
+                    value,
+                } = entry;
+                // Everybody still refuses the document. Only a peer that did
+                // not hear of its erasure does not hear of it now.
+                let record: PurgeRecord = match parse(PURGED, &key, revision, value) {
+                    Err(StoreError::Damaged(damage)) => {
+                        self.leave_out(&damage);
+                        continue;
+                    }
+                    record => record?,
+                };
                 let mut erased = Erased::from(record);
                 erased.source_peer = erased.source_peer.map(|peer| shared(&mut peers, peer));
                 erased.collections = shared(&mut collections, erased.collections);

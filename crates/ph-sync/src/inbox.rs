@@ -2,6 +2,7 @@ use crate::{
     Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, STATE, SyncManager,
     quarantine::{Failure, PEER_UNSUPPORTED, UNCLASSIFIED, UNSUPPORTED, Unsaved, temporary},
     received::{pack, unpack},
+    undecided,
 };
 use anyhow::{Result, anyhow, ensure};
 use futures::stream::{self, StreamExt};
@@ -520,7 +521,10 @@ impl SyncManager {
             );
             ensure!(
                 state.role != Role::Serve
-                    || self.access.read(&state.owner, &key.document_id)
+                    || self
+                        .access
+                        .read(&state.owner, &key.document_id)
+                        .map_err(undecided)?
                     || self.reactor.store().is_purged(&key.document_id).await?,
                 crate::responder::hidden()
             );
@@ -549,6 +553,9 @@ impl SyncManager {
             return Ok(false);
         }
         if let Err(error) = self.check_access(state, row) {
+            if temporary(&error) {
+                return Err(error);
+            }
             // The permissions are gone with an erased document. These rows
             // are refused later, without the rest of the page.
             ensure!(
@@ -584,7 +591,8 @@ impl SyncManager {
             state.role != Role::Serve
                 || self
                     .access
-                    .allow_operation(&state.owner, &key, &row.operation.action),
+                    .allow_operation(&state.owner, &key, &row.operation.action)
+                    .map_err(undecided)?,
             "Forbidden"
         );
         Ok(())
@@ -950,7 +958,9 @@ impl SyncManager {
             .await?;
         Ok(failures)
     }
-    async fn finish_marker(
+    /// `rows` is how many rows the peer sent with the marker. Without any, this
+    /// is another attempt, and the peer knows that the erasure waits.
+    pub(crate) async fn finish_marker(
         &self,
         state: &mut Channel,
         marker: &Row,
@@ -962,7 +972,19 @@ impl SyncManager {
         let record = match self.accept_marker(state, marker, already).await {
             Ok(record) => record,
             Err(error) if temporary(&error) => return Err(error),
+            // Nobody sends it again after the repair. Until then the peer hears
+            // that this side still has the document.
+            Err(ref error) if let Some(damage) = ph_reactor::damage(error) => {
+                self.reactor.leave_out(damage);
+                state.keep_marker(marker, error)?;
+                if rows > 0 {
+                    self.refuse_marker(state, id, &marker.operation.id);
+                    receipt.rejected += rows;
+                }
+                return Ok(());
+            }
             Err(error) => {
+                state.drop_marker(id);
                 tracing::error!(
                     document = id,
                     "refused a purge marker: {}",
@@ -982,13 +1004,14 @@ impl SyncManager {
         state.rejected.remove(id);
         state.unconfirmed.forget(id);
         state.dead_letters.retain(|d| &d.document_id != id);
+        state.refusals.retain(|r| &r.document_id != id);
         state.holds.remove(id);
         state.outbox.retain(|p| &p.id != id);
         state.catch_up.remove(id);
         state.learn_from_peer(&record.into());
         receipt.applied += usize::from(!already);
         receipt.duplicates += usize::from(already);
-        receipt.refused += rows - 1;
+        receipt.refused += rows.saturating_sub(1);
         Ok(())
     }
     /// What one document needs before its rows can run. Returns how many of
@@ -1038,6 +1061,7 @@ impl SyncManager {
         for rows in std::mem::take(documents) {
             match self.check_document(state, &rows, fresh) {
                 Ok(readable) => checked.push((rows, readable)),
+                Err(error) if temporary(&error) => return Err(error),
                 Err(error) => {
                     receipt.rejected += rows.len();
                     failures.push(Failure { rows, error });
@@ -1114,6 +1138,7 @@ impl SyncManager {
     ) -> Result<Option<Failure>> {
         let readable = match self.check_document(state, &rows, fresh) {
             Ok(readable) => readable,
+            Err(error) if temporary(&error) => return Err(error),
             Err(error) => return Ok(Some(Failure { rows, error })),
         };
         let document = [(rows, readable)];

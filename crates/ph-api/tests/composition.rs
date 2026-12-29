@@ -1,5 +1,5 @@
 //! Packages that define the same type, and packages that do not fit together.
-use crate::common;
+use crate::{common, watched::Watched};
 use anyhow::{Context, Result, ensure};
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, RequestContext, Subgraph, Value, async_trait,
@@ -441,5 +441,20 @@ async fn others_go_on_while_a_schema_is_built() -> Result<()> {
     tokio::try_join!(first, second, other)?;
     let reads = slow.2.load(SeqCst);
     ensure!(reads == 1, "one build for both requests, not {reads}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_record_of_the_check_does_not_stop_a_start() -> Result<()> {
+    let store = Watched::new(Arc::new(ph_store::MemoryStore::default()));
+    let reactor = ph_reactor::Reactor::builder(ph_examples::registry()?);
+    let reactor = reactor.store(store.clone()).build()?;
+    let packages = shop(MONEY);
+    start(&reactor, &packages).await?;
+    let first = remembered(&reactor).await?;
+    store.damage("runtime.checked", "schemas");
+    let (api, _) = start(&reactor, &packages).await?;
+    ask(&api, "", "{ shopMoney { amount } }").await?;
+    ensure!(remembered(&reactor).await? == first, "it is written again");
     Ok(())
 }

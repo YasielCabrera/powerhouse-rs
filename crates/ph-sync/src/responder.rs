@@ -1,6 +1,6 @@
 use crate::{
     Channel, Envelope, Page, Poll, Role, SyncManager, Touch, Touched, Transport, moves::door,
-    quarantine::MARKER_REFUSED,
+    quarantine::MARKER_REFUSED, undecided,
 };
 use anyhow::{Result, ensure};
 use ph_reactor::Subject;
@@ -70,7 +70,7 @@ impl SyncManager {
         drive: &str,
         known: Option<&Channel>,
     ) -> Result<()> {
-        if self.access.read(subject, drive) {
+        if self.access.read(subject, drive).map_err(undecided)? {
             return Ok(());
         }
         let own = known.is_some_and(|ch| ch.drive == drive && ch.is_owned_by(subject));
@@ -282,7 +282,8 @@ impl SyncManager {
         let mut closed = false;
         for (place, letter) in ch.dead_letters.iter().enumerate() {
             if ch.is_local_report(letter)
-                || !self.access.read(&ch.owner, &letter.document_id)
+                // A later poll shows it if nobody can decide now.
+                || !self.access.read(&ch.owner, &letter.document_id).unwrap_or(false)
                 || ch.is_stale(letter)
             {
                 continue;

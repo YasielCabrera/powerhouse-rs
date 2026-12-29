@@ -113,13 +113,13 @@ impl Reactor {
                 return Ok(());
             }
             let after = done.value.as_ref().and_then(Value::as_str);
-            let page = self.store().scan(HEAD, "", after, 64).await?;
+            let page = self.scan_sound(HEAD, "", after, 64).await?;
             let mut batch = Commit::default();
-            let next = page.last().map_or(json!(true), |last| json!(last.key));
+            let next = page.next.map_or(json!(true), |last| json!(last));
             batch
                 .guard(SETTINGS, LISTED, done.revision)
                 .put(SETTINGS, LISTED, next);
-            for row in page {
+            for row in page.entries {
                 // Its readers get an error. The other documents go on.
                 let Ok(head) = serde_json::from_value::<Head>(row.value) else {
                     continue;

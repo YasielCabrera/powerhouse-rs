@@ -601,7 +601,12 @@ async fn a_damaged_document_does_not_stop_the_others() -> Result<()> {
     let drive = view.require(&fixture.keys["drive"]).await?;
     assert_eq!(json!(drive), fixture.seen["drive"]["document"]);
     assert!(!view.find(&Filter::default()).await?.is_empty());
-    assert!(r.rebuild(&fixture.keys["a"]).await.is_err());
+    // The operations are sound, so a rebuild calculates the head again.
+    let damaged = &fixture.keys["a"];
+    assert!(view.require(damaged).await.is_err());
+    r.rebuild(damaged).await?;
+    let repaired = view.require(damaged).await?;
+    assert_eq!(json!(repaired), fixture.seen["a"]["document"]);
     Ok(())
 }
 

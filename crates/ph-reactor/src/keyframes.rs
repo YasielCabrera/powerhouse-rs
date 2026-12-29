@@ -5,7 +5,9 @@
 use crate::{
     Action, Document, DocumentKey, HEAD, Operation, Reactor, Targets,
     admission::Input,
-    conflict, event_row,
+    conflict,
+    damage::{parse, unless_damaged},
+    event_row,
     execution::{Evaluated, Head, Place, account, lacks_account, moved_accounts},
     links::Linked,
     states::Kept,
@@ -15,7 +17,7 @@ use ph_history::{
     Checkpoint, Evidence, Late, LateEdit, Projection, Replay, SubjectBindings, is_header,
     positional, undoable, unmet,
 };
-use ph_store::{Commit, Entry, Stream};
+use ph_store::{Commit, Entry, Stream, scan_around};
 use ph_wire::{Canonical, Fault, GLOBAL, LOCAL, parse_millis, state_hash, state_hash_of};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -678,23 +680,9 @@ impl Reactor {
         key: &DocumentKey,
         batch: &mut Commit,
     ) -> Result<()> {
-        let mut after = None;
         // Walk both namespaces so even a damaged index cannot hide content.
         for ns in [INDEX, DATA] {
-            loop {
-                let rows = self
-                    .store()
-                    .scan(ns, &prefix(key), after.as_deref(), 128)
-                    .await?;
-                for row in &rows {
-                    batch.delete(ns, &row.key);
-                }
-                if rows.len() < 128 {
-                    break;
-                }
-                after = rows.last().map(|r| r.key.clone());
-            }
-            after = None;
+            self.delete_prefixed(ns, &prefix(key), batch).await?;
         }
         Ok(())
     }
@@ -816,7 +804,9 @@ impl Reactor {
         let Some((at, name, meta)) = best else {
             return Ok(None);
         };
-        let Some(body) = self.store().get(DATA, &name).await?.value else {
+        // A damaged one is only slower, because the log has everything.
+        let (record, _) = unless_damaged(self.store().get(DATA, &name).await)?;
+        let Some(body) = record.value else {
             return Ok(None);
         };
         if meta.checksum != checksum(&name, &meta.anchor_id, &body)? {
@@ -898,9 +888,14 @@ impl Reactor {
             None => None,
         };
         loop {
-            let rows = self.store().scan(INDEX, &prefix, after.as_deref(), 1);
-            let Some(row) = rows.await?.pop() else {
-                return Ok(None);
+            let store = self.store().as_ref();
+            let page = scan_around(store, INDEX, &prefix, after.as_deref(), 1).await?;
+            let Some(row) = page.entries.into_iter().next() else {
+                if page.next.is_none() {
+                    return Ok(None);
+                }
+                after = page.next;
+                continue;
             };
             if let Ok(meta) = serde_json::from_value::<Meta>(row.value)
                 && meta.key == *key
@@ -1080,7 +1075,8 @@ impl Reactor {
             let mut batch = Commit::default();
             let mut done = Rewritten::default();
             for (name, revision, meta) in chunk {
-                let Some(body) = self.store().get(DATA, name).await?.value else {
+                let (record, _) = unless_damaged(self.store().get(DATA, name).await)?;
+                let Some(body) = record.value else {
                     continue;
                 };
                 if checksum(name, &meta.anchor_id, &body)? != meta.checksum {
@@ -1126,11 +1122,10 @@ impl Reactor {
         let mut targets = Vec::new();
         let mut after = None;
         loop {
-            let page = self.store().scan(HEAD, "", after.as_deref(), 200).await?;
-            let done = page.len() < 200;
-            after = page.last().map(|r| r.key.clone());
-            for row in page {
-                let head: Head = serde_json::from_value(row.value)?;
+            let page = self.scan_sound(HEAD, "", after.as_deref(), 200).await?;
+            after = page.next;
+            for row in page.entries {
+                let head: Head = parse(HEAD, &row.key, row.revision, row.value)?;
                 targets.push(Target {
                     key: head.document.key(),
                     deleted: head.document.deleted(),
@@ -1138,7 +1133,7 @@ impl Reactor {
                     head_revision: row.revision,
                 });
             }
-            if done {
+            if after.is_none() {
                 break;
             }
         }
@@ -1146,20 +1141,22 @@ impl Reactor {
     }
 
     async fn frame_index(&self, key: &DocumentKey, namespace: &str) -> Result<Vec<Entry>> {
-        let mut index = vec![];
+        let (mut index, mut after) = (vec![], None);
         loop {
-            let after = index.last().map(|e: &Entry| e.key.as_str());
-            let rows = self
-                .store()
-                .scan(namespace, &prefix(key), after, 128)
-                .await?;
-            let done = rows.len() < 128;
-            index.extend(rows);
-            if done {
-                break;
+            let store = self.store().as_ref();
+            let page = scan_around(store, namespace, &prefix(key), after.as_deref(), 128).await?;
+            index.extend(page.entries);
+            // The caller finds that this is no label.
+            index.extend(page.damaged.into_iter().map(|damage| Entry {
+                key: damage.key,
+                revision: damage.revision,
+                value: serde_json::Value::Null,
+            }));
+            after = page.next;
+            if after.is_none() {
+                return Ok(index);
             }
         }
-        Ok(index)
     }
 
     /// By stream, newest first. Index entries contain the stored JSON byte
@@ -1224,7 +1221,11 @@ impl Reactor {
                 issues.push(problem("invalid-keyframe-label"));
                 continue;
             }
-            let record = self.store().get(DATA, &row.key).await?;
+            let (record, damaged) = unless_damaged(self.store().get(DATA, &row.key).await)?;
+            if damaged {
+                issues.push(problem("invalid-keyframe-state"));
+                continue;
+            }
             let Some(body) = record.value else {
                 // Cleanup may have removed both rows while the diagnostic ran.
                 if self.store().get(INDEX, &row.key).await?.value.is_some() {

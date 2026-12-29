@@ -146,6 +146,9 @@ type Lifetimes = BTreeMap<String, ph_sdk::CancellationToken>;
 /// The record of the subgraphs that fit together.
 const CHECKED: &str = "runtime.checked";
 const SCHEMAS: &str = "schemas";
+/// No client learns which record this is, because its key can name something.
+const DAMAGED: &str =
+    "The server cannot read a stored record, and only its operator can repair it.";
 type Subgraphs = Vec<Arc<dyn Subgraph>>;
 type Graphs = BTreeMap<String, Arc<dyn Subgraph>>;
 #[derive(Clone)]
@@ -266,7 +269,15 @@ impl ApiBuilder {
     ) -> Result<(Api, Vec<(usize, anyhow::Error)>)> {
         let digest = json!(self.digest(optional)?);
         let store = self.host.reactor.store().clone();
-        if store.get(CHECKED, SCHEMAS).await?.value.as_ref() == Some(&digest) {
+        let known = match store.get(CHECKED, SCHEMAS).await {
+            // It only saves time, and the check below writes it again.
+            Err(StoreError::Damaged(damage)) => {
+                tracing::warn!("{damage}, so the start checks the schemas again");
+                None
+            }
+            known => known?.value,
+        };
+        if known.as_ref() == Some(&digest) {
             return Ok((self.build_known(optional)?, vec![]));
         }
         let (api, refused) = self.build_with(optional)?;
@@ -925,6 +936,13 @@ impl Refusal {
             tracing::warn!("a request failed, because the store is not available: {error:#}");
             return Self::new(STORE_UNAVAILABLE, reason.into());
         }
+        if let Some(damage) = ph_sdk::reactor::damage(error) {
+            tracing::error!("a request failed: {damage}. Run `ph-rs doctor`");
+            return Self {
+                unexpected: true,
+                ..Self::new(Fault::RECORD_DAMAGED.name(), DAMAGED.into())
+            };
+        }
         let Some(fault) = Fault::of(error) else {
             let message = own_text(error).unwrap_or_else(|| "Internal server error".into());
             // The first text of an error with `Kept` is that of the second.
@@ -963,6 +981,8 @@ impl Refusal {
             (fault.name(), "Invalid input")
         } else if is(Fault::INTERNAL) {
             (INTERNAL, "Internal server error")
+        } else if is(Fault::RECORD_DAMAGED) {
+            (fault.name(), DAMAGED)
         } else if is(Fault::MODEL_UNAVAILABLE) || is(Fault::REACTOR_BUSY) || is(Fault::JOB_TIMEOUT)
         {
             // Clients and peers read these names in the text.
@@ -1188,6 +1208,10 @@ pub fn undecided(error: &anyhow::Error) -> Option<(&'static str, &'static str)> 
     if Fault::TRUST_UNAVAILABLE.caused(error) {
         let text = "The server cannot check the token now, and it can still be valid. Keep it and try again later.";
         return Some((Fault::TRUST_UNAVAILABLE.name(), text));
+    }
+    if let Some(damage) = ph_sdk::reactor::damage(error) {
+        tracing::error!("nobody can check a token: {damage}. Run `ph-rs doctor`");
+        return Some((Fault::RECORD_DAMAGED.name(), DAMAGED));
     }
     Some((STORE_UNAVAILABLE, store_unavailable(error)?))
 }

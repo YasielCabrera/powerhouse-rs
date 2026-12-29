@@ -5,13 +5,13 @@ use crate::{AccessVersion, CREATED, Channel, Role, STATE, SyncManager, VISIBLE, 
 use anyhow::{Context, Result};
 use ph_reactor::Looked;
 use ph_rt::time::Instant;
-use ph_store::Commit;
+use ph_store::{Commit, StoreError};
 use ph_wire::Manifest;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -42,6 +42,7 @@ pub(crate) struct Basis {
     peer: Option<Manifest>,
     refused: BTreeSet<String>,
     rejected: BTreeSet<String>,
+    unreadable: BTreeSet<String>,
 }
 
 /// Where the search for the documents of a channel led.
@@ -217,7 +218,42 @@ impl SyncManager {
             peer: ch.peer.clone(),
             refused: ch.refused.clone(),
             rejected: rejected.cloned().collect(),
+            unreadable: self.still_unreadable().await?,
         }))
+    }
+    fn unreadable(&self) -> MutexGuard<'_, BTreeMap<u64, String>> {
+        let unreadable = self.unreadable.lock();
+        unreadable.unwrap_or_else(PoisonError::into_inner)
+    }
+    pub(crate) fn is_unreadable(&self, id: &str) -> bool {
+        self.unreadable().values().any(|other| other == id)
+    }
+    /// Whether this is about an operation that no exchange met before. The next
+    /// try leaves out its document.
+    pub(crate) fn is_new_damage(&self, error: &anyhow::Error) -> bool {
+        let Some(damage) = ph_reactor::damage(error) else {
+            return false;
+        };
+        let (Some(position), Some(id)) = (damage.position(), damage.document()) else {
+            return false;
+        };
+        self.reactor.leave_out(damage);
+        self.unreadable().insert(position, id).is_none()
+    }
+    /// The documents that an exchange leaves out. Usually there are none.
+    async fn still_unreadable(&self) -> Result<BTreeSet<String>> {
+        let known = self.unreadable().clone();
+        let mut found = BTreeSet::new();
+        for (position, id) in known {
+            match self.reactor.store().events_at(&[position]).await {
+                Err(StoreError::Damaged(_)) => drop(found.insert(id)),
+                event => {
+                    event?;
+                    self.unreadable().remove(&position);
+                }
+            }
+        }
+        Ok(found)
     }
     /// Whether the documents of the channel are still the same at this basis.
     pub(crate) fn holds(&self, ch: &Channel, now: &Basis) -> bool {
@@ -230,7 +266,8 @@ impl SyncManager {
             && then.structure.epoch == now.structure.epoch
             && then.peer == now.peer
             && then.refused == now.refused
-            && then.rejected == now.rejected;
+            && then.rejected == now.rejected
+            && then.unreadable == now.unreadable;
         if walk.groups {
             return same && now.structure.changed <= looked.through && then.access == now.access;
         }

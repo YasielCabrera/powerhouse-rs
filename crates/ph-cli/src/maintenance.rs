@@ -4,7 +4,7 @@ use crate::{
     Command, backup,
     online::{Admin, Server},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Subcommand;
 use ph_runtime::Runtime;
 use ph_sdk::reactor::Check;
@@ -113,6 +113,20 @@ pub async fn rotate_key(server: &Server) -> Result<Value> {
 
 fn report(command: &Command, found: Value) -> Result<Value> {
     let Command::Doctor { .. } = command else {
+        for lost in found["lost"].as_array().into_iter().flatten() {
+            eprintln!("Warning: {}.", lost.as_str().unwrap_or_default());
+        }
+        let failed = found["failed"].as_array().into_iter().flatten();
+        let failed = failed.filter_map(Value::as_str);
+        let mut lines: String = failed.map(|line| format!("\n  {line}")).collect();
+        if let Some(more @ 1..) = found["more"].as_u64() {
+            lines += &format!("\n  and {more} more");
+        }
+        ensure!(
+            lines.is_empty(),
+            "rebuilt {} documents. These stay as they are:{lines}",
+            found["rebuilt"]
+        );
         return Ok(found);
     };
     let check: Check = serde_json::from_value(found["check"].clone())

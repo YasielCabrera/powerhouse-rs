@@ -29,10 +29,10 @@ fn node(store: Arc<dyn Store>) -> Result<(Client, SyncManager)> {
 /// this drive.
 struct Later(String);
 impl Access for Later {
-    fn read(&self, _: &Subject, id: &str) -> bool {
-        id == self.0
+    fn read(&self, _: &Subject, id: &str) -> Result<bool> {
+        Ok(id == self.0)
     }
-    fn write(&self, actor: &Subject, id: &str, _: &str) -> bool {
+    fn write(&self, actor: &Subject, id: &str, _: &str) -> Result<bool> {
         self.read(actor, id)
     }
 }
@@ -373,7 +373,7 @@ struct Walks {
     left: Mutex<Vec<Pause>>,
 }
 impl Access for Walks {
-    fn read(&self, _: &Subject, id: &str) -> bool {
+    fn read(&self, _: &Subject, id: &str) -> Result<bool> {
         // It asks before and after it reads the document.
         let mut left = self.left.lock().unwrap();
         if id == self.id
@@ -382,10 +382,10 @@ impl Access for Walks {
         {
             *self.store.pause.lock().unwrap() = Some(pause);
         }
-        true
+        Ok(true)
     }
-    fn write(&self, _: &Subject, _: &str, _: &str) -> bool {
-        true
+    fn write(&self, _: &Subject, _: &str, _: &str) -> Result<bool> {
+        Ok(true)
     }
 }
 

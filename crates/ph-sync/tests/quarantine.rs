@@ -263,11 +263,11 @@ struct Protected {
     open: AtomicBool,
 }
 impl Access for Protected {
-    fn read(&self, _: &Subject, _: &str) -> bool {
-        true
+    fn read(&self, _: &Subject, _: &str) -> Result<bool> {
+        Ok(true)
     }
-    fn write(&self, _: &Subject, id: &str, _: &str) -> bool {
-        id != self.id || self.open.load(Ordering::Relaxed)
+    fn write(&self, _: &Subject, id: &str, _: &str) -> Result<bool> {
+        Ok(id != self.id || self.open.load(Ordering::Relaxed))
     }
 }
 
@@ -1244,6 +1244,40 @@ impl Team {
         assert_eq!(errors(&self.sync, Role::Request).await?, [""; 0]);
         Ok(())
     }
+}
+
+/// Only the damaged document tells that it names the group. A group that falls
+/// out of the channel never hears of its erasure.
+#[tokio::test]
+async fn a_group_of_a_damaged_document_is_erased_at_the_peer() -> Result<()> {
+    let team = Team::new().await?;
+    let sync = team.sync.clone().follow_erasures();
+    let server = team.host.reactor().identity().did().into();
+    let sync = sync.with_purge_authorities([server])?;
+    let peer = team.server.peer(team.member.clone());
+    sync.sync(&team.remote, &peer, TIME).await?;
+    team.client.read().require(&team.group).await?;
+
+    let (reactor, group) = (team.host.reactor(), &team.group);
+    let mut batch = ph_store::Commit::default();
+    batch.put("reactor.head", team.guarded.storage_key(), json!({}));
+    reactor.store().commit(batch).await?;
+    // A new start has to look for the documents of the channel again.
+    let peer = SyncManager::new(reactor.clone()).peer(team.member.clone());
+    sync.sync(&team.remote, &peer, TIME).await?;
+
+    // Before the next exchange.
+    reactor.rebuild(&team.guarded).await?;
+    for key in [&team.guarded, group] {
+        team.host.delete(key, Propagation::Orphan).await?;
+        reactor.purge(&key.document_id).await?;
+    }
+    for _ in 0..2 {
+        sync.sync(&team.remote, &peer, TIME).await?;
+    }
+    let left = team.client.reactor().store();
+    assert!(left.is_purged(&group.document_id).await?);
+    Ok(())
 }
 
 #[tokio::test]

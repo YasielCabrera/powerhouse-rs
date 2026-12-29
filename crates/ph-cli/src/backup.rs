@@ -7,6 +7,7 @@ use ph_runtime::{Builder, Config, Runtime, now};
 use ph_store::{
     Export, MAX_PAGE, Snapshot, Store, StoredRecord,
     archive::{self, Reader, Writer},
+    scan_around,
     transfer::{Line, Page, Text, copy},
 };
 use ph_store_sqlite::SqliteStore;
@@ -210,7 +211,7 @@ async fn each_file(
 ) -> Result<u64> {
     let mut count = 0;
     each_record(store, async |key, value| {
-        if let Some(header) = header(key, value)? {
+        if let Some(header) = header(key, value?)? {
             work(&header).await?;
             count += 1;
         }
@@ -219,22 +220,24 @@ async fn each_file(
     .await?;
     Ok(count)
 }
-/// The same with each record of an attachment, also an invalid one.
+/// The same with each record of an attachment, also a damaged one.
 async fn each_record(
     store: &dyn Store,
-    mut work: impl AsyncFnMut(&str, Value) -> Result<()>,
+    mut work: impl AsyncFnMut(&str, ph_store::Result<Value>) -> Result<()>,
 ) -> Result<()> {
     let mut after = None;
     loop {
-        let page = store
-            .scan(HEADERS, "", after.as_deref(), MAX_PAGE / 10)
-            .await?;
-        let Some(last) = page.last() else {
+        let page = scan_around(store, HEADERS, "", after.as_deref(), MAX_PAGE / 10).await?;
+        for damage in page.damaged {
+            let key = damage.key.clone();
+            work(&key, Err(damage.into())).await?;
+        }
+        for entry in page.entries {
+            work(&entry.key, Ok(entry.value)).await?;
+        }
+        after = page.next;
+        if after.is_none() {
             return Ok(());
-        };
-        after = Some(last.key.clone());
-        for entry in page {
-            work(&entry.key, entry.value).await?;
         }
     }
 }
@@ -243,7 +246,8 @@ async fn each_record(
 pub async fn check_files(runtime: &Runtime, settings: &Attachments) -> (u64, Vec<String>) {
     let (mut service, mut sound, mut problems) = (None, 0, vec![]);
     let work = each_record(runtime.store().as_ref(), async |key, value| {
-        let header = match header(key, value) {
+        let found = value.map_err(Into::into);
+        let header = match found.and_then(|value| header(key, value)) {
             Ok(Some(header)) => header,
             Ok(None) => return Ok(()),
             Err(error) => {

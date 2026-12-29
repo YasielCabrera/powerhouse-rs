@@ -4,7 +4,7 @@
 use crate::{Changed, HEAD, Reactor};
 use anyhow::Result;
 use ph_policy::{GROUP_DOCUMENT_TYPE, reads_on_state};
-use ph_store::{Event, Share};
+use ph_store::{Event, Share, StoreError, lookup_around};
 use ph_wire::{AUTH, DocumentKey, GLOBAL, LOCAL};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -188,7 +188,19 @@ impl Reactor {
                 head = store.head().await?;
                 continue;
             };
-            let page = store.feed(from, PAGE).await?;
+            let page = match store.feed(from, PAGE).await {
+                // An operation that nobody can read can change everything.
+                Err(StoreError::Damaged(damage)) => {
+                    self.leave_out(&damage);
+                    let mut seen = self.seen();
+                    if seen.epoch == epoch {
+                        seen.miss(head);
+                        seen.scanned = Some(head);
+                    }
+                    continue;
+                }
+                page => page?,
+            };
             let mut scanned = from;
             let (mut doubt, mut missing) = (None, None);
             let mut edited = BTreeMap::new();
@@ -241,7 +253,11 @@ impl Reactor {
         }
         for keys in edited.keys().collect::<Vec<_>>().chunks(64) {
             let keys: Vec<_> = keys.iter().map(|key| key.as_str()).collect();
-            for entry in self.store().lookup(HEAD, &keys).await? {
+            let (heads, damaged) = lookup_around(self.store().as_ref(), HEAD, &keys).await?;
+            // Nobody knows the grants of a damaged one.
+            let unknown = damaged.iter().filter_map(|head| edited.get(&head.key));
+            found.extend(unknown.map(|event| event.ordinal));
+            for entry in heads {
                 if reads_on_state(&entry.value["document"]["state"][AUTH]) {
                     found.extend(edited.get(&entry.key).map(|event| event.ordinal));
                 }

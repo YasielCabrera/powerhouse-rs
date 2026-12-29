@@ -5,6 +5,7 @@
 use crate::{
     ACCOUNTS, ADMISSIONS, DocumentKey, HEAD, HELD, MAX_TRIES, QUEUE, Reactor, SLUG,
     SubjectBindings, VIEW, conflict,
+    damage::parse,
     execution::Head,
     files,
     index::{CARD, Index, is_drive as is_drive_type},
@@ -207,7 +208,7 @@ impl Reactor {
         let mut after = Some(String::new());
         while let Some(page) = self.next_entries(HEAD, &mut after).await? {
             for row in page {
-                let head: Head = serde_json::from_value(row.value)?;
+                let head: Head = parse(HEAD, &row.key, row.revision, row.value)?;
                 let (key, header) = (head.document.key(), &head.document.header);
                 if header.document_type == GROUP_DOCUMENT_TYPE {
                     groups.insert(header.id.clone());
@@ -426,7 +427,8 @@ impl Reactor {
                     key.document_id
                 ))
             );
-            self.settle_slug(key, None, &head, &mut batch).await?;
+            self.settle_slug(key, None, &head, false, &mut batch)
+                .await?;
             head.index_references(&mut batch, false);
             if !end.accounts.is_empty() {
                 batch.put(ACCOUNTS, &slot, json!(end.accounts));

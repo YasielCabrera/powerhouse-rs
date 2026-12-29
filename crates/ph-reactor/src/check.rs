@@ -3,6 +3,7 @@
 use crate::{
     DocumentKey, HEAD, PROJECT, Reactor, VIEW,
     admission::check_signature,
+    damage::unless_damaged,
     execution::{Head, Log},
     index::{ACCESS, CARD, DRIVE, RECENT},
     links::{INCOMING, Source, TYPES},
@@ -13,7 +14,7 @@ use anyhow::{Result, ensure};
 use ph_drive::document_drive;
 use ph_history::{Document, Link, Projection};
 use ph_rt::time::Duration;
-use ph_store::{Commit, Entry, Event, StoreError, Stream};
+use ph_store::{Commit, Entry, Event, StoreError, Stream, scan_around};
 use ph_wire::{DOCUMENT, Operation, is_operation_time};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +36,145 @@ pub(crate) const TYPES_LABEL: &str = "the index of types";
 pub(crate) const ACCESS_LABEL: &str = "the index of permissions";
 pub(crate) const PAGES: &str = "the index of pages";
 const LOST_VIEW: &str = "a read view has no document";
+
+/// Every other namespace, also those of other parts of a server and of programs
+/// that use the same store. The check only looks whether each record can be read.
+/// A test compares this with the source.
+const OTHERS: &[&str] = &[
+    SETTINGS,
+    "reactor.accounts",
+    "reactor.admissions",
+    "reactor.auth-references",
+    "reactor.auth-references-apart",
+    "reactor.batch",
+    "reactor.created",
+    "reactor.dispatch",
+    "reactor.drive-name",
+    "reactor.drive-node",
+    "reactor.drive-order",
+    "reactor.group",
+    "reactor.group-change",
+    "reactor.group-dirty",
+    "reactor.group-members",
+    "reactor.held",
+    "reactor.input",
+    "reactor.job",
+    "reactor.keyframe",
+    "reactor.keyframe-index",
+    "reactor.link",
+    "reactor.link-replaced",
+    "reactor.project",
+    "reactor.purged",
+    "reactor.queue",
+    "reactor.slug",
+    "reactor.unnamed",
+    "analytics.converted",
+    "analytics.days",
+    "analytics.heads",
+    "analytics.index",
+    "analytics.labels",
+    "analytics.paths",
+    "analytics.rows",
+    "analytics.snapshot",
+    "analytics.sources",
+    "analytics.spans",
+    "processor.checkpoint",
+    "processor.drive",
+    "processor.drives",
+    "processor.progress",
+    "processor.purge-acks",
+    "sync.channel",
+    "sync.created",
+    "sync.drive",
+    "sync.inbox",
+    "sync.manifest",
+    "sync.quarantine",
+    "sync.staging",
+    "sync.sweep",
+    "sync.visible",
+    "attachments.accounts",
+    "attachments.claims",
+    "attachments.compared",
+    "attachments.incoming",
+    "attachments.leaving",
+    "attachments.metadata",
+    "attachments.names",
+    "attachments.orders",
+    "attachments.owners",
+    "attachments.places",
+    "attachments.references",
+    "attachments.replication",
+    "attachments.reservations",
+    "attachments.unused",
+    "attachments.usage",
+    "browser.credentials",
+    "browser.erased-files",
+    "connect.seeded-drives",
+    "connect.workspace",
+    "cutover.receipts",
+    "cutover.routes",
+    "earlier.drives",
+    "extensions.descriptions",
+    "extensions.jobs",
+    "extensions.plugins",
+    "identity.credentials",
+    "identity.issued",
+    "identity.oauth-clients",
+    "identity.offline",
+    "identity.records",
+    "identity.signed",
+    "identity.users",
+    "privacy.audit",
+    "privacy.by-document",
+    "privacy.requests",
+    "privacy.subjects",
+    "runtime.arriving",
+    "runtime.boot",
+    "runtime.changes",
+    "runtime.checked",
+    "runtime.definitions",
+    "runtime.drive-links",
+    "runtime.due",
+    "runtime.duties",
+    "runtime.layout",
+    "runtime.leaving",
+    "runtime.moved",
+    "runtime.objects",
+    "runtime.package-latest",
+    "runtime.package-uploads",
+    "runtime.packages",
+    "runtime.segments",
+    "runtime.signing-key",
+    "runtime.used-models",
+    "runtime.workers",
+    "secrets.key",
+    "server.remote-drives",
+    "store.import",
+    "store.purges",
+    "switchboard.authorization",
+    "switchboard.maintenance",
+    "switchboard.permissions",
+    "switchboard.webhook-deliveries",
+    "switchboard.webhook-tokens",
+    "switchboard.webhooks",
+    "workflow.callbacks",
+    "workflow.cancel",
+    "workflow.claims",
+    "workflow.definitions",
+    "workflow.index",
+    "workflow.links",
+    "workflow.progress",
+    "workflow.refused",
+    "workflow.removed",
+    "workflow.runs",
+    "workflow.samples",
+    "workflow.scheduler",
+    "workflow.schedules",
+    "workflow.sources",
+    "workflow.steps",
+    "workflow.waits",
+    "workflow.webhooks",
+];
 
 /// The records that belong to a document and can stay behind without it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +240,8 @@ impl fmt::Display for Problem {
 pub struct Check {
     pub documents: usize,
     pub problems: Vec<Problem>,
+    /// The other records that nobody can read.
+    pub records: Vec<String>,
     /// Saved state hashes of operations that the replay does not confirm.
     pub hashes: Vec<Problem>,
     /// Hashes that differ, but that an earlier version could have written.
@@ -115,7 +257,9 @@ pub struct Check {
 impl Check {
     /// Fail with every problem, including the wrong hashes.
     pub fn passed(&self) -> Result<()> {
-        none(self.problems.iter().chain(&self.hashes))
+        let found = self.problems.iter().chain(&self.hashes);
+        let found = found.map(ToString::to_string);
+        none(found.chain(self.records.iter().cloned()))
     }
     /// Keep only so many entries of each list, and count the others.
     pub fn shorten(&mut self, most: usize) {
@@ -129,6 +273,8 @@ impl Check {
             self.more += list.len().saturating_sub(most);
             list.truncate(most);
         }
+        self.more += self.records.len().saturating_sub(most);
+        self.records.truncate(most);
     }
     /// Whether nothing needs another look.
     fn is_clean(&self) -> bool {
@@ -161,7 +307,7 @@ impl Check {
 }
 
 /// Fail with one line for each problem.
-fn none<'a>(problems: impl IntoIterator<Item = &'a Problem>) -> Result<()> {
+fn none(problems: impl IntoIterator<Item = String>) -> Result<()> {
     let lines = problems.into_iter().map(|problem| format!("\n  {problem}"));
     let lines: Vec<_> = lines.collect();
     let count = lines.len();
@@ -210,6 +356,8 @@ enum Part {
     Documents,
     Log,
     Entries(Kept),
+    /// The place in [`OTHERS`].
+    Others(usize),
     Done,
 }
 
@@ -390,9 +538,11 @@ impl Reactor {
             Part::Documents => {
                 // A document can be large, and a page is in the memory as a
                 // whole.
-                let after = place.after.as_deref();
-                let page = self.store().scan(HEAD, "", after, rows.min(8)).await?;
-                let names: Vec<_> = page.into_iter().map(|entry| entry.key).collect();
+                let (store, after) = (self.store().as_ref(), place.after.as_deref());
+                let page = scan_around(store, HEAD, "", after, rows.min(8)).await?;
+                let names = page.entries.into_iter().map(|entry| entry.key);
+                let damaged = page.damaged.into_iter().map(|damage| damage.key);
+                let names: BTreeSet<_> = names.chain(damaged).collect();
                 for name in &names {
                     self.check_alone(name, place, check).await?;
                 }
@@ -404,21 +554,39 @@ impl Reactor {
             }
             Part::Log => self.check_log(place, rows, check).await,
             Part::Entries(kept) => {
-                let after = place.after.as_deref();
-                let page = self.store().scan(kept.space(), "", after, rows).await?;
-                let count = page.len();
-                place.after = page.last().map(|row| row.key.clone());
+                let (store, after) = (self.store().as_ref(), place.after.as_deref());
+                let page = scan_around(store, kept.space(), "", after, rows).await?;
+                let count = page.entries.len() + page.damaged.len();
+                place.after = page.next;
                 if place.after.is_none() {
-                    place.part = kept.next().map_or(Part::Done, Part::Entries);
+                    place.part = kept.next().map_or(Part::Others(0), Part::Entries);
                 }
+                // The check of the document named its view already.
+                let damaged = page.damaged.iter().filter(|_| kept != Kept::Views);
+                check.records.extend(damaged.map(ToString::to_string));
                 let mut source = None;
-                for row in page {
+                for row in page.entries {
                     let stray = self.stray(kept, row, &mut source).await?;
                     if let Some((document, label)) = stray {
                         self.name_entry(place, check, document, label);
                     }
                 }
                 Ok(count)
+            }
+            Part::Others(place_of) => {
+                let Some(space) = OTHERS.get(place_of) else {
+                    place.part = Part::Done;
+                    return Ok(0);
+                };
+                let (store, after) = (self.store().as_ref(), place.after.as_deref());
+                let page = scan_around(store, space, "", after, rows).await?;
+                let damaged = page.damaged.iter().map(ToString::to_string);
+                check.records.extend(damaged);
+                place.after = page.next;
+                if place.after.is_none() {
+                    place.part = Part::Others(place_of + 1);
+                }
+                Ok(page.entries.len() + page.damaged.len())
             }
             Part::Done => Ok(0),
         }
@@ -488,8 +656,8 @@ impl Reactor {
         let quiet = store.scan(PROJECT, "", None, 1).await?.is_empty();
         let end = store.head().await?;
         // The change of a group calculates a document again without an operation.
-        let head = store.get(HEAD, name).await?.revision;
-        let view = store.get(VIEW, name).await?.revision;
+        let head = unless_damaged(store.get(HEAD, name).await)?.0.revision;
+        let view = unless_damaged(store.get(VIEW, name).await)?.0.revision;
         Ok(Moment {
             quiet,
             end,
@@ -503,7 +671,7 @@ impl Reactor {
         check: &mut Check,
         entries: &mut BTreeSet<&'static str>,
     ) -> Result<Option<bool>> {
-        let Some(value) = self.store().get(HEAD, name).await?.value else {
+        let Some(value) = self.value_or_null(HEAD, name).await? else {
             return Ok(None);
         };
         let key = named(name);
@@ -516,6 +684,7 @@ impl Reactor {
             check.add(&key, format!("the operations cannot be read: {cause}"));
             (log.any, log.damaged) = (true, true);
         }
+        let damaged = value.is_null();
         let head = match serde_json::from_value::<Head>(value) {
             Ok(head) if head.document.key() == key => head,
             Ok(_) => {
@@ -523,14 +692,22 @@ impl Reactor {
                 return Ok(Some(false));
             }
             Err(_) => {
-                check.add(&key, "the head cannot be read");
+                check.add(
+                    &key,
+                    match damaged {
+                        true => {
+                            "the head cannot be read, because its record in reactor.head is damaged"
+                        }
+                        false => "the head cannot be read",
+                    },
+                );
                 return Ok(Some(false));
             }
         };
         if !log.any {
             check.add(&key, "the operations are missing");
         }
-        let view = self.store().get(VIEW, name).await?.value.is_some();
+        let view = self.value_or_null(VIEW, name).await?.is_some();
         if !view {
             check.add(&key, "the read view is missing");
         }
@@ -569,8 +746,7 @@ impl Reactor {
             DocumentKey::new(&stream.document_id, &stream.branch).storage_key()
         });
         for name in keys.collect::<BTreeSet<_>>() {
-            if place.unread.contains(&name) || self.store().get(HEAD, &name).await?.value.is_some()
-            {
+            if place.unread.contains(&name) || self.value_or_null(HEAD, &name).await?.is_some() {
                 continue;
             }
             let key = named(&name);
@@ -610,7 +786,7 @@ impl Reactor {
             }
             // Somebody can have changed both since the page was read.
             *source = None;
-            match self.store().get(space, &key).await?.value {
+            match self.value_or_null(space, &key).await? {
                 Some(now) if now == value && n > 0 => return Ok(found),
                 Some(now) => value = now,
                 None => return Ok(None),
@@ -619,7 +795,7 @@ impl Reactor {
         Ok(None)
     }
     async fn stray_view(&self, name: &str) -> Result<Option<(DocumentKey, &'static str)>> {
-        let head = self.store().get(HEAD, name).await?.value;
+        let head = self.value_or_null(HEAD, name).await?;
         Ok(head.is_none().then(|| (named(name), LOST_VIEW)))
     }
 
@@ -783,7 +959,7 @@ impl Reactor {
         let Some(last) = rows.map(|row| row.ordinal).max() else {
             return Ok(());
         };
-        let (revision, through) = self.record::<Value>(SETTINGS, REBUILDS).await?;
+        let (revision, through) = self.rebuilt().await?;
         if rebuilt_through(through.as_ref()) >= last {
             return Ok(());
         }
@@ -879,7 +1055,7 @@ impl Reactor {
         wrong.retain(|row| !expected(row));
         uncertain.retain(|row| !expected(row));
 
-        let through = self.store().get(SETTINGS, REBUILDS).await?.value;
+        let (_, through) = self.rebuilt().await?;
         let through = rebuilt_through(through.as_ref());
         // An earlier version stored other nodes in this drive. A saved hash
         // of a new node that is right was written by the reducer of today.
@@ -935,11 +1111,83 @@ impl Reactor {
     /// because no later replay reads it and it must not stop a recovery.
     pub async fn verify_projections(&self) -> Result<usize> {
         let check = self.check().await?;
-        none(&check.problems)?;
+        let problems = check.problems.iter().map(ToString::to_string);
+        none(problems.chain(check.records.iter().cloned()))?;
         let open = check.hashes.iter().chain(&check.uncertain);
         for problem in open.chain(&check.waiting) {
             tracing::warn!("{problem}");
         }
         Ok(check.documents)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// The texts of the form `part.name` that a line gives to a constant or to
+    /// the store.
+    fn namespaces(line: &str) -> impl Iterator<Item = &str> {
+        const CALLS: [&str; 7] = [
+            ".get(",
+            ".put(",
+            ".scan(",
+            ".lookup(",
+            ".delete(",
+            ".guard(",
+            ".deleted(",
+        ];
+        let constant = line.contains("const ") && line.contains("&str");
+        let named = constant || CALLS.iter().any(|call| line.contains(&format!("{call}\"")));
+        let texts = line.split('"').skip(1).step_by(2).filter(move |_| named);
+        texts.filter(|text| {
+            let letters = |part: &str| {
+                part.starts_with(|c: char| c.is_ascii_lowercase())
+                    && part.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            };
+            text.split_once('.')
+                .is_some_and(|(part, name)| letters(part) && letters(name))
+        })
+    }
+    fn read(folder: &Path, found: &mut BTreeSet<String>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(folder)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                read(&path, found)?;
+            } else if path.extension().is_some_and(|end| end == "rs") {
+                let text = std::fs::read_to_string(path)?;
+                let texts = text.lines().flat_map(namespaces);
+                found.extend(texts.map(str::to_owned));
+            }
+        }
+        Ok(())
+    }
+
+    /// Otherwise a damaged record of it is in no report.
+    #[test]
+    fn the_check_reads_every_namespace_of_the_source() -> std::io::Result<()> {
+        const FILES: [&str; 9] = [
+            "graphql", "html", "json", "jsonc", "lock", "md", "version", "yaml", "zip",
+        ];
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut found = BTreeSet::new();
+        for entry in std::fs::read_dir(crates)? {
+            let source = entry?.path().join("src");
+            if source.is_dir() {
+                read(&source, &mut found)?;
+            }
+        }
+        assert!(found.contains("sync.channel") && found.contains("runtime.segments"));
+        found.retain(|name| !FILES.iter().any(|end| name.ends_with(&format!(".{end}"))));
+        // The name of a tracer, and a setting.
+        found.remove("powerhouse.reactor");
+        found.remove("node.drives");
+        let own = [HEAD, VIEW, TYPES, INCOMING, ACCESS, CARD, DRIVE, RECENT];
+        for known in OTHERS.iter().chain(&own) {
+            found.remove(*known);
+        }
+        assert!(found.is_empty(), "add these to OTHERS: {found:?}");
+        Ok(())
     }
 }

@@ -518,14 +518,14 @@ async fn a_server_refuses_nothing_about_documents_that_it_never_had() -> Result<
 /// The permissions of the erased documents are gone.
 struct Only(String);
 impl Access for Only {
-    fn read(&self, _: &Subject, id: &str) -> bool {
-        id == self.0
+    fn read(&self, _: &Subject, id: &str) -> Result<bool> {
+        Ok(id == self.0)
     }
-    fn write(&self, actor: &Subject, id: &str, _: &str) -> bool {
+    fn write(&self, actor: &Subject, id: &str, _: &str) -> Result<bool> {
         self.read(actor, id)
     }
-    fn can_link(&self, _: &Subject, _: &str, _: bool) -> bool {
-        true
+    fn can_link(&self, _: &Subject, _: &str, _: bool) -> Result<bool> {
+        Ok(true)
     }
 }
 

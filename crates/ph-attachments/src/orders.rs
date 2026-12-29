@@ -10,13 +10,13 @@ use crate::{
     Error, Header, Pending, RESERVATION, Service, Status, Upload, claims::account, duty::Page,
     reference, validate_hash,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use ph_sdk::Subject;
 use ph_store::Commit;
 use ph_wire::{parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 
 pub(crate) const ORDERS: &str = "attachments.orders";
 /// The deletions of one step. Each one is a request to the storage.
@@ -321,21 +321,16 @@ impl Service {
     }
     /// Remove what is left of uploads that lost their reservation.
     pub(crate) async fn sweep_orders(&self, after: Option<String>, rows: u32) -> Result<Page> {
-        let store = self.reactor.store();
         let rows = rows.min(DELETIONS);
-        let page = store.scan(ORDERS, "", after.as_deref(), rows).await?;
-        let result = Page::of(&page, rows);
-        let mut orders = vec![];
-        for row in page {
-            let order: Ordered = serde_json::from_value(row.value).context("invalid order")?;
-            orders.push((row.key, order.reservation));
-        }
-        let ids: Vec<_> = orders.iter().map(|(_, id)| id.as_str()).collect();
-        let open = store.lookup(RESERVATION, &ids).await?;
-        let open: BTreeSet<_> = open.into_iter().map(|row| row.key).collect();
-        for (name, id) in &orders {
-            if !open.contains(id) {
-                self.end_order(name).await?;
+        let (orders, result) = self.sound::<Ordered>(ORDERS, after, rows).await?;
+        let ids: Vec<_> = orders
+            .iter()
+            .map(|(_, order)| order.reservation.as_str())
+            .collect();
+        let open = self.still_open(&ids).await?;
+        for (row, order) in &orders {
+            if !open.contains(&order.reservation) {
+                self.end_order(&row.key).await?;
             }
         }
         Ok(result)

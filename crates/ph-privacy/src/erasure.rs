@@ -672,7 +672,7 @@ impl Privacy {
                 let Some(removes) = &item.told.removes else {
                     return self.settle(item, now).await;
                 };
-                let channels = sync.states_where(|ch| ch.drive == *id).await?;
+                let channels = sync.every_state(|ch| ch.drive == *id).await?;
                 // One of them can be new since the last step.
                 let mut all: BTreeSet<_> = removes.iter().cloned().collect();
                 all.extend(channels.iter().map(|ch| self.peer(&ch.id, &ch.name)));
@@ -750,7 +750,7 @@ impl Privacy {
                 "pending":self.peers(&pending),"refused":refused});
             ("marker-undelivered", detail)
         });
-        let channels = sync.states_where(|ch| ch.drive == *id).await?;
+        let channels = sync.every_state(|ch| ch.drive == *id).await?;
         let channels = channels.iter().map(|ch| self.peer(&ch.id, &ch.name));
         told.removes = Some(channels.collect());
         Ok(Some(Step {

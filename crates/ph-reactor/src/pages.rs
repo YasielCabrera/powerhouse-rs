@@ -321,7 +321,7 @@ impl View {
                 pause().await;
             }
             for row in self.reactor.store().lookup(VIEW, keys).await? {
-                let document = Published::parse(row.value)?.document;
+                let document = Published::read(&row.key, row.revision, row.value)?.document;
                 if document.ready() && !document.deleted() {
                     found.push(Summary::of(&document));
                 }
@@ -445,10 +445,11 @@ impl View {
             let mut views = self.reactor.found::<Value>(VIEW, &names).await?;
             // After the content, so that it never shows what its reader lost.
             for (key, scopes) in self.scopes_of(keys).await? {
-                let Some((_, view)) = views.remove(&key.storage_key()) else {
+                let name = key.storage_key();
+                let Some((revision, view)) = views.remove(&name) else {
                     continue;
                 };
-                let view = Published::parse(view)?;
+                let view = Published::read(&name, revision, view)?;
                 if view.document.ready() && !view.document.deleted() {
                     let read = Self::filtered(view, &scopes, None);
                     read.into_iter().for_each(|(document, _)| each(document));
@@ -588,7 +589,7 @@ impl View {
                 let Some(allowed) = scoped.remove(&row.key) else {
                     continue;
                 };
-                let view = Published::parse(row.value)?;
+                let view = Published::read(&row.key, row.revision, row.value)?;
                 if view.document.ready()
                     && !view.document.deleted()
                     && let Some((document, links)) = Self::filtered(view, &allowed, scopes)

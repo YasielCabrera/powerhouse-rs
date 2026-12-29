@@ -1,3 +1,4 @@
+use crate::damage::parse;
 use crate::execution::Head;
 mod thin;
 
@@ -11,6 +12,7 @@ use anyhow::{Context, Result, ensure};
 use ph_history::{Projection, grouped_targets, recent_targets};
 use ph_policy::{Groups, ReadGate, reads_on_state, referenced_group_ids};
 use ph_rt::time::Instant;
+use ph_store::{Damage, StoreError};
 use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
 use serde::{Deserialize, Serialize};
@@ -102,6 +104,10 @@ pub struct ReplicationBasis {
     /// Nobody knows now who can read it, because it names a closed group. The
     /// other fields say nothing.
     pub closed: bool,
+    /// Nobody can read its records now. Only `leads` says something then.
+    pub damaged: bool,
+    /// Whether the damaged document has children here.
+    pub leads: bool,
 }
 
 impl Reactor {
@@ -197,12 +203,15 @@ pub fn unless_closed<T>(result: Result<T>) -> Result<Option<T>> {
         result => result.map(Some),
     }
 }
-fn checked(head: Head, key: &str) -> Result<Head> {
-    ensure!(
-        head.document.key().storage_key() == key,
-        "head key mismatch"
-    );
-    Ok(head)
+/// Only a document that exists has links. Without its state, nobody can tell
+/// whether it still passes rights on to its children.
+pub(crate) fn checked(head: Head, key: &str, revision: u64) -> Result<Head, StoreError> {
+    let doc = &head.document;
+    let exists = head.links.count == 0 || doc.state[DOCUMENT].is_object();
+    if doc.key().storage_key() == key && exists {
+        return Ok(head);
+    }
+    Err(Damage::new(crate::HEAD, key, revision).into())
 }
 fn every_scope() -> BTreeSet<String> {
     [GLOBAL, LOCAL, DOCUMENT, AUTH, ph_wire::HEADER]
@@ -561,18 +570,22 @@ impl View {
 
     /// The heads for the exchange with a peer. They have no content, unless the
     /// permissions of the document depend on it.
-    async fn thin_heads(&self, keys: &[DocumentKey]) -> Result<Vec<Head>> {
+    /// Those of a damaged one come apart.
+    async fn thin_heads(&self, keys: &[DocumentKey]) -> Result<(Vec<Head>, Vec<Damage>)> {
         let keys = self.permitted_keys(keys);
         let refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
         self.reactor.verify_profile().await?;
-        let mut heads = Vec::with_capacity(refs.len());
-        let mut each = |key: &str, _: u64, text: &str| {
+        let (mut heads, mut damaged) = (Vec::with_capacity(refs.len()), vec![]);
+        let mut each = |key: &str, revision: u64, text: &str| {
             let head = thin::parse(text, |auth| self.needs_state(auth));
-            heads.push(head.and_then(|head| checked(head, key)));
+            match head.map(|head| checked(head, key, revision)) {
+                Ok(Ok(head)) => heads.push(head),
+                _ => damaged.push(Damage::new(crate::HEAD, key, revision)),
+            }
         };
         let store = self.reactor.store();
         store.lookup_text(crate::HEAD, &refs, &mut each).await?;
-        heads.into_iter().collect()
+        Ok((heads, damaged))
     }
     fn permitted_keys(&self, keys: &[DocumentKey]) -> Vec<String> {
         let keys = keys.iter().filter(|key| self.permitted(&key.document_id));
@@ -585,7 +598,10 @@ impl View {
         let result = self.reactor.store().lookup(crate::HEAD, &refs).await?;
         result
             .into_iter()
-            .map(|entry| checked(serde_json::from_value(entry.value)?, &entry.key))
+            .map(|entry| {
+                let head = parse(crate::HEAD, &entry.key, entry.revision, entry.value)?;
+                Ok(checked(head, &entry.key, entry.revision)?)
+            })
             .collect()
     }
 
@@ -598,26 +614,52 @@ impl View {
     ) -> Result<Vec<(DocumentKey, ReplicationBasis)>> {
         let mut result = Vec::new();
         for chunk in keys.chunks(64) {
-            for mut head in self.thin_heads(chunk).await? {
+            let (heads, damaged) = self.thin_heads(chunk).await?;
+            for damage in damaged {
+                self.reactor.leave_out(&damage);
+                let key = DocumentKey::from_storage_key(&damage.key)?;
+                let basis = self.damaged_basis(&key).await?;
+                result.push((key, basis));
+            }
+            for head in heads {
                 let key = head.document.key();
                 if !self.permitted(&key.document_id) {
                     continue;
                 }
-                let links = head.links;
-                if !self.reactor.link(&mut head.document, links).await? {
-                    let (_, Some(current)) = self.reactor.linked_head(&key).await? else {
-                        continue;
-                    };
-                    head = current;
-                }
-                if let Some(grant) = self.replication_basis(&key, &head).await? {
-                    result.push((key, grant));
-                }
+                let grant = match self.current_basis(&key, head).await {
+                    Err(ref error) if let Some(damage) = crate::damage(error) => {
+                        self.reactor.leave_out(damage);
+                        Some(self.damaged_basis(&key).await?)
+                    }
+                    grant => grant?,
+                };
+                result.extend(grant.map(|grant| (key, grant)));
             }
         }
         Ok(result)
     }
 
+    async fn damaged_basis(&self, key: &DocumentKey) -> Result<ReplicationBasis> {
+        Ok(ReplicationBasis {
+            damaged: true,
+            leads: self.reactor.leads(key).await?,
+            ..Default::default()
+        })
+    }
+    async fn current_basis(
+        &self,
+        key: &DocumentKey,
+        mut head: Head,
+    ) -> Result<Option<ReplicationBasis>> {
+        let links = head.links;
+        if !self.reactor.link(&mut head.document, links).await? {
+            let (_, Some(current)) = self.reactor.linked_head(key).await? else {
+                return Ok(None);
+            };
+            head = current;
+        }
+        self.replication_basis(key, &head).await
+    }
     async fn replication_basis(
         &self,
         key: &DocumentKey,
@@ -662,6 +704,8 @@ impl View {
             scopes,
             group,
             closed: false,
+            damaged: false,
+            leads: false,
         }))
     }
 
@@ -1008,7 +1052,7 @@ impl View {
             {
                 continue;
             }
-            let view = Published::parse(entry.value)?;
+            let view = Published::read(&entry.key, entry.revision, entry.value)?;
             let doc = &view.document;
             if !doc.ready() || (!filter.include_deleted && doc.deleted()) {
                 continue;

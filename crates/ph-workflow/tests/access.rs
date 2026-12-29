@@ -260,6 +260,38 @@ async fn the_signed_policy_of_a_document_also_hides_its_runs() -> Result<()> {
     s.stop().await
 }
 
+/// Nobody can decide about its document, and the list has the other runs.
+#[tokio::test]
+async fn a_run_below_a_damaged_drive_does_not_hide_the_others() -> Result<()> {
+    let s = Setup::start().await?;
+    let owner = s.api.host.request(s.admin.clone());
+    let drive = owner
+        .create(ph_examples::DRIVE, Creation::default())
+        .await?;
+    let below = owner.create("lab/sprint", Creation::default()).await?;
+    let (drive, below) = (drive.key(), below.header.id);
+    let link = ph_sdk::Relationship::new(&drive, &below, "child");
+    owner
+        .execute(&drive, vec![link.action("ADD_RELATIONSHIP")])
+        .await?;
+    for (n, id) in [&below, &s.document].into_iter().enumerate() {
+        owner.grant(id, READER, PermissionLevel::Read).await?;
+        let event = json!({"documentId":id});
+        let run = s.engine.fire("plain", &n.to_string(), event).await?;
+        ended(&s.engine, &run.id).await?;
+    }
+    assert_eq!(s.visible(&s.reader).await?.len(), 2);
+
+    let reactor = &s.api.host.reactor;
+    let mut batch = Commit::default();
+    batch.put("reactor.head", drive.storage_key(), json!({}));
+    reactor.store().commit(batch).await?;
+    reactor.load_parents().await?;
+    assert_eq!(s.visible(&s.reader).await?.len(), 1);
+    assert_eq!(s.visible(&s.admin).await?.len(), 2);
+    s.stop().await
+}
+
 #[tokio::test]
 async fn the_answer_of_a_called_workflow_stays_with_its_documents() -> Result<()> {
     let s = Setup::start().await?;
