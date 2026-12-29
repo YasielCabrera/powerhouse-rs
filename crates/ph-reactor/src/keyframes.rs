@@ -6,7 +6,7 @@ use crate::{
     Action, Document, DocumentKey, HEAD, Operation, Reactor, Targets,
     admission::Input,
     conflict, event_row,
-    execution::{Evaluated, Head, account, lacks_account, moved_accounts},
+    execution::{Evaluated, Head, Place, account, lacks_account, moved_accounts},
     links::Linked,
     states::Kept,
 };
@@ -162,7 +162,7 @@ fn put_frame(
     saved: Saved,
     scope: &str,
     revision: u32,
-    anchor: &Operation,
+    anchor: &Place,
     batch: &mut Commit,
 ) -> Result<String> {
     let key = saved.document.key();
@@ -172,7 +172,7 @@ fn put_frame(
         document_type: saved.document.header.document_type.clone(),
         scope: scope.to_owned(),
         revision,
-        anchor_scope: anchor.action.scope.clone(),
+        anchor_scope: anchor.scope.clone(),
         anchor_index: anchor.index,
         anchor_id: anchor.id.clone(),
         bytes: 0,
@@ -316,8 +316,8 @@ impl Reactor {
                 checkpoint: Some(prefix.checkpoint),
                 groups: BTreeSet::new(),
             };
-            let (scope, anchor) = (&prefix.anchor.action.scope, &prefix.anchor);
-            put_frame(saved, scope, anchor.index, anchor, batch)?;
+            let anchor = Place::of(&prefix.anchor);
+            put_frame(saved, &anchor.scope, anchor.index, &anchor, batch)?;
         }
         let mut projection = suffix.projection;
         let head = Head {
@@ -332,7 +332,7 @@ impl Reactor {
             checkpoint: Some(suffix.next),
         };
         Ok(Some(Evaluated {
-            delta: suffix.delta,
+            delta: suffix.delta.into(),
             projection,
             head,
             moved,
@@ -616,7 +616,7 @@ impl Reactor {
         previous: Option<&Head>,
         head: &Head,
         scopes: impl Iterator<Item = &'a String>,
-        anchor: &Operation,
+        anchor: &Place,
         batch: &mut Commit,
     ) -> Result<()> {
         let doc = &head.document;

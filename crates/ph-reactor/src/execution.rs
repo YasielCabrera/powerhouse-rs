@@ -16,6 +16,7 @@ use ph_wire::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
@@ -100,7 +101,7 @@ pub(crate) fn lacks_account(event: &Stored) -> bool {
 
 /// What new actions add to a document.
 pub(crate) struct Evaluated {
-    pub delta: ph_history::Delta,
+    pub delta: Added,
     pub projection: Projection,
     pub head: Head,
     /// The accounts of the operations that the actions move.
@@ -108,6 +109,35 @@ pub(crate) struct Evaluated {
     /// The result only extends the head, and `links` and `membership` of the
     /// projection have just their entries.
     pub appended: bool,
+}
+/// Where a row is in its document.
+pub(crate) struct Place {
+    pub id: String,
+    pub scope: String,
+    pub index: u32,
+}
+impl Place {
+    pub fn of(row: &Operation) -> Self {
+        Self {
+            id: row.id.clone(),
+            scope: row.action.scope.clone(),
+            index: row.index,
+        }
+    }
+}
+/// The new rows of a [`ph_history::Delta`]. The projection has their content,
+/// which can need much memory.
+pub(crate) struct Added {
+    pub rows: Vec<Place>,
+    pub incoming: BTreeSet<String>,
+}
+impl From<ph_history::Delta> for Added {
+    fn from(delta: ph_history::Delta) -> Self {
+        Self {
+            rows: delta.rows.iter().map(Place::of).collect(),
+            incoming: delta.incoming,
+        }
+    }
 }
 pub(crate) fn moved_accounts(
     delta: &ph_history::Delta,
@@ -533,7 +563,7 @@ impl Reactor {
                         checkpoint: Some(suffix.next),
                     };
                     return Ok(Evaluated {
-                        delta: suffix.delta,
+                        delta: suffix.delta.into(),
                         projection,
                         head,
                         moved: SubjectBindings::new(),
@@ -545,27 +575,24 @@ impl Reactor {
         let previous = previous.map(Arc::as_ref);
         let mut log = self.log(key, previous).await?;
         let saved = SavedRows::read(&log);
-        let history = &mut log.history;
+        let history = &log.history;
         if let Some(head) = &previous
             && history.revisions() != head.document.revisions
         {
             return Err(ph_store::StoreError::Conflict("history advanced".into()).into());
         }
-        let incoming = match input.source_peer {
+        let incoming = || match input.source_peer {
             Some(_) => history.without_repeats(key, actions),
             None => actions.to_vec(),
         };
         let limit = self.config().max_rewind;
-        let delta = match (
-            history.plan(key, incoming.clone(), limit),
-            &input.source_peer,
-        ) {
+        let mut delta = match (history.plan(key, incoming(), limit), &input.source_peer) {
             // The peer put its edit before the operations that it sent earlier.
             // A new replica and an import must get that order as well, so only
             // the other operations count.
             (Err(error), Some(peer)) if Fault::EXCESSIVE_RESHUFFLE.caused(&error) => {
                 let shared = self.rows_from(key, peer).await?;
-                history.plan_after(key, incoming, limit, &shared)?
+                history.plan_after(key, incoming(), limit, &shared)?
             }
             (delta, _) => delta?,
         };
@@ -616,10 +643,15 @@ impl Reactor {
                 log.accounts.insert(id.clone(), address.clone());
             }
         }
-        for row in &delta.rows {
-            log.history.push(row.clone())?;
-        }
         let moved = moved_accounts(&delta, &log.accounts);
+        let rows = std::mem::take(&mut delta.rows);
+        let delta = Added {
+            rows: rows.iter().map(Place::of).collect(),
+            incoming: delta.incoming,
+        };
+        for row in rows {
+            log.history.push(row)?;
+        }
         let (projection, head) = Box::pin(self.derive(key, log, batch)).await?;
         if let Some(previous) = previous {
             self.note_reducer(key, previous, &saved, &projection, batch)
@@ -894,17 +926,19 @@ impl Reactor {
                 Fault::DOCUMENT_NOT_FOUND
             );
         }
-        let actions: Vec<_> = input
-            .actions
-            .iter()
-            .filter(|action| {
-                !(action.scope == DOCUMENT
-                    && action.kind == "UPGRADE_DOCUMENT"
-                    && action.input["fromVersion"].as_u64().is_some_and(|n| n > 0)
-                    && action.input["fromVersion"] == action.input["toVersion"])
-            })
-            .cloned()
-            .collect();
+        let does_something = |action: &&Action| {
+            !(action.scope == DOCUMENT
+                && action.kind == "UPGRADE_DOCUMENT"
+                && action.input["fromVersion"].as_u64().is_some_and(|n| n > 0)
+                && action.input["fromVersion"] == action.input["toVersion"])
+        };
+        let actions: Cow<[Action]> = match input.actions.iter().all(|a| does_something(&a)) {
+            true => Cow::Borrowed(&input.actions),
+            false => {
+                let some = input.actions.iter().filter(does_something);
+                Cow::Owned(some.cloned().collect())
+            }
+        };
         if let Some(head) = &previous
             && let Err(missing) = self.check_writable(head)
         {
@@ -932,15 +966,16 @@ impl Reactor {
             appended,
         } = Box::pin(result).await?;
         self.check_state(previous.as_deref(), &head.document)?;
-        self.note_unnamed(input, previous.as_deref(), &head, &delta, batch)
+        let new = |op: &&Operation| delta.incoming.contains(&op.id);
+        let mut added = projection.rows.iter().filter(new);
+        self.note_unnamed(input, previous.as_deref(), &head, &mut added, batch)
             .await?;
         let mut touched = BTreeMap::new();
         for row in &delta.rows {
-            touched.entry(row.action.scope.clone()).or_insert(row.index);
+            touched.entry(row.scope.clone()).or_insert(row.index);
         }
         if input.source_peer.is_none() {
             // Only history that a peer accepted keeps a denied operation.
-            let new = |op: &&Operation| delta.incoming.contains(&op.id);
             for op in projection.rows.iter().filter(new) {
                 refuse_denied(key, op, &input.bindings)?;
             }
@@ -1092,7 +1127,7 @@ impl Reactor {
             duplicates: actions.len() - delta.incoming.len(),
             ..Default::default()
         };
-        for action in &actions {
+        for action in actions.iter() {
             let id = action.operation_id(key);
             let op = *by_id
                 .get(id.as_str())
@@ -1103,12 +1138,12 @@ impl Reactor {
         // A job describes each physical append, including any replayed
         // suffix. Only combining separate jobs reduces to per-stream maxima.
         let mut token = ConsistencyToken::default();
-        for op in &delta.rows {
+        for row in &delta.rows {
             token.coordinates.push(Coordinate {
                 document_id: key.document_id.clone(),
                 branch: key.branch.clone(),
-                scope: op.action.scope.clone(),
-                operation_index: op.index,
+                scope: row.scope.clone(),
+                operation_index: row.index,
             });
         }
         job.result = Some(result);
