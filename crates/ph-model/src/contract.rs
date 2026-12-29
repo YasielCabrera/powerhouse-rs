@@ -173,19 +173,47 @@ fn check_examples(owner: &Value, id: &str, kind: &str, path: &[&str]) -> Result<
 }
 
 /// The values that only the package can check.
+///
+/// This also runs inside of a model in WebAssembly. A `HashMap` here would change
+/// the order of each later one that the reducer makes, and so the state of a
+/// model that depends on it.
 #[derive(Default)]
 struct Checks<'a> {
     values: Vec<(&'a str, &'a Value)>,
     /// Whether another member of a union can fit if the package refuses one.
     choice: bool,
+    /// Only look whether a value fits, and leave out `values`.
+    looks: bool,
+    /// Which members of a union fit. The address of the value stands for it. A
+    /// value inside of several unions would otherwise be checked again for each
+    /// combination of their members.
+    fits: BTreeMap<(usize, usize, u16), bool>,
+    answers: Option<Answers<'a>>,
+}
+/// What the package said about single values.
+#[derive(Default)]
+struct Answers<'a> {
+    known: BTreeMap<(&'a str, String), bool>,
+    /// The values that count as accepted until the package tells it.
+    open: Vec<(&'a str, &'a Value)>,
+}
+impl<'a> Answers<'a> {
+    fn accepts(&mut self, scalar: &'a str, value: &'a Value) -> bool {
+        *self
+            .known
+            .entry((scalar, value.to_string()))
+            .or_insert_with(|| {
+                self.open.push((scalar, value));
+                true
+            })
+    }
 }
 /// What the schema says about a state.
 pub(crate) enum Verdict {
     Accepted,
     /// The package refused one of its scalars.
     Refused,
-    /// The same, but it can be a value of another member of a union. Only the
-    /// package can tell.
+    /// The same, but it can be a value of another member of a union.
     Undecided,
 }
 impl Verdict {
@@ -758,7 +786,7 @@ impl Contract {
     pub fn validate_scope(&self, spec: &Value, scope: &str, state: &Value) -> Result<()> {
         self.judge_scope(spec, scope, state)?.accept(scope)
     }
-    /// As `validate_scope`, for a caller that can ask the package again.
+    /// As `validate_scope`, for a caller that decides about unions itself.
     pub fn judge_scope(&self, spec: &Value, scope: &str, state: &Value) -> Result<Verdict> {
         if !matches!(scope, "global" | "local") || !state.is_object() {
             return Err(invalid(format!("expected {scope} object state")));
@@ -770,6 +798,44 @@ impl Contract {
         let mut checks = Checks::default();
         self.validate_value(root, state, &Path::Root(scope), 0, &mut checks)?;
         self.ask_package(&checks)
+    }
+    /// Decide about an undecided state with the scalars of the package alone. That
+    /// needs a call for each different value that the package refuses, or that
+    /// comes together with one.
+    ///
+    /// The calls of a round do not depend on each other, so that a package on
+    /// another computer can answer them together.
+    pub fn choose_members(&self, spec: &Value, scope: &str, state: &Value) -> Result<()> {
+        let root = &spec["state"][scope]["root"];
+        let mut answers = Answers::default();
+        // The package has refused all values of the first round together.
+        let mut asked = false;
+        loop {
+            let mut checks = Checks {
+                looks: true,
+                answers: Some(answers),
+                ..Checks::default()
+            };
+            let fits = self.validate_value(root, state, &Path::Root(scope), 0, &mut checks);
+            answers = checks.answers.unwrap_or_default();
+            if let Err(error) = fits {
+                return Err(match error {
+                    ModelError::Invalid(_) => refused(scope),
+                    error => error,
+                });
+            }
+            let open = std::mem::take(&mut answers.open);
+            if open.is_empty() || asked && self.package_accepts(&open)? {
+                return Ok(());
+            }
+            for one in &open {
+                // One alone is the one that the package refused.
+                if open.len() == 1 || !self.package_accepts(std::slice::from_ref(one))? {
+                    answers.known.insert((one.0, one.1.to_string()), false);
+                }
+            }
+            asked = true;
+        }
     }
     /// Check only the parts of a state that this change made.
     pub fn validate_change(&self, ty: &Value, change: &Change, value: &Value) -> Result<()> {
@@ -801,17 +867,17 @@ impl Contract {
         }
     }
     fn ask_package(&self, checks: &Checks) -> Result<Verdict> {
-        Ok(match &self.external {
-            Some(validate)
-                if !checks.values.is_empty() && !catch_host(|| validate(&checks.values))? =>
-            {
-                match checks.choice {
-                    true => Verdict::Undecided,
-                    false => Verdict::Refused,
-                }
-            }
-            _ => Verdict::Accepted,
+        Ok(match self.package_accepts(&checks.values)? {
+            true => Verdict::Accepted,
+            false if checks.choice => Verdict::Undecided,
+            false => Verdict::Refused,
         })
+    }
+    fn package_accepts(&self, values: &[(&str, &Value)]) -> Result<bool> {
+        match &self.external {
+            Some(validate) if !values.is_empty() => catch_host(|| validate(values)),
+            _ => Ok(true),
+        }
     }
     pub fn validate_input(&self, input: &Value, value: &Value) -> Result<()> {
         if input.is_null() {
@@ -909,10 +975,12 @@ impl Contract {
         }
         let n = field(ty, "name")?;
         let valid = if ty["kind"] == "scalar" {
-            if self.external.is_some() && self.scalars.contains_key(n) {
+            let own = self.external.is_some() && self.scalars.contains_key(n);
+            if own && !checks.looks {
                 checks.values.push((n, v));
             }
-            self.valid_scalar(n, v)?
+            let mut answers = checks.answers.as_mut().filter(|_| own);
+            self.valid_scalar(n, v)? && answers.as_mut().is_none_or(|all| all.accepts(n, v))
         } else {
             let descriptor = &self.types[n];
             match field(descriptor, "kind")? {
@@ -923,18 +991,15 @@ impl Contract {
                             .as_str()
                             .and_then(|name| self.types.get(name))
                             .ok_or_else(|| invalid(format!("missing union member {member}")))?;
-                        let start = checks.values.len();
-                        match self.validate_record(member, v, path, depth + 1, checks) {
-                            Ok(()) => {
-                                checks.choice |= checks.values.len() > start;
-                                return Ok(());
-                            }
-                            Err(ModelError::Invalid(_)) => {
-                                checks.values.truncate(start);
-                                continue;
-                            }
-                            Err(error) => return Err(error),
+                        if !self.fits(member, v, path, depth + 1, checks)? {
+                            continue;
                         }
+                        if !checks.looks {
+                            let start = checks.values.len();
+                            self.validate_record(member, v, path, depth + 1, checks)?;
+                            checks.choice |= checks.values.len() > start;
+                        }
+                        return Ok(());
                     }
                     false
                 }
@@ -946,6 +1011,32 @@ impl Contract {
         } else {
             Err(invalid(format!("{path}: expected {n}")))
         }
+    }
+
+    /// Whether a value can be this member of a union.
+    fn fits<'a>(
+        &'a self,
+        member: &'a Value,
+        v: &'a Value,
+        path: &Path,
+        depth: u16,
+        checks: &mut Checks<'a>,
+    ) -> Result<bool> {
+        let address = |value: &Value| std::ptr::from_ref(value).addr();
+        let key = (address(v), address(member), depth);
+        if let Some(fits) = checks.fits.get(&key) {
+            return Ok(*fits);
+        }
+        let outer = std::mem::replace(&mut checks.looks, true);
+        let result = self.validate_record(member, v, path, depth, checks);
+        checks.looks = outer;
+        let fits = match result {
+            Ok(()) => true,
+            Err(ModelError::Invalid(_)) => false,
+            Err(error) => return Err(error),
+        };
+        checks.fits.insert(key, fits);
+        Ok(fits)
     }
 
     pub(crate) fn accepts_scalar(&self, n: &str, v: &Value) -> Result<bool> {

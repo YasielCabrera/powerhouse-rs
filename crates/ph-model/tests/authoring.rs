@@ -3,6 +3,10 @@ use ph_model::{
     Scalar, Transition, Value, definition_id, json,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[derive(Default, Deserialize, Serialize, ModelType)]
 #[serde(rename_all = "camelCase")]
@@ -677,6 +681,169 @@ fn a_package_decides_about_a_union_in_the_initial_state() {
     };
     assert!(host(true).is_ok());
     assert!(host(false).is_err());
+    // Without a check of a whole state, the host asks about each member.
     let alone = Model::new(native.definition().clone(), 1, |_, _, _| unreachable!()).unwrap();
-    assert!(alone.with_package_validator(|_| Ok(false)).is_err());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let alone = alone.with_package_validator(move |checks| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Ok(checks.iter().all(|(_, value)| *value != "other"))
+    });
+    let alone = alone.unwrap();
+    calls.store(0, Ordering::Relaxed);
+    let tag = |name: Value| json!({"tag":{"name":name}});
+    alone.validate("global", &tag(json!("known"))).unwrap();
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+    alone.validate("global", &tag(json!("other"))).unwrap();
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+    assert!(alone.validate("global", &tag(json!(7))).is_err());
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, ModelType)]
+struct Tree {
+    root: Option<Branch>,
+    more: Vec<Branch>,
+}
+#[derive(Clone, Serialize, Deserialize, ModelType)]
+#[serde(untagged)]
+enum Branch {
+    Even(Even),
+    Small(Small),
+}
+#[derive(Clone, Serialize, Deserialize, ModelType)]
+struct Even {
+    #[ph(scalar = "EvenNumber")]
+    n: f64,
+    child: Option<Box<Branch>>,
+}
+#[derive(Clone, Serialize, Deserialize, ModelType)]
+struct Small {
+    #[ph(scalar = "SmallNumber")]
+    n: f64,
+    child: Option<Box<Branch>>,
+    last: Option<bool>,
+}
+
+/// The native model tries the members itself, so it is right. The other one
+/// asks a package, which only says whether it accepts all values of a call.
+#[test]
+fn a_package_decides_about_unions_inside_of_unions() {
+    let number = |value: &Value| value.as_f64().unwrap_or_default() as u64;
+    let even = move |value: &Value| number(value).is_multiple_of(2);
+    let small = move |value: &Value| number(value) < 5;
+    let native = ModelBuilder::new("test/tree", "Tree", 1, Tree::default())
+        .scalar(Scalar::new("EvenNumber", Representation::Number, even))
+        .scalar(Scalar::new("SmallNumber", Representation::Number, small))
+        .build()
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let host = Model::new(native.definition().clone(), 1, |_, _, _| unreachable!())
+        .unwrap()
+        .with_package_validator(move |checks| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Ok(checks.iter().all(|(scalar, value)| match *scalar {
+                "EvenNumber" => even(value),
+                _ => small(value),
+            }))
+        })
+        .unwrap();
+    let same = |state: Value| {
+        calls.store(0, Ordering::Relaxed);
+        let result = host.validate("global", &state);
+        assert_eq!(
+            result.is_ok(),
+            native.validate("global", &state).is_ok(),
+            "{state}"
+        );
+        (result.is_ok(), calls.load(Ordering::Relaxed))
+    };
+    // Each level has a value that the first member refuses.
+    let deep = |last: u64| {
+        let end = json!({"n":last,"child":null,"last":null});
+        (0..28).fold(end, |child, _| json!({"n":3,"child":child,"last":null}))
+    };
+    let tree = |root: Value, more: Value| json!({"root":root,"more":more});
+    assert_eq!(same(tree(deep(3), json!([]))), (true, 2));
+    // Both members refuse the last value.
+    let (accepted, asked) = same(tree(deep(7), json!([])));
+    assert!(!accepted && asked < 10, "{asked}");
+    let list: Vec<_> = (0..1000)
+        .map(|n| json!({"n":n % 5,"child":null,"last":null}))
+        .collect();
+    let (accepted, asked) = same(tree(json!(null), json!(list)));
+    assert!(accepted && asked < 10, "{asked}");
+    // A package on another computer answers a script: it accepts what it did not
+    // hear yet, gets all these questions in one message, and the check runs again.
+    // An answer counts only for the same question at the same place.
+    type Script = Vec<(String, Option<bool>)>;
+    let script = Arc::new(Mutex::new((Script::new(), 0)));
+    let asked = script.clone();
+    let far = Model::new(native.definition().clone(), 1, |_, _, _| unreachable!())
+        .unwrap()
+        .with_package_validator(move |checks| {
+            let question = json!(checks).to_string();
+            let (script, at) = &mut *asked.lock().unwrap();
+            if script.get(*at).is_none_or(|(other, _)| *other != question) {
+                script.truncate(*at);
+                script.push((question, None));
+            }
+            *at += 1;
+            Ok(script[*at - 1].1.unwrap_or(true))
+        })
+        .unwrap();
+    let list: Vec<_> = (0..50)
+        .map(|n| json!({"n":n as f64 / 11.0,"child":null,"last":null}))
+        .collect();
+    let state = tree(deep(3), json!(list));
+    let mut messages = 0;
+    let accepted = loop {
+        script.lock().unwrap().1 = 0;
+        let accepted = far.validate("global", &state).is_ok();
+        let (script, at) = &mut *script.lock().unwrap();
+        script.truncate(*at);
+        let open: Vec<_> = script
+            .iter_mut()
+            .filter(|(_, answer)| answer.is_none())
+            .collect();
+        if open.is_empty() {
+            break accepted;
+        }
+        messages += 1;
+        for (question, answer) in open {
+            let checks: Vec<(String, Value)> = serde_json::from_str(question).unwrap();
+            let right = |(scalar, value): &(String, Value)| match scalar.as_str() {
+                "EvenNumber" => even(value),
+                _ => small(value),
+            };
+            *answer = Some(checks.iter().all(right));
+        }
+    };
+    assert_eq!(accepted, native.validate("global", &state).is_ok());
+    assert!(accepted && messages <= 4, "{messages}");
+    // Any other states, always the same ones.
+    let mut seed = 7_u64;
+    let mut next = |most: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % most
+    };
+    let mut accepted = 0;
+    for _ in 0..2000 {
+        let mut chain = || {
+            let mut child = json!(null);
+            for _ in 0..=next(5) {
+                child = json!({"n":next(7),"child":child});
+                match next(20) {
+                    0 => child["last"] = json!("a text"),
+                    1 => child["last"] = json!(true),
+                    2 => child["child"] = json!(7),
+                    _ => {}
+                }
+            }
+            child
+        };
+        let state = tree(chain(), json!([chain(), chain()]));
+        accepted += usize::from(same(state).0);
+    }
+    assert!((200..1800).contains(&accepted), "{accepted}");
 }

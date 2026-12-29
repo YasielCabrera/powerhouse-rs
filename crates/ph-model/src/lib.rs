@@ -403,6 +403,9 @@ impl Model {
 
     /// Bind a host's executable scalar predicates. Each scope validation
     /// batches package-defined fields in one exchange, including nested lists.
+    /// If it refuses a value inside of a union, and the model has no
+    /// [state validator](Self::with_state_validator), each value of a union
+    /// gets exchanges of its own, one for each member that can fit.
     pub fn with_package_validator(
         mut self,
         validate: impl Fn(&[(&str, &Value)]) -> Result<bool> + Send + Sync + 'static,
@@ -511,6 +514,7 @@ impl Model {
             &self.state_validator,
         ) {
             (Verdict::Undecided, Some(validate)) => catch_host(|| validate(scope, state)),
+            (Verdict::Undecided, None) => self.contract.choose_members(spec, scope, state),
             (verdict, _) => verdict.accept(scope),
         }
     }
