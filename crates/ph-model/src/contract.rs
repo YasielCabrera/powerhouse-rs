@@ -55,6 +55,10 @@ pub(crate) fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| invalid(format!("expected nonempty {key}")))
 }
 
+fn refused(path: &str) -> ModelError {
+    invalid(format!("{path}: rejected by package scalar validator"))
+}
+
 /// The place of a value. Only an error needs it as a text.
 enum Path<'a> {
     Root(&'a str),
@@ -168,7 +172,30 @@ fn check_examples(owner: &Value, id: &str, kind: &str, path: &[&str]) -> Result<
     Ok(())
 }
 
-type Checks<'a> = Vec<(&'a str, &'a Value)>;
+/// The values that only the package can check.
+#[derive(Default)]
+struct Checks<'a> {
+    values: Vec<(&'a str, &'a Value)>,
+    /// Whether another member of a union can fit if the package refuses one.
+    choice: bool,
+}
+/// What the schema says about a state.
+pub(crate) enum Verdict {
+    Accepted,
+    /// The package refused one of its scalars.
+    Refused,
+    /// The same, but it can be a value of another member of a union. Only the
+    /// package can tell.
+    Undecided,
+}
+impl Verdict {
+    pub fn accept(self, path: &str) -> Result<()> {
+        match self {
+            Self::Accepted => Ok(()),
+            Self::Refused | Self::Undecided => Err(refused(path)),
+        }
+    }
+}
 pub(crate) type PackageValidator = dyn Fn(&[(&str, &Value)]) -> Result<bool> + Send + Sync;
 
 #[derive(Clone)]
@@ -658,10 +685,10 @@ impl Contract {
             literal_names(value)?;
             // GraphQL turns the integer into a text.
             let text = (target == "ID" && value.is_i64()).then(|| Value::from(value.to_string()));
-            let mut checks = vec![];
+            let mut checks = Checks::default();
             let value = text.as_ref().unwrap_or(value);
             self.validate_value(ty, value, &Path::Root("value"), 0, &mut checks)?;
-            return self.validate_package("value", &checks);
+            return self.ask_package(&checks)?.accept("value");
         };
         let Some(object) = value.as_object() else {
             return Err(invalid(format!("{value} is not an object for {target}")));
@@ -729,21 +756,26 @@ impl Contract {
     }
 
     pub fn validate_scope(&self, spec: &Value, scope: &str, state: &Value) -> Result<()> {
+        self.judge_scope(spec, scope, state)?.accept(scope)
+    }
+    /// As `validate_scope`, for a caller that can ask the package again.
+    pub fn judge_scope(&self, spec: &Value, scope: &str, state: &Value) -> Result<Verdict> {
         if !matches!(scope, "global" | "local") || !state.is_object() {
             return Err(invalid(format!("expected {scope} object state")));
         }
         let root = &spec["state"][scope]["root"];
         if root.is_null() {
-            return Ok(());
+            return Ok(Verdict::Accepted);
         }
-        let mut checks = vec![];
+        let mut checks = Checks::default();
         self.validate_value(root, state, &Path::Root(scope), 0, &mut checks)?;
-        self.validate_package(scope, &checks)
+        self.ask_package(&checks)
     }
     /// Check only the parts of a state that this change made.
     pub fn validate_change(&self, ty: &Value, change: &Change, value: &Value) -> Result<()> {
-        let whole =
-            |ty, value| self.validate_value(ty, value, &Path::Root("change"), 0, &mut vec![]);
+        let whole = |ty, value| {
+            self.validate_value(ty, value, &Path::Root("change"), 0, &mut Checks::default())
+        };
         match change {
             Change::Fields(changes, gone) if gone.is_empty() && ty["kind"] != "scalar" => {
                 let owner = &self.types[field(ty, "name")?];
@@ -768,16 +800,18 @@ impl Contract {
             _ => whole(ty, value),
         }
     }
-    fn validate_package(&self, path: &str, checks: &[(&str, &Value)]) -> Result<()> {
-        if !checks.is_empty()
-            && let Some(validate) = &self.external
-            && !catch_host(|| validate(checks))?
-        {
-            return Err(invalid(format!(
-                "{path}: rejected by package scalar validator"
-            )));
-        }
-        Ok(())
+    fn ask_package(&self, checks: &Checks) -> Result<Verdict> {
+        Ok(match &self.external {
+            Some(validate)
+                if !checks.values.is_empty() && !catch_host(|| validate(&checks.values))? =>
+            {
+                match checks.choice {
+                    true => Verdict::Undecided,
+                    false => Verdict::Refused,
+                }
+            }
+            _ => Verdict::Accepted,
+        })
     }
     pub fn validate_input(&self, input: &Value, value: &Value) -> Result<()> {
         if input.is_null() {
@@ -786,7 +820,7 @@ impl Contract {
             }
             return Err(invalid("operation takes no input"));
         }
-        let mut checks = vec![];
+        let mut checks = Checks::default();
         let result = self.validate_record(input, value, &Path::Root("input"), 0, &mut checks);
         if matches!(result, Err(ModelError::Invalid(_)))
             && let Some(message) = crate::input_issues::message(&self.types, input, value)
@@ -794,7 +828,7 @@ impl Contract {
             return Err(invalid(message));
         }
         result?;
-        self.validate_package("input", &checks)
+        self.ask_package(&checks)?.accept("input")
     }
     fn validate_record<'a>(
         &'a self,
@@ -876,7 +910,7 @@ impl Contract {
         let n = field(ty, "name")?;
         let valid = if ty["kind"] == "scalar" {
             if self.external.is_some() && self.scalars.contains_key(n) {
-                checks.push((n, v));
+                checks.values.push((n, v));
             }
             self.valid_scalar(n, v)?
         } else {
@@ -889,11 +923,14 @@ impl Contract {
                             .as_str()
                             .and_then(|name| self.types.get(name))
                             .ok_or_else(|| invalid(format!("missing union member {member}")))?;
-                        let start = checks.len();
+                        let start = checks.values.len();
                         match self.validate_record(member, v, path, depth + 1, checks) {
-                            Ok(()) => return Ok(()),
+                            Ok(()) => {
+                                checks.choice |= checks.values.len() > start;
+                                return Ok(());
+                            }
                             Err(ModelError::Invalid(_)) => {
-                                checks.truncate(start);
+                                checks.values.truncate(start);
                                 continue;
                             }
                             Err(error) => return Err(error),

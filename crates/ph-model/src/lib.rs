@@ -34,6 +34,7 @@ pub use serde_json::{Value, json};
 pub use types::fill_default;
 pub use types::{ModelType, Record, TypeSet, Usage, compact_type};
 
+use contract::Verdict;
 use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc, Weak,
@@ -373,7 +374,9 @@ impl Model {
     }
 
     /// Apply executable state checks when accepting external snapshots.
-    /// Reducers deserialize their own drafts during execution.
+    /// Reducers deserialize their own drafts during execution. If the model has
+    /// a [package validator](Self::with_package_validator) too, this decides
+    /// about a state with a union whose first fitting member that one refuses.
     pub fn with_state_validator(
         mut self,
         validate: impl Fn(&str, &Value) -> Result<()> + Send + Sync + 'static,
@@ -482,12 +485,22 @@ impl Model {
 
     /// Check a state against the schema.
     pub fn validate(&self, scope: &str, state: &Value) -> Result<()> {
-        self.contract
-            .validate_scope(self.specification(), scope, state)?;
+        self.check_schema(scope, state)?;
         if let Some(validate) = &self.state_validator {
             return catch_host(|| validate(scope, state));
         }
         Ok(())
+    }
+
+    fn check_schema(&self, scope: &str, state: &Value) -> Result<()> {
+        let spec = self.specification();
+        match (
+            self.contract.judge_scope(spec, scope, state)?,
+            &self.state_validator,
+        ) {
+            (Verdict::Undecided, Some(validate)) => catch_host(|| validate(scope, state)),
+            (verdict, _) => verdict.accept(scope),
+        }
     }
 
     /// The check that replay applies to a state. It is [`Model::validate`],
@@ -591,9 +604,7 @@ impl Model {
     }
     fn check_state(&self, scope: &str, state: &Value) -> Result<()> {
         if self.checks_replay {
-            return self
-                .contract
-                .validate_scope(self.specification(), scope, state);
+            return self.check_schema(scope, state);
         }
         object(scope, state)
     }
