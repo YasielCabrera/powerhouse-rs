@@ -657,10 +657,11 @@ impl Action for Sized {
 }
 #[tokio::test]
 async fn the_limit_of_an_output_also_counts_for_the_step_that_reads_it() -> Result<()> {
-    const MIB: usize = 1024 * 1024;
+    const KIB: usize = 1024;
     let calls = Sized::default();
     let limits = Limits {
-        output_bytes: 4 * MIB,
+        input_bytes: 256 * KIB,
+        output_bytes: 1024 * KIB,
         ..Limits::default()
     };
     let send = json!({"bytes":"{{trigger.payload.bytes}}","fails":"{{trigger.payload.fails?}}"});
@@ -681,16 +682,18 @@ async fn the_limit_of_an_output_also_counts_for_the_step_that_reads_it() -> Resu
         .action("example", "1", "work", Probe::default())?
         .workflow(workflow)?
         .build()?;
-    let run = engine.run("flow", "fits", json!({"bytes":3 * MIB})).await?;
+    let run = engine
+        .run("flow", "fits", json!({"bytes":768 * KIB}))
+        .await?;
     assert_eq!(run.status, Status::Succeeded, "{:?}", run.error);
     for (key, extra) in [("reads", 0), ("text", 2)] {
         let output = &run.step(key).context("step")?.output["value"];
-        assert_eq!(output.as_str().map(str::len), Some(3 * MIB + extra));
+        assert_eq!(output.as_str().map(str::len), Some(768 * KIB + extra));
     }
 
     // The action returned, so its step is over. It is not called again by itself.
     let run = engine
-        .run("flow", "too large", json!({"bytes":5 * MIB}))
+        .run("flow", "too large", json!({"bytes":1280 * KIB}))
         .await?;
     let sent = run.step("send").context("step")?;
     assert_eq!(
@@ -705,7 +708,7 @@ async fn the_limit_of_an_output_also_counts_for_the_step_that_reads_it() -> Resu
 
     // A long error is no output. It keeps its name and its retries.
     calls.0.store(0, Ordering::SeqCst);
-    let long = json!({"bytes":5 * MIB,"fails":true});
+    let long = json!({"bytes":1280 * KIB,"fails":true});
     let run = engine.run("flow", "long error", long).await?;
     let sent = run.step("send").context("step")?;
     assert_eq!(sent.error_name.as_deref(), Some("Busy"));
