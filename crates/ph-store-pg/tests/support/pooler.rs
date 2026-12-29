@@ -80,7 +80,8 @@ impl Pooler {
         self.checks.load(SeqCst)
     }
     /// The statements that clients ran, and those that begin and end their
-    /// transactions. A client waits for the answer of each.
+    /// transactions. A client waits for the answer of each. This one knows no
+    /// statement from before, so it also waits for the form of each.
     #[allow(dead_code, reason = "each test file uses its own part")]
     pub fn requests(&self) -> usize {
         self.requests.load(SeqCst)

@@ -17,6 +17,7 @@ sqlx = { version = "0.9", default-features = false, features = ["postgres", "tls
 ph-rt = { path = "../ph-rt" }
 async-trait.workspace = true
 chrono.workspace = true
+futures.workspace = true
 hex.workspace = true
 ph-analytics = { path = "../ph-analytics" }
 ph-sdk = { path = "../ph-sdk" }

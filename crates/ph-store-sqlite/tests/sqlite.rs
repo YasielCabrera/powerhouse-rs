@@ -1,4 +1,5 @@
 use crate::common;
+use crate::groups::{self, Watched};
 use crate::migration;
 use ph_store::{Commit, Result, Store, StoreError, sql::Backend};
 use ph_store_sqlite::SqliteStore;
@@ -324,4 +325,27 @@ async fn the_schema_of_an_earlier_version_is_read_and_kept() -> Result<()> {
         assert_eq!((found.version, &found.pending[..]), (2, &names[2..]));
     }
     Ok(())
+}
+
+/// SQLite tells nobody that it has nothing of a commit whose end failed, so
+/// this is unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn commits_that_wait_share_a_flush() -> anyhow::Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("groups.sqlite");
+    let a = SqliteStore::open(&path).await?;
+    let b = SqliteStore::open(&path).await?;
+    let faults = groups::Faults {
+        refuses: "CREATE TRIGGER refuses BEFORE INSERT ON ph_store_kv
+            WHEN NEW.entry_key='refused' BEGIN SELECT RAISE(ABORT,'injected'); END",
+        breaks: "CREATE TABLE parents (id INTEGER PRIMARY KEY);
+            CREATE TABLE children (id INTEGER REFERENCES parents DEFERRABLE INITIALLY DEFERRED);
+            CREATE TRIGGER breaks AFTER INSERT ON ph_store_kv
+            WHEN NEW.entry_key='broken' BEGIN INSERT INTO children VALUES(1); END",
+        known: false,
+        ends: "CREATE TRIGGER ends BEFORE INSERT ON ph_store_kv
+            WHEN NEW.entry_key='ends' BEGIN SELECT RAISE(ROLLBACK,'the disk is full'); END",
+        cause: "the disk is full",
+    };
+    groups::contract(Watched::new(a), Watched::new(b), faults).await
 }

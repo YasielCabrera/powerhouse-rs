@@ -1,4 +1,5 @@
 use crate::common;
+use crate::groups::{self, Watched};
 use crate::migration;
 
 use crate::pooler;
@@ -300,11 +301,26 @@ async fn a_request_goes_on_when_every_connection_of_the_pool_ended() -> anyhow::
 async fn a_server_that_freezes_in_a_commit_does_not_stop_the_others() -> anyhow::Result<()> {
     use std::time::Duration;
     let cluster = Cluster::start();
-    let frozen = PgStore::connect(&cluster.url()).await?;
     let stays = PgStore::connect(&cluster.url()).await?;
-    let mut batch = Commit::default();
-    batch.put("test", "frozen", json!(1));
-    let mut commit = std::pin::pin!(frozen.commit(batch));
+    // Nothing of this server goes on while nobody drives its runtime.
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    let server = builder.enable_all().build()?;
+    let url = cluster.url();
+    let step =
+        |time: Duration| tokio::task::block_in_place(|| server.block_on(tokio::time::sleep(time)));
+    let connecting = server.spawn(async move { PgStore::connect(&url).await });
+    while !connecting.is_finished() {
+        step(Duration::from_millis(5));
+    }
+    let frozen = connecting.await??;
+    let commit = |store: PgStore| {
+        server.spawn(async move {
+            let mut batch = Commit::default();
+            batch.put("test", "frozen", json!(1));
+            store.commit(batch).await
+        })
+    };
+    let first = commit(frozen.clone());
     // What the last request of the frozen server for the lock does.
     let request = async || -> anyhow::Result<Option<String>> {
         let seen = sqlx::query_scalar(
@@ -313,38 +329,33 @@ async fn a_server_that_freezes_in_a_commit_does_not_stop_the_others() -> anyhow:
         );
         Ok(seen.fetch_optional(stays.pool()).await?)
     };
-    loop {
-        // Another commit has the lock first. The step in which this one asks
-        // for it is then easy to see, and it gets the lock without a next step.
-        let mut other = stays.pool().begin().await?;
-        sqlx::query("UPDATE ph_store_clock SET head=head")
-            .execute(&mut *other)
-            .await?;
-        while request().await?.as_deref() != Some("waits") {
-            // One step, and nothing of it goes on until the next one.
-            let step = std::future::poll_fn(|cx| std::task::Poll::Ready(commit.as_mut().poll(cx)));
-            assert!(step.await.is_pending(), "it did not ask for the lock");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        other.rollback().await?;
-        while matches!(request().await?.as_deref(), Some("waits" | "active")) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        // It waits for a short time only, and then it asks again.
-        if request().await?.as_deref() == Some("idle in transaction") {
-            break;
-        }
+    // Another commit has the lock first, so the frozen server gets it while it
+    // stands still.
+    let mut other = stays.pool().begin().await?;
+    sqlx::query("UPDATE ph_store_clock SET head=head")
+        .execute(&mut *other)
+        .await?;
+    while request().await?.as_deref() != Some("waits") {
+        step(Duration::from_millis(1));
+    }
+    other.rollback().await?;
+    while request().await?.as_deref() != Some("idle in transaction") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let mut batch = Commit::default();
     batch.put("test", "stays", json!(1));
     tokio::time::timeout(Duration::from_secs(30), stays.commit(batch)).await??;
     assert_eq!(stays.get("test", "frozen").await?.revision, 0);
-    // It begins again when it goes on, or its caller does.
-    if commit.await.is_err() {
-        let mut batch = Commit::default();
-        batch.put("test", "frozen", json!(1));
-        frozen.commit(batch).await?;
-    }
+    // It goes on, and learns that it has to begin again.
+    let run = async |work: tokio::task::JoinHandle<Result<ph_store::Receipt>>| {
+        while !work.is_finished() {
+            step(Duration::from_millis(5));
+        }
+        work.await
+    };
+    assert!(matches!(run(first).await?, Err(StoreError::Unwritten(_))));
+    run(commit(frozen)).await??;
+    tokio::task::block_in_place(|| drop(server));
     assert_eq!(stays.get("test", "frozen").await?.revision, 1);
     Ok(())
 }
@@ -439,5 +450,54 @@ async fn convert_twice_at_once(url: &str, fixture: &str) -> anyhow::Result<()> {
             .execute(first.pool())
             .await?;
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn commits_that_wait_share_a_flush() -> anyhow::Result<()> {
+    let cluster = Cluster::start();
+    let a = PgStore::connect(&cluster.url()).await?;
+    let b = PgStore::connect(&cluster.url()).await?;
+    let faults = groups::Faults {
+        refuses: "ALTER TABLE ph_store_kv ADD CONSTRAINT refuses CHECK(entry_key<>'refused')",
+        breaks: "CREATE TABLE parents (id BIGINT PRIMARY KEY);
+            CREATE TABLE children (id BIGINT REFERENCES parents DEFERRABLE INITIALLY DEFERRED);
+            CREATE FUNCTION breaks() RETURNS trigger LANGUAGE plpgsql AS
+            'BEGIN INSERT INTO children VALUES(1); RETURN NEW; END';
+            CREATE TRIGGER breaks AFTER INSERT ON ph_store_kv FOR EACH ROW
+            WHEN (NEW.entry_key='broken') EXECUTE FUNCTION breaks()",
+        known: true,
+        ends: "CREATE FUNCTION ends() RETURNS trigger LANGUAGE plpgsql AS
+            'BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(60); RETURN NEW; END';
+            CREATE TRIGGER ends AFTER INSERT ON ph_store_kv FOR EACH ROW
+            WHEN (NEW.entry_key='ends') EXECUTE FUNCTION ends()",
+        cause: "57P01",
+    };
+    let (a, b) = (Watched::new(a), Watched::new(b));
+    groups::contract(a.clone(), b, faults).await?;
+
+    // The other servers wait for the lock, so a slow group ends early.
+    sqlx::raw_sql(
+        "CREATE FUNCTION waits() RETURNS trigger LANGUAGE plpgsql AS
+         'BEGIN PERFORM pg_sleep(0.1); RETURN NEW; END';
+         CREATE TRIGGER waits AFTER INSERT ON ph_store_kv FOR EACH ROW
+         WHEN (NEW.namespace='slow') EXECUTE FUNCTION waits()",
+    )
+    .execute(a.pool())
+    .await?;
+    let slow = (0..12).map(|n| {
+        let mut batch = Commit::default();
+        batch.put("slow", n.to_string(), json!(n));
+        batch
+    });
+    let before = a.flushes();
+    let commits = groups::queued(&a, slow.collect(), groups::Flush::Go).await;
+    for answer in futures::future::join_all(commits).await {
+        answer?;
+    }
+    // At most three of them begin in a quarter of a second, and one is first.
+    let flushes = a.flushes() - before;
+    assert!(flushes > 4, "{flushes}");
     Ok(())
 }

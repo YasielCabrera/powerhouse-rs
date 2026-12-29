@@ -6290,6 +6290,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "futures",
  "hex",
  "percent-encoding",
  "ph-analytics",
@@ -6314,6 +6315,7 @@ dependencies = [
 name = "ph-store-sqlite"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "futures",
  "ph-rt",
  "ph-store",

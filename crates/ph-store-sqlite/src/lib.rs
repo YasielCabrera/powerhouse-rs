@@ -15,7 +15,7 @@ pub mod explore;
 pub struct SqliteStore {
     monitor: std::sync::Arc<sql::PoolMonitor>,
     pool: SqlitePool,
-    turns: std::sync::Arc<tokio::sync::Mutex<()>>,
+    writers: std::sync::Arc<sql::Writers>,
 }
 
 /// An import converts the records of an earlier version.
@@ -183,7 +183,7 @@ impl SqliteStore {
         Ok(Self {
             pool,
             monitor: Default::default(),
-            turns: Default::default(),
+            writers: Default::default(),
         })
     }
 
@@ -199,7 +199,7 @@ impl SqliteStore {
         let store = Self {
             pool,
             monitor: Default::default(),
-            turns: Default::default(),
+            writers: Default::default(),
         };
         sql::migrate(&store).await?;
         Ok(store)
@@ -233,8 +233,8 @@ impl Backend for SqliteStore {
     fn pool(&self) -> &SqlitePool {
         &self.pool
     }
-    fn turns(&self) -> Option<&tokio::sync::Mutex<()>> {
-        Some(&self.turns)
+    fn writers(&self) -> &sql::Writers {
+        &self.writers
     }
     fn monitor(&self) -> Option<&std::sync::Arc<sql::PoolMonitor>> {
         Some(&self.monitor)
