@@ -52,7 +52,7 @@ impl Tools {
             let (tools, caller) = (self.clone(), caller.clone());
             requests.spawn(async move {
                 let _slot = slot;
-                let result = tools.answer(caller, &message).await;
+                let result = tools.answer(caller, &message, ()).await;
                 print(&envelope(message.id.clone(), result))
             });
             while let Some(done) = requests.try_join_next() {

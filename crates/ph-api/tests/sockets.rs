@@ -295,3 +295,77 @@ async fn a_pong_tells_that_the_subscriptions_listen() -> Result<()> {
     assert_eq!(pongs, 100);
     server.stop().await
 }
+
+/// Nobody knows this client yet, so its messages are small.
+#[tokio::test]
+async fn a_message_before_the_sign_in_is_small() -> Result<()> {
+    let (server, _) = slow(Default::default()).await?;
+    let with = |bytes: usize| {
+        let payload = json!({"note": "x".repeat(bytes)});
+        json!({"type":"connection_init","payload":payload}).to_string()
+    };
+    let transport = &["graphql-transport-ws"];
+    let (mut socket, _) = open(server.address, transport).await?;
+    say(&mut socket, &[&with(60 * 1024)]).await?;
+    ensure!(hear(&mut socket).await?.contains("connection_ack"));
+    // After it, a message can have the usual size.
+    let query = format!("{{__typename}} #{}", "x".repeat(200 * 1024));
+    let query = json!({"id":"1","type":"subscribe","payload":{"query":query}});
+    say(&mut socket, &[&query.to_string()]).await?;
+    ensure!(hear(&mut socket).await?.contains("next"));
+
+    let end = "1009 a message before the sign-in can have 64 KiB";
+    let heard = talk(server.address, transport, &[&with(65 * 1024)]).await?;
+    assert_eq!(heard, ["graphql-transport-ws", end]);
+    server.stop().await
+}
+
+/// The values of a message need more memory than its text.
+#[tokio::test]
+async fn a_message_with_too_many_values_ends_the_connection() -> Result<()> {
+    let (server, _) = slow(ph_api::Limits {
+        max_parsed_bytes: Some(1024 * 1024),
+        ..Default::default()
+    })
+    .await?;
+    let variables = json!({"list": vec![0; 50_000]});
+    let query = json!({"id":"1","type":"subscribe",
+        "payload":{"query":"{__typename}","variables":variables}});
+    let say = [INIT, &query.to_string()];
+    let heard = talk(server.address, &["graphql-transport-ws"], &say).await?;
+    ensure!(heard[2].starts_with("1009 The request needs too much memory"));
+    server.stop().await
+}
+
+/// A subscription keeps its variables, so it also keeps their place. A message
+/// that waits for a place does not hold up the other operations.
+#[tokio::test]
+async fn a_message_waits_for_the_place_of_a_subscription() -> Result<()> {
+    let (server, gate) = slow(ph_api::Limits {
+        max_parsed_bytes: Some(1024 * 1024),
+        ..Default::default()
+    })
+    .await?;
+    let large = |id: &str, query: &str| {
+        let payload = json!({"query":query,"variables":{"text":"x".repeat(400 * 1024)}});
+        json!({"id":id,"type":"subscribe","payload":payload}).to_string()
+    };
+    let transport = &["graphql-transport-ws"];
+    let (mut first, _) = open(server.address, transport).await?;
+    let feed = large("f", "subscription{slowFeed}");
+    say(&mut first, &[INIT, &feed, PING]).await?;
+    ensure!(hear(&mut first).await?.contains("connection_ack"));
+    gate.add_permits(1);
+    assert_eq!(hear(&mut first).await?, PONG);
+
+    let (mut second, _) = open(server.address, transport).await?;
+    let waits = large("w", "{__typename}");
+    say(&mut second, &[INIT, QUERY, &waits]).await?;
+    ensure!(hear(&mut second).await?.contains("connection_ack"));
+    gate.add_permits(1);
+    ensure!(hear(&mut second).await?.contains(r#""slow":1"#));
+    ensure!(hear(&mut second).await?.contains("complete"));
+    say(&mut first, &[r#"{"id":"f","type":"complete"}"#]).await?;
+    ensure!(hear(&mut second).await?.contains(r#""id":"w""#));
+    server.stop().await
+}

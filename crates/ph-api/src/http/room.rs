@@ -1,9 +1,13 @@
-//! The memory that all requests and answers of a small host use together.
+//! The memory that all requests of a host use together, and on a small host
+//! their answers too.
 //!
 //! Each request weighs the bytes of its text and something for each value in
 //! it, and so does each answer. A host such as a Worker ends if they need too
-//! much memory, so one that finds no room gets a refusal in place of the others.
+//! much memory, so one that finds no room gets a refusal in place of the
+//! others. A native server has more room. There a request waits for it, see
+//! [`Room::enter`], and answers do not count.
 use super::{failure, later};
+use crate::limits::Callers;
 use axum::{
     body::{Body, BodyDataStream, Bytes, HttpBody},
     extract::Request,
@@ -44,16 +48,16 @@ pub(super) const REST: Duration = Duration::from_secs(30);
 pub enum Full {
     /// Others need the room now.
     Busy,
-    /// The request alone weighs more than the room has.
-    Never(usize),
+    /// The request alone weighs more than the limit.
+    Never { weight: usize, limit: usize },
 }
 impl fmt::Display for Full {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::Busy => f.write_str("The server works at other large requests. Try again later."),
-            Self::Never(weight) => write!(
+            Self::Never { weight, limit } => write!(
                 f,
-                "The request needs too much memory. Its bytes, with 32 more for each value and 320 for each object, are {weight}, and the limit is {ROOM}."
+                "The request needs too much memory. Its bytes, with 32 more for each value and 320 for each object, are {weight}, and the limit is {limit}."
             ),
         }
     }
@@ -66,35 +70,102 @@ impl Full {
                 let code = Fault::SERVER_BUSY.name();
                 later(failure(StatusCode::SERVICE_UNAVAILABLE, code, &text))
             }
-            Self::Never(_) => failure(StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE", &text),
+            Self::Never { .. } => {
+                let code = "PAYLOAD_TOO_LARGE";
+                let mut answer = failure(StatusCode::PAYLOAD_TOO_LARGE, code, &text);
+                answer.extensions_mut().insert(self);
+                answer
+            }
         }
     }
 }
 
 /// What a request holds of the room. Dropping it gives it back.
 #[derive(Debug, Default)]
-pub struct Place(Option<OwnedSemaphorePermit>);
+pub struct Place {
+    all: Option<OwnedSemaphorePermit>,
+    /// The same of the part that one caller can have.
+    own: Option<OwnedSemaphorePermit>,
+}
 impl Place {
     fn size(&self) -> usize {
-        self.0.as_ref().map_or(0, |permit| permit.num_permits())
+        self.all.as_ref().map_or(0, |permit| permit.num_permits())
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.all.is_none()
     }
     /// Give back what this weight does not need.
     fn shrink(&mut self, weight: usize) {
         let more = self.size().saturating_sub(weight.saturating_sub(FREE));
-        if let Some(permit) = &mut self.0 {
+        for permit in [&mut self.all, &mut self.own].into_iter().flatten() {
             drop(permit.split(more));
         }
     }
 }
 
 #[derive(Clone)]
-pub struct Room(Arc<Semaphore>);
+pub struct Room {
+    all: Arc<Semaphore>,
+    size: usize,
+    /// What each caller has of the room.
+    callers: Callers,
+}
 impl Default for Room {
     fn default() -> Self {
-        Self(Arc::new(Semaphore::new(ROOM)))
+        Self::new(ROOM)
     }
 }
 impl Room {
+    pub(crate) fn new(size: usize) -> Self {
+        let size = size.min(Semaphore::MAX_PERMITS);
+        Self {
+            all: Arc::new(Semaphore::new(size)),
+            size,
+            callers: Callers::default(),
+        }
+    }
+    /// The place for this text of a caller, after others left if they have to.
+    /// One caller can have half of the room, so that others find a place too.
+    pub(crate) async fn enter(&self, caller: &str, text: &[u8]) -> Result<Place, Full> {
+        let share = self.size / 2;
+        let needs = needed(Weight::of(text).total(), share)?;
+        if needs == 0 {
+            return Ok(Place::default());
+        }
+        let line = self.callers.line(caller, share);
+        let place = async {
+            let own = line.acquire_many_owned(needs).await.ok();
+            let all = self.all.clone().acquire_many_owned(needs).await.ok();
+            Place { all, own }
+        };
+        let place = ph_rt::time::timeout(WAIT, place).await;
+        place.map_err(|_| Full::Busy)
+    }
+    /// Make the place of a caller larger, if there is room now. The caller has
+    /// the first part of it, so it cannot wait for the others.
+    pub(super) fn add(&self, caller: &str, place: &mut Place, weight: usize) -> Result<(), Full> {
+        if weight == 0 {
+            return Ok(());
+        }
+        let (limit, weight) = (self.size / 2, weight.saturating_add(place.size()));
+        if weight > limit {
+            return Err(Full::Never { weight, limit });
+        }
+        let more = (weight - place.size()) as u32;
+        let line = self.callers.line(caller, limit);
+        let own = line.try_acquire_many_owned(more);
+        let all = self.all.clone().try_acquire_many_owned(more);
+        let (Ok(own), Ok(all)) = (own, all) else {
+            return Err(Full::Busy);
+        };
+        for (part, permit) in [(&mut place.own, own), (&mut place.all, all)] {
+            match part {
+                Some(part) => part.merge(permit),
+                none => *none = Some(permit),
+            }
+        }
+        Ok(())
+    }
     /// The place for this text, if there is room now.
     pub fn place(&self, text: &[u8]) -> Result<Place, Full> {
         let mut place = Place::default();
@@ -104,21 +175,25 @@ impl Room {
     /// The place for this weight, after others left if they have to. Only for a
     /// request that needs no memory meanwhile.
     pub(super) async fn wait(&self, weight: usize) -> Result<Place, Full> {
-        let permit = self.0.clone().acquire_many_owned(needed(weight)?);
+        let needs = needed(weight, self.size)?;
+        let permit = self.all.clone().acquire_many_owned(needs);
         match ph_rt::time::timeout(WAIT, permit).await {
-            Ok(permit) => Ok(Place(permit.ok())),
+            Ok(permit) => Ok(Place {
+                all: permit.ok(),
+                own: None,
+            }),
             Err(_) => Err(Full::Busy),
         }
     }
     /// Make a place larger, so that it is enough for this weight.
     pub(super) fn grow(&self, place: &mut Place, weight: usize) -> Result<(), Full> {
-        let more = needed(weight)?.saturating_sub(place.size() as u32);
+        let more = needed(weight, self.size)?.saturating_sub(place.size() as u32);
         if more == 0 {
             return Ok(());
         }
-        let permit = self.0.clone().try_acquire_many_owned(more);
+        let permit = self.all.clone().try_acquire_many_owned(more);
         let permit = permit.map_err(|_| Full::Busy)?;
-        match &mut place.0 {
+        match &mut place.all {
             Some(all) => all.merge(permit),
             none => *none = Some(permit),
         }
@@ -168,10 +243,10 @@ impl Room {
         }
     }
 }
-/// What a request of this weight needs of the room.
-fn needed(weight: usize) -> Result<u32, Full> {
-    if weight > ROOM {
-        return Err(Full::Never(weight));
+/// What a request of this weight needs of a room with this limit.
+fn needed(weight: usize, limit: usize) -> Result<u32, Full> {
+    if weight > limit {
+        return Err(Full::Never { weight, limit });
     }
     Ok(weight.saturating_sub(FREE) as u32)
 }
@@ -220,7 +295,7 @@ impl fmt::Display for NoAnswer {
             Full::Busy => f.write_str(
                 "The server works at other large requests, and has no memory for this answer.",
             )?,
-            Full::Never(_) => write!(
+            Full::Never { .. } => write!(
                 f,
                 "The answer needs too much memory. Ask for less at once. Its values can have {MOST_ANSWER} bytes as JSON, with 32 more for each value and 320 for each object."
             )?,
@@ -405,7 +480,7 @@ impl Ticket {
         let from = Some((body.into_data_stream(), self.clone()));
         let blocks = stream::unfold(from, async |from| {
             let (mut blocks, ticket) = from?;
-            let holds = ticket.state().place.0.is_some();
+            let holds = !ticket.state().place.is_empty();
             let next = blocks.next();
             let next = match holds {
                 true => ph_rt::time::timeout(PAUSE, next).await.ok(),
@@ -447,7 +522,10 @@ mod tests {
         let text = |size: usize| vec![b'x'; size];
         assert_eq!(
             room.place(&text(ROOM + 1)).unwrap_err(),
-            Full::Never(ROOM + 1)
+            Full::Never {
+                weight: ROOM + 1,
+                limit: ROOM
+            }
         );
         let first = room.place(&text(ROOM)).unwrap();
         assert_eq!(room.place(&text(ROOM / 2)).unwrap_err(), Full::Busy);
@@ -457,13 +535,56 @@ mod tests {
         room.place(&text(ROOM)).unwrap();
         // 200,000 numbers have less than half a megabyte as text.
         let numbers = [b"[1".as_slice(), &b",1".repeat(200_000), b"]"].concat();
-        assert!(matches!(room.place(&numbers), Err(Full::Never(_))));
+        assert!(matches!(room.place(&numbers), Err(Full::Never { .. })));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_leaves_room_for_others() {
+        const HALF: usize = 1024 * 1024;
+        let room = Room::new(2 * HALF);
+        let text = vec![b'x'; HALF];
+        // Small ones always find a place, whoever sends them.
+        let first = room.enter("a", &text).await.unwrap();
+        room.enter("a", &text[..FREE]).await.unwrap();
+        assert_eq!(room.enter("a", &text).await.unwrap_err(), Full::Busy);
+        let other = room.enter("b", &text).await.unwrap();
+        // A request waits for the ones before it.
+        let waits = room.enter("a", &text);
+        let leaves = async {
+            tokio::time::sleep(WAIT / 2).await;
+            drop(first);
+        };
+        let (second, ()) = tokio::join!(waits, leaves);
+        let mut second = second.unwrap();
+        // Both counts shrink, and both end with the place.
+        second.shrink(HALF / 2);
+        room.enter("a", &text[..HALF / 2]).await.unwrap();
+        drop((second, other));
+        assert_eq!(room.all.available_permits(), 2 * HALF);
+        // A place can grow, and nobody waits for that.
+        let mut place = room.enter("a", &text[..FREE]).await.unwrap();
+        room.add("a", &mut place, HALF / 2).unwrap();
+        room.add("a", &mut place, HALF / 4).unwrap();
+        assert_eq!(room.add("b", &mut Place::default(), HALF), Ok(()));
+        let other = room.enter("a", &text).await;
+        assert_eq!(other.unwrap_err(), Full::Busy);
+        assert_eq!(
+            room.add("a", &mut Place::default(), HALF / 2),
+            Err(Full::Busy)
+        );
+        let more = room.add("a", &mut place, HALF);
+        assert!(matches!(more, Err(Full::Never { limit: HALF, .. })));
+        drop(place);
+        assert_eq!(room.all.available_permits(), 2 * HALF);
+        let numbers = [b"[1".as_slice(), &b",1".repeat(HALF / 34), b"]"].concat();
+        let refused = room.enter("a", &numbers).await.unwrap_err();
+        assert!(matches!(refused, Full::Never { limit: HALF, .. }));
     }
 
     #[test]
     fn an_answer_holds_its_values_and_then_its_text() {
         let room = Room::default();
-        let free = || room.0.available_permits();
+        let free = || room.all.available_permits();
         let text = |size: usize| serde_json::Value::String("x".repeat(size));
         let answer = Answer::new(room.clone());
         // A resolver has a value, and a part of it goes into the answer.

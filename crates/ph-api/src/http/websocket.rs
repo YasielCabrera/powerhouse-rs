@@ -1,19 +1,24 @@
 //! The WebSockets of the native server: the socket, its timers and its pings
 //! around a [`Session`].
 use super::{
+    room::{Full, Place, Ticket},
     session::PONG,
     socket::{Close, Connection, INIT_TIME, Output, Running, TRY_AGAIN},
     stream::subscribes,
 };
 use crate::{Identity, engine::Listening};
 use axum::{
+    body::Bytes,
     extract::{
         WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket},
     },
     response::Response,
 };
-use futures::{FutureExt, SinkExt, StreamExt, future::OptionFuture};
+use futures::{
+    FutureExt, SinkExt, StreamExt,
+    future::{BoxFuture, OptionFuture},
+};
 use std::{
     collections::{HashMap, HashSet},
     future::poll_fn,
@@ -69,6 +74,11 @@ impl Awaited {
     }
 }
 
+fn refusal(full: Full) -> Close {
+    let code = if full == Full::Busy { TRY_AGAIN } else { 1009 };
+    Close::new(code, full.to_string())
+}
+
 /// `name` is the selected protocol as the client wrote it.
 pub(super) fn open(socket: WebSocketUpgrade, name: String, connection: Connection) -> Response {
     let largest = connection.host().limits.max_message_bytes;
@@ -85,6 +95,10 @@ async fn serve(socket: WebSocket, connection: Connection) {
     let mut running = Running::default();
     let mut identity: Option<Identity> = None;
     let mut check = OptionFuture::default();
+    // A message that waits for a place. The next ones wait behind it.
+    let mut entering: OptionFuture<BoxFuture<'_, (Bytes, Result<Place, Full>)>> =
+        OptionFuture::default();
+    let mut enters = false;
     let mut heard = true;
     let mut awaited = Awaited::default();
     let mut end = pin!(connection.host().limits.connection_end());
@@ -102,6 +116,8 @@ async fn serve(socket: WebSocket, connection: Connection) {
         }
         let mut frames = vec![];
         let mut answered = None;
+        // Of the values in the message that came now.
+        let mut place = Place::default();
         let outputs = tokio::select! {
             biased;
             _ = connection.host().shutdown.cancelled() => break Close::new(1001, "shutdown"),
@@ -117,8 +133,9 @@ async fn serve(socket: WebSocket, connection: Connection) {
             }
             _ = sweep.tick() => vec![],
             _ = keep_alive.tick() => {
-                // Nobody reads the answers of the client after the end.
-                if !std::mem::take(&mut heard) && !ends {
+                // Nobody reads the answers of the client after the end, or while
+                // a message waits.
+                if !std::mem::take(&mut heard) && !ends && !enters {
                     return;
                 }
                 frames.push(Message::Ping(Default::default()));
@@ -129,16 +146,36 @@ async fn serve(socket: WebSocket, connection: Connection) {
                 let result: Result<Identity, Close> = result;
                 vec![session.verified(result.map(|client| identity = Some(client)))]
             }
+            Some((text, found)) = &mut entering, if enters => {
+                entering = OptionFuture::default();
+                enters = false;
+                match found {
+                    Ok(found) => {
+                        place = found;
+                        session.receive(&text)
+                    }
+                    Err(full) => vec![Output::Close(Some(refusal(full)))],
+                }
+            }
             // The client repeats what nobody read before the end.
-            message = input.next(), if !session.is_checking() && !ends => {
+            message = input.next(), if !session.is_checking() && !ends && !enters => {
                 heard = true;
-                match message {
-                    Some(Ok(Message::Text(text))) => session.receive(text.as_bytes()),
-                    Some(Ok(Message::Binary(bytes))) => session.receive(&bytes),
+                let text = match message {
+                    Some(Ok(Message::Text(text))) => text.into(),
+                    Some(Ok(Message::Binary(bytes))) => bytes,
                     // After a close message, the next read answers it.
                     Some(Ok(_)) => continue,
                     Some(Err(_)) | None => return,
-                }
+                };
+                let caller = identity.clone();
+                let connection = &connection;
+                let work = async move {
+                    let place = connection.place(caller.as_ref(), &text).await;
+                    (text, place)
+                };
+                entering = OptionFuture::from(Some(work.boxed()));
+                enters = true;
+                continue;
             }
             (key, answer) = running.next() => {
                 answered = Some(key);
@@ -167,6 +204,15 @@ async fn serve(socket: WebSocket, connection: Connection) {
                 }
                 Output::Open { key, mut request } => {
                     if let Some(identity) = &identity {
+                        if let Err(full) = connection.widen(identity, &mut place, &request.query) {
+                            close = Some(Some(refusal(full)));
+                            continue;
+                        }
+                        // A subscription keeps its variables until it ends.
+                        if let Some(room) = connection.host().room() {
+                            let place = std::mem::take(&mut place);
+                            *request = request.data(Ticket::holding(room.clone(), place));
+                        }
                         if subscribes(&mut request) {
                             let listening = Listening::default();
                             *request = request.data(listening.clone());

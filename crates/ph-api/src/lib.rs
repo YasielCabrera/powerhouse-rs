@@ -77,8 +77,8 @@ pub use http::sending;
 #[cfg(feature = "native")]
 pub use http::server::{Server, Waiting, serve, serve_metrics, serve_router, serve_with};
 pub use http::{
-    Peer, authorization, failure, health, later, moved, router, rpc_failure, socket, too_slow,
-    unchecked, within_limit,
+    Peer, Turn, authorization, failure, health, later, moved, router, rpc_failure, socket,
+    too_slow, unchecked, within_limit,
 };
 pub use info::{Ended, Operation, OperationKind};
 pub use limits::{Limits, Platform, SubscriptionPlace};

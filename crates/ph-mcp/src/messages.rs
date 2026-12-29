@@ -95,13 +95,18 @@ fn about() -> ServerConfig {
 impl Tools {
     /// The result of a request with this caller. A call ends also when the
     /// client is gone, because it can have several steps that belong together.
+    /// It holds `turn` until then.
     pub(crate) async fn answer(
         &self,
         identity: Identity,
         message: &Arc<Message>,
+        turn: impl Send + 'static,
     ) -> Result<Value, ErrorData> {
         let (tools, message) = (self.clone(), message.clone());
-        let work = async move { tools.now(identity, &message).await };
+        let work = async move {
+            let _turn = turn;
+            tools.now(identity, &message).await
+        };
         ph_rt::spawn(work).await.unwrap_or_else(|_| {
             let text = "The call ended without an answer. The log of the server has the reason.";
             Err(ErrorData::internal_error(text, None))

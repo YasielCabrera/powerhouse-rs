@@ -2,7 +2,6 @@
 //! execution stream and Axum's SSE framing for data and EOF. Axum has a timer
 //! for keepalives only on native hosts.
 use super::{
-    room::Ticket,
     socket::{ByHost, Connection, Protocol, Saved},
     *,
 };
@@ -10,7 +9,6 @@ use crate::{Identity, engine::Listening};
 use async_graphql::Response as Payload;
 use async_graphql_parser::types::OperationType;
 use axum::{
-    Extension,
     extract::RawQuery,
     response::sse::{Event, Sse},
 };
@@ -187,7 +185,7 @@ fn run(
         } => (Some(client), by_host, again, drive),
     };
     let addressed = client.is_some().then_some(drive.is_some());
-    let caller = client.as_ref().map(|client| client.caller(&identity));
+    let caller = client.as_ref().map(|client| client.caller(Some(&identity)));
     let mut check = Check::new(&api.host, by_host);
     let mut ctx = api.host.request(identity).one_request();
     ctx.caller = caller;
@@ -380,16 +378,20 @@ async fn stream(
     client: Client,
     server: Server,
     headers: HeaderMap,
-    place: Option<Extension<Ticket>>,
-    mut request: Request,
+    mut arrived: Arrived,
 ) -> Response {
     if !accepts(&headers) {
         return denial(StatusCode::NOT_ACCEPTABLE, "EXPECTED_EVENT_STREAM");
     }
-    let identity = match authenticate(&api, &headers, &mut request, route, "/stream").await {
+    let identity = match authenticate(&api, &headers, &mut arrived, route, "/stream").await {
         Ok(i) => i,
         Err(response) => return response,
     };
+    let Arrived {
+        mut request,
+        ticket: place,
+        ..
+    } = arrived;
     if !api.has_route(route) {
         return denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND");
     };
@@ -405,8 +407,10 @@ async fn stream(
     let lasts = subscribes(&mut request);
     let left = server.by_host && lasts;
     // The operation runs after the answer began, and needs its place until it
-    // has a result. A subscription would keep it for ever.
-    let place = place.filter(|_| !lasts);
+    // has a result. A subscription keeps its variables until it ends. On a small
+    // host they have a limit of their own.
+    let keeps = lasts && connection.host().room().is_some();
+    let place = place.filter(|_| !lasts || keeps);
     let mut response = match left.then(|| serde_json::to_string(&request)) {
         Some(Ok(text)) => {
             let mut response = Sse::new(stream::empty::<Written>()).into_response();
@@ -418,12 +422,12 @@ async fn stream(
             response
         }
         _ => {
-            if let Some(Extension(ticket)) = &place {
+            if let Some(ticket) = &place {
                 request = request.data(ticket.clone());
             }
             let events = operation(&connection, identity, request, None);
             let events = events.inspect(move |_| {
-                if let Some(Extension(ticket)) = &place {
+                if let Some(ticket) = place.as_ref().filter(|_| !keeps) {
                     ticket.release();
                 }
             });
@@ -451,10 +455,12 @@ pub(super) async fn post(
     client: Client,
     server: Server,
     headers: HeaderMap,
-    place: Option<Extension<Ticket>>,
-    Asked(request): Asked,
+    request: axum::extract::Request,
 ) -> Response {
-    stream(api, "", client, server, headers, place, request).await
+    match arrive(&api, "", "/stream", &client, request).await {
+        Ok(arrived) => stream(api, "", client, server, headers, arrived).await,
+        Err(refusal) => refusal,
+    }
 }
 pub(super) async fn graph_post(
     State(api): State<Api>,
@@ -462,10 +468,12 @@ pub(super) async fn graph_post(
     client: Client,
     server: Server,
     headers: HeaderMap,
-    place: Option<Extension<Ticket>>,
-    Asked(request): Asked,
+    request: axum::extract::Request,
 ) -> Response {
-    stream(api, &route, client, server, headers, place, request).await
+    match arrive(&api, &route, "/stream", &client, request).await {
+        Ok(arrived) => stream(api, &route, client, server, headers, arrived).await,
+        Err(refusal) => refusal,
+    }
 }
 
 async fn query(
@@ -500,8 +508,8 @@ async fn query(
     };
     if has_only_hash(&request) {
         return match server {
-            Some(server) => stream(api, route, client, server, headers, None, request).await,
-            None => execute(api, route, client, headers, None, request).await,
+            Some(server) => stream(api, route, client, server, headers, request.into()).await,
+            None => execute(api, route, client, headers, request.into()).await,
         };
     }
     if request.query.is_empty() {
@@ -524,9 +532,9 @@ async fn query(
         return denial(StatusCode::METHOD_NOT_ALLOWED, "MUTATION_REQUIRES_POST");
     }
     if let Some(server) = server {
-        stream(api, route, client, server, headers, None, request).await
+        stream(api, route, client, server, headers, request.into()).await
     } else {
-        execute(api, route, client, headers, None, request).await
+        execute(api, route, client, headers, request.into()).await
     }
 }
 pub(super) async fn get(

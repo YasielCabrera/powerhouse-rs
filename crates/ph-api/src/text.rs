@@ -14,6 +14,10 @@ pub const MAX_LEVELS: usize = 64;
 /// Names, numbers and signs in the text of a query. Its syntax tree takes far
 /// more memory than the text.
 const MAX_TOKENS: usize = 1_000_000;
+/// The memory of the syntax tree for each of them, as an estimate.
+const TOKEN: usize = 320;
+/// So many of them do not count.
+const FREE_TOKENS: usize = 5_000;
 
 /// Parse a query once for all its readers.
 pub(crate) fn parse(request: &mut Request) -> ServerResult<&ExecutableDocument> {
@@ -29,6 +33,13 @@ pub(crate) fn parse(request: &mut Request) -> ServerResult<&ExecutableDocument> 
 /// server keeps no queries.
 pub(crate) fn has_only_hash(request: &Request) -> bool {
     request.query.is_empty() && request.extensions.contains_key("persistedQuery")
+}
+/// The memory that the syntax tree of a long query needs, before it is parsed.
+pub(crate) fn weight(query: &str) -> usize {
+    if query.len() <= FREE_TOKENS {
+        return 0;
+    }
+    measure(query).tokens.saturating_sub(FREE_TOKENS) * TOKEN
 }
 /// Parse a query that is not a request of a client yet.
 pub fn parse_query(query: &str) -> ServerResult<ExecutableDocument> {

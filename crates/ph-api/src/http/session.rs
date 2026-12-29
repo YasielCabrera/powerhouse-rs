@@ -28,6 +28,10 @@ use std::{
 /// How long a client may take to sign in, with the check of its credentials.
 pub const INIT_TIME: Duration = Duration::from_secs(10);
 
+/// The largest message of a client that has not signed in. The first one has
+/// only the credentials.
+const FIRST: usize = 64 * 1024;
+
 /// The answer to a ping.
 pub(super) const PONG: &str = r#"{"type":"pong"}"#;
 
@@ -193,6 +197,10 @@ impl Session {
 
     /// The client sent this message.
     pub fn receive(&mut self, message: &[u8]) -> Vec<Output> {
+        if !self.is_ready() && message.len() > FIRST {
+            let reason = "a message before the sign-in can have 64 KiB";
+            return vec![close(1009, reason)];
+        }
         let parsed = match ClientMessage::from_bytes(message) {
             Ok(parsed) => parsed,
             Err(error) => return vec![close(1002, error.to_string())],

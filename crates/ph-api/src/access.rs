@@ -496,6 +496,8 @@ pub struct Host {
     /// them then check theirs. A native server does this each second.
     pub recheck: ph_rt::duty::Changes,
     pub(crate) callers: crate::limits::Callers,
+    /// For the values of all requests, on a host without `large`.
+    room: Arc<std::sync::OnceLock<crate::Room>>,
     subscriptions: crate::limits::Subscriptions,
     /// The subgraphs of packages that this server runs without.
     pub omitted: crate::Omitted,
@@ -509,6 +511,12 @@ pub struct Host {
     pub(crate) objects: Option<Arc<crate::objects::Objects>>,
 }
 impl Host {
+    /// The room for the values of all requests. On a small host it counts them
+    /// before they arrive here.
+    pub(crate) fn room(&self) -> Option<&crate::Room> {
+        let own = || crate::Room::new(self.limits.parsed());
+        self.large.is_none().then(|| self.room.get_or_init(own))
+    }
     /// The place of one more answer, on a host with little memory.
     pub(crate) fn answer(&self) -> Option<crate::Answer> {
         let large = self.large.as_ref()?;
@@ -566,6 +574,7 @@ impl Host {
             request_timeout: None,
             recheck: Default::default(),
             callers: Default::default(),
+            room: Default::default(),
             subscriptions: Default::default(),
             omitted: Default::default(),
             notice: None,
