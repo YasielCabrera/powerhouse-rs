@@ -1,5 +1,5 @@
 use crate::store::{self, over_all_forms};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use ph_api::{Host, serve_router};
@@ -7,6 +7,7 @@ use ph_attachments::*;
 use ph_examples::files;
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_sdk::{Action, Client, Creation, GLOBAL, Propagation, Reactor, Registry, Subject};
+use ph_store::{Commit, Store};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{
@@ -429,3 +430,30 @@ over_all_forms!(
     a_file_that_is_used_or_stored_during_its_removal_stays,
     an_interrupted_removal_returns_the_files_without_the_option,
 );
+
+#[tokio::test]
+async fn many_downloads_write_the_time_of_the_last_use_once() -> Result<()> {
+    const HEADER: &str = "attachments.metadata";
+    let (store, _, service) = open(Form::Contents)?;
+    let hash = put(&service, &user("0xa"), "used").await?;
+    let record = store.get(HEADER, &hash).await?;
+    let read = async || {
+        for _ in 0..100 {
+            assert_eq!(contents(&service, &hash).await.as_deref(), Some("used"));
+        }
+        store.get(HEADER, &hash).await
+    };
+    // The upload was a moment ago.
+    assert_eq!(read().await?.revision, record.revision);
+    let mut header = record.value.context("no file")?;
+    let old = json!("2026-01-01T00:00:00.000Z");
+    header["lastAccessedAtUtc"] = old.clone();
+    let mut batch = Commit::default();
+    batch.put(HEADER, &hash, header);
+    store.commit(batch).await?;
+    let before = store.get(HEADER, &hash).await?.revision;
+    let record = read().await?;
+    assert_eq!(record.revision, before + 1);
+    assert_ne!(record.value.context("no file")?["lastAccessedAtUtc"], old);
+    Ok(())
+}

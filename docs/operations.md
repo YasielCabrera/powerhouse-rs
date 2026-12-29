@@ -1992,7 +1992,7 @@ The server keeps a list of the files of each document in its store, so a downloa
 
 The server keeps every attachment by default, also when no document uses it. This is the behavior of the TypeScript server. To limit the disk, set `attachments.unusedDays` or `PH_ATTACHMENT_UNUSED_DAYS` to a number of days. **This deletes data of your users**, so make a [backup](#backup-and-recovery-drill) first.
 
-The server looks when it starts and then every hour. It removes a file that no document has used and nobody has read for the complete number of days. The time starts when the server first sees the file without a use, so nothing is removed in the first days after you set the option. The log names every removed file with its hash, its size and the start of that time.
+The server looks when it starts and then every hour. It removes a file that no document has used and nobody has read for the complete number of days. The time starts when the server first sees the file without a use, so nothing is removed in the first days after you set the option. The log names every removed file with its hash, its size and the start of that time. The server writes down a download once in an hour, so the time of the last one can be an hour too early.
 
 A document uses a file when any operation in its history names the file, in any branch and scope. The use continues after an undo and after a deletion of the document. It ends when the document is erased. Operations that still wait and stored workflow data keep a file too.
 
