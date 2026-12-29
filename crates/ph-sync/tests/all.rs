@@ -1,5 +1,6 @@
 //! All integration tests of this crate in one program, which links once.
 
+mod behind;
 #[path = "../../ph-store/tests/common/closed.rs"]
 mod closed;
 mod damaged;

@@ -1654,7 +1654,7 @@ The server replaces passwords, tokens, the query of a URL and the values that a 
 
 #### Failed file transfers
 
-A large file on a slow line can take any time, also in `ph-rs sync`: its `--timeout` is only for the operations. A file that stands still for a minute counts as failed, and the command goes on with the next one. No speed is too low, so a server that sends only a few bytes at a time keeps the command running, and no other process can write to its data directory meanwhile. Give a scheduled command a time limit of its own. Ctrl+C stops the command, and the next one begins with the unfinished file again.
+A large file on a slow line can take any time, also in `ph-rs sync`: its `--timeout` is only for the operations, and counts from their last progress. A file that stands still for a minute counts as failed, and the command goes on with the next one. No speed is too low, so a server that sends only a few bytes at a time keeps the command running, and no other process can write to its data directory meanwhile. Give a scheduled command a time limit of its own. Ctrl+C stops the command, and the next one begins with the unfinished file again.
 
 A failed upload or download of an attached file does not stop the operations of the document. The operator console of the server lists these files under **Channels**. `/operations` has the first 100 in `transfers` and their number in `failedTransfers`. An administrator can also ask over GraphQL:
 
