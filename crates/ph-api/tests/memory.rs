@@ -2,7 +2,10 @@
 use anyhow::{Result, ensure};
 use async_graphql::Variables;
 use ph_api::{Api, Host, Identity, Request, Value, json};
-use ph_sdk::{Action, Creation, Reactor};
+use ph_sdk::{
+    Action, Creation, Reactor,
+    reactor::{Admission, Plan},
+};
 use ph_store_sqlite::SqliteStore;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
@@ -73,5 +76,26 @@ async fn a_small_edit_of_a_large_document_makes_few_copies() -> Result<()> {
     // It is about 12, with the caches and the text of the request.
     let peak = MOST.load(Relaxed) / SIZE;
     assert!(peak <= 16, "the peak is {peak} times the size");
+
+    // The jobs of a batch wait together, and none of them has the state. The
+    // peak is about 15, and 40 more with a state for each job.
+    MOST.store(NOW.load(Relaxed), Relaxed);
+    let plans = (0..40).map(|n| Plan {
+        key: n.to_string(),
+        document_id_or_slug: id.clone(),
+        branch: None,
+        scope: "global".into(),
+        actions: vec![Action::new("SET_GOAL", json!({"goal":n.to_string()}))],
+        depends_on: vec![],
+    });
+    let batch = api
+        .host
+        .reactor
+        .submit_batch(plans.collect(), Admission::Local);
+    for (_, job) in batch.await?.wait().await? {
+        job.ensure_applied()?;
+    }
+    let peak = MOST.load(Relaxed) / SIZE;
+    assert!(peak <= 24, "the peak of a batch is {peak} times the size");
     Ok(())
 }

@@ -4,7 +4,7 @@
 //! through the queue, with the same ID and before every later job.
 use crate::{
     Action, Admission, DocumentKey, HEAD, Observation, QUEUE, Reactor, WriteHandle,
-    admission::Input,
+    admission::{Checks, Input, Seen},
     jobs::{BatchMeta, Begun, Job, Known, Turn, Unanswered},
     refusal::is_unknown,
     scheduler::Direct,
@@ -30,13 +30,15 @@ impl Reactor {
         actions: Vec<Action>,
         admission: Admission,
     ) -> Result<WriteHandle> {
-        let input = self.prepare_input(key, actions, admission).await?;
-        self.admit_awaited(key, input).await
+        let prepared = self.prepare_with(key, actions, admission, Checks::default());
+        let (input, seen) = prepared.await?;
+        self.admit_awaited(key, input, seen).await
     }
     pub(crate) async fn admit_awaited(
         &self,
         key: &DocumentKey,
-        input: Input,
+        mut input: Input,
+        seen: Seen,
     ) -> Result<WriteHandle> {
         let batch = BatchMeta::of(vec![Uuid::now_v7().to_string()]);
         // With grouped writes, a job costs no write of its own. In careful mode
@@ -47,10 +49,12 @@ impl Reactor {
             false => self.0.scheduler.only(key),
         };
         let Some(mut flight) = flight else {
+            drop(seen);
             let handle = self.enqueue_one(input, Known::new(batch)).await?;
             self.start(key.clone());
             return Ok(handle);
         };
+        input.head = seen;
         let id = batch.batch_job_ids[0].clone();
         let direct = self.0.scheduler.direct(&id);
         self.observe(Observation::Begun { id: &id });
@@ -118,7 +122,9 @@ impl Reactor {
         batch: &BatchMeta,
         direct: &Direct,
     ) -> Option<Left> {
-        match self.run_unqueued(key, &mut input, batch, direct).await {
+        let done = self.run_unqueued(key, &mut input, batch, direct).await;
+        input.head = None;
+        match done {
             Ok(Turn::Done) => None,
             Ok(_) => Some((input, None)),
             Err(error) => {

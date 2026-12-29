@@ -58,6 +58,9 @@ pub enum Admission {
     },
 }
 
+/// The head of a document and its revision.
+pub(crate) type Seen = Option<(u64, Arc<Head>)>;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Input {
     pub key: DocumentKey,
@@ -79,12 +82,13 @@ pub(crate) struct Input {
     /// The receipt keeps this too.
     #[serde(skip)]
     pub arrived: Option<Arrival>,
-    /// The head and its revision from the admission, if it needed them. A job
-    /// that runs at once does not read them again. The guard of the revision
-    /// refuses its commit if somebody else was faster. An error has no such
-    /// guard, see `has_old_head`. A queue has no head.
+    /// What the admission read, if it needed it. Only a job that runs at once
+    /// has it, and does not read it again. The guard of the revision refuses its
+    /// commit if somebody else was faster. That job then decided once for
+    /// nothing, which costs less than a look at the revision for every job. An
+    /// error has no such guard, see `has_old_head`.
     #[serde(skip)]
-    pub head: Option<(u64, Arc<Head>)>,
+    pub head: Seen,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,7 +175,7 @@ fn check_created_id(key: &DocumentKey, action: &Action) -> Result<(), SignatureE
 struct Stored(crate::execution::Log);
 /// What the trust checks of one request already used.
 #[derive(Default)]
-struct Checks<'a> {
+pub(crate) struct Checks<'a> {
     /// The caller tries again by itself, so each signer gets one question.
     once: bool,
     /// The only answers that such a caller wants to use.
@@ -709,9 +713,10 @@ impl Reactor {
             answers,
             ..Checks::default()
         };
-        let mut input = self.prepare_with(&key, actions, admission, checks).await?;
+        let prepared = self.prepare_with(&key, actions, admission, checks);
+        let (mut input, seen) = prepared.await?;
         input.arrived = arrived;
-        let handle = self.admit_awaited(&key, input).await?;
+        let handle = self.admit_awaited(&key, input, seen).await?;
         handle.written().await
     }
     pub(crate) async fn prepare_input(
@@ -721,15 +726,19 @@ impl Reactor {
         admission: Admission,
     ) -> Result<Input> {
         let checks = Checks::default();
-        self.prepare_with(key, actions, admission, checks).await
+        let prepared = self.prepare_with(key, actions, admission, checks);
+        Ok(prepared.await?.0)
     }
-    async fn prepare_with(
+    /// Also gives the head that it read. Only a job that runs at once can use
+    /// it. A job that waits must not keep it: a batch has many, and each head has
+    /// the whole state of a document.
+    pub(crate) async fn prepare_with(
         &self,
         key: &DocumentKey,
         mut actions: Vec<Action>,
         admission: Admission,
         mut checks: Checks<'_>,
-    ) -> Result<Input> {
+    ) -> Result<(Input, Seen)> {
         key.validate()?;
         ensure!(
             !actions.is_empty(),
@@ -882,7 +891,7 @@ impl Reactor {
             Admission::Client(caller) | Admission::LocalFor(caller) => (None, None, caller.address),
             Admission::Local => (None, None, None),
         };
-        Ok(Input {
+        let input = Input {
             key: key.clone(),
             actions,
             bindings,
@@ -894,8 +903,9 @@ impl Reactor {
             creation: None,
             submitter,
             arrived: None,
-            head: stored,
-        })
+            head: None,
+        };
+        Ok((input, stored))
     }
 }
 
