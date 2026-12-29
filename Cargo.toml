@@ -103,6 +103,27 @@ opt-level = 3
 [profile.dev.package.ph-packages]
 opt-level = 2
 
+# The tests of most crates spend much of their time in these small ones. A light
+# optimization costs a tenth more in the build, and the tests need a quarter
+# less. For all crates, the build would take four times as long.
+[profile.dev.package.ph-history]
+opt-level = 1
+
+[profile.dev.package.ph-model]
+opt-level = 1
+
+[profile.dev.package.ph-policy]
+opt-level = 1
+
+[profile.dev.package.ph-signing]
+opt-level = 1
+
+[profile.dev.package.ph-store]
+opt-level = 1
+
+[profile.dev.package.ph-wire]
+opt-level = 1
+
 # Unoptimized MSVC builds of QuickJS need more stack per call than its limit allows.
 [profile.dev.package.rquickjs-sys]
 opt-level = 2
