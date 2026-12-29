@@ -386,6 +386,51 @@ async fn an_erased_document_has_its_own_reason() -> Result<()> {
     ws.close().await
 }
 
+/// The lists of a start are ready before the app prepares its workspace.
+#[tokio::test]
+async fn a_start_follows_what_its_preparation_changed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let drives = |start: &Start| {
+        let drives = start.initial.drives.iter();
+        drives.map(|item| item.title.clone()).collect::<Vec<_>>()
+    };
+    // With one store for all accounts, and with one for each.
+    for (name, accounts) in [("shared", false), ("own", true)] {
+        let config = Config::at(dir.path().join(name));
+        let ada = dir.path().join(format!("{name}-ada"));
+        credential(&config, &ada)?;
+        let mut ws = Workspace::open(Runtime::open(config).await?).await?;
+        ws.accounts = accounts;
+        ws.apply(Command::Account(account::Change::Import(ada)))
+            .await?;
+        let client = ws.runtime.client.clone();
+        let old = client.create_named(ph_drive::DRIVE, "Old").await?;
+        client.create_named(ph_drive::DRIVE, "New").await?;
+        let plan = client.create_named(ph_examples::SPRINT, "Plan").await?;
+        // The key of the app stays after a sign-out, so only the address counts.
+        let address = Principal::Address(ws.runtime.account.address.clone());
+        let owner = Grant::execute("owner", address, "*");
+        client.sharing(&plan.key()).initialize(vec![owner]).await?;
+
+        // The last write of the preparation is the first one in the list.
+        let listed = Listed::read(&ws).await?;
+        let rename = Command::Rename(old.key(), "Old one".into());
+        ws.apply(rename).await?;
+        let start = listed.start(&ws).await?;
+        assert_eq!(drives(&start), ["Old one", "New"], "{name}");
+        assert_eq!(titles(&start.initial), ["New", "Old one", "Plan"], "{name}");
+
+        // Only the earlier account can read the plan.
+        let listed = Listed::read(&ws).await?;
+        ws.apply(Command::Account(account::Change::Logout)).await?;
+        let start = listed.start(&ws).await?;
+        let left: &[&str] = if accounts { &[] } else { &["New", "Old one"] };
+        assert_eq!(titles(&start.initial), left, "{name}");
+        ws.close().await?;
+    }
+    Ok(())
+}
+
 /// A window can send a command before it shows that the account is another one.
 #[test]
 fn a_command_for_the_documents_of_another_account_does_nothing() -> Result<()> {

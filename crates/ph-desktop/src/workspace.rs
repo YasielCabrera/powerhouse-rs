@@ -308,6 +308,9 @@ pub struct Workspace {
     pub(crate) imports: crate::work::Turns,
     /// How often the person went to another place.
     pub(crate) moves: u64,
+    /// How often the account changed, or tried to. What somebody read before
+    /// can be for another reader.
+    pub(crate) logins: u64,
     revision: u64,
     include_history: bool,
 }
@@ -384,6 +387,7 @@ impl Workspace {
             portal: Portal::default(),
             imports: Default::default(),
             moves: 0,
+            logins: 0,
             revision,
             include_history: true,
         }
@@ -988,6 +992,7 @@ impl Workspace {
     }
     /// Sign in with this credential, or sign out without one.
     pub(crate) async fn change_account(&mut self, signed: Option<SignIn>) -> Result<()> {
+        self.logins += 1;
         let (proof, person) = signed.map(|it| (it.credential, it.person)).unzip();
         let person = person.flatten();
         if self.accounts {
@@ -1105,6 +1110,7 @@ impl Workspace {
         // An answer to a question from before must not fit any more.
         next.prefs.editor_epoch = self.prefs.editor_epoch.wrapping_add(1);
         next.moves = self.moves + 1;
+        next.logins = self.logins;
         let old = std::mem::replace(self, next);
         if let Err(error) = old.close().await {
             tracing::warn!("the documents of the earlier account did not close well: {error:#}");

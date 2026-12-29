@@ -276,6 +276,11 @@ impl Catalog {
         }
         Ok(())
     }
+    /// The next `refresh` sorts the drives if anything changed. A window that
+    /// starts shows the last write first, also one from its own preparation.
+    pub fn sort_again(&mut self) {
+        self.unsorted |= self.stale || !self.changed.is_empty();
+    }
     /// The next `refresh` reads everything.
     pub fn forget(&mut self) {
         self.stale = true;
@@ -313,12 +318,12 @@ impl Catalog {
             // A policy and the members of a group also decide who can read
             // other documents.
             let old = self.entries.get(&id);
-            let old = old.map(|old| (old.group(), old.policy));
-            let policy = |doc: &Document| {
-                let group = doc.header.document_type == GROUP;
-                (group, doc.revisions.get(AUTH).copied())
-            };
-            let shared = [old, new.as_ref().map(policy)];
+            let is_group = |doc: &Document| doc.header.document_type == GROUP;
+            let group = old.is_some_and(Entry::group) || new.as_ref().is_some_and(is_group);
+            // The entry of a deleted document does not tell its policy.
+            let old = old.filter(|old| old.item.is_some()).map(|old| old.policy);
+            let policy = |doc: &Document| doc.revisions.get(AUTH).copied();
+            let same = old.is_none() || old == new.as_ref().map(policy);
             let named = [
                 self.groups.get(&id).cloned().unwrap_or(Some(vec![])),
                 new.as_ref().map_or(Some(vec![]), named_groups),
@@ -327,9 +332,7 @@ impl Catalog {
                 self.stale = true;
                 break;
             };
-            if shared.iter().flatten().any(|(group, _)| *group)
-                || (old.is_some() && shared[0] != shared[1])
-            {
+            if group || !same {
                 self.stale = true;
                 break;
             }
@@ -787,7 +790,7 @@ mod tests {
             keys.push(client.create_named(ph_drive::DRIVE, name).await?.key());
             assert_eq!(names(&ws).await?[0], name);
         }
-        // A change leaves each drive at its place.
+        // While a window is open, a change leaves each drive at its place.
         ws.apply(Command::Rename(keys[0].clone(), "Oldest".into()))
             .await?;
         assert_eq!(names(&ws).await?, ["Third", "Second", "Oldest"]);
@@ -954,6 +957,29 @@ mod tests {
         assert_eq!(many.2, small.2 + 30, "{costs:?}");
         assert!(small.0 < 40, "{costs:?}");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_change_of_a_deleted_document_with_a_policy_reads_only_that() -> Result<()> {
+        let store = Watched::new(Arc::new(ph_store::MemoryStore::default()));
+        let runtime = ph_runtime::Builder::new(Config::in_memory()).store(store.clone());
+        let mut ws = Workspace::open(runtime.open().await?).await?;
+        crate::measure::fill(&mut ws, 40).await?;
+        let client = ws.runtime.client.clone();
+        let plan = client.create_named(ph_examples::SPRINT, "Plan").await?;
+        ws.apply(Command::Share(plan.key(), Change::Protect))
+            .await?;
+        client.delete(&plan.key(), Propagation::Orphan).await?;
+        let mut catalog = ws.catalog().await?;
+        let before = contents(&catalog);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        store.take();
+        catalog.changed.insert(plan.header.id.clone());
+        catalog.refresh(&client.read()).await?;
+        let read = store.take().read;
+        assert!(read < 10, "{read}");
+        assert_eq!(contents(&catalog), before);
+        ws.close().await
     }
 
     /// The files of an import into one drive, while the person works in

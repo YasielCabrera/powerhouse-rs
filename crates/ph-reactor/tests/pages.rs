@@ -946,8 +946,21 @@ async fn a_summary_tells_only_what_its_reader_may_see() -> Result<()> {
     };
     let own = |scope: &str| grant(scope, scope, json!({"address":me}));
     let part = grant("everyone", GLOBAL, json!({"anyone":true}));
+    let guest = Subject {
+        address: Some("0xabc".into()),
+        key: None,
+    };
+    let group = create(&r, ph_policy::GROUP_DOCUMENT_TYPE, "Team").await?;
+    let member = Action::new("ADD_MEMBER", json!({"address":guest.address}));
+    send(&r, &group, vec![member]).await?;
+    let member = grant("member", "*", json!({"group":group.document_id}));
+    let while_goal = |goal: &str| {
+        let mut grant = grant("guest", "*", json!({"address":guest.address}));
+        grant["where"] = json!({"eq":[{"attr":"doc.global.goal"},{"lit":goal}]});
+        grant
+    };
     let mut files = vec![];
-    for n in 0..4 {
+    for n in 0..7 {
         let file = create(&r, FILE, &format!("Notes {n}")).await?;
         let rename = Action::new("SET_GOAL", json!({"goal":"Plan"}));
         send(&r, &file, vec![rename]).await?;
@@ -956,7 +969,10 @@ async fn a_summary_tells_only_what_its_reader_may_see() -> Result<()> {
     let all = vec![own(DOCUMENT), own(AUTH), own(GLOBAL)];
     for (file, grants) in [
         (&files[1], all.clone()),
-        (&files[2], [all, vec![part]].concat()),
+        (&files[2], [all.clone(), vec![part]].concat()),
+        (&files[4], [all.clone(), vec![while_goal("Plan")]].concat()),
+        (&files[5], [all.clone(), vec![while_goal("Other")]].concat()),
+        (&files[6], [all, vec![member]].concat()),
     ] {
         let rules = json!({"version":1,"grants":grants});
         send(
@@ -969,10 +985,99 @@ async fn a_summary_tells_only_what_its_reader_may_see() -> Result<()> {
     let delete = json!({"documentId":files[3].document_id});
     let delete = Action::scoped(DOCUMENT, "DELETE_DOCUMENT", delete);
     send(&r, &files[3], vec![delete]).await?;
-    assert_eq!(compare_summaries(&r.local()).await?, 3);
-    assert_eq!(compare_summaries(&r.view(Subject::default())).await?, 2);
-    assert_eq!(compare_listed(&r.local()).await?, 4);
-    assert_eq!(compare_listed(&r.view(Subject::default())).await?, 3);
+    // The group and the first, third, fifth and last file are for the guest.
+    for (view, live) in [
+        (r.local(), 7),
+        (r.view(Subject::default()), 3),
+        (r.view(guest), 5),
+    ] {
+        assert_eq!(compare_summaries(&view).await?, live);
+        assert_eq!(compare_listed(&view).await?, live + 1);
+    }
+    Ok(())
+}
+
+/// The views of the documents can be older than the last commit. A list then
+/// shows the earlier names, but never to a person who lost the permission.
+#[tokio::test]
+async fn a_list_before_the_views_follow_shows_nothing_too_much() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let guest = Subject {
+        address: Some("0xabc".into()),
+        key: None,
+    };
+    let grant = |id: &str, can: &str, address: &Option<String>| {
+        json!({"id":id,"effect":"allow","description":"","principal":{"address":address},
+            "capability":{"can":can,"scope":"*"}})
+    };
+    let owner = Some(r.identity().user().address.clone());
+    let grants = [
+        grant("owner", "execute", &owner),
+        grant("guest", "read", &guest.address),
+    ];
+    let rules = json!({"version":1,"grants":grants});
+    let rules = Action::scoped(AUTH, "INITIALIZE_AUTH", rules);
+    let mut files = vec![];
+    for name in ["Notes", "Plan"] {
+        let file = create(&r, FILE, name).await?;
+        send(&r, &file, vec![rules.clone()]).await?;
+        files.push(file);
+    }
+    let view = r.view(guest);
+    let names = async || {
+        let mut names = vec![];
+        let each = |one: Listed| names.push(one.child.latest().to_owned());
+        view.list_all("main", each).await?;
+        names.sort();
+        anyhow::Ok(names)
+    };
+    assert_eq!(names().await?, ["Notes", "Plan"]);
+    let rename = Action::new("SET_NAME", json!({"name":"New"}));
+    let revoke = Action::scoped(AUTH, "REMOVE_GRANT", json!({"id":"guest"}));
+    for (file, action, before, after) in [
+        (
+            &files[0],
+            rename,
+            vec!["Notes", "Plan"],
+            vec!["New", "Plan"],
+        ),
+        (&files[1], revoke, vec!["New"], vec!["New"]),
+    ] {
+        r.pause_projections();
+        let job = r.submit(file, vec![action]).await?;
+        let job = job.wait_status(false).await?;
+        job.ensure_applied()?;
+        assert_eq!(names().await?, before);
+        assert_eq!(compare_listed(&view).await?, before.len());
+        r.resume_projections().await?;
+        r.wait_for(&job.consistency_token).await?;
+        assert_eq!(names().await?, after);
+        assert_eq!(compare_listed(&view).await?, after.len());
+    }
+    Ok(())
+}
+
+/// An earlier version can leave the row of an earlier change.
+#[tokio::test]
+async fn an_older_row_of_a_document_does_not_count() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(store.clone())?;
+    let file = create(&r, FILE, "Notes").await?;
+    let image = store.export().await?;
+    let mut rows = image.records.into_iter();
+    let old = rows.find(|row| row.namespace == "reactor.recent");
+    let old = old.context("no row")?;
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    let goal = Action::new("SET_GOAL", json!({"goal":"Plan"}));
+    send(&r, &file, vec![goal]).await?;
+    let mut again = ph_store::Commit::default();
+    again.changes.push((old.namespace, old.key, old.value));
+    store.commit(again).await?;
+    let image = store.export().await?;
+    let rows = image.records.iter();
+    let rows = rows.filter(|row| row.namespace == "reactor.recent" && row.value.is_some());
+    assert_eq!(rows.count(), 2);
+    assert_eq!(compare_listed(&r.local()).await?, 1);
     Ok(())
 }
 
