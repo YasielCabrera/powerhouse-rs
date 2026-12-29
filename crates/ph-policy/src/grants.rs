@@ -3,7 +3,10 @@ use crate::{
     Conditions, Decision, GROUP_DOCUMENT_TYPE, Groups, PolicyError, Refusal, Request, Subject,
 };
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+};
 
 pub const MAX_AUTH_GRANTS: usize = 100;
 pub const MAX_CAPABILITY_OPERATIONS: usize = 100;
@@ -188,36 +191,115 @@ pub fn managed_only_by(auth: &Value, key: &str, address: &str) -> bool {
     protected && auth["creator"] == key && !can_administer(&others)
 }
 
-fn principal_matches(
-    principal: &Value,
-    subject: &Subject,
-    request: Request<'_>,
-    groups: Option<&Groups>,
-    conditions: Option<Conditions<'_>>,
-) -> bool {
-    if principal["anyone"] == true {
-        return true;
+/// One subject and one policy, for many requests. It finds out once what does
+/// not depend on the request, such as the membership in a large group.
+pub struct Evaluator<'a> {
+    auth: &'a Value,
+    subject: &'a Subject,
+    groups: Option<&'a Groups>,
+    address: OnceCell<Option<String>>,
+    member: RefCell<BTreeMap<&'a str, bool>>,
+}
+impl<'a> Evaluator<'a> {
+    pub fn new(auth: &'a Value, subject: &'a Subject, groups: Option<&'a Groups>) -> Self {
+        Self {
+            auth,
+            subject,
+            groups,
+            address: OnceCell::new(),
+            member: RefCell::default(),
+        }
     }
-    if let Some(condition) = principal.get("match") {
-        return conditions.is_some_and(|ctx| evaluate_condition(condition, subject, request, ctx));
+    fn is_member(&self, id: &'a str, address: &str) -> bool {
+        let look = || {
+            let group = self.groups.and_then(|groups| groups.get(id));
+            let members = group.and_then(|group| group["members"].as_array());
+            let mut members = members.into_iter().flatten().filter_map(Value::as_str);
+            members.any(|member| member.to_lowercase() == address)
+        };
+        *self.member.borrow_mut().entry(id).or_insert_with(look)
     }
-    let Some(address) = subject.address.as_deref() else {
-        return false;
-    };
-    let lower = address.to_lowercase();
-    if let Some(grantee) = principal["address"].as_str() {
-        return grantee.to_lowercase() == lower;
+    fn matches(
+        &self,
+        principal: &'a Value,
+        request: Request<'_>,
+        conditions: Option<Conditions<'_>>,
+    ) -> bool {
+        if principal["anyone"] == true {
+            return true;
+        }
+        if let Some(condition) = principal.get("match") {
+            return conditions
+                .is_some_and(|ctx| evaluate_condition(condition, self.subject, request, ctx));
+        }
+        let lower = || self.subject.address.as_deref().map(str::to_lowercase);
+        let Some(address) = self.address.get_or_init(lower) else {
+            return false;
+        };
+        if let Some(grantee) = principal["address"].as_str() {
+            return grantee.to_lowercase() == *address;
+        }
+        principal["group"]
+            .as_str()
+            .is_some_and(|id| self.is_member(id, address))
     }
-    if let Some(id) = principal["group"].as_str()
-        && let Some(group) = groups.and_then(|groups| groups.get(id))
-        && let Some(members) = group["members"].as_array()
-    {
-        return members
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|s| s.to_lowercase() == lower);
+    pub fn evaluate(&self, request: Request<'_>, conditions: Option<Conditions<'_>>) -> Decision {
+        let (auth, subject) = (self.auth, self.subject);
+        let absent = auth.is_null() || auth.as_object().is_some_and(Map::is_empty);
+        if absent || auth["version"].as_f64() == Some(0.0) {
+            return Decision::Allow;
+        }
+        if matches!(request, Request::Execute { scope: "auth", .. })
+            && subject
+                .key
+                .as_ref()
+                .is_some_and(|key| !key.is_empty() && auth["creator"] == *key)
+        {
+            return Decision::Allow;
+        }
+        if auth["version"].as_f64() != Some(1.0) {
+            return Decision::Deny {
+                refusal: Refusal::VersionUnsupported,
+                grant_id: None,
+            };
+        }
+        let no_grant = Decision::Deny {
+            refusal: Refusal::NoApplicableGrant,
+            grant_id: None,
+        };
+        let Some(grants) = auth["grants"].as_array() else {
+            return no_grant;
+        };
+        if grants.len() > MAX_AUTH_GRANTS {
+            return no_grant;
+        }
+        for grant in grants.iter().rev() {
+            if !covers(grant, request) {
+                continue;
+            }
+            if let Some(condition) = grant.get("where")
+                && !conditions
+                    .is_some_and(|ctx| evaluate_condition(condition, subject, request, ctx))
+            {
+                continue;
+            }
+            if !self.matches(&grant["principal"], request, conditions) {
+                continue;
+            }
+            return if grant["effect"] == "allow" {
+                if check_grant(grant).is_err() {
+                    return no_grant;
+                }
+                Decision::Allow
+            } else {
+                Decision::Deny {
+                    refusal: Refusal::DeniedByGrant,
+                    grant_id: grant["id"].as_str().map(str::to_owned),
+                }
+            };
+        }
+        no_grant
     }
-    false
 }
 
 pub fn evaluate(
@@ -227,59 +309,7 @@ pub fn evaluate(
     groups: Option<&Groups>,
     conditions: Option<Conditions<'_>>,
 ) -> Decision {
-    let absent = auth.is_null() || auth.as_object().is_some_and(Map::is_empty);
-    if absent || auth["version"].as_f64() == Some(0.0) {
-        return Decision::Allow;
-    }
-    if matches!(request, Request::Execute { scope: "auth", .. })
-        && subject
-            .key
-            .as_ref()
-            .is_some_and(|key| !key.is_empty() && auth["creator"] == *key)
-    {
-        return Decision::Allow;
-    }
-    if auth["version"].as_f64() != Some(1.0) {
-        return Decision::Deny {
-            refusal: Refusal::VersionUnsupported,
-            grant_id: None,
-        };
-    }
-    let no_grant = Decision::Deny {
-        refusal: Refusal::NoApplicableGrant,
-        grant_id: None,
-    };
-    let Some(grants) = auth["grants"].as_array() else {
-        return no_grant;
-    };
-    if grants.len() > MAX_AUTH_GRANTS {
-        return no_grant;
-    }
-    for grant in grants.iter().rev() {
-        if !covers(grant, request) {
-            continue;
-        }
-        if let Some(condition) = grant.get("where")
-            && !conditions.is_some_and(|ctx| evaluate_condition(condition, subject, request, ctx))
-        {
-            continue;
-        }
-        if !principal_matches(&grant["principal"], subject, request, groups, conditions) {
-            continue;
-        }
-        return if grant["effect"] == "allow" {
-            if check_grant(grant).is_err() {
-                return no_grant;
-            }
-            Decision::Allow
-        } else {
-            Decision::Deny {
-                refusal: Refusal::DeniedByGrant,
-                grant_id: grant["id"].as_str().map(str::to_owned),
-            }
-        };
-    }
-    no_grant
+    Evaluator::new(auth, subject, groups).evaluate(request, conditions)
 }
 
 fn group_ids<'a>(grants: impl IntoIterator<Item = &'a Value>) -> Vec<String> {

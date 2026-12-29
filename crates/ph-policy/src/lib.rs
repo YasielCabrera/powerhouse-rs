@@ -14,8 +14,9 @@ pub use auth::{
 };
 pub use condition::{MAX_CONDITION_DEPTH, MAX_CONDITION_NODES, evaluate_condition};
 pub use grants::{
-    MAX_AUTH_GRANTS, MAX_CAPABILITY_OPERATIONS, evaluate, grant_problem, managed_only_by,
-    mentioned_group_ids, referenced_group_ids, validate_grant, validate_initial_grants,
+    Evaluator, MAX_AUTH_GRANTS, MAX_CAPABILITY_OPERATIONS, evaluate, grant_problem,
+    managed_only_by, mentioned_group_ids, referenced_group_ids, validate_grant,
+    validate_initial_grants,
 };
 pub use reads::{
     GroupReferences, ReadGate, always_readable, domain_scopes, reads_document, reads_on_state,

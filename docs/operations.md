@@ -1879,6 +1879,7 @@ Other limits have their own place:
 | Nested `{`, `[` and `(` in the text of a GraphQL document | 64. A deeper document gets `QUERY_TOO_COMPLEX` before it is parsed. The schema of a package has the same limit and is refused with an error. Brackets in strings and comments do not count. Send deeper values as variables |
 | Actions in one MCP call | 256 |
 | Filter of an MCP tool | 512 bytes, 16 nested levels, and a number of steps that grows with the size of the value. A usual filter needs few of them. A larger one gets an error that says so |
+| Candidates in one `evaluateActions` query | `node.limits.maxActions`, 4,096. More get `BAD_USER_INPUT` with the limit, because no job takes so many actions either |
 | Size of one job, jobs that wait and the time of a read | [`node.limits`](#job-and-model-limits) |
 | Memory, time and message size of a package model | [`node.modelLimits`](#job-and-model-limits) |
 | Exported document file | 64 MiB, packed and expanded. No setting changes this limit |
