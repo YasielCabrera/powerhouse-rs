@@ -430,6 +430,19 @@ A Worker, a TypeScript server and an event stream do not tell when a subscriptio
 
 After an end that it did not expect, an app also subscribes first and then reads the current state. After a restart of the server, all clients do this at the same moment, so read only the documents that the app shows. The [clients of the load test](../crates/ph-switchboard/examples/load_clients.rs) do both.
 
+### Follow changes in a Rust application
+
+`Client::changes` and `Client::watch` of `ph-sdk` follow the documents of a local Reactor. A `DocumentChange` of `changes` has the changed document after the change, without its `relationships`. They would cost a read of each linked document, for each subscriber and each change of a drive. Set `relationships` if you need them:
+
+```rust
+let mut changes = client.changes(ChangeSearch {
+    relationships: true,
+    ..ChangeSearch::default()
+});
+```
+
+The list then has only the links to documents that the reader can see. The `folders` of a changed document are always empty, also with `relationships: true`. If you need the folders of a drive, read the document. A GraphQL subscription and a package never get the relationships in this place.
+
 ### Send a signed edit without a local database
 
 `ph-remote` can talk to an existing Switchboard. Supply a `ph_remote::Client` configured for the server's `/graphql/r` endpoint and the application's `Identity`. This example uses the Sprint model on a peer where that signer can write.

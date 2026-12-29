@@ -104,6 +104,7 @@ pub(super) async fn subscribe(ctx: RequestContext, req: FieldRequest) -> Result<
     let mut changes = ctx.changes(ChangeSearch {
         branch: filter.branch,
         scopes: filter.scopes,
+        document_type: filter.document_type.clone(),
         ..Default::default()
     })?;
     Ok(Box::pin(async_stream::try_stream! {

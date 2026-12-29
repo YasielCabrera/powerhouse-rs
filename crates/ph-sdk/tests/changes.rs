@@ -2,13 +2,15 @@
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use ph_sdk::{
-    Action, CancellationToken, ChangeSearch, Client, GLOBAL, Reactor, Relationship, Update,
+    Action, CancellationToken, Change, ChangeFeed, ChangeSearch, Client, DocumentChange,
+    DocumentKey, GLOBAL, Reactor, Relationship, Update,
+    system_models::{self, document_drive},
 };
 use ph_store::MemoryStore;
 use serde_json::json;
 use std::sync::{Arc, atomic::Ordering::SeqCst};
 
-use crate::{closed::close, watched};
+use crate::{closed::close, idle::idle, watched};
 use watched::Watched;
 
 #[tokio::test]
@@ -34,6 +36,91 @@ async fn subscribers_of_the_same_change_share_its_reads() -> Result<()> {
         reads.push(store.take().read);
     }
     assert!(reads[1] <= 2 * reads[0], "{reads:?}");
+    Ok(())
+}
+
+fn registry() -> Result<ph_sdk::Registry> {
+    let mut registry = ph_examples::registry()?;
+    registry.register_all([system_models::drive()?, document_drive::model()?])?;
+    Ok(registry)
+}
+/// Every change until the one of this document.
+async fn until(feed: &mut ChangeFeed, last: &DocumentKey) -> Result<Vec<DocumentChange>> {
+    let mut changes = vec![];
+    loop {
+        let change = feed.next().await.context("the feed ended")??;
+        if change.documents.iter().any(|doc| doc.key() == *last) {
+            return Ok(changes);
+        }
+        changes.push(change);
+    }
+}
+
+#[tokio::test]
+async fn a_new_file_costs_a_subscriber_the_same_in_a_large_drive() -> Result<()> {
+    for kind in [ph_examples::DRIVE, system_models::DRIVE, document_drive::ID] {
+        let mut reads = vec![];
+        for files in [2, 40] {
+            let store = Watched::new(Arc::new(MemoryStore::default()));
+            let client = Client::new(Reactor::builder(registry()?).store(store.clone()).build()?);
+            let drive = client.create_named(kind, "Hub").await?.key();
+            let last = client.create_named("lab/sprint", "Last").await?.key();
+            let hub = client.drive(&drive);
+            for file in 0..files {
+                hub.create("lab/sprint", &format!("File {file}"), None)
+                    .await?;
+            }
+            let mut feed = client.changes(ChangeSearch::default());
+            hub.create("lab/sprint", "New", None).await?;
+            client.rename(&drive, "Renamed").await?;
+            client.rename(&last, "Last one").await?;
+            idle(client.reactor()).await;
+            store.take_reads();
+            store.take();
+            let changes = until(&mut feed, &last).await?;
+            // The questions and the records in their answers.
+            reads.push((store.take_reads(), store.take().read, changes.len()));
+        }
+        assert_eq!(reads[0], reads[1], "{kind}");
+    }
+    Ok(())
+}
+
+/// Packages and GraphQL get the complete document, without a word about its
+/// relationships.
+#[tokio::test]
+async fn a_change_has_the_same_document_as_a_read() -> Result<()> {
+    for kind in [ph_examples::DRIVE, system_models::DRIVE, document_drive::ID] {
+        let client = Client::new(Reactor::memory(registry()?)?);
+        let drive = client.create_named(kind, "Hub").await?.key();
+        let last = client.create_named("lab/sprint", "Last").await?.key();
+        let mut feed = client.changes(ChangeSearch::default());
+        let file = client
+            .drive(&drive)
+            .create("lab/sprint", "New", None)
+            .await?;
+        client.rename(&drive, "Renamed").await?;
+        client.rename(&last, "Last one").await?;
+        let changes = until(&mut feed, &last).await?;
+        let mut seen = std::collections::BTreeSet::new();
+        for change in &changes {
+            for document in &change.documents {
+                let complete = client.read().require(&document.key()).await?;
+                let mut expected = change.clone();
+                expected.documents = vec![complete];
+                assert_eq!(
+                    change.as_ph_event().to_string(),
+                    expected.as_ph_event().to_string()
+                );
+                seen.insert(document.key());
+            }
+        }
+        assert_eq!(seen, [drive, file.key()].into());
+        let added = changes.iter().filter(|c| c.kind == Change::ChildAdded);
+        let added: Vec<_> = added.filter_map(|c| c.context.as_ref()).collect();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].child_id, file.header.id);
+    }
     Ok(())
 }
 
@@ -108,7 +195,10 @@ async fn a_closed_group_does_not_end_a_subscription() -> Result<()> {
     let store = reactor.store().as_ref();
     close(store, &group.document_id, &group.storage_key()).await?;
 
-    let mut changes = client.changes(ChangeSearch::default());
+    let mut changes = client.changes(ChangeSearch {
+        relationships: true,
+        ..ChangeSearch::default()
+    });
     let mut updates = client.watch(None, CancellationToken::new());
     let free = files.create(ph_examples::SPRINT, "Free", None).await?;
     // An event about the closed document itself, too.
@@ -123,6 +213,11 @@ async fn a_closed_group_does_not_end_a_subscription() -> Result<()> {
         };
         let edges = &document.relationships;
         assert!(edges.iter().all(|edge| edge.target_id != guarded.header.id));
+        let complete = client.read().get(&document.key()).await?;
+        let complete = complete.context("the document is gone")?;
+        let seen = complete.relationships.iter();
+        let seen = seen.filter(|edge| edge.target_id != guarded.header.id);
+        assert!(edges.iter().eq(seen));
         last = Some(document.header.name);
     }
     loop {
