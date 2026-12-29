@@ -136,12 +136,15 @@ impl Engine {
 pub(crate) struct Before {
     runs: Vec<Earlier>,
     next: Option<String>,
+    /// The size of the records of the run directly before.
+    pub bytes: usize,
 }
 impl Before {
-    pub fn new(run: &Run) -> Self {
+    pub fn new(run: &Run, bytes: usize) -> Self {
         Self {
             runs: vec![],
             next: run.previous.clone(),
+            bytes,
         }
     }
 }

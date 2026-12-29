@@ -2531,6 +2531,7 @@ The samples of tests with data of the document go too. A step that is at work fi
 | `PH_WORKFLOWS_EGRESS_ALLOW_ADDRESSES` | `allowAddresses` | None |
 | None | `maxSteps` | 100,000 step records of one run. Its loops stop there |
 | None | `journalBytes` | 128 MiB of step records of one run. Its loops stop there, and the steps outside loops can use as much again |
+| None | `recordBytes` | 256 MiB of step records in memory, for [all running runs together](#the-memory-of-running-workflows) |
 | `PH_WORKFLOWS_RUN_RETENTION_DAYS` | `retentionDays` | 30. To keep every run use `0`, or `null` in `workflowLimits` |
 
 A process of a piece works on one call at a time, and serves the next one after it. As in TypeScript, another process replaces it after `workerMaxRequests` calls, or when it uses more than 80 % of `workerMemoryMb` after a call. So a piece that keeps something of each call does not end in the middle of one. On a Worker, an isolate is only replaced after the number of calls, because the platform does not tell its memory.
@@ -2544,6 +2545,14 @@ Pieces, and the token requests of [connection documents](#sign-in-with-oauth2), 
 As in TypeScript, a piece also cannot listen for connections, use UDP or call the resolver functions of `node:dns`, such as `resolve4`. It gets an `EgressDeniedError`. `fetch`, `node:http` and `dns.lookup` work.
 
 A workflow webhook needs a signature or token scheme. For a sender that supports neither, set the trigger's `scheme` to `none`. The address then contains a random token and works as the credential, so share it only with the sender. Read it from the `webhookEndpoint` field of the `workflowRuntime` graph, which needs `WRITE` for the workflow. It stays the same across restarts.
+
+### The memory of running workflows
+
+A running run keeps in memory what its steps can still read: the last output of each step, and the items of the loops that it is in. It also keeps a short record of each step, without the input and the output. The outputs of former loop items are only in the store, so a long loop needs little memory. A rerun also has the records of the run before it.
+
+`recordBytes`, 256 MiB by default, is the limit for all running runs together, counted as JSON. In memory, JSON with many small values needs several times more. Before each step, a run needs room for what it has and for one more output of `outputBytes`. Without room it waits until another run ends, pauses or needs less. It stays `RUNNING` and keeps its place in `maxParallel`, but it holds no process of a piece. Its deadline still counts. You can cancel it, and a stop of the server or an erasure also ends the wait. If all runs wait, the one that began first goes on. So one run alone can use its whole `journalBytes`, also if that is more than `recordBytes`.
+
+If you raise `outputBytes`, raise `recordBytes` too, or fewer runs work at the same time. A [Worker](worker.md) has 128 MB for everything, so set a lower `recordBytes` there if its runs have large outputs. Runs that wait for an answer or a delay do not count here. Their histories have [a limit of their own](#conditions-dates-and-loops).
 
 ### Workflows with a schedule
 

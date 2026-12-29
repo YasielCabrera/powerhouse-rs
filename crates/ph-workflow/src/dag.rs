@@ -1,6 +1,8 @@
 use crate::{
     Definition, Edge, Failure, Frame, Iteration, Journal, Past, Result, Run, Step, StepRecord,
-    StepStatus, Value, condition, history::iteration, json,
+    StepStatus, Value, condition,
+    history::{iteration, size},
+    json,
 };
 use anyhow::{Context, bail};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -273,6 +275,7 @@ impl Journal {
             answer: None,
             sealed: true,
             scope,
+            sizes: Default::default(),
         }
     }
     /// Choose the first steps. Their conditions can need values that only a
@@ -285,12 +288,12 @@ impl Journal {
     }
     /// Work out from the step records what expressions can read, and what the
     /// loops did so far. The store does not have it.
-    pub fn restore(&mut self, d: &Definition) {
+    pub fn restore(&mut self, d: &Definition) -> Result<()> {
         let mut scope = first_scope(&self.run, d, &self.samples);
         if self.scope.is_object() {
             // This server kept it. Only the variables can have other values.
             self.scope["variables"] = scope["variables"].take();
-            return;
+            return Ok(());
         }
         let steps = &self.run.steps;
         let mut loops = BTreeMap::new();
@@ -368,6 +371,25 @@ impl Journal {
             .rev()
             .for_each(|it| close(it, &mut scope));
         self.scope = scope;
+        self.measure()
+    }
+    /// Find out how large the values are that a restored run has.
+    fn measure(&mut self) -> Result<()> {
+        self.sizes.clear();
+        for (key, entry) in self.scope["steps"].as_object().into_iter().flatten() {
+            self.sizes.insert(key.clone(), size(entry)?);
+        }
+        for index in self.open_loops().into_keys() {
+            let step = &self.run.steps[index];
+            self.sizes.insert(step.key.clone(), size(&step.input)?);
+        }
+        Ok(())
+    }
+    /// The size of the step records and values that this run has in memory.
+    pub fn held(&self) -> usize {
+        let steps = self.scope["steps"].as_object().into_iter().flatten();
+        let values = steps.filter_map(|(key, _)| self.sizes.get(key));
+        self.run.steps.released_bytes() + values.sum::<usize>()
     }
     pub fn completed(&mut self, d: &Definition, index: usize, now: u64) -> Result<()> {
         self.working = None;
@@ -377,7 +399,10 @@ impl Journal {
         let steps = self.scope["steps"].as_object_mut();
         let steps = steps.context("missing workflow scope")?;
         match entry(step) {
-            Some(entry) => steps.insert(step.key.clone(), entry),
+            Some(entry) => {
+                self.sizes.insert(step.key.clone(), size(&entry)?);
+                steps.insert(step.key.clone(), entry)
+            }
             None => steps.remove(&step.key),
         };
         let frame = self.frames.last_mut().context("missing workflow frame")?;
@@ -403,6 +428,7 @@ impl Journal {
             let output = loop_output(step, vec![], false);
             return self.end_loop(d, idx, output, now);
         }
+        self.sizes.insert(step.key.clone(), size(&step.input)?);
         let it = Iteration::new(d, step, idx);
         let members = members(d, body(d, &step.step_id));
         self.iterate(d, it, members)
