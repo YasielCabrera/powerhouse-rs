@@ -127,7 +127,7 @@ pub(crate) fn serialize<S: Serializer>(document: &Document, to: S) -> Result<S::
 /// When a change arrived here, in milliseconds. This process gives no time twice,
 /// so the changes keep their order also if they arrive together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Arrival(i64);
+pub struct Arrival(pub(crate) i64);
 #[derive(Debug, Default)]
 pub(crate) struct Clock(AtomicI64);
 impl Clock {
@@ -163,7 +163,8 @@ impl Published {
         // A new calculation without an operation, for example after the change
         // of a group, moves the document in no list.
         let same = previous.filter(|old| old.document.revisions == document.revisions);
-        let later = |arrived: &Arrival| previous.is_none_or(|old| arrived.0 > old.changed);
+        // A large change can come in several jobs, which have one time.
+        let later = |arrived: &Arrival| previous.is_none_or(|old| arrived.0 >= old.changed);
         let arrived = || arrived.filter(later).unwrap_or_else(|| clock.next()).0;
         Self {
             changed: same.map_or_else(arrived, |old| old.changed),
@@ -205,7 +206,7 @@ impl Published {
 }
 /// The time of the author in a stored view, if it is not in the header.
 const WRITTEN: &str = "writtenAtUtcIso";
-fn modified(document: &Document) -> i64 {
+pub(crate) fn modified(document: &Document) -> i64 {
     parse_millis(&document.header.last_modified_at_utc_iso).unwrap_or_default()
 }
 

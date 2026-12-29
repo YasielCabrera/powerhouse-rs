@@ -5,7 +5,7 @@ use crate::{
     check::{SavedRows, rebuilt_through},
     conflict,
     execution::Head,
-    index::Index,
+    index::{Index, RECENT},
     links::{Arrival, ChangedEdges, Published, difference},
     news::Told,
     over_limit,
@@ -152,13 +152,10 @@ impl Reactor {
             let edges = edges.await?.ok_or_else(|| {
                 StoreError::Conflict("the links changed during their publication".into())
             })?;
-            let view = Published::after(
-                previous.as_ref(),
-                document,
-                links,
-                &self.0.clock,
-                job.arrived,
-            );
+            // Another process can have written a later change in between.
+            let arrived = job.arrived;
+            let arrived = arrived.filter(|_| job.left(&document, previous.as_ref()));
+            let view = Published::after(previous.as_ref(), document, links, &self.0.clock, arrived);
             batch
                 .guard(HEAD, &slot, head_rev)
                 .guard(VIEW, &slot, view_rev)
@@ -310,6 +307,7 @@ impl Reactor {
             };
             let slot = key.storage_key();
             let (view_rev, mut previous) = self.published(&slot).await?;
+            let listed = self.listed(previous.as_mut(), &head.document).await?;
             let edges = match &mut previous {
                 Some(Published {
                     document, links, ..
@@ -340,7 +338,7 @@ impl Reactor {
                 head.document,
                 head.links,
                 &self.0.clock,
-                None,
+                listed,
             );
             batch.put(VIEW, &slot, view.value()?);
             let mut index = Index::new(self);
@@ -391,7 +389,11 @@ impl Reactor {
     /// same time wins. A call that ended in the middle can run again.
     pub async fn rebuild_page(&self, place: &mut Rebuilding, documents: u32) -> Result<Rebuilt> {
         let after = place.after.as_deref();
-        let page = self.store().scan(HEAD, "", after, documents).await?;
+        let space = match place.pass {
+            Pass::Entries => RECENT,
+            _ => HEAD,
+        };
+        let page = self.store().scan(space, "", after, documents).await?;
         let mut done = Rebuilt {
             seen: page.len(),
             ..Rebuilt::default()
@@ -399,12 +401,20 @@ impl Reactor {
         let Some(last) = page.last() else {
             place.pass = match place.pass {
                 Pass::Groups => Pass::Others,
-                Pass::Others | Pass::Done => Pass::Done,
+                Pass::Others => Pass::Entries,
+                Pass::Entries | Pass::Done => Pass::Done,
             };
             place.after = None;
             return Ok(done);
         };
         let after = last.key.clone();
+        if place.pass == Pass::Entries {
+            for entry in page {
+                self.forget_stray(&entry.key).await?;
+            }
+            place.after = Some(after);
+            return Ok(done);
+        }
         for entry in page {
             let head: Head = serde_json::from_value(entry.value)?;
             let group = head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
@@ -440,13 +450,15 @@ impl Rebuilding {
         self.pass == Pass::Done
     }
 }
-/// A document can depend on its groups, so they come first.
+/// A document can depend on its groups, so they come first. An entry that no
+/// document has any more can only go when all documents are right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Pass {
     #[default]
     Groups,
     Others,
+    Entries,
     Done,
 }
 /// What one page did.

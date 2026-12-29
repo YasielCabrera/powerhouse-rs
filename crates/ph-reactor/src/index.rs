@@ -3,11 +3,12 @@
 //! node or one page is read without the other files, and without any document.
 //! The commit that publishes a document also changes its entries here.
 use crate::{
-    Document, DocumentKey, HEAD, Reactor, VIEW,
+    Document, DocumentKey, HEAD, MAX_TRIES, Reactor, VIEW,
     check::{ACCESS_LABEL, PAGES},
     conflict,
     execution::Head,
-    links::{Linked, Published},
+    links::{Arrival, Linked, Published, modified},
+    over_limit,
     protocol::SETTINGS,
 };
 use anyhow::{Context, Result};
@@ -362,6 +363,13 @@ pub(crate) fn recent_prefix(branch: &str, document_type: Option<&str>) -> String
 pub(crate) fn recent_id(key: &str) -> Option<&str> {
     let place = key.splitn(3, ':').nth(2)?;
     placed(place).map(|(_, id)| id)
+}
+/// The document in a key.
+fn recent_owner(key: &str) -> DocumentKey {
+    let id = recent_id(key).unwrap_or(key);
+    let branch = key.split(':').next().unwrap_or_default();
+    let branch = URL_SAFE_NO_PAD.decode(branch).unwrap_or_default();
+    DocumentKey::new(id, String::from_utf8_lossy(&branch))
 }
 /// `None` for a document that a search never finds.
 fn recent(view: &Published) -> Option<(String, Value)> {
@@ -1168,12 +1176,7 @@ impl Reactor {
             return Ok(None);
         }
         let owner = match namespace {
-            RECENT => {
-                let id = recent_id(key).unwrap_or(key);
-                let branch = key.split(':').next().unwrap_or_default();
-                let branch = URL_SAFE_NO_PAD.decode(branch).unwrap_or_default();
-                DocumentKey::new(id, String::from_utf8_lossy(&branch))
-            }
+            RECENT => recent_owner(key),
             _ => DocumentKey::from_storage_key(key)
                 .unwrap_or_else(|_| DocumentKey::new(key, "unknown")),
         };
@@ -1193,5 +1196,62 @@ impl Reactor {
             Some(_) => true,
         };
         Ok((!right).then_some((owner, PAGES)))
+    }
+    /// The time in the entry of a document whose view is lost. If the view is
+    /// there and its entry has another time, the view gets that one. Only then
+    /// does this look for the entry, because its key begins with the time.
+    pub(crate) async fn listed(
+        &self,
+        view: Option<&mut Published>,
+        document: &Document,
+    ) -> Result<Option<Arrival>> {
+        let store = self.store();
+        if let Some(view) = &view {
+            let Some((key, _)) = recent(view) else {
+                return Ok(None);
+            };
+            if store.get(RECENT, &key).await?.value.is_some() {
+                return Ok(None);
+            }
+        }
+        let header = &document.header;
+        let prefix = recent_prefix(&header.branch, Some(&header.document_type));
+        let mut after = None;
+        let time = loop {
+            let rows = store.scan(RECENT, &prefix, after.as_deref(), 512).await?;
+            let mut places = rows
+                .iter()
+                .filter_map(|row| placed(row.key.strip_prefix(&prefix)?));
+            if let Some((time, _)) = places.find(|(_, id)| *id == header.id) {
+                break Some(!time);
+            }
+            match rows.last() {
+                Some(last) => after = Some(last.key.clone()),
+                None => break None,
+            }
+        };
+        if let Some(view) = view {
+            view.changed = time.unwrap_or(view.changed);
+            return Ok(None);
+        }
+        // Without both, only the time of the author is left.
+        Ok(Some(Arrival(time.unwrap_or_else(|| modified(document)))))
+    }
+    /// Remove an entry of the last changes that its document does not have.
+    pub(crate) async fn forget_stray(&self, key: &str) -> Result<()> {
+        let name = recent_owner(key).storage_key();
+        for _ in 0..MAX_TRIES {
+            let revision = self.store().get(VIEW, &name).await?.revision;
+            if self.stray_page(RECENT, key, &Value::Null).await?.is_none() {
+                return Ok(());
+            }
+            let mut batch = Commit::default();
+            batch.guard(VIEW, &name, revision).forget(RECENT, key);
+            match self.store().commit(batch).await {
+                Err(e) if e.is_conflict() => {}
+                done => return Ok(done.map(drop)?),
+            }
+        }
+        Err(over_limit())
     }
 }

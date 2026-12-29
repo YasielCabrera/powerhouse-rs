@@ -3,10 +3,11 @@
 //! run together too, and a search still has them in the order of the page.
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use ph_reactor::{Filter, Reactor};
+use ph_reactor::{Action, Config, DocumentKey, Filter, Reactor};
 use ph_sdk::{Client, Subject};
 use ph_store::journal::{Contents, Delta, Journal, JournalStore, Loaded};
 use ph_sync::{Remote, Role, SyncManager};
+use serde_json::json;
 use std::{
     sync::{
         Arc,
@@ -87,6 +88,17 @@ async fn a_download_needs_few_writes() -> Result<()> {
     Ok(())
 }
 
+/// All sprints as a search gives them.
+async fn order(reactor: &Reactor) -> Result<Vec<DocumentKey>> {
+    let filter = Filter {
+        document_type: Some(ph_examples::SPRINT.into()),
+        ..Filter::default()
+    };
+    let view = reactor.local();
+    let (found, _) = view.find_after(&filter, None, 100, &|_| true).await?;
+    Ok(found.iter().map(|document| document.key()).collect())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_search_has_the_documents_of_a_page_in_their_order() -> Result<()> {
     let reactor = Reactor::builder(ph_examples::registry()?).build()?;
@@ -111,15 +123,43 @@ async fn a_search_has_the_documents_of_a_page_in_their_order() -> Result<()> {
     let remote = Remote::drive("laptop", &hub.document_id);
     let peer = server.peer(Subject::default());
     sync.sync(&remote, &peer, Duration::from_secs(20)).await?;
-    let filter = Filter {
-        document_type: Some(ph_examples::SPRINT.into()),
-        ..Filter::default()
-    };
-    for (name, reactor) in [("host", reactor), ("copy", copy)] {
-        let view = reactor.local();
-        let (found, _) = view.find_after(&filter, None, 100, &|_| true).await?;
-        let found: Vec<_> = found.iter().map(|document| document.key()).collect();
-        assert_eq!(found, made, "{name}");
-    }
+    assert_eq!(order(&reactor).await?, made);
+    assert_eq!(order(&copy).await?, made);
     Ok(())
+}
+
+/// The operations of a document can need several jobs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_with_several_jobs_keeps_its_place() -> Result<()> {
+    let reactor = Reactor::builder(ph_examples::registry()?).build()?;
+    let host: Client = reactor.clone().into();
+    let server = SyncManager::new(reactor.clone());
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let drive = host.drive(&hub);
+    let mut made = vec![];
+    for n in 0..4 {
+        let name = format!("Day {n}");
+        let key = drive.create(ph_examples::SPRINT, &name, None).await?.key();
+        if n % 2 == 0 {
+            let goal = |n| Action::new("SET_GOAL", json!({"goal": format!("Goal {n}")}));
+            let job = reactor.submit(&key, (0..20).map(goal).collect()).await?;
+            job.readable().await?.ensure_applied()?;
+        }
+        made.push(key);
+    }
+    made.reverse();
+
+    let config = Config {
+        max_actions: 8,
+        ..Config::default()
+    };
+    let copy = Reactor::builder(ph_examples::registry()?).config(config);
+    let copy = copy.build()?;
+    let sync = SyncManager::new(copy.clone());
+    let remote = Remote::drive("laptop", &hub.document_id);
+    let peer = server.peer(Subject::default());
+    sync.sync(&remote, &peer, Duration::from_secs(20)).await?;
+    assert_eq!(order(&reactor).await?, made);
+    assert_eq!(order(&copy).await?, made);
+    copy.check().await?.passed()
 }
