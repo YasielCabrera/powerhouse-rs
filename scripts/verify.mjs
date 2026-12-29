@@ -45,7 +45,7 @@ const names = [
 // changes.
 const parts = {
   core: ["rust", "hosts"],
-  rust: ["servers", "apps", "crates"],
+  rust: ["servers", "desktop-crates", "apps", "crates"],
   servers: ["ph-cli", "ph-switchboard"],
   worker: ["bundle", "adapters", "cell"],
   cell: ["cell-alone", "cell-native"],
@@ -162,20 +162,14 @@ const packed = profiles.has("bundle");
 const alone = profiles.has("cell-alone");
 const native = profiles.has("cell-native");
 const cell = alone || native;
-// Each part takes about as long as the others. `crates` needs none of the crates
-// in the other two, which need most of each other.
+// `desktop-crates` has all crates that need the library of `ph-switchboard`,
+// which takes longest to compile. A machine that also runs one of the first two
+// parts compiles it only once. No other part needs it.
 const rustParts = {
   "ph-cli": ["ph-cli"],
   "ph-switchboard": ["ph-switchboard"],
-  apps: [
-    "ph-desktop",
-    "ph-extensions",
-    "ph-privacy",
-    "ph-telemetry",
-    "ph-tracker",
-    "ph-window",
-    "ph-workflow",
-  ],
+  "desktop-crates": ["ph-desktop", "ph-tracker", "ph-window"],
+  apps: ["ph-extensions", "ph-privacy", "ph-telemetry", "ph-workflow"],
 };
 const rust = Object.keys(rustParts)
   .concat("crates")
