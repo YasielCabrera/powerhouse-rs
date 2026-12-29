@@ -23,7 +23,8 @@ type Key = (&'static str, String);
 #[derive(Clone)]
 struct Read {
     started: Arc<AtomicBool>,
-    answer: Shared<BoxFuture<'static, Result<Record>>>,
+    /// Shared, because the state of a document can be large.
+    answer: Shared<BoxFuture<'static, Result<Arc<Record>>>>,
 }
 impl Read {
     /// A read that starts when the one before it has ended.
@@ -38,7 +39,7 @@ impl Read {
                 let _ = before.answer.await;
             }
             starts.store(true, SeqCst);
-            read.await
+            read.await.map(Arc::new)
         };
         Self {
             started,
@@ -81,7 +82,7 @@ impl Reads {
         read: impl Future<Output = Result<Record>> + Send + 'static,
     ) -> Result<Record> {
         let key = (ns, key.to_owned());
-        let (_seat, answer) = {
+        let (seat, answer) = {
             let mut slots = self.slots();
             let slot = slots.entry(key.clone()).or_default();
             slot.callers += 1;
@@ -93,7 +94,10 @@ impl Reads {
             slot.last = Some(last);
             (Seat(self, key), answer)
         };
-        answer.await
+        let record = answer.await?;
+        // The last caller gets the record itself, and the others a copy.
+        drop(seat);
+        Ok(Arc::try_unwrap(record).unwrap_or_else(|record| Record::clone(&record)))
     }
 }
 

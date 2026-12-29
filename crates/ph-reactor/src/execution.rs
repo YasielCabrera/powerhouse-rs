@@ -1,11 +1,11 @@
 use crate::check::SavedRows;
 use crate::{
-    ACCOUNTS, ConsistencyToken, Document, DocumentKey, HEAD, History, Job, JobStatus, Outcome,
-    Projection, Reactor, ResultSet, Targets, admission::Input, links::Linked,
+    ACCOUNTS, ConsistencyToken, Document, DocumentKey, Edge, HEAD, History, Job, JobStatus,
+    Outcome, Projection, Reactor, ResultSet, Targets, admission::Input, links::Linked,
     members::OTHER_REFERENCES,
 };
 use anyhow::{Context, Result, bail, ensure};
-use ph_history::{DOCUMENT_DELETED, Evidence, Replay, SubjectBindings};
+use ph_history::{Contents, DOCUMENT_DELETED, Evidence, Replay, SubjectBindings};
 use ph_policy::{GROUP_DOCUMENT_TYPE, mentioned_group_ids, referenced_group_ids};
 use ph_store::{Append, Commit, Event as Stored, Stream};
 use ph_wire::Fault;
@@ -15,7 +15,10 @@ use ph_wire::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 pub(crate) const DISPATCH: &str = "reactor.dispatch";
 
@@ -418,32 +421,35 @@ impl Reactor {
         }
         Ok(true)
     }
-    /// The document of a head for these next rows: with the relationships that
-    /// they name, and with its nodes if a row can use them. `None` if only a
+    /// What the document of a head needs for these next rows: the relationships
+    /// that they name, and its nodes if a row can use them. `None` if only a
     /// complete replay gives the nodes the right place.
     async fn append_base(
         &self,
         head: &Head,
         actions: &[ph_wire::Action],
-    ) -> Result<Option<Document>> {
+    ) -> Result<Option<(Vec<Edge>, Option<Contents>)>> {
         if !head.document.fits(&self.registry()) {
             return Ok(None);
         }
-        let mut document = head.document.clone();
-        if actions.iter().any(|action| action.scope == GLOBAL)
-            && !self.fill(&mut document, head.links).await?
-        {
-            return Ok(None);
+        let mut contents = None;
+        if head.document.lacks_nodes() && actions.iter().any(|action| action.scope == GLOBAL) {
+            // Without its nodes, the state of a drive is small.
+            let mut document = head.document.clone();
+            if !self.fill(&mut document, head.links).await? {
+                return Ok(None);
+            }
+            contents = document.contents().cloned();
         }
-        document.relationships = self.named_edges(&document.key(), actions).await?;
-        Ok(Some(document))
+        let edges = self.named_edges(&head.document.key(), actions).await?;
+        Ok(Some((edges, contents)))
     }
 
     /// The new rows and their result.
     async fn evaluate_input(
         &self,
         input: &Input,
-        previous: Option<&Head>,
+        previous: Option<&Arc<Head>>,
         actions: &[ph_wire::Action],
         batch: &mut Commit,
     ) -> Result<Evaluated> {
@@ -461,7 +467,7 @@ impl Reactor {
             } else if let Some(groups) = self
                 .memberships_after(checkpoint, &head.document.state, actions, batch)
                 .await?
-                && let Some(document) = Box::pin(self.append_base(head, actions)).await?
+                && let Some((edges, contents)) = Box::pin(self.append_base(head, actions)).await?
             {
                 let registry = self.registry();
                 let options = self.config().replay;
@@ -469,21 +475,28 @@ impl Reactor {
                     bindings: input.bindings.clone(),
                     groups,
                 };
-                let (checkpoint, targets) = (checkpoint.clone(), head.targets.clone());
-                let suffix = actions.to_vec();
+                let (base, suffix) = (head.clone(), actions.to_vec());
                 if let Some(suffix) = self
                     .compute(move || {
                         let replay = Replay {
                             registry: &registry,
                             options,
                         };
-                        replay.append_new(&checkpoint, &document, &targets, &suffix, &evidence)
+                        let Some(checkpoint) = &base.checkpoint else {
+                            return Ok(None);
+                        };
+                        let mut document = base.document.clone();
+                        document.relationships.clone_from(&edges);
+                        if let Some(contents) = &contents {
+                            document.set_contents(contents.clone());
+                        }
+                        replay.append_new(checkpoint, document, &base.targets, &suffix, &evidence)
                     })
                     .await?
                 {
-                    let projection = suffix.projection;
+                    let mut projection = suffix.projection;
                     let head = Head {
-                        document: projection.document.without_links(),
+                        document: projection.document.take_without_links(),
                         links: head.links,
                         bindings: SubjectBindings::new(),
                         targets: projection.targets.clone(),
@@ -503,6 +516,7 @@ impl Reactor {
                 }
             }
         }
+        let previous = previous.map(Arc::as_ref);
         let mut log = self.log(key, previous).await?;
         let saved = SavedRows::read(&log);
         let history = &mut log.history;
@@ -667,6 +681,7 @@ impl Reactor {
                     model_version: None,
                     submitter: None,
                     arrived: None,
+                    head: None,
                 });
                 index
             });
@@ -811,7 +826,13 @@ impl Reactor {
             !self.store().is_purged(&key.document_id).await?,
             Fault::purged(&key.document_id)
         );
-        let (rev, previous) = self.head(key).await?;
+        let (rev, previous) = match &input.head {
+            Some((revision, head)) => (*revision, Some(head.clone())),
+            None => {
+                let (revision, head) = self.head(key).await?;
+                (revision, head.map(Arc::new))
+            }
+        };
         batch.guard(HEAD, key.storage_key(), rev);
         ensure!(
             input.creation.is_none() || previous.is_none(),
@@ -865,7 +886,7 @@ impl Reactor {
                 None => Err(missing.into()),
             };
         }
-        self.check_edit(&input.key, previous.as_ref(), &actions)
+        self.check_edit(&input.key, previous.as_deref(), &actions)
             .await?;
         let result = self.evaluate_input(input, previous.as_ref(), &actions, batch);
         let Evaluated {
@@ -875,8 +896,8 @@ impl Reactor {
             moved,
             appended,
         } = Box::pin(result).await?;
-        self.check_state(previous.as_ref(), &projection.document)?;
-        self.note_unnamed(input, previous.as_ref(), &head, &delta, batch)
+        self.check_state(previous.as_deref(), &head.document)?;
+        self.note_unnamed(input, previous.as_deref(), &head, &delta, batch)
             .await?;
         let mut touched = BTreeMap::new();
         for row in &delta.rows {
@@ -981,16 +1002,16 @@ impl Reactor {
             if appended {
                 self.append_links(&mut head, &links, batch)?;
             } else {
-                self.replace_links(previous.as_ref(), &mut head, links, batch)
+                self.replace_links(previous.as_deref(), &mut head, links, batch)
                     .await?;
             }
             self.0.contents.keep(&projection.document, head.links);
-            self.write_keyframes(previous.as_ref(), &head, touched.keys(), anchor, batch)
+            self.write_keyframes(previous.as_deref(), &head, touched.keys(), anchor, batch)
                 .await?;
             let new = by_id.values().copied();
             let new = new.filter(|op| delta.incoming.contains(&op.id));
             let client = input.source_peer.is_none();
-            self.claim_slug(key, previous.as_ref(), &head, new, client, batch)
+            self.claim_slug(key, previous.as_deref(), &head, new, client, batch)
                 .await?;
             if previous
                 .as_ref()
@@ -1002,7 +1023,7 @@ impl Reactor {
                 self.move_accounts(previous, &SubjectBindings::new(), batch)
                     .await?;
             }
-            Self::index_access(previous.as_ref(), &head, batch);
+            Self::index_access(previous.as_deref(), &head, batch);
             batch.put(HEAD, key.storage_key(), json!(head));
             if document_type == GROUP_DOCUMENT_TYPE && key.branch == "main" {
                 let changes = &projection.membership;
