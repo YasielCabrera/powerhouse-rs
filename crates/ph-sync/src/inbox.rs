@@ -875,10 +875,11 @@ impl SyncManager {
         let failures = match applied {
             Ok(failures) if !self.is_crowded(state, failures.len()) => failures,
             // The part stays. The next attempt skips what this one did.
-            other => {
-                let failed = other.and_then(|_| Err(self.crowds.refuse(state)));
-                return self.save_all(state, unsaved, failed).await;
+            Ok(_) => {
+                self.save_all(state, unsaved, Ok(())).await?;
+                return Err(self.crowds.refuse(state));
             }
+            Err(error) => return self.save_all(state, unsaved, Err(error)).await,
         };
         state.progress.processed = state.progress.processed.max(processed);
         state.parts = state.parts.saturating_sub(1);
@@ -895,7 +896,9 @@ impl SyncManager {
             self.quarantine(state, failure, &mut batch)?;
         }
         batch.delete(INBOX, stored);
-        self.save(state, batch).await
+        self.save(state, batch).await?;
+        self.crowds.forget(&state.storage_key());
+        Ok(())
     }
     /// Apply the documents of a part. Returns the ones that have to wait now.
     async fn apply_part(

@@ -68,6 +68,9 @@ pub(crate) struct Unsaved {
     parts: BTreeMap<String, Option<Value>>,
     bytes: usize,
     changed: bool,
+    /// A save failed, so the store does not have what the channel in memory
+    /// tells. Another save would store it without its rows.
+    lost: bool,
 }
 impl Unsaved {
     fn put(&mut self, key: String, rows: Option<&[Row]>) -> Result<()> {
@@ -87,7 +90,8 @@ impl Unsaved {
     }
     pub fn take(&mut self) -> Commit {
         let mut batch = Commit::default();
-        for (key, rows) in std::mem::take(self).parts {
+        (self.bytes, self.changed) = (0, false);
+        for (key, rows) in std::mem::take(&mut self.parts) {
             match rows {
                 Some(rows) => batch.put(QUARANTINE, key, rows),
                 None => batch.delete(QUARANTINE, key),
@@ -97,7 +101,17 @@ impl Unsaved {
     }
 }
 
-/// The channels of this process whose next part has no room, and when each of
+/// The next part of a channel has no room. Its channel has all changes of this
+/// attempt in the store.
+#[derive(Debug)]
+pub(crate) struct NoRoom;
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the channel has no room")
+    }
+}
+
+/// The channels of this process whose next part had no room, and when each of
 /// them found that out.
 #[derive(Clone, Default)]
 pub(crate) struct Crowds(Arc<Mutex<BTreeMap<String, Instant>>>);
@@ -114,7 +128,7 @@ impl Crowds {
             "too many received documents wait for a repair, so the channel takes no more operations"
         );
         self.channels().insert(ch.storage_key(), Instant::now());
-        Self::refusal()
+        Self::refusal().context(NoRoom)
     }
     pub fn refusal() -> anyhow::Error {
         Fault::SERVER_BUSY
@@ -123,10 +137,15 @@ impl Crowds {
             )
             .into()
     }
+    /// This stays until a part of the channel was applied. It does not end after
+    /// a time, because the stored part must stay too.
     pub fn has(&self, key: &str) -> bool {
-        let mut channels = self.channels();
-        channels.retain(|_, at| at.elapsed() < CROWDED);
-        channels.contains_key(key)
+        self.channels().contains_key(key)
+    }
+    /// Whether it is too early for the next attempt.
+    pub fn rests(&self, key: &str) -> bool {
+        let channels = self.channels();
+        channels.get(key).is_some_and(|at| at.elapsed() < CROWDED)
     }
     pub fn forget(&self, key: &str) {
         self.channels().remove(key);
@@ -512,24 +531,27 @@ impl SyncManager {
     }
     /// Save the channel with the changes of its waiting rows, also after a
     /// failure. Each of them is complete, and a crash before this repeats them.
+    /// Nothing follows a save that failed.
     pub(crate) async fn save_all<T>(
         &self,
         ch: &mut Channel,
         mut unsaved: Unsaved,
         done: Result<T>,
     ) -> Result<T> {
-        let saved = match unsaved.changed {
-            true => self.save(ch, unsaved.take()).await,
-            false => Ok(()),
-        };
-        let done = done?;
-        saved?;
-        Ok(done)
+        if unsaved.changed && !unsaved.lost {
+            self.save_now(ch, &mut unsaved).await?;
+        }
+        done
+    }
+    async fn save_now(&self, ch: &mut Channel, unsaved: &mut Unsaved) -> Result<()> {
+        let saved = self.save(ch, unsaved.take()).await;
+        unsaved.lost = saved.is_err();
+        saved
     }
     /// Only one commit for many documents, because each has the whole channel.
     async fn save_large(&self, ch: &mut Channel, unsaved: &mut Unsaved) -> Result<()> {
         match unsaved.is_large() {
-            true => self.save(ch, unsaved.take()).await,
+            true => self.save_now(ch, unsaved).await,
             false => Ok(()),
         }
     }

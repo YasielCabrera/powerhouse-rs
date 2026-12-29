@@ -52,6 +52,8 @@ pub struct Watched {
     /// The next commit that changes a record of this namespace succeeds, but
     /// its answer is lost.
     pub unanswered: Mutex<Option<&'static str>>,
+    /// The next commit that changes a record of this namespace writes nothing.
+    pub refused: Mutex<Option<&'static str>>,
     /// The next commit that adds events breaks the read of a head after it.
     pub cut: AtomicBool,
     broken: AtomicBool,
@@ -121,6 +123,7 @@ impl Watched {
             gate: Mutex::default(),
             silent: AtomicBool::new(false),
             unanswered: Mutex::new(None),
+            refused: Mutex::new(None),
             cut: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             page: AtomicU32::new(u32::MAX),
@@ -421,10 +424,14 @@ impl Store for Watched {
         let written = batch.changes.len() + batch.appends.len();
         let appends = !batch.appends.is_empty();
         let new = batch.appends.len() as u32;
-        let unanswered = self.unanswered.lock().unwrap().take_if(|namespace| {
+        let changes = |namespace: &mut &'static str| {
             let changes = &batch.changes;
             changes.iter().any(|change| change.0 == *namespace)
-        });
+        };
+        if self.refused.lock().unwrap().take_if(changes).is_some() {
+            return Err(StoreError::Unwritten("the connection ended".into()));
+        }
+        let unanswered = self.unanswered.lock().unwrap().take_if(changes);
         let receipt = self.inner().commit(batch).await?;
         if unanswered.is_some() {
             return Err(StoreError::Backend("the connection ended".into()));

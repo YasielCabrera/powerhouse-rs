@@ -8,6 +8,7 @@ use serde_json::json;
 use std::{
     collections::BTreeSet,
     sync::{Arc, atomic::Ordering::SeqCst},
+    time::Duration,
 };
 
 const NAME: &str = "laptop";
@@ -112,6 +113,12 @@ impl Server {
         let store = self.sync.reactor().store();
         let parts = store.scan("sync.quarantine", "", None, 9999).await?;
         Ok(parts.len())
+    }
+    /// The number of waiting documents that the record of the channel names.
+    async fn waiting(&self) -> Result<usize> {
+        let channel = self.sync.load(Role::Serve, NAME).await?;
+        let letters = channel.dead_letters.iter().map(|d| &d.document_id);
+        Ok(letters.collect::<BTreeSet<_>>().len())
     }
     async fn tasks(&self, document: &Edited) -> Result<Option<usize>> {
         let client: Client = self.sync.reactor().clone().into();
@@ -237,15 +244,14 @@ async fn a_channel_without_room_refuses_more_and_loses_nothing() -> Result<()> {
         // A client sends the operations again after this one.
         assert!(Fault::SERVER_BUSY.caused(&error), "{error:#}");
         assert_eq!(server.processed(NAME).await?, known);
-        let channel = server.sync.load(Role::Serve, NAME).await?;
-        let waiting: BTreeSet<_> = channel
-            .dead_letters
-            .iter()
-            .map(|d| &d.document_id)
-            .collect();
-        assert_eq!(waiting.len(), 2);
+        assert_eq!(server.waiting().await?, 2);
         anyhow::Ok(())
     };
+    refused(&mut server).await?;
+    // The channel tries it again, and still has no room.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    tokio::time::resume();
     refused(&mut server).await?;
     server.sync = limited(Server::start(&server.store, ph_examples::registry()?)?);
     server.sync.recover().await?;
@@ -268,5 +274,74 @@ async fn a_channel_without_room_refuses_more_and_loses_nothing() -> Result<()> {
         assert_eq!(server.tasks(document).await?, Some(1));
     }
     assert_eq!(server.parts().await?, 0);
+    Ok(())
+}
+
+/// Bring what the documents miss, and try the waiting ones again.
+async fn bring(server: &mut Server, documents: &[Edited]) -> Result<()> {
+    let touch = server.touch("other");
+    server.sync.touch(&Subject::default(), touch).await?;
+    assert!(server.push("other", beginnings(documents)).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_save_in_the_middle_of_a_repair_loses_nothing() -> Result<()> {
+    // A repair saves after 1024 parts.
+    let documents = documents(515).await?;
+    let mut server = Server::new(ph_examples::registry()?)?;
+    let touch = server.touch(NAME);
+    server.sync.touch(&Subject::default(), touch).await?;
+    for n in 0..2 {
+        assert!(server.push(NAME, edits(&documents, n)).await?);
+    }
+    bring(&mut server, &documents).await?;
+    *server.store.refused.lock().unwrap() = Some("sync.quarantine");
+    let repair = || server.sync.repair(Role::Serve, NAME, Repair::Rebuild);
+    assert!(repair().await.is_err());
+    assert_eq!(server.parts().await?, 2 * documents.len());
+    repair().await?;
+    assert_eq!(server.parts().await?, 0);
+    let channel = server.sync.load(Role::Serve, NAME).await?;
+    assert_eq!(channel.dead_letters, []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_save_of_a_channel_without_room_loses_nothing() -> Result<()> {
+    let documents = documents(5).await?;
+    let mut server = Server::new(ph_examples::registry()?)?;
+    server.sync = server.sync.with_max_waiting(3);
+    let touch = server.touch(NAME);
+    server.sync.touch(&Subject::default(), touch).await?;
+    assert!(server.push(NAME, edits(&documents[..3], 0)).await?);
+
+    // One document can go on, and two others have no room.
+    let mut page = beginnings(&documents[..1]);
+    page.extend(edits(&documents[3..], 0));
+    let refuse = |server: &Server| {
+        *server.store.refused.lock().unwrap() = Some("sync.quarantine");
+    };
+    refuse(&server);
+    assert!(server.push(NAME, page).await?);
+    let sync = Server::start(&server.store, ph_examples::registry()?)?;
+    server.sync = sync.with_max_waiting(3);
+    refuse(&server);
+    server.processed(NAME).await?;
+    assert_eq!(server.store.refused.lock().unwrap().take(), None);
+    assert_eq!((server.waiting().await?, server.parts().await?), (3, 3));
+    server.processed(NAME).await?;
+    assert_eq!((server.waiting().await?, server.parts().await?), (2, 2));
+
+    bring(&mut server, &documents[1..]).await?;
+    server
+        .sync
+        .repair(Role::Serve, NAME, Repair::Rebuild)
+        .await?;
+    server.processed(NAME).await?;
+    assert_eq!((server.waiting().await?, server.parts().await?), (0, 0));
+    for document in &documents {
+        assert_eq!(server.tasks(document).await?, Some(1));
+    }
     Ok(())
 }
