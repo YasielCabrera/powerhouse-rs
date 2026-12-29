@@ -1,7 +1,7 @@
 use crate::{
     CancellationToken, FactoryHost, Installation, Priority, Succession, Value,
     air::{Air, PATIENCE},
-    drives::{Pass, RUN, Sessions, known},
+    drives::{Pass, RUN, Sessions, known, lock},
     hold::{Hold, Rest},
     json,
     records::{Drive, Drives, new_run, prefix, put_drive},
@@ -13,7 +13,10 @@ use ph_rt::{
     duty::{Budget, Duty, Next},
     time::{Instant, SystemTime},
 };
-use ph_sdk::{DocumentKey, Reactor, reactor::PurgeRecord};
+use ph_sdk::{
+    DocumentKey, Reactor,
+    reactor::{PurgeRecord, StateReader},
+};
 use ph_store::{Commit, Event, StoreError};
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
@@ -184,6 +187,8 @@ pub struct Runner {
     behind: Arc<AtomicBool>,
     waits: Arc<Mutex<Option<Wait>>>,
     quiet: Arc<Mutex<Quiet>>,
+    /// Between two passes while more is left to deliver.
+    states: Arc<Mutex<Option<StateReader>>>,
     priority: Option<Priority>,
     pub(crate) installation: Option<Arc<dyn Installation>>,
     /// Another build has taken the place of this one in this process.
@@ -218,6 +223,7 @@ impl Runner {
             behind: Arc::new(true.into()),
             waits: Default::default(),
             quiet: Default::default(),
+            states: Default::default(),
             priority: None,
             installation: None,
             retired: Default::default(),
@@ -910,6 +916,7 @@ impl Runner {
         self.prepare().await
     }
     pub async fn catch_up(&self) -> Result<Checkpoint> {
+        let _states = self.reactor.keep_states();
         let head = self.reactor.store().head().await?;
         loop {
             self.step().await?;
@@ -1098,9 +1105,15 @@ impl Duty for Runner {
         self.processor.name()
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
+        let states = lock(&self.states).take();
+        let states = states.unwrap_or_else(|| self.reactor.keep_states());
         let (mut air, calls) = Air::new(Some(PATIENCE));
         let rounds = Box::pin(self.rounds(budget, &mut air));
         let next = calls.during(rounds).await;
+        // Without a budget, nobody knows when this server gets the next pass.
+        if matches!(next, Ok(Next::Now | Next::At(_))) && !budget.spent() {
+            *lock(&self.states) = Some(states);
+        }
         match &next {
             Err(error) => self
                 .waits_for_other(error)
@@ -1110,6 +1123,7 @@ impl Duty for Runner {
         }
     }
     async fn close(&self) -> Result<()> {
+        *lock(&self.states) = None;
         // The lease ends by itself if the store is closed already.
         if let Err(error) = self.end_rest().await {
             tracing::debug!(processor = self.name(), %error, "the lease ends later");
