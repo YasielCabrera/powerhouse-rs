@@ -23,8 +23,10 @@ sudo apt-get install -y cmake g++ make perl pkg-config
    <!-- install -->
 
 ```sh
-cargo install --locked --git https://github.com/YasielCabrera/powerhouse-rs --rev REVISION ph-cli ph-switchboard
+LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_MEMSTATUS=0 cargo install --locked --git https://github.com/YasielCabrera/powerhouse-rs --rev REVISION ph-cli ph-switchboard
 ```
+
+   The variable builds SQLite without its count of the used memory, so that many reads at the same time do not wait for each other. The repository sets it in `.cargo/config.toml`, which `cargo install --git` does not read. In PowerShell, run `$env:LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"` first, and then the command from `cargo` on.
 
 3. Create a project and test it:
 

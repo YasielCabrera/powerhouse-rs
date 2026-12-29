@@ -7,3 +7,6 @@ rustflags = ["-C", "link-arg=/STACK:8388608"]
 # parts comes close to that. This is for programs that Cargo starts.
 [env]
 RUST_MIN_STACK = "8388608"
+# SQLite counts its memory behind one lock for the whole process, and nobody
+# reads the count. Connections that read at the same time wait for that lock.
+LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0"
