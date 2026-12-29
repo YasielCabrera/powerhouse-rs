@@ -314,14 +314,30 @@ await renown(async (url, _address, token, { first, second }) => {
   const swept = check("Uploads that end in the middle", short, async (host) => {
     const client = new Client(host.server, token);
     const half = new Large(20);
-    const begin = async () => {
+    const attempt = async () => {
       const id = await client.reserve(half.size, half.hash);
       const sent = client.put(id, half.size);
-      sent.on("error", () => {});
+      let [over, status] = [false];
+      sent.on("response", ({ statusCode }) => {
+        [over, status] = [true, statusCode];
+      });
+      // Without an answer if the server closed the connection first.
+      sent.on("error", () => (over = true));
       for await (const block of half.blocks(5)) sent.write(block);
-      await until("the bytes in the bucket", () =>
-        host.server.bucket.writing(),
+      await until(
+        "the bytes in the bucket",
+        () => over || host.server.bucket.writing(),
       );
+      if (!over) return sent;
+      if (status) assert.equal(status, 507);
+      sent.destroy();
+    };
+    // A lost upload gives its room back only after its bytes left the bucket,
+    // so the next one can come too early.
+    const begin = async () => {
+      let sent;
+      const begins = async () => (sent = await attempt());
+      await until("the room for an upload", begins);
       return sent;
     };
     // The client leaves, and the Worker in front tells the object.
