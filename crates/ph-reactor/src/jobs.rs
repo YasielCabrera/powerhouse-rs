@@ -331,6 +331,8 @@ pub(crate) enum Turn {
     Asks,
     /// The engine of the first job's model has no place for it now.
     Crowded,
+    /// Somebody runs this job now, and the first job has to wait for its end.
+    Held(String),
     /// The first job has many actions, and has to wait for one of the places
     /// for such jobs.
     Large,
@@ -1101,6 +1103,12 @@ impl Reactor {
                     drop(large.take());
                     large = answers.wait_for_engine(&self.0.scheduler.large).await?;
                 }
+                // Other documents use the executor and these places meanwhile.
+                Ok(Turn::Held(job)) => {
+                    (place, large) = (None, None);
+                    answers.leave_engine();
+                    self.0.scheduler.job_ended(&job).await;
+                }
                 Ok(Turn::Later(delay)) => return Ok((count, Some(delay))),
                 Ok(Turn::Done) => {
                     answers.clear();
@@ -1162,14 +1170,17 @@ impl Reactor {
         let input = input.ok_or_else(raced)?;
         // A prerequisite wakes this job at commit and holds its own gate
         // until readers were notified. Pass that gate first, so subscribers
-        // see dependent changes in order. Never do this while holding a gate:
-        // jobs share them, and two jobs could wait for each other.
+        // see dependent changes in order.
         for parent in &input.parents {
-            drop(self.0.scheduler.job(parent).await);
+            if self.0.scheduler.job(parent).is_none() {
+                return Ok(Turn::Held(parent.clone()));
+            }
         }
         // The same job can be first on multiple queues. Recovery and
         // normal workers must avoid reducing it concurrently in one host.
-        let _job = self.0.scheduler.job(&id).await;
+        let Some(_job) = self.0.scheduler.job(&id) else {
+            return Ok(Turn::Held(id));
+        };
         let (revision, job) = self.record::<Job>(JOB, &id).await?;
         let job = job.ok_or_else(raced)?;
         if job.status.finished() {
