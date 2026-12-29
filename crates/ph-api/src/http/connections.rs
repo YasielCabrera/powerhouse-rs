@@ -4,7 +4,7 @@
 //! progress keep theirs. Streams last for as long as the client likes, so
 //! they cannot take the last places. A client that does not take its answer
 //! loses its place too.
-use super::{sending::LEAST, *};
+use super::*;
 use axum::body::{Body, HttpBody};
 use hyper::{
     body::{Frame, Incoming, SizeHint},
@@ -28,6 +28,11 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
 };
 use tower::ServiceExt;
+
+/// A client loses its connection if it takes less than this in the time for it.
+/// The system can report free room in steps of more than a megabyte, so a slow
+/// client seems to take nothing between two of them.
+const LEAST: usize = 250_000;
 
 /// Connections without a request, ordered by when they started to wait.
 #[derive(Default)]

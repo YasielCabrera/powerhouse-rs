@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 pub const PIECE: usize = 64 * 1024;
 /// A client that does not take [`LEAST`] bytes in this time gets no more.
 pub(super) const STALLED: Duration = Duration::from_secs(60);
-pub(super) const LEAST: usize = 1_000_000;
+const LEAST: usize = 1_000_000;
 
 enum State {
     Open(Box<Sending>),
