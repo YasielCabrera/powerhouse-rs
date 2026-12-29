@@ -89,8 +89,9 @@ enum Stop {
     Fuel(ModelError),
     /// The model refused the action.
     Refusal(ModelError),
-    /// The memory or a message was too large.
-    Full(ModelError),
+    /// The memory or a message was too large, or the host cannot read the
+    /// answer. A change has more levels than its state.
+    Unfit(ModelError),
     /// Another limit, or a fault of the guest.
     Host(ModelError),
 }
@@ -105,7 +106,7 @@ impl From<ModelError> for Stop {
 impl From<Stop> for ModelError {
     fn from(stop: Stop) -> Self {
         match stop {
-            Stop::Fuel(error) | Stop::Refusal(error) | Stop::Full(error) | Stop::Host(error) => {
+            Stop::Fuel(error) | Stop::Refusal(error) | Stop::Unfit(error) | Stop::Host(error) => {
                 error
             }
         }
@@ -551,7 +552,7 @@ impl Guest {
         let most = self.options.max_frame_bytes;
         let edit = match self.ask(&mut own, "chain", &request, fuel, most) {
             Ok((edit, _)) => serde_json::from_value::<Edit>(edit).ok()?,
-            Err(Stop::Full(_)) => return None,
+            Err(Stop::Unfit(_)) => return None,
             // The code of the package ran, and would do the same again.
             Err(stop) => return Some(Err(stop.into())),
         };
@@ -585,7 +586,7 @@ impl Guest {
         most: usize,
     ) -> std::result::Result<(Value, Cost), Stop> {
         if request.len() > most {
-            return Err(Stop::Full(too_large("a call", request.len(), most)));
+            return Err(Stop::Unfit(too_large("a call", request.len(), most)));
         }
         let Running {
             store,
@@ -607,7 +608,7 @@ impl Guest {
             let error = trap(&self.options, error);
             match code {
                 Some(TrapCode::OutOfFuel) => Stop::Fuel(error),
-                Some(TrapCode::GrowthOperationLimited) => Stop::Full(error),
+                Some(TrapCode::GrowthOperationLimited) => Stop::Unfit(error),
                 _ => Stop::Host(error),
             }
         };
@@ -619,7 +620,7 @@ impl Guest {
             .map_err(fault)?;
         let len = run.call(&mut *store, ()).map_err(trap)? as usize;
         if len > most {
-            return Err(Stop::Full(too_large("an answer", len, most)));
+            return Err(Stop::Unfit(too_large("an answer", len, most)));
         }
         let start = output.call(&mut *store, ()).map_err(trap)? as usize;
         let end = start
@@ -629,7 +630,8 @@ impl Guest {
             .data(&*store)
             .get(start..end)
             .ok_or_else(|| fault("invalid output buffer"))?;
-        let mut packet: Value = serde_json::from_slice(bytes).map_err(fault)?;
+        let mut packet: Value =
+            serde_json::from_slice(bytes).map_err(|error| Stop::Unfit(fault(error)))?;
         let value = packet.get_mut("value").map(Value::take);
         match (value, packet.get("error")) {
             (Some(value), None) if !value.is_null() => {
