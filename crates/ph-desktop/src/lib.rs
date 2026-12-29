@@ -346,7 +346,8 @@ impl Desktop {
     }
     /// Replace the entire Connect shell with an application-owned native UI.
     /// The same service owns SQLite, saved navigation, network retries and
-    /// clean shutdown. Startup runs on Tokio before the first egui frame.
+    /// clean shutdown. Startup runs on Tokio while the system makes the window,
+    /// which stays hidden until the first egui frame.
     /// If the profile already has a window, this shows it and returns.
     pub fn run_window(
         mut self,
@@ -384,31 +385,22 @@ impl Desktop {
             .worker_threads(3)
             .enable_all()
             .build()?;
-        let (workspace, initial) = rt.block_on(async {
-            let mut ws = Workspace::open(self.runtime.open().await?).await?;
+        let (runtime, renown) = (self.runtime, self.renown);
+        let opening = Opening(rt.spawn(async move {
+            let mut ws = Workspace::open(runtime.open().await?).await?;
             ws.accounts = accounts;
-            ws.portal.address = self.renown;
-            let start = async {
-                #[cfg(feature = "embedded")]
-                if let Some(services) = self.services {
-                    ws.host.configure = Some(services);
-                    ws.mount_services().await?;
-                }
-                if self.demo {
-                    ws.demo().await?;
-                }
-                prepare(&mut ws).await?;
-                session::Start::read(&ws).await
-            }
-            .await;
-            match start {
-                Ok(view) => Ok((ws, view)),
-                Err(e) => {
+            ws.portal.address = renown;
+            match session::Listed::read(&ws).await {
+                Ok(listed) => Ok((ws, listed)),
+                Err(error) => {
                     let _ = ws.close().await;
-                    Err(e)
+                    Err(error)
                 }
             }
-        })?;
+        }));
+        // GTK needs to know before the window whether a package has an editor.
+        #[cfg(all(feature = "webview", target_os = "linux"))]
+        let opened = rt.block_on(opening.end())?;
         let viewport = egui::ViewportBuilder::default()
             .with_inner_size(self.initial_size)
             .with_min_inner_size(self.min_size)
@@ -433,13 +425,17 @@ impl Desktop {
             ..Default::default()
         };
         #[cfg(all(feature = "webview", target_os = "linux"))]
-        let native = match web::linux_options(native, &workspace.runtime.manager) {
+        let native = match web::linux_options(native, &opened.0.runtime.manager) {
             Ok(options) => options,
             Err(error) => {
-                let _ = rt.block_on(workspace.close());
+                let _ = rt.block_on(opened.0.close());
                 return Err(error);
             }
         };
+        #[cfg(all(feature = "webview", target_os = "linux"))]
+        let opening = Opening(rt.spawn(async { Ok(opened) }));
+        let mut opening = Some(opening);
+        let mut failed = None;
         let mut actor = None;
         let closed = CancellationToken::new();
         let result = eframe::run_native(
@@ -447,6 +443,37 @@ impl Desktop {
             native,
             Box::new(|cc| {
                 theme::configure(&cc.egui_ctx);
+                let started = rt.block_on(async {
+                    let opening = opening.take().context("the window came twice")?;
+                    let (mut ws, listed) = opening.end().await?;
+                    let start = async {
+                        #[cfg(feature = "embedded")]
+                        if let Some(services) = self.services {
+                            ws.host.configure = Some(services);
+                            ws.mount_services().await?;
+                        }
+                        if self.demo {
+                            ws.demo().await?;
+                        }
+                        prepare(&mut ws).await?;
+                        listed.start(&ws).await
+                    }
+                    .await;
+                    match start {
+                        Ok(initial) => Ok((ws, initial)),
+                        Err(error) => {
+                            let _ = ws.close().await;
+                            Err(error)
+                        }
+                    }
+                });
+                let (workspace, initial) = match started {
+                    Ok(started) => started,
+                    Err(error) => {
+                        failed = Some(error);
+                        return Err("the start failed".into());
+                    }
+                };
                 initial.look().apply(&cc.egui_ctx);
                 rt.spawn(close_on_request(cc.egui_ctx.clone(), closed.clone()));
                 let (mut session, task) =
@@ -472,6 +499,12 @@ impl Desktop {
                 create(cc, session).map_err(Into::into)
             }),
         );
+        // Nobody waited for the store if the system made no window.
+        if let Some(opening) = opening
+            && let Ok((workspace, _)) = rt.block_on(opening.end())
+        {
+            let _ = rt.block_on(workspace.close());
+        }
         closed.cancel();
         instance.close();
         let mut commands = None;
@@ -494,6 +527,9 @@ impl Desktop {
         // A thread that waits for a name server or a file cannot be stopped.
         rt.shutdown_timeout(Duration::from_millis(200));
         drop(instance);
+        if let Some(error) = failed {
+            return Err(error);
+        }
         cleared?;
         // The person asked for a new start, also after a store that was lost.
         if start::reload(&opened)? {
@@ -501,6 +537,14 @@ impl Desktop {
         }
         ended?;
         result.map_err(|e| anyhow::anyhow!("desktop event loop: {e}"))
+    }
+}
+
+/// The store opens while the main thread makes the window.
+struct Opening(tokio::task::JoinHandle<Result<(Workspace, session::Listed)>>);
+impl Opening {
+    async fn end(self) -> Result<(Workspace, session::Listed)> {
+        self.0.await?
     }
 }
 

@@ -496,6 +496,15 @@ impl View {
         &self,
         keys: &[DocumentKey],
     ) -> Result<Vec<(DocumentKey, Arc<BTreeSet<String>>)>> {
+        let found = self.accesses(keys).await?;
+        let found = found.into_iter().map(|(key, _, scopes)| (key, scopes));
+        Ok(found.collect())
+    }
+    /// Like `scopes_of`, with the records that decided.
+    pub(crate) async fn accesses(
+        &self,
+        keys: &[DocumentKey],
+    ) -> Result<Vec<(DocumentKey, Access, Arc<BTreeSet<String>>)>> {
         let keys = keys.iter().filter(|key| self.permitted(&key.document_id));
         let keys: BTreeMap<_, _> = keys.map(|key| (key.storage_key(), key)).collect();
         let names: Vec<_> = keys.keys().map(String::as_str).collect();
@@ -528,7 +537,7 @@ impl View {
                 }
             };
             if !scopes.is_empty() {
-                result.push((key.clone(), scopes));
+                result.push((key.clone(), access, scopes));
             }
         }
         Ok(result)

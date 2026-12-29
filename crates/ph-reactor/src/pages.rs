@@ -7,14 +7,20 @@ use crate::{
     view::pause,
 };
 use anyhow::{Context, Result, ensure};
+use ph_drive::Child;
 use ph_history::EdgeChange;
-use ph_wire::{Fault, Weight};
+use ph_policy::referenced_group_ids;
+use ph_wire::{AUTH, Fault, Weight};
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How many rows a host with little memory reads at once. Only their text tells
 /// how large they are.
 pub(crate) const STEP: usize = 4;
+
+/// How many small records one step of a list reads.
+const LISTED: u32 = 512;
 
 /// How full one page is on a host with [`Config::page_weight`].
 ///
@@ -83,6 +89,34 @@ enum Wanted<'a> {
     },
     /// The members of a collection, each one once, of this type.
     Children(Option<&'a str>),
+}
+
+/// What a list shows of a document, and what places it in a drive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    /// Its names, its type and its deletion.
+    pub child: Child,
+    /// None after the deletion.
+    pub shown: Option<Shown>,
+    /// The groups that its policy names. None if the reader may not see them.
+    pub groups: Option<Vec<String>>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub created_at_utc_iso: String,
+    pub last_modified_at_utc_iso: String,
+    /// The revision of the policy, if the reader may see it.
+    pub policy: Option<u32>,
+}
+impl From<Summary> for Shown {
+    fn from(summary: Summary) -> Self {
+        Self {
+            policy: summary.revision.get(AUTH).copied(),
+            created_at_utc_iso: summary.created_at_utc_iso,
+            last_modified_at_utc_iso: summary.last_modified_at_utc_iso,
+        }
+    }
 }
 
 /// The relationships of a document that a page can have.
@@ -294,6 +328,129 @@ impl View {
             }
         }
         self.permit(branch, found).await
+    }
+    /// Every document of a branch that the reader may see, also the deleted
+    /// ones, one after the other in no special order. It reads three small
+    /// records of each one and not the document. One that changes meanwhile can
+    /// be missing or older.
+    pub async fn list_all(&self, branch: &str, mut each: impl FnMut(Listed)) -> Result<()> {
+        self.reactor.verify_profile().await?;
+        let mut shown = self.all_shown(branch).await?;
+        let mut missing = BTreeMap::new();
+        let take = |mut one: Listed| {
+            if one.child.deleted.is_some() {
+                return each(one);
+            }
+            one.shown = shown.remove(&one.id).map(|shown| Shown {
+                policy: shown.policy.filter(|_| one.groups.is_some()),
+                ..shown
+            });
+            if one.shown.is_some() {
+                each(one);
+            } else {
+                missing.insert(one.id.clone(), one);
+            }
+        };
+        self.all_children(branch, take).await?;
+        if !missing.is_empty() {
+            let ids: Vec<_> = missing.keys().cloned().collect();
+            for summary in self.summaries_of(branch, &ids).await? {
+                if let Some(mut one) = missing.remove(&summary.id) {
+                    one.shown = Some(summary.into());
+                    each(one);
+                }
+            }
+        }
+        // One that is still without its times was deleted a moment ago.
+        Ok(())
+    }
+    /// The times of the documents that are not deleted, by their IDs. The
+    /// caller decides who may see them.
+    async fn all_shown(&self, branch: &str) -> Result<BTreeMap<String, Shown>> {
+        let store = self.reactor.store();
+        let (mut shown, mut after) = (BTreeMap::new(), None::<String>);
+        let prefix = recent_prefix(branch, None);
+        loop {
+            let rows = store.scan(RECENT, &prefix, after.as_deref(), LISTED);
+            let rows = rows.await?;
+            let done = rows.len() < LISTED as usize;
+            after = rows.last().map(|row| row.key.clone());
+            // An earlier version can still write a row without a summary.
+            let rows = rows.into_iter();
+            let rows = rows.filter_map(|row| serde_json::from_value::<Summary>(row.value).ok());
+            shown.extend(rows.map(|summary| (summary.id.clone(), Shown::from(summary))));
+            if done {
+                return Ok(shown);
+            }
+            pause().await;
+        }
+    }
+    /// The documents that the reader may see, without their times.
+    async fn all_children(&self, branch: &str, mut each: impl FnMut(Listed)) -> Result<()> {
+        let store = self.reactor.store();
+        let mut after = None::<String>;
+        let prefix = DocumentKey::new("", branch).storage_key();
+        loop {
+            let rows = store.scan(CARD, &prefix, after.as_deref(), LISTED).await?;
+            let done = rows.len() < LISTED as usize;
+            after = rows.last().map(|row| row.key.clone());
+            let mut children = BTreeMap::new();
+            for row in rows {
+                // A card can wait for its document.
+                if let Some(child) = serde_json::from_value::<Card>(row.value)?.child {
+                    children.insert(row.key, child);
+                }
+            }
+            let keys = children
+                .keys()
+                .map(|name| DocumentKey::from_storage_key(name));
+            let keys = keys.collect::<Result<Vec<_>>>()?;
+            for (key, access, scopes) in self.accesses(&keys).await? {
+                let Some(child) = children.remove(&key.storage_key()) else {
+                    continue;
+                };
+                let auth =
+                    Some(&access.auth).filter(|auth| scopes.contains(AUTH) && !auth.is_null());
+                each(Listed {
+                    id: key.document_id,
+                    child,
+                    shown: None,
+                    groups: auth.map(referenced_group_ids),
+                });
+            }
+            if done {
+                return Ok(());
+            }
+            pause().await;
+        }
+    }
+    /// The documents with these IDs as `outline` gives them, one after the
+    /// other in no special order. One that is deleted is left out.
+    pub async fn outlines(
+        &self,
+        ids: &[String],
+        branch: &str,
+        mut each: impl FnMut(Document),
+    ) -> Result<()> {
+        let keys: Vec<_> = ids.iter().map(|id| DocumentKey::new(id, branch)).collect();
+        for keys in keys.chunks(64) {
+            self.reactor.verify_profile().await?;
+            let names: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            let mut views = self.reactor.found::<Value>(VIEW, &names).await?;
+            // After the content, so that it never shows what its reader lost.
+            for (key, scopes) in self.scopes_of(keys).await? {
+                let Some((_, view)) = views.remove(&key.storage_key()) else {
+                    continue;
+                };
+                let view = Published::parse(view)?;
+                if view.document.ready() && !view.document.deleted() {
+                    let read = Self::filtered(view, &scopes, None);
+                    read.into_iter().for_each(|(document, _)| each(document));
+                }
+            }
+        }
+        Ok(())
     }
     /// Leave out what the reader may not see.
     async fn permit(&self, branch: &str, summaries: Vec<Summary>) -> Result<Vec<Summary>> {

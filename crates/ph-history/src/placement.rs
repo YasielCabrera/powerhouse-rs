@@ -142,6 +142,21 @@ pub struct DriveLayout {
 
 impl DriveLayout {
     pub fn read(doc: &Document) -> Result<Self> {
+        let links = doc.relationships.iter().cloned();
+        Self::with_links(doc, doc.folders.clone(), links)
+    }
+    /// Like `read`, but the document loses its links. A large drive has many,
+    /// and a copy of them needs as much memory as the drive itself.
+    pub fn take(doc: &mut Document) -> Result<Self> {
+        let tree = std::mem::take(&mut doc.folders);
+        let links = std::mem::take(&mut doc.relationships);
+        Self::with_links(doc, tree, links)
+    }
+    fn with_links(
+        doc: &Document,
+        mut tree: drive::Tree,
+        links: impl IntoIterator<Item = Edge>,
+    ) -> Result<Self> {
         let global = doc.state.get(GLOBAL);
         let inline = global.filter(|_| !doc.is_apart());
         let mut layout = Self::from_parts(doc.key(), &doc.header.document_type, inline)?;
@@ -150,22 +165,25 @@ impl DriveLayout {
             let nodes = nodes.map(|node| record(&doc.header.id, node));
             layout = layout.with_records(nodes.collect::<Result<Vec<_>>>()?);
         }
-        layout.tree = doc.folders.clone();
-        let placed: BTreeSet<_> = doc.folders.files();
-        for edge in &doc.relationships {
+        let mut without_row = vec![];
+        let placed = tree.files();
+        for edge in links {
             if edges(&layout.model).contains(&edge.relationship_type.as_str()) {
                 if !placed.contains(edge.target_id.as_str()) {
                     // An earlier version stored only the relationship.
                     let input = json!({"targetId":edge.target_id,
                         "relationshipType":edge.relationship_type,"metadata":edge.metadata});
-                    let at = parse_millis(&edge.created_at)?;
-                    layout.complete = false;
-                    layout.tree.push(at, "ADD_RELATIONSHIP", input);
+                    without_row.push((parse_millis(&edge.created_at)?, input));
                 }
                 let links = layout.links.entry(edge.target_id.clone());
-                links.or_insert_with(|| edge.clone());
+                links.or_insert(edge);
             }
         }
+        layout.complete = without_row.is_empty();
+        for (at, input) in without_row {
+            tree.push(at, "ADD_RELATIONSHIP", input);
+        }
+        layout.tree = tree;
         layout.folders = layout.listing(&BTreeMap::new())?;
         Ok(layout)
     }

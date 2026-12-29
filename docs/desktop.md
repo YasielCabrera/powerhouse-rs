@@ -755,6 +755,7 @@ The app stays small for these reasons. Keep them in mind when you write an edito
 
 - **It draws only when something changed.** An exchange with a server that brings nothing new does not wake the window. Do not call `request_repaint` in each frame. Linux has an exception: the web view of an editor of a package gets its turns from the window. While it is open, the window also draws without a change: up to 60 times a second while the page works, and less often while it is quiet. The first key, click or scroll after a pause can wait up to 100 ms. The same is true for `ph-window` there.
 - **It draws only what a person sees,** and an edit reads only the changed document again. The tree of the open drive stays in memory, so a new folder or a move in a drive of 10,000 documents reads as much as in a small one. A drive of the type `powerhouse/document-drive` keeps its tree in its state, so each change of such a drive reads all of it again.
+- **A start reads only the open document and the drives,** for their pictures and the tree of the open one. For all other documents the lists need only three small records of each document: its times, its names and who may read it. The length of a history makes no difference. The system makes the window at the same time, except on Linux in an app with the web view. [A test](../crates/ph-desktop/src/catalog.rs) counts these reads.
 - **The Node process of a JavaScript package** starts only when a profile has such a package. It ends after a minute without a call, and the next call starts it again, which takes a part of a second. The new process accepts only the files that the app started with, so restart the app after an update of a package. To keep the process, set `idle` to `None` in the `runtime.loader.node` of your `Desktop`.
 - **The web view of a React editor** exists only while its document is open. An app without such an editor never starts a web engine.
 - **The fonts of the computer** are read only for a writing system that Inter does not have.
@@ -772,15 +773,17 @@ On Windows 11 (build 26300) with an Intel Core i7-1165G7, its built-in graphics 
 | Memory after the start | 51.5 MB (51.4 to 51.7) |
 | Processor during a minute without input | 0.36 % of a core (0.31 to 0.49) |
 | Frames during that minute | 0 |
-| Start with a drive of 10,000 documents | 3.6 s (3.5 to 3.8) |
-| Memory with this drive | 79.7 MB (79.4 to 83.2) |
-| Memory at the end of a scroll through it | 84.7 MB (84.4 to 88.8) |
-| Memory 10 seconds later | 81.2 MB (80.6 to 85.3) |
+| Start with a drive of 10,000 documents | 1.3 s (1.2 to 1.4) |
+| Memory with this drive | 97.2 MB (95.2 to 97.6) |
+| Memory at the end of a scroll through it | 89.8 MB (87.8 to 90.2) |
+| Memory 10 seconds later | 89.1 MB (83.5 to 89.7) |
 | Frame during this scroll | 1.5 ms |
 | Slowest 5% of these frames | 2.4 ms (2.4 to 2.5) |
 | Start with a document of 20,000 operations | 287 ms (286 to 298) |
 | First page of its revision history | 57 ms (52 to 63) |
 | Memory with this page open | 54.4 MB (54.2 to 63.9) |
+
+The start with the large drive and the three values of its memory are from 2026-12-29, after a start began to read [only small records](../crates/ph-desktop/src/catalog.rs) of the documents. The version before it needed 4.1 s (3.7 to 7.9) on the same data, and on the same day 92.4 MB, 84.9 MB and 80.0 MB. Both versions hold about 21 MB of data. The rest of the difference is free space that Windows keeps between the blocks of the heap.
 
 Windows counts the time of a processor in steps of 15.6 ms, so its value without input is rough. A count of the processor cycles gave 0.2 %. About half of it is a thread of the graphics driver, which wakes about 70 times a second. The other half is the app, which looks four times a second whether another start of the same profile wants its window.
 
