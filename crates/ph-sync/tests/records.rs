@@ -2,9 +2,11 @@
 use crate::watched::{Pause, Watched};
 use anyhow::{Context, Result};
 use ph_reactor::{MemoryStore, Store};
-use ph_sdk::{Action, Client, DocumentKey, Propagation, Reactor, Subject};
+use ph_sdk::{AUTH, Action, Client, DocumentKey, Propagation, Reactor, Relationship, Subject};
 use ph_store::Commit;
-use ph_sync::{Envelope, LocalPeer, Page, Poll, Remote, Role, Silence, SyncManager, Touch, Transport};
+use ph_sync::{
+    Envelope, LocalPeer, Page, Poll, Remote, Role, Silence, SyncManager, Touch, Transport,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -1111,5 +1113,92 @@ async fn the_store_never_lacks_many_confirmations() -> Result<()> {
         assert_eq!(waiting as u64, 12 - step);
         assert_eq!(restart(&store, &server)?.totals().await?.pending, stored);
     }
+    Ok(())
+}
+
+/// A server that saw all events asks for the documents that changed. One that
+/// has just started asks for all of them.
+#[tokio::test]
+async fn a_look_at_the_changed_documents_finds_what_a_look_at_all_finds() -> Result<()> {
+    let (mut few, mut all) = (0, 0);
+    for seed in 1..=4_u64 {
+        let mut state = seed * 0x9E37_79B9;
+        let mut next = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        let (watched, host, server, drive, file) = counted().await?;
+        let store: Arc<dyn Store> = watched.clone();
+        // In half of the runs, another server edits the same documents.
+        watched.shares.store(seed % 2 == 0, SeqCst);
+        let colleague = match seed % 2 {
+            0 => node(store.clone())?.0,
+            _ => host.clone(),
+        };
+        let guarded = add(&host, &drive, "Guarded").await?;
+        let grant = |id: &str, principal: Value, can: &str| {
+            json!({"id":id,"effect":"allow","description":"","principal":principal,
+                "capability":{"can":can}})
+        };
+        let owner = grant("owner", json!({"address":"0xdef"}), "execute");
+        let init = json!({"version":1,"grants":[owner]});
+        let init = Action::scoped(AUTH, "INITIALIZE_AUTH", init);
+        host.apply(&guarded, init).await?;
+        let (mut readable, mut linked) = (false, false);
+        let elsewhere = host.create_named(ph_examples::SPRINT, "Apart").await?.key();
+        let server = server.with_page_size(8);
+        // Each of the two has its own copy of the channel.
+        let mut one = Laptop::open(&server, &drive).await?;
+        let mut files = vec![file];
+        for step in 0..60 {
+            match next(12) {
+                0 => files.push(add(&host, &drive, &format!("File {step}")).await?),
+                1 if files.len() > 2 => {
+                    let file = files.remove(next(files.len()));
+                    host.delete(&file, Propagation::Orphan).await?;
+                    host.reactor().purge(&file.document_id).await?;
+                }
+                2 => edit(&host, &elsewhere, 1).await?,
+                3 | 4 => {
+                    let copy = MemoryStore::default();
+                    copy.restore(store.export().await?).await?;
+                    let copy = Watched::new(Arc::new(copy));
+                    let copied: Arc<dyn Store> = copy.clone();
+                    let fresh = restart(&copied, &server)?.with_page_size(8);
+                    let mut other = one.clone();
+                    watched.take_selected();
+                    while one.poll(&server).await? {}
+                    while other.poll(&fresh).await? {}
+                    assert_eq!(one.places, other.places, "seed {seed}, step {step}");
+                    few += watched.take_selected();
+                    all += copy.take_selected();
+                }
+                5 | 6 => {
+                    let edge = Relationship::new(&drive, &elsewhere.document_id, "child");
+                    match linked {
+                        true => host.unlink(&edge).await?,
+                        false => host.link(&edge).await?,
+                    };
+                    linked = !linked;
+                }
+                7 => {
+                    let all = grant("all", json!({"anyone":true}), "read");
+                    let action = match readable {
+                        true => Action::scoped(AUTH, "REMOVE_GRANT", json!({"id":"all"})),
+                        false => Action::scoped(AUTH, "SET_GRANT", json!({ "grant": all })),
+                    };
+                    host.apply(&guarded, action).await?;
+                    readable = !readable;
+                }
+                8 => edit(&host, &guarded, 1).await?,
+                9 => edit(&colleague, &files[next(files.len())], 1).await?,
+                _ => edit(&host, &files[next(files.len())], 1 + next(3)).await?,
+            }
+        }
+        assert!(one.places.len() > 40);
+    }
+    assert!(few < all, "{few} of {all}");
     Ok(())
 }

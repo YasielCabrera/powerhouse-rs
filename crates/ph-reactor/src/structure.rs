@@ -134,15 +134,21 @@ impl Reactor {
         let changed = seen.documents.since(since.through);
         seen.epoch != since.epoch || changed.is_none_or(|mut ids| ids.any(has))
     }
-    /// Whether one of these documents has an event after this position, which is
-    /// before the look. It knows the events up to the last look.
-    pub fn edited(&self, looked: Looked, since: u64, has: impl Fn(&str) -> bool) -> bool {
+    /// Those of these documents that have an event after this position, which is
+    /// before the look. It knows the events up to the last look. `None` if it
+    /// does not know all of them.
+    pub fn edited(
+        &self,
+        looked: Looked,
+        since: u64,
+        has: impl Fn(&str) -> bool,
+    ) -> Option<Vec<String>> {
         let seen = self.seen();
         if seen.epoch != looked.epoch {
-            return true;
+            return None;
         }
-        let edited = seen.edits.since(since);
-        edited.is_none_or(|mut ids| ids.any(has))
+        let edited = seen.edits.since(since)?;
+        Some(edited.filter(|id| has(id)).map(str::to_owned).collect())
     }
     /// Forget what the log told, because the store can have another one now.
     pub fn look_again(&self) {
