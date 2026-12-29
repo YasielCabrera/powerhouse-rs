@@ -657,6 +657,7 @@ The metrics that OTLP export sends have the names, units and labels of the TypeS
 | `reactor.host.eventloop.delay.p50`, `.p95`, `.p99` and `.max` | Rust has no event loop |
 
 - `http.server.request.duration` exists only in Rust.
+- `remote.name` of `reactor.sync.dead_letters.added` is `client` for each channel that a client opened. TypeScript has the name there, which the client chooses.
 - `reactor.catchup.settle_lag` counts the operations in the store that readers do not see yet. In TypeScript it counts those that a database transaction still holds back.
 - The documents and their links are one read model, with the name `document-view`. Each processor is a `consumer` of its own, where TypeScript has one for all of them.
 - `pool` is always `host`.

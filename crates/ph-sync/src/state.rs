@@ -536,9 +536,13 @@ impl SyncManager {
             }
         };
         if self.reactor.config().observer.is_some() {
+            // A client chooses its name, and a metric keeps each label.
+            let remote = match state.role {
+                Role::Request => &state.name,
+                Role::Serve => "client",
+            };
             for letter in &state.dead_letters {
                 if !state.tracked_letters.contains(&letter.job_id) {
-                    let remote = &state.name;
                     self.reactor
                         .observe(ph_reactor::Observation::DeadLetter { remote });
                 }

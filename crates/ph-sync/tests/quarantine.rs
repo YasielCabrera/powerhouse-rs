@@ -1688,3 +1688,38 @@ async fn a_client_takes_few_letters_of_a_server_and_saves_them_once() -> Result<
     assert!(!state.contains("document 100"));
     Ok(())
 }
+
+/// The remotes of the dead letters that a metric counts.
+#[derive(Debug, Default)]
+struct Labels(std::sync::Mutex<Vec<String>>);
+impl ph_reactor::Observer for Labels {
+    fn record(&self, event: ph_reactor::Observation<'_>) {
+        if let ph_reactor::Observation::DeadLetter { remote } = event {
+            self.0.lock().unwrap().push(remote.into());
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_names_of_clients_are_no_labels_of_a_metric() -> Result<()> {
+    let labels = Arc::new(Labels::default());
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(ph_examples::drive()?)?;
+    let config = ph_reactor::Config {
+        observer: Some(labels.clone()),
+        ..Default::default()
+    };
+    let reactor = Reactor::builder(registry).config(config).build()?;
+    let (host, server) = (Client::from(reactor.clone()), SyncManager::new(reactor));
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let (client, sync) = app()?;
+    let remote = |n| Remote::drive(&format!("name {n}"), &hub.document_id);
+    sync.sync(&remote(0), &peer(&server), TIME).await?;
+    // The server cannot open it, so each channel gets a dead letter.
+    add(&client, &hub, ph_examples::SPRINT, "Unknown").await?;
+    for n in 0..20 {
+        sync.sync(&remote(n), &peer(&server), TIME).await?;
+    }
+    assert_eq!(*labels.0.lock().unwrap(), vec!["client"; 20]);
+    Ok(())
+}
