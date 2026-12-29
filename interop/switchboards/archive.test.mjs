@@ -13,6 +13,30 @@ const read = (data) =>
     .split("\n")
     .slice(0, -1)
     .map((line) => JSON.parse(line));
+const PURGED = "the purge of a document during the export";
+/** The lines of an archive, with a pause after each block. Another test can
+ * erase a document of this server meanwhile. The export then has to start again. */
+async function archive(server, pause = 0) {
+  const purges = () => (server.server?.log() ?? "").split(PURGED).length;
+  for (let tries = 1; ; tries++) {
+    const before = purges();
+    try {
+      const answer = await server.fetch(ROUTE);
+      if (answer.status !== 200)
+        throw Error(`${answer.status} ${await answer.text()}`);
+      const blocks = [];
+      for await (const block of answer.body) {
+        blocks.push(block);
+        await delay(pause);
+      }
+      return read(Buffer.concat(blocks));
+    } catch (error) {
+      // An answer that has begun can only break off. The log has the reason.
+      const purged = error.message.includes(PURGED) || purges() > before;
+      if (!purged || tries === 10) throw error;
+    }
+  }
+}
 
 export const tests = [
   [
@@ -37,9 +61,7 @@ export const tests = [
       assert.equal(head.status, 200);
       assert.equal(head.headers.get("content-type"), "application/gzip");
       assert.equal(head.headers.get("cache-control"), "no-store");
-      const [first, ...rest] = read(
-        Buffer.from(await (await server.fetch(ROUTE)).arrayBuffer()),
-      );
+      const [first, ...rest] = await archive(server);
       assert.equal(first.format, "powerhouse-store");
       const { end } = rest.pop();
       assert.equal(rest.filter(({ event }) => event).length, end.events);
@@ -72,17 +94,11 @@ export const tests = [
       try {
         await Promise.race([until("some edits", enough(10)), writing]);
         const before = new Map([...accepted].map(([id, n]) => [id, [...n]]));
-        const answer = await server.fetch(ROUTE);
-        const blocks = [];
-        for await (const block of answer.body) {
-          blocks.push(block);
-          await delay(20);
-        }
+        const lines = await archive(server, 20);
         const more = Math.max(...[...accepted.values()].map((n) => n.length));
         await Promise.race([until("more edits", enough(more + 2)), writing]);
         over = true;
         await writing;
-        const lines = read(Buffer.concat(blocks));
         const events = lines.flatMap(({ event }) => event ?? []);
         const { end } = lines.at(-1);
         assert(events.every(({ ordinal }) => ordinal <= end.head));
