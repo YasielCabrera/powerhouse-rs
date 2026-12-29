@@ -81,15 +81,16 @@ pub fn header_did(key: &Value) -> Option<String> {
     ))
 }
 
+/// The two forms of an identifier in a condition, as in TypeScript. A peer writes
+/// the text, so this only looks at the letters: to decode a long key is slow.
 fn literal(value: &str) -> bool {
-    (value.len() == 42
-        && value
-            .get(0..2)
-            .is_some_and(|s| s.eq_ignore_ascii_case("0x"))
-        && value[2..].bytes().all(|c| c.is_ascii_hexdigit()))
-        || value
-            .strip_prefix("did:key:z")
-            .is_some_and(|s| !s.is_empty() && bs58::decode(s).into_vec().is_ok())
+    let address = |s: &str| s.len() == 40 && s.bytes().all(|c| c.is_ascii_hexdigit());
+    let base58 = |c: u8| c.is_ascii_alphanumeric() && !b"0IOl".contains(&c);
+    let key = |s: &str| !s.is_empty() && s.bytes().all(base58);
+    let prefixed = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"));
+    prefixed.is_some_and(address) || value.strip_prefix("did:key:z").is_some_and(key)
 }
 fn operands(v: &Value, out: &mut Vec<String>) {
     match v {
@@ -376,5 +377,54 @@ impl Privacy {
             "peerManifests":peers,"permissions":permissions,
             "notCovered":NOT_COVERED}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// `/^0x[0-9a-f]{40}$/i` and `/^did:key:z[1-9A-HJ-NP-Za-km-z]+$/`.
+    #[test]
+    fn a_literal_has_the_form_of_the_typescript_expressions() {
+        for letter in (0..=0x17f).filter_map(char::from_u32) {
+            let hex = letter.is_ascii_hexdigit();
+            for prefix in ["0x", "0X"] {
+                let address = format!("{prefix}{}{letter}", "0".repeat(39));
+                assert_eq!(literal(&address), hex, "{address}");
+            }
+            let base58 = matches!(letter,
+                '1'..='9' | 'A'..='H' | 'J'..='N' | 'P'..='Z' | 'a'..='k' | 'm'..='z');
+            for key in [format!("{letter}"), format!("Dn{letter}ae")] {
+                let key = format!("did:key:z{key}");
+                assert_eq!(literal(&key), base58, "{key}");
+            }
+        }
+        let zeros = |count| format!("0x{}", "0".repeat(count));
+        for other in [
+            "",
+            "did:key:z",
+            "DID:KEY:zDn",
+            " did:key:zDn",
+            "did:key:zDn\n",
+            &zeros(39),
+            &zeros(41),
+            &format!("{}\n", zeros(40)),
+        ] {
+            assert!(!literal(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_literal_needs_no_time() {
+        let long = format!("did:key:z{}", "z".repeat(4 << 20));
+        let wrong = format!("{long}0");
+        let condition = json!({"eq": [{"lit": long}, {"lit": wrong}]});
+        let began = Instant::now();
+        let mut found = vec![];
+        operands(&condition, &mut found);
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert_eq!(found, [long]);
     }
 }
