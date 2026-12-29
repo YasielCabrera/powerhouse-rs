@@ -382,7 +382,7 @@ A server ends a subscription for a reason that it tells. `subscribe` of `ph_remo
 | `UNAUTHENTICATED` with the HTTP status 401 | The token had already ended when the subscription started | Subscribe with a new token |
 | `TRUST_UNAVAILABLE` | The server cannot check the token now | Keep the token, and subscribe again later |
 | `SUBSCRIPTION_LAGGED` | The client took its changes slower than they came, and more than 1,024 waited | Subscribe again |
-| `connection-limit` | The connection was open for as long as `server.limits.connectionSeconds` allows | Subscribe again at once |
+| `connection-limit` | The connection was open for as long as `server.limits.connectionSeconds` allows | Subscribe again at once. If it was open for less than 30 seconds, wait first |
 | `shutdown` or `SERVER_SHUTDOWN` | The server stops | Subscribe again after a pause |
 | None, or another error | The connection was lost. A client that takes nothing for 10 seconds, or does not answer a ping for 12, also loses it | Subscribe again after a pause |
 
