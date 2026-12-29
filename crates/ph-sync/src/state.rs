@@ -3,6 +3,7 @@ use crate::{
     drives::DRIVES,
     erasures::Erasing,
     inbox::Stored,
+    older_copy::OlderCopy,
     quarantine::{Quarantine, Rejection},
     queue::{Pointer, Queue},
     retention::{SWEEP, removed_key},
@@ -212,6 +213,9 @@ pub struct Channel {
     pub(crate) created: BTreeSet<String>,
     #[serde(default)]
     pub(crate) source: Option<String>,
+    /// The server went on with an older copy of its data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) older_copy: Option<OlderCopy>,
     /// The end of the log when the client registered. What it sent before that
     /// came through a channel that is gone, and the client can have lost it.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -253,6 +257,9 @@ pub struct ChannelInfo {
     pub held: usize,
     pub failed: usize,
     pub peer_manifest_revision: Option<String>,
+    /// What is wrong with the whole channel, and what to do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 impl Channel {
     pub fn transport_id(&self) -> &str {
@@ -315,6 +322,7 @@ impl Channel {
             held: self.held(),
             failed: self.dead_letters.len(),
             peer_manifest_revision: self.peer.as_ref().map(|m| m.revision.clone()),
+            notice: self.notice().map(Into::into),
         }
     }
     pub(crate) fn new(role: Role, t: &Touch, owner: Subject) -> Result<Self> {
@@ -381,6 +389,7 @@ impl Channel {
             was_held: BTreeSet::new(),
             created: BTreeSet::new(),
             source: None,
+            older_copy: None,
             opened_at: 0,
             listed: false,
             revision: 0,

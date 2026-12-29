@@ -30,6 +30,8 @@ pub struct Totals {
     pub pending: usize,
     pub holds: usize,
     pub dead_letters: usize,
+    /// The channels with a [notice](Channel::notice).
+    pub notices: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +40,7 @@ struct Numbers {
     pending: usize,
     holds: usize,
     dead_letters: usize,
+    has_notice: bool,
 }
 impl Numbers {
     fn of(channel: &Channel) -> Self {
@@ -47,6 +50,7 @@ impl Numbers {
             pending: info.pending,
             holds: info.held,
             dead_letters: info.failed,
+            has_notice: info.notice.is_some(),
         }
     }
 }
@@ -104,13 +108,16 @@ impl State {
             totals.pending += one.pending;
             totals.holds += one.holds;
             totals.dead_letters += one.dead_letters;
+            totals.notices += usize::from(one.has_notice);
         }
         totals
     }
     /// The keys of the channels with the largest problems, then the others.
     fn first(&self, limit: usize) -> Vec<String> {
         let mut keys: Vec<_> = self.channels.iter().collect();
-        keys.sort_by_key(|(_, one)| Reverse((one.dead_letters, one.holds, one.pending)));
+        keys.sort_by_key(|(_, one)| {
+            Reverse((one.dead_letters, one.holds, one.has_notice, one.pending))
+        });
         let keys = keys.into_iter().take(limit);
         keys.map(|(key, _)| key.clone()).collect()
     }
@@ -233,6 +240,7 @@ mod tests {
             pending: 0,
             holds,
             dead_letters: 0,
+            has_notice: false,
         }
     }
 
@@ -255,6 +263,14 @@ mod tests {
         state.change("other", Some(numbers(5)));
         assert_eq!(state.totals().holds, 7);
         assert_eq!(state.first(9), ["other", "changed"]);
+
+        // Work that waits is normal, and a notice is not.
+        let (mut noticed, mut waits) = (numbers(0), numbers(0));
+        (noticed.has_notice, waits.pending) = (true, 9);
+        state.change("noticed", Some(noticed));
+        state.change("waits", Some(waits));
+        assert_eq!(state.first(3), ["other", "changed", "noticed"]);
+        assert_eq!(state.totals().notices, 1);
     }
 
     #[tokio::test]

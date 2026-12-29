@@ -11,6 +11,7 @@ mod intake;
 pub use intake::{Intake, Place, Rows};
 mod local;
 mod moves;
+mod older_copy;
 pub use local::{LocalChannel, LocalMessage};
 pub use moves::{Peers, door};
 mod outbox;

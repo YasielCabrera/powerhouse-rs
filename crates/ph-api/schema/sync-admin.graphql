@@ -17,6 +17,12 @@ type Mutation {
   """
   syncResetChannel(remoteName: String!): Boolean!
   """
+  Ends the notice OlderCopyError for each client of this drive, or for all
+  clients of the server without a driveId. Sends nothing again. Returns how many
+  clients had it. Call it after the repair, or to go on without the lost edits.
+  """
+  syncAcceptOlderCopy(driveId: String): Int!
+  """
   Ends the connection that the MCP tool addRemoteDrive made for this drive, also
   after a restart. The drive and its documents stay on both servers. The tool can
   connect the drive again.

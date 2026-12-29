@@ -22,6 +22,21 @@ pub struct Manifest {
     /// one server can differ. A TypeScript peer ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_request_bytes: Option<usize>,
+    /// What a client knows of its channel, in a touch. Like the next one, it is
+    /// not part of the revision, and a TypeScript peer ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions: Option<Positions>,
+    /// The server has an older copy of its data than the client knows, in the
+    /// answer to a touch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub older_copy: bool,
+}
+/// The last position that a client received, and the last one that the server
+/// confirmed to it.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Positions {
+    pub received: u64,
+    pub confirmed: u64,
 }
 
 impl Manifest {
@@ -31,6 +46,8 @@ impl Manifest {
             sequence,
             app_key,
             max_request_bytes: None,
+            positions: None,
+            older_copy: false,
             revision: String::new(),
             protocols: Supports::from([
                 ("base-reducer".into(), vec![3]),

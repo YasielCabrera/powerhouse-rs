@@ -27,6 +27,10 @@ impl Subgraph for SyncAdmin {
             return Ok(json!(true));
         }
         let sync = &self.host.sync;
+        if request.field == "syncAcceptOlderCopy" {
+            let drive = args.get("driveId").and_then(Value::as_str);
+            return Ok(json!(sync.settle_older_copies(drive).await?));
+        }
         let channels = sync.states().await?;
         let channel = report::select(&channels, text(args, "remoteName")?)?;
         let repair = match request.field.as_str() {

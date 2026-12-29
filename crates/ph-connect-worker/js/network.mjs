@@ -16,6 +16,13 @@ const empty = () => ({
   pushFailureCount: 0,
   receivingPages: false,
   requiresAuth: false,
+  lastError: null,
+});
+// An exchange can succeed although the whole channel has a problem, for example
+// a server with an older copy of its data.
+const reached = (result) => ({
+  state: result?.notice ? "error" : "connected",
+  lastError: result?.notice ?? null,
 });
 // Without the time at which the peer sent it, which is new in each exchange.
 const manifestOf = ({ peer }) => JSON.stringify(peer?.manifest ?? null);
@@ -27,6 +34,7 @@ const shown = ({ state, ...entry }) =>
     state.failureCount,
     state.requiresAuth,
     state.pushBlocked,
+    state.lastError,
     !state.lastSuccessUtcMs,
     manifestOf(entry),
   ]);
@@ -539,7 +547,7 @@ export class Network {
         while (result?.paused) {
           await this.advance(entry);
           Object.assign(state, {
-            state: "connected",
+            ...reached(result),
             lastSuccessUtcMs: Date.now(),
             failureCount: 0,
             requiresAuth: false,
@@ -561,7 +569,7 @@ export class Network {
           await this.files.exchange(entry, !!token);
         }
         Object.assign(state, {
-          state: "connected",
+          ...reached(result),
           lastSuccessUtcMs: Date.now(),
           failureCount: 0,
           requiresAuth: false,
@@ -599,6 +607,7 @@ export class Network {
         const known = state.requiresAuth;
         Object.assign(state, {
           state: refuses(error) ? "error" : "disconnected",
+          lastError: null,
           lastFailureUtcMs: Date.now(),
           failureCount: state.failureCount + 1,
           requiresAuth: needsAccount(error),

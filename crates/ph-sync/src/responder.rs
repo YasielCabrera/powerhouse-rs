@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use ph_reactor::Subject;
 use ph_rt::async_trait;
 use ph_store::Commit;
-use ph_wire::Fault;
+use ph_wire::{Fault, Positions};
 use serde_json::json;
 use std::{borrow::Cow, sync::Arc};
 
@@ -96,7 +96,8 @@ impl SyncManager {
             }
         }
     }
-    async fn touch_once(&self, subject: &Subject, input: Touch) -> Result<Touched> {
+    async fn touch_once(&self, subject: &Subject, mut input: Touch) -> Result<Touched> {
+        let known = input.manifest.as_mut().and_then(|m| m.positions.take());
         let _guard = self.lock(&Role::Serve.key(&input.id)).await;
         let requested = Channel::new(Role::Serve, &input, subject.clone())?;
         let (revision, mut existing) = self.maybe(Role::Serve, &input.id).await?;
@@ -112,11 +113,20 @@ impl SyncManager {
             );
         }
         let mut channel = match existing {
-            Some(channel) => channel,
+            Some(mut channel) => {
+                if let Some(known) = known {
+                    channel.compare(known);
+                    channel.hear_end();
+                }
+                channel
+            }
             None => {
                 let mut channel = requested;
                 self.clear_rest(&channel.storage_key(), revision).await?;
                 channel.opened_at = self.reactor.store().head().await?;
+                if let Some(known) = known {
+                    channel.begin(known);
+                }
                 channel
             }
         };
@@ -129,6 +139,7 @@ impl SyncManager {
             ack_ordinal: channel.progress.processed,
             manifest: Some(ph_wire::Manifest {
                 max_request_bytes: self.max_request,
+                older_copy: channel.notice().is_some(),
                 ..self.manifest().clone()
             }),
         })
@@ -216,6 +227,9 @@ impl SyncManager {
             // announcement that was too old to replace the held one is current.
             return Ok(result);
         }
+        if channel.has_untold_end() {
+            result.peer_manifest_revision = None;
+        }
         let mut before = channel.lasting();
         let mut later = false;
         if input.outbox_latest > channel.progress.emitted {
@@ -225,6 +239,14 @@ impl SyncManager {
                 sent = channel.progress.emitted,
                 "the client knows later positions than this server, so it gets everything again"
             );
+            let is_news = channel.compare(Positions {
+                received: input.outbox_latest,
+                confirmed: 0,
+            });
+            if is_news {
+                // The client touches the channel again and hears of it.
+                result.peer_manifest_revision = None;
+            }
             channel.restart(input.outbox_latest);
         } else {
             later = channel.can_ack_later(input.outbox_ack);

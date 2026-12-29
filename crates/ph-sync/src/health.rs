@@ -1,5 +1,5 @@
 //! How the exchanges with each remote went since this process started.
-use crate::{Role, SyncManager};
+use crate::{Exchange, Role, SyncManager};
 use std::sync::MutexGuard;
 
 /// Times are in milliseconds since 1970.
@@ -9,7 +9,8 @@ pub struct Health {
     pub failures: u64,
     pub last_success_at: Option<i64>,
     pub last_failure_at: Option<i64>,
-    /// Without credentials and values of documents.
+    /// Without credentials and values of documents. Without a failure, it is
+    /// about the whole channel, see [`crate::Channel::notice`].
     pub last_error: Option<String>,
     /// The peer refused the user of the last exchange.
     pub requires_auth: bool,
@@ -24,7 +25,7 @@ pub fn connection(role: Role, exchanged: bool, health: Option<&Health>) -> &'sta
         (Role::Serve, _) if exchanged => "connected",
         (Role::Serve, _) => "connecting",
         (Role::Request, None) => "disconnected",
-        (Role::Request, Some(h)) if h.failures > 0 => "error",
+        (Role::Request, Some(h)) if h.failures > 0 || h.last_error.is_some() => "error",
         (Role::Request, Some(h)) if h.last_success_at.is_some() => "connected",
         (Role::Request, Some(_)) => "connecting",
     }
@@ -65,13 +66,14 @@ pub(crate) struct Observed<'a> {
     ended: bool,
 }
 impl Observed<'_> {
-    pub fn end<T>(mut self, result: &anyhow::Result<T>) {
+    pub fn end(mut self, result: &anyhow::Result<Exchange>) {
         match result {
-            Ok(_) => self.record(|health| {
+            Ok(exchange) => self.record(|health| {
                 *health = Health {
                     last_success_at: now(),
                     last_failure_at: health.last_failure_at,
                     push_failures: health.push_failures,
+                    last_error: exchange.notice.clone(),
                     ..Health::default()
                 }
             }),

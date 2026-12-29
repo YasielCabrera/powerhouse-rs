@@ -1023,7 +1023,10 @@ impl SyncManager {
         error: &anyhow::Error,
     ) -> Result<()> {
         let letter = letter(rows, error)?;
-        if rows.iter().any(|r| r.operation.action.kind == ph_reactor::PURGE_ACTION) {
+        if rows
+            .iter()
+            .any(|r| r.operation.action.kind == ph_reactor::PURGE_ACTION)
+        {
             // A confirmation of later rows must not count for the marker.
             ch.add_marker_refusal(letter.document_id.clone())?;
             let error_type = MARKER_REFUSED.into();

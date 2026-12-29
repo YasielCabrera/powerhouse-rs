@@ -1581,6 +1581,7 @@ A [Worker](worker.md#logs-metrics-traces-and-error-reports) has no other address
 | `powerhouse_db_pool_size`, `powerhouse_db_pool_idle`, `powerhouse_db_pool_waiting` | Database connections, and requests that wait for one |
 | `powerhouse_log_head`, `powerhouse_processor_lag` | Last stored operation, and how far the slowest processor is behind it. With more than 256 records of processors, one for each drive and processor, the lag can be a minute old. `/operations` always reads it |
 | `powerhouse_sync_holds` | Operations that a channel holds back |
+| `powerhouse_sync_older_copies` | Channels on which one side has [an older copy of its data](#a-server-with-an-older-copy-of-its-data) |
 | `powerhouse_workflow_runs_total` | Runs that ended or paused, with the labels `status` and `trigger` |
 | `powerhouse_workflow_runs_in_flight`, `powerhouse_workflow_runs_waiting`, `powerhouse_workflow_runs_suspended` | Runs that work, that wait for a free place, and that wait for an answer or a time. Only with workflows |
 | `powerhouse_memory_used_bytes` | Memory in use by the Rust code, without SQLite. The process has more, because [the allocator keeps free blocks](#what-holds-memory). An application that embeds the server gets it when it declares `ph_switchboard::Memory` as its global allocator |
@@ -1642,7 +1643,7 @@ Set `node.strictModels` to true to refuse a start with a missing model or with s
 A background task that fails starts again after a delay of up to 26 seconds. This covers each peer in `peers`, the privacy workflow and the removal of old attachments. The reason is in three places:
 
 - **The log** has a line `restarting worker` with the name of the task, which is the ID of the peer, and `error`.
-- **`/operations`** has at most 100 channels, those with the most rejected and held operations first, and the numbers of all channels in `channelTotals`. It also has `lastFailure` and `lastFailureAt` for each task under `workers`. The admin console shows them too. They stay after the task recovers.
+- **`/operations`** has at most 100 channels, those with the most rejected and held operations first, then those with a `notice`, and the numbers of all channels in `channelTotals`. It also has `lastFailure` and `lastFailureAt` for each task under `workers`. The admin console shows them too. They stay after the task recovers.
 - **The inspector** has the state of each connection. It needs [an account in `authorization.admins`](#who-can-use-the-inspector).
 
 ```graphql
@@ -1653,10 +1654,10 @@ query { inspection { remotes { remoteName connection { stalenessMs snapshot } } 
 | --- | --- |
 | `connecting` | No exchange has ended since this server started |
 | `connected` | The last exchange succeeded |
-| `error` | The last exchange failed. `failureCount` counts the failures since the last success, `lastFailureUtcMs` has the time and `lastError` the reason. `requiresAuth` is true when the peer refused the user of this server |
+| `error` | The last exchange failed. `failureCount` counts the failures since the last success, `lastFailureUtcMs` has the time and `lastError` the reason. `requiresAuth` is true when the peer refused the user of this server. With `failureCount` 0, the exchanges succeed, but one side has [an older copy of its data](#a-server-with-an-older-copy-of-its-data) |
 | `disconnected` | The channel is stored, but the server has no such peer in its settings now |
 
-These states are for channels that this server opened. A channel that a client opened here is `connected` after its first request. The counts start again with the process.
+These states are for channels that this server opened. A channel that a client opened here is `connected` after its first request, or `error` after this server went back to an older copy. The counts start again with the process.
 
 The server replaces passwords, tokens, the query of a URL and the values that a parser or a reducer refused with `…`. It recognizes them by their usual forms. A package that puts a secret into the text of its own error can still expose it. A reason has at most about 500 characters.
 
@@ -1719,9 +1720,9 @@ mutation { requestErasure(ids: ["<id>"]) { requestId status } }
 
 - **Nobody can read the document or its history after the first step of the purge.** The server then deletes the operations in transactions of 500, so that a long history does not hold up other work. If the server ends in the middle, it goes on with the operations that are left.
 - **A purge also removes the permission record on every server that follows it and trusts its key for erasures.**
-- **The apps of people follow the erasures of the servers that they connect to**, without a list of keys: [Connect](connect.md#when-a-server-erases-a-document), the desktop app and `ph-rs sync`. They take an erasure only for a document that this server shares with them. They list at most 100 dead letters with the ones for refused erasures, and count further refused erasures, which `ph-rs channels` shows as `progress.unlistedRefusals`. `ph-rs sync` also deletes the files of the document from the data directory. It leaves the files in a bucket, because other servers can use them. With `--switchboard-config` it works for a server, so it follows only `authorization.purgeAuthorities` and keeps the files.
+- **The apps of people follow the erasures of the servers that they connect to**, without a list of keys: [Connect](connect.md#when-a-server-erases-a-document), the desktop app and `ph-rs sync`. They take an erasure only for a document that this server shares with them. They list at most 100 dead letters with the ones for refused erasures, and only count each further refusal of an erasure. `ph-rs channels` shows this number as `progress.unlistedRefusals`. `ph-rs sync` also deletes the files of the document from the data directory. It leaves the files in a bucket, because other servers can use them. With `--switchboard-config` it works for a server, so it follows only `authorization.purgeAuthorities` and keeps the files.
 - **Nobody can download the files of the document any more**, if no other document uses them. A Worker deletes their bytes at once. A native server keeps the bytes until [`attachments.unusedDays`](#remove-unused-attachments) removes them, so set this option if an erasure must include the files.
-- **A peer that refused an erasure keeps the document.** The inspector shows `MARKER_REFUSED` for it on both sides. If the server did not trust the key, add it to `authorization.purgeAuthorities` there and restart. Its clients then offer the erasure again at the next exchange, and the dead letters go away. If several servers share the store, or for a client without that offer, request the erasure again at the server that refused it.
+- **A peer that refused an erasure keeps the document.** The inspector shows `MARKER_REFUSED` for it on both sides. This dead letter stays also if the user loses the access to the document, so this user can see its ID and that the server still has it. If the server did not trust the key, add it to `authorization.purgeAuthorities` there and restart. **The new key also counts for the erasures of the past:** the clients offer all refused ones that it signed again at the next exchange, and the server erases these documents. So look at the `MARKER_REFUSED` letters before you add a key. If the server refused the request itself, for example because the user has no access to the document, only the client has the letter. After the user has access again, the reset of the channel at the client offers the erasure again. If several servers share the store, or for a client without that offer, request the erasure again at the server that refused it.
 - **Backups are your task.** The server cannot remove a document from a backup of the database, a snapshot of the disk or a recovery of the platform. For a [Worker](worker.md#analytics-privacy-and-the-ai-gateway), the platform can take the database back to any moment of the last 30 days. The field `recoverableUntil` has the time after which no such copy is left. It is `null` until all documents of the request are purged, and always on a native server.
 
 #### Which peers still have the data
@@ -1779,7 +1780,8 @@ mutation { syncRequeueDeadLetter(remoteName: "office", id: "<id>") }
 | --- | --- |
 | `syncRequeueDeadLetter` | Applies the waiting operations in their original order, then the later ones. Fails with the reason when the document still cannot be applied, and keeps all of them. |
 | `syncClearDeadLetter` | **Drops** the operations that the dead letter counts and continues with the later ones of the document. This server never gets the dropped operations from this channel. If they create the document, its later operations cannot be applied either, and a dead letter returns with the next edit. |
-| `syncResetChannel` | Tries every waiting document again and sends all documents to the peer again. The peer skips what it has. A channel lists at most 100 dead letters, and 100 more for [signers that nobody can check](#an-outage-of-the-sign-in-service). More documents can wait, and a reset lists the next ones. |
+| `syncResetChannel` | Tries every waiting document again and sends all documents to the peer again. The peer skips what it has. A channel lists at most 100 dead letters, and 100 more for [signers that nobody can check](#an-outage-of-the-sign-in-service). More documents can wait, and a reset lists the next ones. It also offers the erasures again that the peer refused. On a server, it also ends the notice about [an older copy](#a-server-with-an-older-copy-of-its-data). |
+| `syncAcceptOlderCopy` | Ends the notices about [an older copy](#a-server-with-an-older-copy-of-its-data) for all clients of a drive or of the server. Sends nothing again. |
 
 **When 10,000 documents of one client channel wait on the server, the channel has no room for more.** It then applies no operations until there is room:
 
@@ -1896,11 +1898,48 @@ A store of a TypeScript server first goes [into a folder](#import-the-store) wit
 
 ### Replace the server behind an address
 
-Clients keep their channel when a server restarts with other features, gets an older copy of its data, or is replaced by another server with the same drive. They need no new registration by hand, and they send again what the server has not confirmed. A restart without a change is no news for them. After `ph-rs restore`, or a change of the version, the models, the replay rules or the limit for a request, they negotiate once and offer again what the server refused. A store that went back in another way, for example with a snapshot of the disk, still has the manifest that its peers know. Move it with `ph-rs backup` and `ph-rs restore` before it runs again. Several servers with one store announce only a change of the protocols, because two versions run at once during an upgrade. **A client does not send again what the earlier server had confirmed.** After you restore an older copy, connect a Rust peer that has the later edits under a **new** channel ID. It then sends its whole history. A reset of its old channel is not enough, because a channel never returns the edits that it received from that server.
+Clients keep their channel when a server restarts with other features, gets an older copy of its data, or is replaced by another server with the same drive. They need no new registration by hand, and they send again what the server has not confirmed. A restart without a change is no news for them. After `ph-rs restore`, or a change of the version, the models, the replay rules, the limit for a request or the keys in `authorization.purgeAuthorities`, they negotiate once and offer again what the server refused. A store that went back in another way, for example with a snapshot of the disk, still has the manifest that its peers know. Move it with `ph-rs backup` and `ph-rs restore` before it runs again. Several servers with one store announce only a change of the protocols, because two versions run at once during an upgrade. **A client does not send again what the earlier server had confirmed.** Both sides [say so](#a-server-with-an-older-copy-of-its-data).
 
 **A channel belongs to the address of the user who opened it.** The same user can continue it with a new key, and the letter case of the address does not matter. The server then checks permissions with the key of the current request. The first signed-in user who uses a channel that was opened without a sign-in becomes its owner. After that, a request without a sign-in or from another address gets `ChannelOwnerMismatchError`. This also holds on a server that lets everybody read.
 
 **Give each device its own channel ID.** A channel has one position. Two devices of one user with the same `--channel` or peer `id` share it, and then each of them misses edits that the other one received. The server does not refuse this, because it cannot tell a second device from a new key.
+
+#### A server with an older copy of its data
+
+After you restore a backup or go back to a snapshot of the disk, the server lacks the edits from after the copy. Its clients still have them, but the server confirmed them, so no client sends them again by itself. At the next exchange both sides notice this and say `OlderCopyError`:
+
+| Where | What you see |
+| --- | --- |
+| The log of the server and of a Rust client | One warning for each channel, with the command for the repair |
+| `/operations` and the console of the server | `notice` of the channel, and the tag **Older copy**. `channelTotals.notices` counts all channels with a notice, also those that are not in the list |
+| `/metrics` | The same number as `powerhouse_sync_older_copies` |
+| The inspector of both sides, also in Connect | The state `error`, with the text in `lastError`. The exchanges go on, so `failureCount` stays 0 |
+
+**To repair it, bring the edits back from the peers that have them:**
+
+1. Look up which documents this server erased after the copy, and [erase them again](#erase-documents). Delete a document first if the copy still has it. The copy does not know a document that was created after it. Requests for such a document fail with `DOCUMENT_NOT_FOUND`, so leave it out and write its ID down for step 3.
+2. On a Rust peer that has the later edits, run `ph-rs sync` with the same link and a **new** `--channel`. For a peer in the settings of another server, set a new `id` in [`peers`](#enroll-a-client-and-synchronize-a-private-drive) and restart that server. The new channel sends the whole history, and the server skips what it has. A reset of the old channel at the peer is not enough, because a channel never returns the edits that it received from this server.
+3. Look for the documents that you wrote down. A peer that never heard of their erasure can have brought them back. Delete and erase them again.
+4. Call `syncAcceptOlderCopy` on this server. It ends the notices of all clients of a drive, or of the whole server without `driveId`, and returns their number. Each client hears of it at its next exchange. Call it also if you decide to do without the edits. It needs `server.inspectionAdmin` and an administrator, so a server with the policy `OPEN` needs another policy for this time.
+
+```graphql
+mutation { syncAcceptOlderCopy(driveId: "<drive ID>") }
+```
+
+The clients get the edits that came back without a reset. [`syncResetChannel`](#repair-one-document-of-a-channel) also ends the notice, but only for one client, and it sends all documents to this client again. Use it only if one client still misses something.
+
+**The server does not ask for the edits by itself.** The copy does not know which documents this server erased later, and a client that was offline since then does not know it either. That client would bring an erased document back, and nobody would notice. Only a person can decide this.
+
+A server cannot notice everything:
+
+- It compares its data with what each client knows. If no client exchanged operations with it after the copy was made, or if this client never returns, there is no notice. Edits that no client has are lost.
+- A channel that began after the copy was made is new for the server. The client sends its own edits again there, and does not say that the server lacks edits of others.
+- A TypeScript client does not say which of its edits the server confirmed. The server notices the older copy when the client received more than the copy ever sent to it, and the copy sent it something. The TypeScript client itself shows nothing.
+- A TypeScript server does not say that it has an older copy, so its Rust clients cannot tell.
+
+- A version without this notice kept no note about new channels. In a copy from such a version, the server does not notice the lost edits of a client that had sent it nothing before the copy, and does not notice lost edits for a client that it had sent nothing.
+
+**A notice can also be false**, because an earlier version of the server or the client can lose what this one compares. This can happen while two versions use one store, after a return to an earlier version, after an upgrade of only the client, or after a drive moved to [another object](worker.md#several-objects). If the server did not go back to a copy, call `syncAcceptOlderCopy`.
 
 ### Drives from TypeScript
 
@@ -2953,7 +2992,7 @@ The snapshot holds the store in `store.jsonl.gz` and all available attachment ob
 1. Prepare a new server configuration named `recovery.json`. Set a **different, empty** data directory and attachment destination. Keep the model settings, including `node.examples` if the store has example documents. When using PostgreSQL, also point to a separate empty database and check for URL overrides in the environment. Leave peer connections and external effects off.
 2. To recover the original application identity, restore its private `app-key.der` using the deployment's key recovery procedure **before the first start**. Restore applicable `member.json`, `credentials.json`, keystore, historical proofs, approved packages, external databases and secret keys separately. With [the identity in the store](#keep-the-identity-in-the-store), the snapshot already has the account and the accepted credentials. With another signing key, `restore` leaves the account out, because its credential belongs to the first key. Never start two independent writers using a cloned application identity. A rehearsal can use a new key.
 3. Run the recovery commands below. The CLI verifies snapshot integrity, all file digests and a replay on a temporary store before importing the database. The temporary store is in the data directory. It needs twice the space of the restored one for a while. A snapshot that is cut or changed is refused, and the store stays empty. The CLI refuses an occupied store. During a retry it revalidates any existing attachment before using it. `sameIdentity: false` means a different signing DID, and `null` that the input does not name one. Re-enroll a replacement identity before reconnecting.
-4. Compare authorized reads, drive memberships, held work, file bytes and the reported head. Reconcile outboxes and pending processors before enabling external effects. The first exchange with each server that this one follows opens a new channel there and compares the whole history, so both sides also get the edits from after the backup. No later start repeats that. The old channel stays at the other server. It never confirms an erasure there, so each erasure that it still has to hear of waits until `privacy.markerGraceMs` ends, 7 days by default. **The edits that clients sent to this server after the backup do not come back by themselves**, because the server confirmed them. See [Replace the server behind an address](#replace-the-server-behind-an-address). If a server has another key than at the time of the backup, its exchange fails with `ChannelRestoreRefusedError`. Check its address, or connect with another channel name. Old backups may contain data since purged. Apply current erasure records before restoring access.
+4. Compare authorized reads, drive memberships, held work, file bytes and the reported head. Reconcile outboxes and pending processors before enabling external effects. The first exchange with each server that this one follows opens a new channel there and compares the whole history, so both sides also get the edits from after the backup. No later start repeats that. The old channel stays at the other server. It never confirms an erasure there, so each erasure that it still has to hear of waits until `privacy.markerGraceMs` ends, 7 days by default. **The edits that clients sent to this server after the backup do not come back by themselves**, because the server confirmed them. The server and its clients say so at the next exchange. See [how to bring them back](#a-server-with-an-older-copy-of-its-data). If a server has another key than at the time of the backup, its exchange fails with `ChannelRestoreRefusedError`. Check its address, or connect with another channel name. Old backups may contain data since purged. Apply current erasure records before restoring access.
 
 ```sh
 ph-rs --switchboard-config recovery.json restore ./snapshot
