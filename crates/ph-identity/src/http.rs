@@ -1,8 +1,8 @@
 //! Async Renown authority adapter for native hosts. The endpoint is configured
 //! by the operator and never taken from a bearer or document.
 use crate::{
-    Claims, IdentityError, RenownSource, Result, TokenRules, renown::active_credential,
-    switchboard_credentials_query, verify_bearer, verify_issued_response,
+    Claims, IdentityError, RenownSource, Result, TokenRules, bearer::check_bearer,
+    renown::active_credential, switchboard_credentials_query, verify_issued_response,
 };
 use ph_http::{Client, Options, Request, Response, StatusCode, Url};
 use ph_rt::time::{Instant, sleep};
@@ -200,8 +200,10 @@ impl RenownClient {
         now_seconds: i64,
         rules: &TokenRules,
     ) -> Result<Claims> {
-        let candidate = verify_bearer(authorization, now_seconds, rules)?;
-        self.recheck(&candidate, now_seconds).await
+        let bearer = check_bearer(authorization, now_seconds, rules)?;
+        let accepted = self.recheck(&bearer.claims, now_seconds).await?;
+        bearer.admitted(now_seconds);
+        Ok(accepted)
     }
 
     /// Refresh authorization for a subscriber. An outage, malformed response,

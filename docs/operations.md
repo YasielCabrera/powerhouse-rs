@@ -1188,7 +1188,7 @@ These parts of the server stay in memory between two requests. All have a limit 
 | Records of the store that the server uses again and again | 32 MB. A record that is only read comes with its second use, so a list of all documents does not fill it. It leaves after 30 seconds without a use, and all of them leave with the writer lease | `node.recordCacheMb` or `PH_RECORD_CACHE_MB` |
 | The files and folders of each `powerhouse/document-drive` that changed last | 32 MiB for all of them. The next change of another drive reads its records | None |
 | Answers of Renown | 10,000 | `node.renown.cacheEntries` or `PH_RENOWN_CACHE_ENTRIES` |
-| Tokens with a right signature | 10,000, in less than 2 MB. Only the SHA-256 of a token is there. The server checks its end, its audience and the credential for each request | None |
+| Tokens with a right signature | 10,000, in less than 2 MB. Only the SHA-256 of a token whose account had access is there. The server checks its end, its audience and the credential for each request | None |
 | Answers of the licence gate | 10,000 | `authorization.access.cacheEntries` or `PH_GATE_CACHE_ENTRIES` |
 | Traces of running jobs, only with telemetry | 16,384 | None |
 | Callers that wait for their turn | 1,024 without a request at the moment | None |

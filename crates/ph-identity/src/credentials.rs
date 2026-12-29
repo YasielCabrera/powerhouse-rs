@@ -1,10 +1,10 @@
 use crate::directory::{Directory, Enrollment};
 use crate::{
     Claims, IdentityError, Result, TokenRules,
-    bearer::Account,
+    bearer::{Account, check_bearer},
     key::store::{LockedFile, Version},
     stored::Stored,
-    verify_bearer, verify_credential,
+    verify_credential,
 };
 use ph_store::Store;
 use serde::{Deserialize, Serialize};
@@ -479,8 +479,10 @@ impl Credentials {
         now_seconds: i64,
         rules: &TokenRules,
     ) -> Result<Claims> {
-        let claims = verify_bearer(authorization, now_seconds, rules)?;
-        self.authorize(claims, now_seconds)
+        let bearer = check_bearer(authorization, now_seconds, rules)?;
+        self.is_authorized(&bearer.claims, now_seconds)?
+            .then(|| bearer.admitted(now_seconds))
+            .ok_or(IdentityError::NotAdmitted)
     }
 
     /// Shared HTTP and WebSocket admission. A missing carrier is anonymous,

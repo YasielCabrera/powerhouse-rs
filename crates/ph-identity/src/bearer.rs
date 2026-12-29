@@ -1,7 +1,7 @@
 use crate::{
     AppKey, IdentityError, Result,
     key::verifying_key,
-    signed::{name, signed},
+    signed::{Name, name, signed},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::DateTime;
@@ -300,8 +300,35 @@ impl Default for TokenRules {
 
 /// Verify the Renown VC-JWT header, signature, clock bounds and app DID.
 /// This authenticates the carrier only. The VC subject is still a claim.
-/// The signature of the same token is checked once, and the rest each time.
 pub fn verify_bearer(authorization: &str, now_seconds: i64, rules: &TokenRules) -> Result<Claims> {
+    Ok(check_bearer(authorization, now_seconds, rules)?.claims)
+}
+
+/// A token that is right. Its account can still have no access.
+pub(crate) struct Bearer {
+    pub(crate) claims: Claims,
+    /// Its name and its end, if its signature was checked now.
+    new: Option<(Name, i64)>,
+}
+impl Bearer {
+    /// The account has access, so its next request needs no check of the
+    /// signature. Only these tokens are remembered, so that a client without
+    /// access cannot push out the others.
+    pub(crate) fn admitted(self, now_seconds: i64) -> Claims {
+        if let Some((name, end)) = self.new {
+            signed().add(name, end, now_seconds);
+        }
+        self.claims
+    }
+}
+
+/// Like [`verify_bearer`]. The signature of an admitted token is checked once,
+/// and the rest each time.
+pub(crate) fn check_bearer(
+    authorization: &str,
+    now_seconds: i64,
+    rules: &TokenRules,
+) -> Result<Bearer> {
     let (scheme, token) = authorization
         .split_once(' ')
         .ok_or(IdentityError::Carrier)?;
@@ -342,21 +369,22 @@ pub fn verify_bearer(authorization: &str, now_seconds: i64, rules: &TokenRules) 
     }
     let account = carrier.vc.credential_subject;
     account.validate()?;
-    if !known {
-        signed().add(name, end, now_seconds);
-    }
-    Ok(Claims {
-        address: account.address,
-        chain_id: account.chain_id,
-        network_id: account.network_id,
-        app_key: carrier.iss,
-        expires_at: Some(end),
+    Ok(Bearer {
+        claims: Claims {
+            address: account.address,
+            chain_id: account.chain_id,
+            network_id: account.network_id,
+            app_key: carrier.iss,
+            expires_at: Some(end),
+        },
+        new: (!known).then_some((name, end)),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Credentials;
 
     #[test]
     fn only_the_signature_of_a_known_token_is_not_checked_again() {
@@ -369,7 +397,13 @@ mod tests {
         let token = |header: &str| header.trim_start_matches("Bearer ").to_owned();
         let header = bearer(&AppKey::generate());
         assert!(!signed().has(&name(&token(&header)), NOW));
+        let accounts = Credentials::default();
+        let refused = accounts.authenticate(&header, NOW, &rules);
+        assert!(matches!(refused, Err(IdentityError::NotAdmitted)));
+        assert!(!signed().has(&name(&token(&header)), NOW));
         let claims = verify_bearer(&header, NOW, &rules).unwrap();
+        accounts.grant(&claims, None).unwrap();
+        accounts.authenticate(&header, NOW, &rules).unwrap();
         assert!(signed().has(&name(&token(&header)), NOW));
         assert_eq!(verify_bearer(&header, NOW, &rules).unwrap(), claims);
         let refused = |now, rules| verify_bearer(&header, now, rules).unwrap_err();
