@@ -510,7 +510,7 @@ export class Network {
       let receivingPages = false;
       let asked = false;
       try {
-        const token = await this.credential(entry, check);
+        let token = await this.credential(entry, check);
         check();
         asked = true;
         // The channel of an earlier session starts with an exchange, which can
@@ -527,11 +527,27 @@ export class Network {
           before = shown(entry);
           check();
         }
-        const result = await this.request(entry, first ? "greet" : "exchange", [
-          entry,
-          token,
-          this.reopened.has(entry),
-        ]);
+        const ask = () =>
+          this.request(entry, first ? "greet" : "exchange", [
+            entry,
+            token,
+            this.reopened.has(entry),
+          ]);
+        let result = await ask();
+        // A token can end before a large drive is here.
+        while (result?.paused) {
+          await this.advance(entry);
+          Object.assign(state, {
+            state: "connected",
+            lastSuccessUtcMs: Date.now(),
+            receivingPages: downloads,
+          });
+          if (shown(entry) !== before) this.report(entry);
+          before = shown(entry);
+          token = await this.credential(entry, check);
+          check();
+          result = await ask();
+        }
         await this.advance(entry);
         if (!first) {
           this.reopened.delete(entry);

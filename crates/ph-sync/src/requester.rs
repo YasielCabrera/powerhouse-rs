@@ -182,12 +182,13 @@ const PATIENCE: Duration = Duration::from_secs(8);
 /// The most refusals of one poll, as `MAX_POLLED_REFUSALS` in TypeScript. A
 /// TypeScript server drops the ones after it.
 const MAX_POLLED_REFUSALS: usize = 100;
-/// How many times an exchange looks for news after it took everything that the
-/// peer had. Without a limit it would not end while others edit all the time.
+/// How many times an exchange looks for news after both sides had everything.
+/// Without a limit it would not end while somebody edits all the time.
 const ROUNDS: usize = 10;
 /// Without own edits, the next look for them between two pages comes after so
 /// many times what the last one took, within these limits. Each look can go
-/// through all documents of a drive that is just arriving.
+/// through all documents of a drive that is just arriving. After an error of the
+/// peer it comes after the longest time, because the peer still sends its own.
 const LOOK: (u32, Duration, Duration) = (20, Duration::from_secs(1), Duration::from_secs(3));
 
 async fn delay(ms: u32) {
@@ -533,14 +534,16 @@ impl SyncManager {
         let patience = PATIENCE.min(timeout / 3);
         // The last time that anything moved in one of the directions.
         let mut moved = Instant::now();
-        // When own edits can go between two pages again. After an error of the
-        // peer they wait for the last page, because it still sends its own.
-        let mut look = Some(Instant::now());
+        // When own edits can go between two pages again.
+        let mut look = Instant::now();
+        // Whether the peer has more pages.
+        let mut between = false;
         loop {
             ensure!(moved.elapsed() < timeout, "SyncTimeoutError");
             // The wait for a confirmation has its own limit, and it finds the
-            // document that the peer never confirms.
-            let waits = awaiting > ch.progress.acknowledged;
+            // document that the peer never confirms. It begins after the last
+            // page.
+            let waits = !between && awaiting > ch.progress.acknowledged;
             if heard && !waits && budget.spent() {
                 result.note_change(&mut ch)?;
                 self.keep(&mut ch, &mut stored).await?;
@@ -572,6 +575,8 @@ impl SyncManager {
                 page => page?,
             };
             session = None;
+            // The work for this page is no time that the peer needed.
+            let waited = progress.elapsed();
             result.polls += 1;
             budget.item();
             let current = page.peer_manifest_revision.as_deref() == Some(&self.manifest().revision);
@@ -647,7 +652,7 @@ impl SyncManager {
                 let known = ch.progress.processed;
                 let receipt = self.accept_page(&mut ch, page.envelopes.into()).await?;
                 // A peer can send the same page again and again.
-                if ch.progress.processed > known {
+                if ch.progress.processed > known || receipt.applied > 0 {
                     moved = Instant::now();
                 }
                 result.received += count;
@@ -657,9 +662,8 @@ impl SyncManager {
             }
             // A side that is far behind sends its own edits between the pages. As
             // always, it sends the next ones when the peer has the last ones.
-            let between = page.has_more;
-            let early = look.is_none_or(|look| Instant::now() < look);
-            if between && (awaiting > ch.progress.acknowledged || early) {
+            between = page.has_more;
+            if between && (awaiting > ch.progress.acknowledged || Instant::now() < look) {
                 self.keep(&mut ch, &mut stored).await?;
                 // The peer has more to do than to confirm.
                 progress = Instant::now();
@@ -668,9 +672,7 @@ impl SyncManager {
                 }
                 continue;
             }
-            if awaiting > ch.progress.acknowledged
-                && (ch.is_pinned() || progress.elapsed() >= patience)
-            {
+            if awaiting > ch.progress.acknowledged && (ch.is_pinned() || waited >= patience) {
                 ch.leave(awaiting, None);
                 let held = if ch.is_pinned() { None } else { ch.pin() };
                 if let Some(letter) = held {
@@ -691,12 +693,16 @@ impl SyncManager {
             }
             idle = 0;
             let began = Instant::now();
-            let (envelopes, more) = self.outgoing(&mut ch).await?;
+            // Somebody can edit here all the time too.
+            let (envelopes, more) = match !between && rounds >= ROUNDS {
+                true => (vec![], false),
+                false => self.outgoing(&mut ch).await?,
+            };
             self.keep(&mut ch, &mut stored).await?;
             if envelopes.is_empty() {
-                let pause = (began.elapsed() * LOOK.0).clamp(LOOK.1, LOOK.2);
-                look = Some(Instant::now() + pause);
+                look = Instant::now() + (began.elapsed() * LOOK.0).clamp(LOOK.1, LOOK.2);
             }
+            rounds += usize::from(!between && !more);
             if !envelopes.is_empty() {
                 let supported = ch.peer.as_ref().is_some_and(|m| {
                     envelopes.iter().flat_map(|e| e.rows()).all(|r| {
@@ -709,7 +715,7 @@ impl SyncManager {
                 });
                 if !supported {
                     ensure!(between, Fault::PEER_PROTOCOL_UNSUPPORTED);
-                    look = None;
+                    look = Instant::now() + LOOK.2;
                     continue;
                 }
                 let rows = |list: &[Envelope]| list.iter().map(|e| e.rows().len()).sum::<usize>();
@@ -749,7 +755,7 @@ impl SyncManager {
                             // can be ahead of the stored one.
                             let own = |error: &anyhow::Error| error.is::<StoreError>();
                             if between && highest.as_ref().is_err_and(|error| !own(error)) {
-                                look = None;
+                                look = Instant::now() + LOOK.2;
                                 continue;
                             }
                             highest?
@@ -769,7 +775,7 @@ impl SyncManager {
                     Err(error) => {
                         self.push_ended(&ch.id, false);
                         if between {
-                            look = None;
+                            look = Instant::now() + LOOK.2;
                             continue;
                         }
                         return Err(error);
@@ -782,7 +788,6 @@ impl SyncManager {
                 }
                 continue;
             }
-            rounds += 1;
             if more || count > 0 && rounds < ROUNDS {
                 continue;
             }

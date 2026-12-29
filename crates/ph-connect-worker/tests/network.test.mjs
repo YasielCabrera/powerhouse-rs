@@ -459,7 +459,7 @@ function connected(t, answer, options = {}, saved = []) {
     if (method === "sync.details") return answer("details", ...args) ?? {};
     if (!/^sync\.(greet|exchange)$/.test(method)) return {};
     sent.push(method.slice(5));
-    return (await answer(method.slice(5), args[0])) ?? {};
+    return (await answer(method.slice(5), ...args)) ?? {};
   };
   host.journal = {
     settings: async () => remotes,
@@ -685,6 +685,35 @@ test("a tab knows that the first download runs, and an idle remote is quiet", as
   events = 0;
   for (let n = 0; n < 3; n++) await network.op("triggerPull", ["team"]);
   assert.equal(events, 0);
+});
+
+test("each part of a long download has a new token", async (t) => {
+  const steps = [{}, { paused: true }, { paused: true }, {}];
+  const tokens = [];
+  const states = [];
+  let given = 0;
+  const { host, network, add, sent } = connected(t, (method, _, token) => {
+    if (method === "details") return { info: {} };
+    if (method === "statuses") return {};
+    if (method === "exchange") {
+      tokens.push(token);
+      states.push(network.entries.get("team").state.receivingPages);
+    }
+    return steps.shift();
+  });
+  host.options.bearer = async () => `token ${++given}`;
+  // The test starts the exchange, not a timer.
+  network.begin = () => {};
+  await add("team");
+  sent.length = 0;
+  given = 0;
+  await network.op("triggerPull", ["team"]);
+  assert.deepEqual(sent, ["exchange", "exchange", "exchange"]);
+  assert.deepEqual(tokens, ["token 1", "token 2", "token 3"]);
+  assert.deepEqual(states, [true, true, true]);
+  const { state } = network.entries.get("team");
+  assert.equal(state.state, "connected");
+  assert.equal(state.receivingPages, false);
 });
 
 test("a first download that is interrupted is still the first one", async (t) => {
