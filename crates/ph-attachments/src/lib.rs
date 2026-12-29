@@ -54,6 +54,8 @@ use std::{
 };
 pub use transfer::{Fetch, Remote};
 
+/// A download writes the time of the last use again after so many milliseconds.
+const TOUCH: i64 = 60 * 60 * 1000;
 const HEADER: &str = "attachments.metadata";
 const RESERVATION: &str = "attachments.reservations";
 /// The account that stored a file first.
@@ -547,7 +549,14 @@ impl Service {
         let object = self.blobs.open(&name, None).await?;
         let object = object.context("the attachment is not in the storage")?;
         ensure!(object.size == header.size_bytes, "attachment size changed");
-        Ok((self.touch(header).await?, object))
+        // Nothing needs the exact time, and each one is a write.
+        let last = parse_millis(&header.last_accessed_at_utc)?;
+        let since = parse_millis(&timestamp())? - last;
+        let header = match (0..TOUCH).contains(&since) {
+            true => header,
+            false => self.touch(header).await?,
+        };
+        Ok((header, object))
     }
     /// Note that somebody reads the file.
     async fn touch(&self, mut header: Header) -> Result<Header> {
