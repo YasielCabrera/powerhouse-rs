@@ -452,6 +452,15 @@ pub(crate) struct Queue {
 /// saw, so a clock that is further ahead gets no company.
 const FOLLOW_MS: i64 = 5_000;
 
+/// Whether these are changes of rights whose document has an even later one. The
+/// admission gave them a time behind it. They must also come behind those that
+/// wait, however far ahead that is.
+fn are_ahead(actions: &[&mut Action], now: i64) -> bool {
+    let is_ahead = |action: &Action| action.own_time().is_some_and(|time| time > now);
+    let mut actions = actions.iter();
+    actions.all(|action| action.scope == ph_wire::AUTH && is_ahead(action))
+}
+
 /// Move the times of new actions for one document behind `newest`. The result
 /// says whether anything changed.
 fn follow(actions: &mut [&mut Action], newest: i64, now: i64) -> Result<bool> {
@@ -460,7 +469,8 @@ fn follow(actions: &mut [&mut Action], newest: i64, now: i64) -> Result<bool> {
     let Some(first) = times.iter().flatten().min().copied() else {
         return Ok(false);
     };
-    if first > newest || newest >= now.saturating_add(FOLLOW_MS) {
+    let is_far = newest >= now.saturating_add(FOLLOW_MS);
+    if first > newest || (is_far && !are_ahead(actions, now)) {
         return Ok(false);
     }
     let later = now.max(newest + 1) - first;
@@ -644,7 +654,12 @@ impl Reactor {
                 let last = match own {
                     true => {
                         let (_, head) = self.head(&key).await?;
-                        head.as_ref().and_then(Head::newest).max(known)
+                        // An edit that is far ahead must not delay a change of rights.
+                        let last = match are_ahead(&actions, now_ms()) {
+                            true => head.as_ref().and_then(|head| head.last_auth),
+                            false => head.as_ref().and_then(Head::newest),
+                        };
+                        last.max(known)
                     }
                     false => known,
                 };

@@ -617,6 +617,39 @@ async fn late_edits_keep_the_permissions_of_their_authors() -> Result<()> {
     Ok(())
 }
 
+/// Another computer can have a clock that is ahead. Then each change of rights
+/// comes behind the last one, but not behind an edit that is even later.
+#[tokio::test]
+async fn two_changes_of_rights_follow_one_from_the_future() -> Result<()> {
+    const HOUR: i64 = 3_600_000;
+    let reactor = Twins::new(1)?.late;
+    let owner = reactor.identity().clone();
+    let key = reactor.create(KIND, Creation::default()).await?;
+    let key = key.document().await?.key();
+    let ahead = parse_millis(&timestamp())? + HOUR;
+    let everybody = json!({"anyone":true});
+    let init = signed(&owner, &key, ahead, grants(&owner, everybody.clone()))?;
+    let edit = fold(&owner, &key, GLOBAL, ahead + HOUR, 1)?;
+    for action in [init, edit] {
+        reactor
+            .execute(&key, vec![action])
+            .await?
+            .ensure_applied()?;
+    }
+    let grant = async |id: usize| {
+        let grant = json!({"id":format!("new {id}"),"effect":"allow","description":"",
+            "principal":everybody,"capability":{"can":"execute","scope":LOCAL}});
+        let action = Action::scoped(AUTH, "SET_GRANT", json!({"grant":grant}));
+        reactor.execute(&key, vec![action]).await?.ensure_applied()
+    };
+    futures::future::try_join_all((0..8).map(grant)).await?;
+    let history = reactor.history(&key).await?;
+    let times = history.streams[AUTH].iter();
+    let times: Result<Vec<_>> = times.map(|op| parse_millis(&op.timestamp_utc_ms)).collect();
+    assert_eq!(times?, Vec::from_iter(ahead..ahead + 9));
+    Ok(())
+}
+
 /// What a client gets for its actions. The IDs of the new retractions differ,
 /// so their places stand for them.
 async fn expanded(view: &View, key: &DocumentKey, actions: &[Action]) -> Value {
