@@ -65,6 +65,8 @@ struct Wire {
     /// Some steps of a move do not arrive, and the answers of some are lost.
     loses: AtomicBool,
     steps: AtomicUsize,
+    /// The other object never hears that this drive stays.
+    lost: Mutex<Option<String>>,
 }
 impl Wire {
     fn object(&self, object: usize) -> Result<Arc<Object>> {
@@ -82,6 +84,12 @@ impl Peers for Wire {
             luck = (step * step).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60;
         }
         ensure!(!(3..5).contains(&luck), "the step does not arrive");
+        let lost = self.lost.lock().unwrap().clone();
+        let lost = lost.is_some_and(|drive| question.contains(&drive));
+        ensure!(
+            !(lost && question.contains(r#""step":"drop""#)),
+            "the other object is away"
+        );
         let object = self.object(object)?;
         let answer = object.services.answer_object(&question).await?;
         ensure!(!(11..13).contains(&luck), "the answer is lost");
@@ -292,6 +300,15 @@ impl Server {
                 return Ok(id);
             }
         }
+    }
+    /// The document changes its drive.
+    async fn reparent(&self, id: &str, from: &str, to: &str) -> Result<()> {
+        let goes = "mutation ($from: String!, $to: String!, $id: String!) {
+            moveRelationship(sourceParentIdentifier: $from, targetParentIdentifier: $to,
+                targetIdentifier: $id, relationshipType: \"drive/child\") { source { id } }}";
+        let ids = json!({ "from": from, "to": to, "id": id });
+        self.ask(MEMBER, goes, ids).await?;
+        Ok(())
     }
     async fn has(&self, object: usize, id: &str) -> Result<bool> {
         let object = self.object(object);
@@ -694,6 +711,225 @@ async fn a_drive_stays_if_an_administrator_wants_it() -> Result<()> {
     server.ask(ADMIN, MOVE, order).await?;
     assert_eq!(server.finish(&drive).await?["object"], 1);
     assert_eq!(written.check(&server).await?.0, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_drive_that_stays_does_not_stop_the_next_move() -> Result<()> {
+    let server = Server::open().await?;
+    // The work goes on in the order of the names.
+    let mut drives = [server.drive(1).await?, server.drive(1).await?];
+    drives.sort();
+    let [stays, moves] = drives;
+    *server.wire.lost.lock().unwrap() = Some(stays.clone());
+    let order = |id: &str| json!({ "id": id, "to": 1 });
+    server.ask(ADMIN, MOVE, order(&stays)).await?;
+    server.ask(ADMIN, CANCEL, json!({ "id": stays })).await?;
+    server.step(1).await?;
+    server.step(1).await?;
+    assert_eq!(server.state(&stays).await?["state"], "UNDOING");
+
+    server.ask(ADMIN, MOVE, order(&moves)).await?;
+    for _ in 0..100 {
+        if server.state(&moves).await?["state"] == "RESTS" {
+            break;
+        }
+        server.step(1).await?;
+    }
+    assert_eq!(server.state(&moves).await?["object"], 1);
+    assert_eq!(server.state(&stays).await?["state"], "UNDOING");
+    server.wire.lost.lock().unwrap().take();
+    let state = server.finish(&stays).await?;
+    assert_eq!(
+        (&state["state"], &state["object"]),
+        (&json!("FAILED"), &json!(2))
+    );
+    Ok(())
+}
+
+/// The end of the first move must not remove what came with the second one.
+#[tokio::test]
+async fn a_document_can_leave_a_drive_that_stays() -> Result<()> {
+    let server = Server::open().await?;
+    let [stays, moves] = [server.drive(1).await?, server.drive(1).await?];
+    let sprint = server.create(SPRINT, Some(&stays)).await?;
+    *server.wire.lost.lock().unwrap() = Some(stays.clone());
+    let order = |id: &str| json!({ "id": id, "to": 1 });
+    server.ask(ADMIN, MOVE, order(&stays)).await?;
+    // The other object hears which documents come.
+    server.step(1).await?;
+    server.ask(ADMIN, CANCEL, json!({ "id": stays })).await?;
+    server.step(1).await?;
+    assert_eq!(server.state(&stays).await?["state"], "UNDOING");
+
+    server.reparent(&sprint, &stays, &moves).await?;
+    server.ask(ADMIN, MOVE, order(&moves)).await?;
+    for _ in 0..8 {
+        server.step(1).await?;
+    }
+    server.wire.lost.lock().unwrap().take();
+    let state = server.finish(&moves).await?;
+    assert_eq!(
+        (&state["state"], &state["object"]),
+        (&json!("RESTS"), &json!(1))
+    );
+    assert_eq!(server.finish(&stays).await?["state"], "FAILED");
+    assert!(server.has(0, &sprint).await? && !server.has(0, &stays).await?);
+    let found = server.ask(MEMBER, READ, json!({ "id": sprint })).await?;
+    assert_eq!(found["document"]["document"]["id"], sprint);
+    Ok(())
+}
+
+/// The other object still expects the document with the first drive.
+#[tokio::test]
+async fn a_drive_takes_writes_while_an_earlier_move_ends() -> Result<()> {
+    let server = Server::open().await?;
+    let [stays, moves] = [server.drive(1).await?, server.drive(1).await?];
+    let sprint = server.create(SPRINT, Some(&stays)).await?;
+    *server.wire.lost.lock().unwrap() = Some(stays.clone());
+    let order = |id: &str| json!({ "id": id, "to": 1 });
+    server.ask(ADMIN, MOVE, order(&stays)).await?;
+    server.step(1).await?;
+    server.ask(ADMIN, CANCEL, json!({ "id": stays })).await?;
+    server.step(1).await?;
+    assert_eq!(server.state(&stays).await?["state"], "UNDOING");
+
+    // It changes its drive after the second move began.
+    server.ask(ADMIN, MOVE, order(&moves)).await?;
+    server.reparent(&sprint, &stays, &moves).await?;
+    for n in 0..4 {
+        server.step(1).await?;
+        assert_eq!(server.state(&moves).await?["state"], "PREPARING");
+        let name = json!({ "id": sprint, "name": format!("Name {n}") });
+        server.ask(MEMBER, RENAME, name).await?;
+    }
+    server.wire.lost.lock().unwrap().take();
+    let state = server.finish(&moves).await?;
+    assert_eq!(
+        (&state["state"], &state["object"]),
+        (&json!("RESTS"), &json!(1))
+    );
+    assert_eq!(server.finish(&stays).await?["state"], "FAILED");
+    assert!(server.has(0, &sprint).await?);
+    server.ask(MEMBER, READ, json!({ "id": sprint })).await?;
+    Ok(())
+}
+
+/// It leaves the drive while the files of the drive go over.
+#[tokio::test]
+async fn a_document_that_left_its_drive_takes_writes() -> Result<()> {
+    let server = Server::open().await?;
+    let [moves, stays] = [server.drive(1).await?, server.drive(1).await?];
+    let sprint = server.create(SPRINT, Some(&moves)).await?;
+    server
+        .ask(ADMIN, MOVE, json!({ "id": moves, "to": 1 }))
+        .await?;
+    server.reparent(&sprint, &moves, &stays).await?;
+    assert_eq!(server.finish(&moves).await?["object"], 1);
+    let name = json!({ "id": sprint, "name": "Later" });
+    server.ask(MEMBER, RENAME, name).await?;
+    assert!(server.has(1, &sprint).await? && !server.has(0, &sprint).await?);
+    Ok(())
+}
+
+/// The store wrote that the drive takes no writes, but its answer is lost.
+#[tokio::test]
+async fn a_drive_takes_writes_after_an_outage_and_a_cancelled_move() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let server = Server::over([Arc::new(MemoryStore::default()), store.clone()]).await?;
+    let drive = server.drive(1).await?;
+    let sprint = server.create(SPRINT, Some(&drive)).await?;
+    server
+        .ask(ADMIN, MOVE, json!({ "id": drive, "to": 1 }))
+        .await?;
+    *store.unanswered.lock().unwrap() = Some("runtime.leaving");
+    server.step(1).await?;
+    assert!(store.unanswered.lock().unwrap().is_none());
+    server.ask(ADMIN, CANCEL, json!({ "id": drive })).await?;
+    assert_eq!(server.finish(&drive).await?["state"], "FAILED");
+    let name = json!({ "id": sprint, "name": "Later" });
+    server.ask(MEMBER, RENAME, name).await?;
+    Ok(())
+}
+
+/// Its first drive can move while it comes back with the second one.
+#[tokio::test]
+async fn a_drive_takes_no_document_that_still_comes_with_another() -> Result<()> {
+    let server = Server::open().await?;
+    let [first, second] = [server.drive(1).await?, server.drive(1).await?];
+    let mut sprints = vec![];
+    // More than one step brings.
+    for _ in 0..70 {
+        sprints.push(server.create(SPRINT, Some(&second)).await?);
+    }
+    sprints.sort();
+    let sprint = &sprints[0];
+    server.reparent(sprint, &second, &first).await?;
+    server.reparent(sprint, &first, &second).await?;
+    let to = |id: &str, to: usize| json!({ "id": id, "to": to });
+    server.ask(ADMIN, MOVE, to(&second, 1)).await?;
+    server.finish(&second).await?;
+    server.ask(ADMIN, MOVE, to(&second, 2)).await?;
+    while !server.has(1, sprint).await? {
+        server.step(0).await?;
+    }
+    assert!(!server.has(1, &second).await?);
+
+    server.ask(ADMIN, MOVE, to(&first, 1)).await?;
+    for _ in 0..8 {
+        server.step(1).await?;
+    }
+    let state = server.state(&first).await?;
+    assert_eq!(
+        (&state["state"], &state["object"]),
+        (&json!("RESTS"), &json!(1))
+    );
+    assert_eq!(server.finish(&second).await?["object"], 2);
+    let name = json!({ "id": sprint, "name": "Later" });
+    server.ask(MEMBER, RENAME, name).await?;
+    Ok(())
+}
+
+/// An object that still removes a drive takes none of its documents back.
+#[tokio::test]
+async fn a_document_can_come_back_while_its_first_drive_is_removed() -> Result<()> {
+    let server = Server::open().await?;
+    let [leaves, comes] = [server.drive(1).await?, server.drive(0).await?];
+    let mut sprints = vec![];
+    // More than one step removes.
+    for _ in 0..70 {
+        sprints.push(server.create(SPRINT, Some(&leaves)).await?);
+    }
+    sprints.sort();
+    let sprint = &sprints[0];
+    server
+        .ask(ADMIN, MOVE, json!({ "id": leaves, "to": 1 }))
+        .await?;
+    while server.has(1, sprint).await? {
+        server.step(1).await?;
+    }
+    assert_eq!(server.state(&leaves).await?["state"], "CLEANING");
+
+    server.reparent(sprint, &leaves, &comes).await?;
+    server
+        .ask(ADMIN, MOVE, json!({ "id": comes, "to": 2 }))
+        .await?;
+    for _ in 0..4 {
+        server.step(0).await?;
+    }
+    // It begins again with the first documents.
+    server.restart(1).await?;
+    let state = server.finish(&comes).await?;
+    assert_eq!(
+        (&state["state"], &state["object"]),
+        (&json!("RESTS"), &json!(2))
+    );
+    assert_eq!(server.finish(&leaves).await?["object"], 1);
+    assert!(server.has(1, sprint).await?);
+    let found = server.ask(MEMBER, READ, json!({ "id": sprint })).await?;
+    assert_eq!(found["document"]["document"]["id"], **sprint);
+    let name = json!({ "id": sprint, "name": "Later" });
+    server.ask(MEMBER, RENAME, name).await?;
     Ok(())
 }
 
