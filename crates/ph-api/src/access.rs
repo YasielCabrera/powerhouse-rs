@@ -98,6 +98,10 @@ impl Identity {
     pub fn claims(&self) -> Option<&Claims> {
         self.claims.as_ref()
     }
+    /// The credential, for the other objects of this server.
+    pub(crate) fn credential(&self) -> Option<&str> {
+        self.bearer.as_deref().map(|bearer| bearer.as_str())
+    }
     pub(crate) fn asks_everywhere(&self) -> bool {
         self.asks == Asks::Everywhere
     }

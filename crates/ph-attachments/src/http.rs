@@ -409,7 +409,7 @@ async fn reserve(
     // The host in front can remember an earlier object of the document.
     let drive = headers.get("drive-id").and_then(|id| id.to_str().ok());
     let document = opts.document_id.as_deref().or(drive);
-    let visit = match c.host.visit(document).await {
+    let visit = match c.host.visit(document, &headers).await {
         Ok(visit) => visit,
         Err(answer) => return Ok(answer),
     };

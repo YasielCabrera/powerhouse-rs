@@ -564,7 +564,7 @@ async fn execute(
     } = arrived;
     // The search for the right object is work for this caller too.
     let _running = client.enter(&api.host, &identity).await;
-    let place = crate::objects::elsewhere(&api.host, route, &headers, &mut request);
+    let place = crate::objects::elsewhere(&api.host, route, &headers, &identity, &mut request);
     let _visit = match place.await {
         Ok(visit) => visit,
         Err(answer) => return answer,

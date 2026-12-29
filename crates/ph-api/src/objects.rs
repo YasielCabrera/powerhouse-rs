@@ -15,7 +15,7 @@ use axum::{
 use futures::future::join_all;
 use ph_reactor::{
     Document, DocumentKey, Filter, GroupHome, GroupPage, GroupPlace, NewNames, Reserve, Subject,
-    WeakReactor,
+    WeakReactor, unless_closed,
 };
 use ph_rt::time::Instant;
 use ph_sync::Access as _;
@@ -72,6 +72,12 @@ enum Question {
     /// Which of these things does the object have? The answer is for the route
     /// of a request, and never for a caller.
     Holds(Names),
+    /// Which of these things may the caller with this credential know about?
+    /// The object has them.
+    Shows {
+        authorization: Option<String>,
+        names: Names,
+    },
     /// A part of a search for the caller with this credential, or for `work`.
     Find {
         authorization: Option<String>,
@@ -459,6 +465,10 @@ impl Host {
         let question = serde_json::from_str(question).context("invalid question")?;
         Ok(match question {
             Question::Holds(names) => serde_json::to_string(&self.holds(&names).await?)?,
+            Question::Shows {
+                authorization,
+                names,
+            } => serde_json::to_string(&self.shows(authorization, &names).await?)?,
             Question::Find {
                 authorization,
                 work,
@@ -625,17 +635,59 @@ impl Host {
         Ok(held)
     }
 
-    /// Find the object for these names. `addressed` says that the caller named
-    /// a drive, so that this object is the right one or none is.
+    /// Those of these names that the caller with this credential may know.
+    async fn shows(&self, authorization: Option<String>, names: &Names) -> Result<Names> {
+        let ctx = self.asker(authorization, None).await?;
+        let sees = async |key: &DocumentKey| -> Result<bool> {
+            let scopes = unless_closed(ctx.view.access(key).await)?;
+            Ok(ctx.can_read(&key.document_id) && scopes.is_some_and(|scopes| !scopes.is_empty()))
+        };
+        let mut shown = Names::default();
+        for name in &names.documents {
+            let key = DocumentKey::main(name);
+            let key = match self.reactor.resolve(&key).await {
+                Err(error) if Fault::AMBIGUOUS_IDENTIFIER.caused(&error) => key,
+                found => found?,
+            };
+            if sees(&key).await? {
+                shown.documents.insert(name.clone());
+            }
+        }
+        for id in &names.jobs {
+            let job = ctx.view.job(id).await?;
+            if job.is_some_and(|job| ctx.can_follow(&job)) {
+                shown.jobs.insert(id.clone());
+            }
+        }
+        for id in &names.channels {
+            if let Some(drive) = self.sync.served_drive(id).await?
+                && sees(&DocumentKey::main(&drive)).await?
+            {
+                shown.channels.insert(id.clone());
+            }
+        }
+        Ok(shown)
+    }
+
+    /// Find the object for these names. `stays` says that no other object can
+    /// get the request, so that this one is right or none is.
+    ///
+    /// An answer that is only for a document in another object says that the
+    /// document is there. So a caller who may not read the document gets the
+    /// answer for one that nobody has.
     pub(crate) async fn place(
         &self,
         objects: &Objects,
         asked: &Asked,
-        addressed: bool,
+        stays: bool,
+        authorization: Option<&str>,
     ) -> Result<Result<Place, Lost>> {
+        let stays = stays || !objects.is_home();
         let there = |object: usize| match object == objects.own {
             true => Ok(Place::Here),
-            false if addressed || !objects.is_home() => Err(ELSEWHERE),
+            false if stays => Err(ELSEWHERE),
+            // Only the home joins the lists.
+            false if asked.lists => Err(APART),
             false => Ok(Place::There(object)),
         };
         if asked.of_home && !objects.is_home() {
@@ -643,20 +695,20 @@ impl Host {
         }
         let here = self.holds(&asked.names).await?;
         let rest = asked.names.without(&here);
-        let (mut owners, mut erased) = (BTreeSet::new(), BTreeSet::new());
+        let (mut owners, mut erased) = (BTreeMap::new(), BTreeMap::new());
         let (mut held, mut moving) = (BTreeSet::new(), BTreeSet::new());
         let mut leaving = false;
         let mut hear = |object, names: Names| {
+            leaving |= !names.leaving.is_empty();
+            moving.extend(names.moving.iter().cloned());
+            held.extend(names.documents.iter().cloned());
+            held.extend(names.channels.iter().cloned());
             if !names.is_empty() {
                 match names.has_only_erased() {
-                    true => erased.insert(object),
-                    false => owners.insert(object),
+                    true => erased.insert(object, names),
+                    false => owners.insert(object, names),
                 };
             }
-            leaving |= !names.leaving.is_empty();
-            moving.extend(names.moving);
-            held.extend(names.documents);
-            held.extend(names.channels);
         };
         hear(objects.own, here);
         let mut silent = false;
@@ -680,7 +732,26 @@ impl Host {
         if owners.is_empty() {
             owners.extend(erased.into_iter().next());
         }
-        let mut owners = owners.into_iter();
+        if owners.len() > 1 || owners.keys().any(|object| there(*object).is_err()) {
+            let shown = owners.into_iter().map(async |(object, names)| {
+                let authorization = authorization.map(str::to_owned);
+                let shown = if object == objects.own {
+                    self.shows(authorization, &names).await
+                } else {
+                    let question = Question::Shows {
+                        authorization,
+                        names,
+                    };
+                    objects.ask(object, &question).await
+                };
+                anyhow::Ok((object, shown?))
+            });
+            // Most requests need no such answer, and no space for it.
+            let shown: Result<Vec<_>> = Box::pin(join_all(shown)).await.into_iter().collect();
+            let shown = shown?.into_iter();
+            owners = shown.filter(|(_, names)| !names.is_empty()).collect();
+        }
+        let mut owners = owners.into_keys();
         Ok(match (owners.next(), owners.next()) {
             (Some(_), Some(_)) => Err(APART),
             (Some(object), None) => there(object),
@@ -689,7 +760,7 @@ impl Host {
             (None, _) => match &asked.new_drive {
                 Some(Some(id)) => there(ph_wire::bucket(id, objects.count)?),
                 // Its ID comes from the object that makes it.
-                Some(None) if !addressed && objects.is_home() => {
+                Some(None) if !stays => {
                     let any = uuid::Uuid::new_v4().to_string();
                     there(ph_wire::bucket(&any, objects.count)?)
                 }
@@ -703,6 +774,7 @@ impl Host {
         &self,
         request: &mut async_graphql::Request,
         addressed: bool,
+        identity: &crate::Identity,
     ) -> Result<Result<Option<Visit>, Lost>> {
         let Some(objects) = &self.objects else {
             return Ok(Ok(None));
@@ -715,15 +787,16 @@ impl Host {
         if (asked.partial || asked.lists) && !addressed {
             return Ok(Err(UNNAMED));
         }
-        Ok(match self.place(objects, asked, addressed).await? {
-            Ok(Place::Here) => Ok(Some(visit)),
-            Ok(Place::There(_)) => Err(ELSEWHERE),
-            Err(lost) => Err(lost),
-        })
+        let place = self.place(objects, asked, true, identity.credential());
+        Ok(place.await?.map(|_| Some(visit)))
     }
     /// Let a request write about this document outside of GraphQL. The error is
     /// the answer if another object has it.
-    pub async fn visit(&self, document: Option<&str>) -> Result<Option<Visit>, Response> {
+    pub async fn visit(
+        &self,
+        document: Option<&str>,
+        headers: &HeaderMap,
+    ) -> Result<Option<Visit>, Response> {
         let Some(objects) = &self.objects else {
             return Ok(None);
         };
@@ -736,11 +809,8 @@ impl Host {
             writes: true,
             ..Default::default()
         };
-        match self
-            .place(objects, &asked, true)
-            .await
-            .unwrap_or(Err(SILENT))
-        {
+        let place = self.place(objects, &asked, true, shown_in(headers));
+        match place.await.unwrap_or(Err(SILENT)) {
             Ok(_) => Ok(Some(visit)),
             Err(lost) => Err(lost.answer()),
         }
@@ -764,6 +834,10 @@ impl Host {
         }
         Some(ids)
     }
+}
+/// The credential of a request that this server already checked.
+fn shown_in(headers: &HeaderMap) -> Option<&str> {
+    crate::http::authorization(headers).ok().flatten()
 }
 /// Whether the client named a drive. The host in front then selected the object.
 pub(crate) fn addressed(headers: &HeaderMap) -> bool {
@@ -1143,6 +1217,7 @@ pub(crate) async fn elsewhere(
     host: &Host,
     route: &str,
     headers: &HeaderMap,
+    identity: &crate::Identity,
     request: &mut async_graphql::Request,
 ) -> Result<Option<Visit>, Response> {
     let Some(objects) = host.objects.as_ref() else {
@@ -1154,10 +1229,9 @@ pub(crate) async fn elsewhere(
     if asked.partial && !addressed {
         return Err(UNNAMED.answer());
     }
-    let object = match host.place(objects, &asked, addressed).await {
+    let place = host.place(objects, &asked, addressed, identity.credential());
+    let object = match place.await {
         Ok(Ok(Place::Here)) => return Ok(Some(visit)),
-        // Only the home joins the lists.
-        Ok(Ok(Place::There(_))) if asked.lists => return Err(APART.answer()),
         Ok(Ok(Place::There(object))) => object,
         Ok(Err(lost)) => return Err(lost.answer()),
         Err(error) => {
@@ -1228,8 +1302,8 @@ impl Host {
             writes,
             ..Default::default()
         };
-        let place = self.place(objects, &asked, addressed(headers)).await;
-        match place.unwrap_or(Err(SILENT)) {
+        let place = self.place(objects, &asked, addressed(headers), shown_in(headers));
+        match place.await.unwrap_or(Err(SILENT)) {
             Ok(Place::Here) => Ok(Ok(Some(visit))),
             Ok(Place::There(object)) => {
                 drop(visit);
