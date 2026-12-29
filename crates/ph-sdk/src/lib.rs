@@ -30,7 +30,8 @@ mod subscriptions;
 use anyhow::{Context, Result, ensure};
 pub use archive::{Archive, Imported, MAX_ARCHIVE_BYTES};
 pub use changes::{
-    ChangeContext, ChangeFeed, ChangeSearch, DocumentChange, document_changes, project_change,
+    ChangeContext, ChangeFeed, ChangeSearch, DocumentChange, change_events, document_changes,
+    project_change,
 };
 pub use drives::{Drive, DriveLayout, detach_file, listing, listing_for};
 pub use ph_model::{self as model, DomainError, ModelBuilder, ModelType};

@@ -1,8 +1,8 @@
 //! The event-only subscription used by Powerhouse read clients. Unlike
 //! `Client::watch` this has no initial value. Subscribe before loading a page.
-use crate::{Change, Client, Document, DocumentKey, Event, View};
+use crate::{Change, Client, Document, DocumentKey, Event, Reactor, View};
 use anyhow::Result;
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use ph_reactor::unless_closed;
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
@@ -254,18 +254,27 @@ pub async fn project_change(
     }))
 }
 
+/// The events of a [`ChangeFeed`] before the store is read for them, with
+/// [`project_change`]. Who follows several feeds can so read for one at a time.
+pub fn change_events(reactor: &Reactor) -> impl Stream<Item = Result<Event>> + Send + use<> {
+    let rx = reactor.subscribe();
+    futures::stream::unfold(rx, async |mut rx| {
+        let event = match rx.recv().await {
+            Err(RecvError::Closed) => return None,
+            Err(RecvError::Lagged(_)) | Ok(Event::Missed) => Err(Fault::lagged().into()),
+            Ok(event) => Ok(event),
+        };
+        Some((event, rx))
+    })
+}
+
 /// Resolve access at delivery time, after any intervening permission change.
 /// Order is the local commit notification order. A lag is never a silent gap.
 pub fn document_changes(view: View, search: ChangeSearch) -> ChangeFeed {
-    let mut rx = view.reactor().subscribe();
+    let mut events = Box::pin(change_events(view.reactor()));
     Box::pin(async_stream::try_stream! {
-        loop {
-            let event = match rx.recv().await {
-                Err(RecvError::Closed) => break,
-                Err(RecvError::Lagged(_)) | Ok(Event::Missed) => Err(Fault::lagged())?,
-                Ok(event) => event,
-            };
-            if let Some(change) = project_change(&view, &search, event).await? {
+        while let Some(event) = events.next().await {
+            if let Some(change) = project_change(&view, &search, event?).await? {
                 yield change;
             }
         }
