@@ -3,7 +3,7 @@
 import { build } from "esbuild";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { record } from "./licenses.mjs";
 
@@ -38,6 +38,58 @@ const generated = join(sdk, "target/browser");
 const here = (name) => fileURLToPath(new URL(name, import.meta.url));
 const sha = (data) => createHash("sha256").update(data).digest("hex");
 const quote = JSON.stringify;
+
+// The large files that every visitor needs, with the name in their address.
+const PROGRAM = "reactor.worker.js";
+const large = [
+  ["ph_connect_worker_bg.wasm", "runtime"],
+  ["pglite.wasm", "pglite"],
+  ["pglite.data", "pglite"],
+  // The program names the others, so its own digest comes last.
+  [PROGRAM, "worker"],
+];
+
+/** Give the large files an address with their digest, so a server can let a
+ * browser keep them for good. The worker itself keeps its address: a page of
+ * another release starts it there. That file only loads the program. Returns
+ * the new names. */
+function nameByContent(files) {
+  const names = [];
+  for (const [name, kind] of large) {
+    const data = files.get(name);
+    const kept = `asset-${kind}-${sha(data).slice(0, 16)}${extname(name)}`;
+    files.delete(name);
+    files.set(kept, data);
+    names.push(kept);
+    if (name === PROGRAM) {
+      files.set(name, Buffer.from(`import "./${kept}";\n`));
+      // A page loads the program before it starts the worker.
+      rename(files, "program.js", kept, ["prepare.js"]);
+    } else {
+      const users = name.startsWith("pglite")
+        ? [PROGRAM, "typescript-copy.js"]
+        : [PROGRAM, "prepare.js"];
+      rename(files, name, kept, users);
+    }
+  }
+  return names;
+}
+
+/** Change the address of a file in the programs that load it. */
+function rename(files, name, kept, users) {
+  const address = new RegExp(
+    `new URL\\("(?:\\./)?${RegExp.escape(name)}",import\\.meta\\.url\\)`,
+    "g",
+  );
+  const other = `new URL("./${kept}",import.meta.url)`;
+  for (const user of users) {
+    const text = Buffer.from(files.get(user)).toString();
+    const changed = text.replaceAll(address, () => other);
+    if (changed === text) throw Error(`${user} does not load ${name}`);
+    files.set(user, Buffer.from(changed));
+  }
+}
+
 export async function packWorker(project, directory, { workflows } = {}) {
   // `build.mjs --workflows` writes the worker with the workflow models here.
   const runtime = workflows ? join(generated, "workflows") : generated;
@@ -108,6 +160,7 @@ export async function packWorker(project, directory, { workflows } = {}) {
       name,
       readFileSync(join(sdk, "node_modules/pglite-legacy-02/dist", name)),
     );
+  const lasting = nameByContent(files);
   files.set("packages/manifest.json", Buffer.from("[]\n"));
   const inventory = Array.from(files.keys())
     .sort()
@@ -136,7 +189,7 @@ export async function packWorker(project, directory, { workflows } = {}) {
     rmSync(out, { recursive: true, force: true });
     throw error;
   }
-  return { directory: out, sourceDigest, files: inventory };
+  return { directory: out, sourceDigest, files: inventory, lasting };
 }
 if (import.meta.main) {
   const [entry, out] = process.argv.slice(2);

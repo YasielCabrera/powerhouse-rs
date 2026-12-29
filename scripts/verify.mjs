@@ -898,7 +898,7 @@ if (profiles.has("browser")) {
       ["crates/ph-connect/tests/recovery.mjs"],
       { PH_BROWSER: browser },
     );
-    for (const part of ["moves", "interrupted", "declined"])
+    for (const part of ["moves", "interrupted", "declined", "releases"])
       add(
         browser + " move from a TypeScript site " + part,
         node,

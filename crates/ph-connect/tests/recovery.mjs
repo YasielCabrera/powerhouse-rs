@@ -201,7 +201,7 @@ async function slowConnection() {
     const { method, headers } = request;
     const passed = forward(to, { method, headers }, async (answer) => {
       if (
-        /worker(\.js|_bg\.wasm)$/.test(to.pathname) &&
+        /worker\.js$|\/asset-(worker|runtime)-/.test(to.pathname) &&
         answer.statusCode === 200
       ) {
         if (delay === Infinity) return;

@@ -33,7 +33,10 @@ function pack({ basePath, drives = [], more = {} }) {
     // The build gives the first name, and a person the other one.
     "chunk-AB2CD7EF.js": "chunk()",
     "asset-HOMEPAGE.svg": "<svg/>",
-    "powerhouse.hashed.json": '["chunk-AB2CD7EF.js"]',
+    "__reactor_worker__/reactor.worker.js": 'import "./asset-worker-0a1b.js"',
+    "__reactor_worker__/asset-worker-0a1b.js": "worker()",
+    "powerhouse.hashed.json":
+      '["__reactor_worker__/asset-worker-0a1b.js","chunk-AB2CD7EF.js"]',
     "assets/app.css": "body {}",
     "icon.svg": "<svg/>",
     "@scope/a+b.js": "scoped()",
@@ -136,6 +139,8 @@ const root = check("A site at the root", first, (host) =>
       ["/main.js"],
       ["/main.js", "*/*", "HEAD"],
       ["/chunk-AB2CD7EF.js"],
+      ["/__reactor_worker__/reactor.worker.js"],
+      ["/__reactor_worker__/asset-worker-0a1b.js"],
       ["/asset-HOMEPAGE.svg"],
       ["/assets/app.css"],
       ["/icon.svg"],
@@ -213,17 +218,19 @@ const second = settings({
 });
 const nested = check("A site below the prefix of a server", second, (host) =>
   beside(second, async (native) => {
-    const [, , , hashed, off] = await same(host, native, [
+    const [, , , hashed, worker, off] = await same(host, native, [
       ["/team", HTML],
       ["/team/connect?theme=dark"],
       ["/team/connect/main.js"],
       ["/team/connect/chunk-AB2CD7EF.js"],
+      ["/team/connect/__reactor_worker__/asset-worker-0a1b.js"],
       ["/team/connect/powerhouse.config.json"],
       ["/team/connect/", HTML],
       ["/team/connect/d/one/two", HTML],
       ["/team/explorer/assets/v1/explorer.js"],
     ]);
     assert.match(hashed["cache-control"], /immutable/);
+    assert.match(worker["cache-control"], /immutable/);
     assert.equal(off["content-security-policy"], null);
     assert.equal(host.count("start"), 0, "a file started the object");
     await same(host, native, [

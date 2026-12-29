@@ -43,8 +43,10 @@ function lasting(out, base) {
   const list = join(folder, "powerhouse.hashed.json");
   if (!existsSync(list)) return [];
   const hashed = JSON.parse(readFileSync(list, "utf8"));
-  const names = readdirSync(folder);
-  return ["chunk-", "asset-"]
+  const names = readdirSync(folder, { recursive: true }).map((name) =>
+    name.replaceAll("\\", "/"),
+  );
+  return ["chunk-", "asset-", "__reactor_worker__/asset-"]
     .filter((kind) => {
       const same = names.filter((name) => name.startsWith(kind));
       return same.length && same.every((name) => hashed.includes(name));

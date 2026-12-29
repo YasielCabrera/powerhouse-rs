@@ -117,11 +117,12 @@ async fn a_browser_keeps_a_file_whose_name_has_a_hash() -> Result<()> {
             ("nested/chunk-AB2CD7EF.js", "nested"),
             (
                 "powerhouse.hashed.json",
-                r#"["asset-BROOM567.woff2","chunk-AB2CD7EF.js"]"#,
+                r#"["__reactor_worker__/asset-worker-0a1b.js","asset-BROOM567.woff2","chunk-AB2CD7EF.js"]"#,
             ),
             ("manifest.webmanifest", "{}"),
             ("service-worker.js", "worker"),
             ("__reactor_worker__/reactor.worker.js", "owner"),
+            ("__reactor_worker__/asset-worker-0a1b.js", "program"),
         ] {
             fs::write(dir.join(path), text)?;
         }
@@ -160,6 +161,7 @@ async fn a_browser_keeps_a_file_whose_name_has_a_hash() -> Result<()> {
         ),
         ("chunk-AB2CD7EF.js", LASTING, text),
         ("asset-BROOM567.woff2", LASTING, None),
+        ("__reactor_worker__/asset-worker-0a1b.js", LASTING, text),
     ] {
         let first = ask(&one, path, None).await?;
         assert_eq!(first.status(), StatusCode::OK, "{path}");

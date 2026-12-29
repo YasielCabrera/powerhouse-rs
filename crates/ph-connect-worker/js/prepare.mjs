@@ -44,8 +44,10 @@ export async function prepareConnect({ namespace, version }) {
   if (version) url.searchParams.set("v", version);
   const keys = new URL("./key-worker.js", import.meta.url);
   const own = globalThis.__phProfileWorker;
+  // `packWorker` puts in the addresses of these two.
+  const program = new URL("./program.js", import.meta.url);
   const wasm = new URL("./ph_connect_worker_bg.wasm", import.meta.url);
-  const files = [url, wasm, ...(own ? [] : [keys])];
+  const files = [url, program, wasm, ...(own ? [] : [keys])];
   const key = "ph-reactor-gen:" + namespace;
   let generation;
   try {
