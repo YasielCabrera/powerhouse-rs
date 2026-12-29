@@ -10,7 +10,7 @@ import { Isolates } from "../../ph-extensions/isolate-host.mjs";
 import { Busy, Files, receive } from "./files.mjs";
 import { instance } from "./instance.js";
 import * as log from "./log.mjs";
-import { direct, isMoved, names, others, route } from "./objects.mjs";
+import { direct, isMade, isMoved, names, others, route } from "./objects.mjs";
 import { missingPage } from "./page.mjs";
 import module from "./ph_worker.wasm";
 import quickjs from "./quickjs.wasm";
@@ -694,6 +694,7 @@ export async function forward(request, env, name, ctx) {
     const answer = await object.fetch(new Request(request, { headers }));
     const moved = await isMoved(place, answer.status, objects, ids);
     if (moved) return moved;
+    isMade(place, request.method, answer.status);
     const ticket = answer.headers.get(STREAM);
     if (!ticket) return answer;
     if (!known(answer.headers)) return updates();

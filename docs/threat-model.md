@@ -55,6 +55,8 @@ If one of these leaks, [replace the key](operations.md#replace-a-leaked-key).
 | Use the server from a hostile web page | `server.origins` is empty, so other origins are refused. Cookies are never used. GraphQL takes a change only from a `POST` with a JSON body, which a browser does not send to another origin without permission |
 | Point a hostile host name at a local server | The [host check](operations.md#addresses-browsers-and-proxies), on loopback addresses and on `OPEN` servers |
 | Use up the server | [Request limits](operations.md#request-limits) for the body, the memory of its values, the query cost, running queries and MCP calls, the steps of an MCP filter, connections, and the time to read an answer. With `authorization.requireAuthenticatedCaller`, the token is checked before the body is read |
+| Give work to all [objects of a Worker](worker.md#several-objects) with invented names | The limits of a query come before the search for its documents. One request can name 1,000. The Worker in front has at most 100 open questions about unknown drives |
+| Find out whether a document exists, on a server with several objects | A document that the caller may not read gets the answer of a missing one, except while its drive [moves](worker.md#move-a-drive) |
 
 Not protected:
 
