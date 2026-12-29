@@ -611,7 +611,7 @@ impl Service {
             let mut batch = Commit::default();
             batch
                 .guard(CLEANUP, id, record.revision)
-                .delete(CLEANUP, id);
+                .forget(CLEANUP, id);
             if let Err(e) = store.commit(batch).await
                 && !e.is_conflict()
             {
