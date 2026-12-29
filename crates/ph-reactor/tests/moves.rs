@@ -261,3 +261,46 @@ async fn a_document_can_come_back_after_a_removal() -> Result<()> {
         .await?;
     Ok(())
 }
+
+/// Every name that somebody reserved.
+#[derive(Default)]
+struct Asked(std::sync::Mutex<Vec<NewNames>>);
+#[async_trait::async_trait]
+impl Reserve for Asked {
+    async fn reserve(&self, new: NewNames) -> Result<Option<String>> {
+        self.0.lock().unwrap().push(new);
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn a_creation_that_is_refused_for_its_author_reserves_no_name() -> Result<()> {
+    let mut registry = ph_examples::registry()?;
+    ph_system_models::register(&mut registry)?;
+    let reactor = Reactor::builder(registry).build()?;
+    let asked = Arc::new(Asked::default());
+    reactor.reserve_names_with(asked.clone())?;
+    let names = || std::mem::take(&mut *asked.0.lock().unwrap());
+
+    let over = || anyhow::bail!("the session is over");
+    let author = reactor.with_author(reactor.identity().clone(), over);
+    let error = create(&author, FILE, "late").await.unwrap_err();
+    assert!(format!("{error:#}").contains("the session is over"));
+    assert!(names().is_empty());
+
+    // Somebody else signed the creation than the caller.
+    let known = create(&reactor, FILE, "known").await?;
+    assert!(names().iter().any(|new| new.slugs.contains("known")));
+    let caller = ph_reactor::Subject {
+        key: Some("did:key:zOther".into()),
+        address: None,
+    };
+    let mut slug = Action::scoped("header", "SET_SLUG", json!({"slug":"other"}));
+    let signer = reactor.identity();
+    signer.sign(&known.document_id, &mut slug, "")?;
+    let admission = ph_reactor::Admission::Client(caller);
+    let refused = reactor.submit_as(&known, vec![slug], admission).await;
+    assert!(refused.is_err());
+    assert!(names().is_empty());
+    Ok(())
+}
