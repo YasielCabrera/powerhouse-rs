@@ -1,8 +1,9 @@
 //! The documents of a page run together when the store can put their commits in
-//! one write. A browser needs many milliseconds for each write.
+//! one write. A browser needs many milliseconds for each write. On a server they
+//! run together too, and a search still has them in the order of the page.
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use ph_reactor::Reactor;
+use ph_reactor::{Filter, Reactor};
 use ph_sdk::{Client, Subject};
 use ph_store::journal::{Contents, Delta, Journal, JournalStore, Loaded};
 use ph_sync::{Remote, Role, SyncManager};
@@ -83,5 +84,42 @@ async fn a_download_needs_few_writes() -> Result<()> {
     // One document after the other needs more than three for each of them. How
     // many fit into one write depends on the speed of the computer.
     assert!(writes < 2 * DOCUMENTS, "{writes} writes");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_has_the_documents_of_a_page_in_their_order() -> Result<()> {
+    let reactor = Reactor::builder(ph_examples::registry()?).build()?;
+    let host: Client = reactor.clone().into();
+    let server = SyncManager::new(reactor.clone());
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let drive = host.drive(&hub);
+    let mut made = vec![];
+    for n in 0..40 {
+        let name = format!("Day {n}");
+        let sprint = drive.create(ph_examples::SPRINT, &name, None).await?;
+        made.push(sprint.key());
+    }
+    // The first one changes again, so it comes last in the page.
+    let first = made.remove(0);
+    host.rename(&first, "Day 0, again").await?;
+    made.push(first);
+    made.reverse();
+
+    let copy = Reactor::builder(ph_examples::registry()?).build()?;
+    let sync = SyncManager::new(copy.clone());
+    let remote = Remote::drive("laptop", &hub.document_id);
+    let peer = server.peer(Subject::default());
+    sync.sync(&remote, &peer, Duration::from_secs(20)).await?;
+    let filter = Filter {
+        document_type: Some(ph_examples::SPRINT.into()),
+        ..Filter::default()
+    };
+    for (name, reactor) in [("host", reactor), ("copy", copy)] {
+        let view = reactor.local();
+        let (found, _) = view.find_after(&filter, None, 100, &|_| true).await?;
+        let found: Vec<_> = found.iter().map(|document| document.key()).collect();
+        assert_eq!(found, made, "{name}");
+    }
     Ok(())
 }

@@ -6,7 +6,7 @@ use crate::{
     conflict,
     execution::Head,
     index::Index,
-    links::{ChangedEdges, Published, difference},
+    links::{Arrival, ChangedEdges, Published, difference},
     news::Told,
     over_limit,
     protocol::SETTINGS,
@@ -152,7 +152,13 @@ impl Reactor {
             let edges = edges.await?.ok_or_else(|| {
                 StoreError::Conflict("the links changed during their publication".into())
             })?;
-            let view = Published::after(previous.as_ref(), document, links);
+            let view = Published::after(
+                previous.as_ref(),
+                document,
+                links,
+                &self.0.clock,
+                job.arrived,
+            );
             batch
                 .guard(HEAD, &slot, head_rev)
                 .guard(VIEW, &slot, view_rev)
@@ -192,6 +198,7 @@ impl Reactor {
     pub(crate) async fn publication(
         &self,
         made: &[(usize, Head)],
+        arrived: Option<Arrival>,
     ) -> Result<Option<(Publication, Commit)>> {
         let [(_, head)] = made else {
             return Ok(None);
@@ -209,7 +216,13 @@ impl Reactor {
         if before.unwrap_or_default() != head.links {
             return Ok(None);
         }
-        let view = Published::after(previous.as_ref(), document.without_links(), head.links);
+        let view = Published::after(
+            previous.as_ref(),
+            document.without_links(),
+            head.links,
+            &self.0.clock,
+            arrived,
+        );
         let mut batch = Commit::default();
         batch
             .guard(VIEW, &slot, revision)
@@ -322,7 +335,13 @@ impl Reactor {
                 .put(HEAD, &slot, json!(head))
                 .put(SETTINGS, REBUILDS, json!(through));
             Self::index_access(None, &head, &mut batch);
-            let view = Published::after(previous.as_ref(), head.document, head.links);
+            let view = Published::after(
+                previous.as_ref(),
+                head.document,
+                head.links,
+                &self.0.clock,
+                None,
+            );
             batch.put(VIEW, &slot, view.value()?);
             let mut index = Index::new(self);
             index

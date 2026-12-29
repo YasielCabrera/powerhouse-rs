@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicI64, Ordering},
 };
 
 /// `<source>:<position>`, the entries of one document in their order.
@@ -124,6 +124,24 @@ pub(crate) fn serialize<S: Serializer>(document: &Document, to: S) -> Result<S::
         .serialize(to)
 }
 
+/// When a change arrived here, in milliseconds. This process gives no time twice,
+/// so the changes keep their order also if they arrive together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Arrival(i64);
+#[derive(Debug, Default)]
+pub(crate) struct Clock(AtomicI64);
+impl Clock {
+    fn next(&self) -> Arrival {
+        let now = now_ms();
+        let next = |last: i64| Some(now.max(last.saturating_add(1)));
+        let set = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, next);
+        let (Ok(last) | Err(last)) = set;
+        Arrival(now.max(last.saturating_add(1)))
+    }
+}
+
 /// The read view of a document. Its links can be older than those of the head.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Published {
@@ -134,13 +152,21 @@ pub(crate) struct Published {
     pub changed: i64,
 }
 impl Published {
-    /// The view after `previous`.
-    pub fn after(previous: Option<&Self>, document: Document, links: Linked) -> Self {
+    /// The view after `previous`. A change can have a time of its arrival.
+    pub fn after(
+        previous: Option<&Self>,
+        document: Document,
+        links: Linked,
+        clock: &Clock,
+        arrived: Option<Arrival>,
+    ) -> Self {
         // A new calculation without an operation, for example after the change
         // of a group, moves the document in no list.
         let same = previous.filter(|old| old.document.revisions == document.revisions);
+        let later = |arrived: &Arrival| previous.is_none_or(|old| arrived.0 > old.changed);
+        let arrived = || arrived.filter(later).unwrap_or_else(|| clock.next()).0;
         Self {
-            changed: same.map_or_else(now_ms, |old| old.changed),
+            changed: same.map_or_else(arrived, |old| old.changed),
             document,
             links,
         }
@@ -398,6 +424,11 @@ impl Reactor {
             }
         }
         Err(over_limit())
+    }
+    /// The time of a change that arrives now. Changes that arrive together get
+    /// it in their order, and can run in another one.
+    pub fn arrival(&self) -> Arrival {
+        self.0.clock.next()
     }
     pub(crate) async fn published(&self, key: &str) -> Result<(u64, Option<Published>)> {
         self.verify_profile().await?;
