@@ -184,6 +184,7 @@ async function open(profile = "profile") {
  * has a browser of its own. */
 async function firstVisit() {
   const counts = new Map();
+  let bytes = 0;
   const front = createServer((request, response) => {
     const target = new URL(request.url, origin);
     const { pathname } = target;
@@ -191,6 +192,7 @@ async function firstVisit() {
     const { method, headers } = request;
     const forward = ask(target, { method, headers }, (answer) => {
       response.writeHead(answer.statusCode, answer.headers);
+      answer.on("data", (part) => (bytes += part.length));
       answer.pipe(response);
     });
     forward.on("error", () => response.destroy());
@@ -210,15 +212,20 @@ async function firstVisit() {
       undefined,
       { timeout: 90000 },
     );
-    const hashed = [...counts].filter(([path]) =>
-      /^\/(chunk|asset)-[A-Z2-7]{8}\./.test(path),
+    const list = await fetch(origin + "/powerhouse.hashed.json");
+    const lasting = new Set((await list.json()).map((name) => "/" + name));
+    const hashed = [...counts].filter(([path]) => lasting.has(path));
+    const worker = hashed.filter(([path]) =>
+      path.startsWith("/__reactor_worker__/"),
     );
-    assert(hashed.length > 0, "the site has no file with a hash");
+    // The program, its WebAssembly, and the program and data of the database.
+    assert.equal(worker.length, 4, "the large files of the worker");
+    assert(hashed.length > 4, "the page has no file with a hash");
     const again = hashed.filter(([, count]) => count > 1);
     assert.deepEqual(again, [], "the browser asked again for these files");
     const all = [...counts.values()].reduce((sum, count) => sum + count, 0);
     console.log(
-      `PASS a first visit makes ${all} requests, and one for each of the ${hashed.length} files with a hash`,
+      `PASS a first visit makes ${all} requests with ${(bytes / 1e6).toFixed(1)} MB, and one for each of the ${hashed.length} files with a hash`,
     );
   } finally {
     await visitor.close();
@@ -440,7 +447,10 @@ async function syncJourney() {
         };
       }),
     );
-  assert.ok(urls.includes("/__reactor_worker__/ph_connect_worker_bg.wasm"));
+  for (const kind of ["reactor.worker.js", "asset-worker-", "asset-runtime-"])
+    assert.ok(
+      urls.some((url) => url.startsWith("/__reactor_worker__/" + kind)),
+    );
   assert(
     !urls.some((u) =>
       /^\/(graphql|attachments|admin|operations|metrics|api)(\/|$)/.test(u),

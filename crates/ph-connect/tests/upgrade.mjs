@@ -1,14 +1,17 @@
 // A site moves from the TypeScript worker to the Rust worker. The browser keeps
-// its profile, and the packaged Rust site answers on the same origin.
+// its profile, and the packaged Rust site answers on the same origin. Then a
+// Rust site moves to its next release.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
+import { unzipSync, zipSync } from "fflate";
 import { browserName, launch } from "../../ph-connect-worker/tests/launch.mjs";
 import { stopServer } from "./stop.mjs";
 
@@ -127,10 +130,11 @@ async function closeEarlier() {
 }
 
 const requested = [];
-async function browse(profile) {
+async function browse(profile, options) {
   await context?.close();
   context = await launch(browserName, join(temp, profile), {
     loopbackOnly: true,
+    ...options,
   });
   context.on("request", (request) => requested.push(request.url()));
 }
@@ -570,8 +574,189 @@ async function declined() {
   await stop();
 }
 
+const folder = "__reactor_worker__/";
+const hashList = "powerhouse.hashed.json";
+const text = (bytes) => Buffer.from(bytes).toString();
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+/** Another release of this site, with the lists that the build makes from its
+ * files. Its worker and the WebAssembly of it are other files for each mark, and
+ * a page can ask for the mark. A `fixed` release has the addresses without a
+ * digest, as the build made them before. One with `drop` lacks the large files
+ * of the worker. */
+function release(file, { mark = file, fixed = false, page = "", drop } = {}) {
+  const files = unzipSync(readFileSync(archive));
+  let lasting = JSON.parse(text(files[hashList]));
+  const change = (kind, end, plain, edit = (bytes) => bytes) => {
+    const start = `${folder}asset-${kind}-`;
+    const named = (path) => path.startsWith(start) && path.endsWith(end);
+    const from = lasting.find(named).slice(folder.length);
+    const bytes = edit(files[folder + from]);
+    const digest = sha(bytes).slice(0, 16);
+    const to = fixed ? plain : `asset-${kind}-${digest}${end}`;
+    delete files[folder + from];
+    files[folder + to] = bytes;
+    for (const path of Object.keys(files))
+      if (path === "service-worker.js" || /^__reactor_worker__.*js$/.test(path))
+        files[path] = Buffer.from(text(files[path]).replaceAll(from, to));
+    lasting = lasting.filter((path) => path !== folder + from);
+    if (!fixed) lasting.push(folder + to);
+    return digest;
+  };
+  change("pglite", ".wasm", "pglite.wasm");
+  change("pglite", ".data", "pglite.data");
+  const digests = [
+    change("runtime", ".wasm", "ph_connect_worker_bg.wasm", (bytes) => {
+      // A section that WebAssembly ignores.
+      const section = Buffer.from("\x07release" + mark);
+      return Buffer.concat([bytes, Buffer.from([0, section.length]), section]);
+    }),
+    change("worker", ".js", "reactor.worker.js", (bytes) =>
+      Buffer.from(
+        `navigator.locks.request("release-${mark}:"+self.name,{mode:"shared"},()=>new Promise(()=>{}));` +
+          text(bytes),
+      ),
+    ),
+  ];
+  // A page sees another release of the worker in this digest.
+  const meta = JSON.parse(text(files[folder + "worker-meta.json"]));
+  meta.sourceDigest = sha(digests.join());
+  files[folder + "worker-meta.json"] = Buffer.from(JSON.stringify(meta));
+  files["main.js"] = Buffer.concat([files["main.js"], Buffer.from(page)]);
+  files[hashList] = Buffer.from(JSON.stringify(lasting));
+  if (drop)
+    for (const path of lasting) if (path.startsWith(folder)) delete files[path];
+  let entries = 0;
+  const list = text(files["service-worker.js"]).replace(
+    /\{url:"\/([^"]*)",revision:(?:null|"[0-9a-f]{64}")\}/g,
+    (_, path) => {
+      entries++;
+      const revision = lasting.includes(path) ? null : sha(files[path]);
+      return JSON.stringify({ url: "/" + path, revision });
+    },
+  );
+  assert(entries > 100, "The service worker has another list");
+  files["service-worker.js"] = Buffer.from(list);
+  const path = join(temp, file + ".zip");
+  writeFileSync(path, zipSync(files, { level: 1 }));
+  return path;
+}
+const serve = async (path) => {
+  origin = await start(origin ? new URL(origin).port : 0, "--connect", path);
+};
+/** The workers that run, each with the mark of its release. */
+const workers = (page) =>
+  page.evaluate(async () => {
+    const { held } = await navigator.locks.query();
+    const names = held.map(({ name }) => name.split("release-")[1]);
+    return names.filter(Boolean);
+  });
+/** The marks of the workers that run. */
+const running = async (page) => {
+  const marks = (await workers(page)).map((name) => name.split(":")[0]);
+  return [...new Set(marks)].sort().join();
+};
+async function replaced(label, old, next, serviceWorkers) {
+  await stop();
+  await serve(old);
+  await browse("replaced " + label, { serviceWorkers });
+  const open = await tab();
+  await ready(open);
+  if (serviceWorkers === "allow")
+    await open.waitForFunction(
+      () => !!navigator.serviceWorker.controller,
+      null,
+      { timeout: 90000 },
+    );
+  assert.equal(await running(open), "old");
+  const create = (page, name) =>
+    page.evaluate(async (name) => {
+      const { write } = ph.reactorClient;
+      const result = await write.createEmpty("lab/sprint", { name });
+      await result.document();
+    }, name);
+  await create(open, "Before");
+
+  // The server has no file of the old release any more.
+  await stop();
+  await serve(next);
+  await create(open, "From the open page");
+  // The open page starts a worker at the address that it knows.
+  await open.evaluate(() => {
+    const url = "/__reactor_worker__/reactor.worker.js";
+    globalThis.again = new SharedWorker(url, { name: "again", type: "module" });
+  });
+  const from = serviceWorkers === "allow" ? "old" : "new";
+  await until(
+    async () => (await workers(open)).includes(from + ":again"),
+    "The open page did not start its worker again",
+  );
+  const check = async (page) => {
+    await ready(page);
+    const names = Object.values(await contents(page)).map(({ name }) => name);
+    assert(names.includes("Before") && names.includes("From the open page"));
+  };
+  let second = await tab();
+  if (serviceWorkers === "allow") {
+    // Both tabs have the files of the old release. The next one starts when no
+    // tab of it is left.
+    await check(open);
+    await check(second);
+    await context.newPage();
+    await open.close();
+    await until(async () => {
+      await second.close();
+      await wait(1000);
+      second = await tab();
+      await ready(second);
+      return (await running(second)) === "new";
+    }, "The next release did not start");
+  } else {
+    // The first tab of the next release ends the old worker, and the open page
+    // loads again.
+    for (const page of [open, second])
+      await until(
+        async () => (await running(page).catch(() => "")) === "new",
+        "The next release did not end the old worker",
+      );
+    await check(open);
+  }
+  await check(second);
+  console.log("PASS a release replaced the one " + label);
+}
+async function releases() {
+  const fixed = release("fixed", { mark: "old", fixed: true });
+  const old = release("old");
+  const next = release("new");
+  await replaced("with the earlier addresses", fixed, next, "allow");
+  await replaced("without an offline copy", old, next, "block");
+
+  await replaced("with an offline copy", old, next, "allow");
+
+  // The server of this release lacks the large files, so a browser that asks
+  // for one of them cannot take it.
+  const page = release("page", {
+    mark: "new",
+    page: "\nglobalThis.nextPage=true;",
+    drop: true,
+  });
+  await stop();
+  await serve(page);
+  await context.pages().at(-1).close();
+  let last;
+  await until(async () => {
+    last = await tab();
+    await ready(last);
+    if (await last.evaluate(() => !!globalThis.nextPage)) return true;
+    await last.close();
+    await wait(1000);
+  }, "The release of the page did not start");
+  assert.equal(await running(last), "new");
+  console.log("PASS a release of the page alone kept the files of the worker");
+  await stop();
+}
+
 try {
-  const cases = { moves, interrupted, declined };
+  const cases = { moves, interrupted, declined, releases };
   const names = process.argv.slice(2);
   for (const name of names.length ? names : Object.keys(cases))
     await cases[name]();

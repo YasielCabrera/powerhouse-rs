@@ -10,7 +10,7 @@ import {
 import { resolve, join } from "node:path";
 import { compose, observe } from "./packages.mjs";
 import { web } from "./web.mjs";
-import { buildClient } from "./client.mjs";
+import { buildClient, HASHED } from "./client.mjs";
 import { packWorker } from "../../ph-connect-worker/js/package.mjs";
 import { offline } from "./offline.mjs";
 import { siteMode } from "./mode.mjs";
@@ -321,8 +321,13 @@ try {
   copy(out);
   const index = file("index.html");
   writeFileSync(index, page(readFileSync(index, "utf8")));
-  if (!storeless)
-    await packWorker(local("owner"), file("__reactor_worker__"), { workflows });
+  if (!storeless) {
+    const folder = "__reactor_worker__";
+    const pack = await packWorker(local("owner"), file(folder), { workflows });
+    const hashed = JSON.parse(readFileSync(file(HASHED), "utf8"));
+    hashed.push(...pack.lasting.map((name) => folder + "/" + name));
+    writeFileSync(file(HASHED), quote(hashed.sort()));
+  }
   writeFileSync(
     file("bootstrap.js"),
     `(${siteMode})(${quote(namespace)});\n` +
