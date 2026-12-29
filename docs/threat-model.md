@@ -105,6 +105,13 @@ Not protected:
 - `allowInsecureHttp` for a peer sends its token without encryption.
 - A credential that ended or was revoked can still prove an earlier edit. The check of the live caller is separate.
 
+**The documents of a connection are those of the store, not only those of the drive.** This is the rule for the side that connects, such as an app or a server with a remote. TypeScript has the same one, and a document that moves from one drive to another needs it:
+
+- **The server can write** to each document of the store whose ID it has, inside or outside of the shared drive. The signature of each operation and the grants in the document decide, as for every peer. A document without grants takes the operation.
+- **The server can read** what belongs to the shared drive. A document belongs to it from the moment when the drive has a link to it, whoever added the link. The app then sends the document with its history, also if it was in the store before.
+
+The other side checks more: a server compares each document with the permissions of the caller, unless its policy is `OPEN`. So connect only servers that may have all documents of a store. For the others use a store of its own for each circle of people, such as another `--data-dir` of `ph-rs`, another user data folder of the desktop app, or another browser profile for Connect.
+
 ### A package
 
 **A package can do everything that the system user of the server can do.** Its process can read the keys, the store and the network. The process limits in [`extensionLimits`](operations.md#limit-the-code-of-packages) protect the server from mistakes and not from an author with bad intentions.

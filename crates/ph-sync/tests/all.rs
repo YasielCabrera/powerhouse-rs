@@ -9,6 +9,7 @@ mod intake;
 mod late;
 mod local;
 mod log;
+mod outside;
 mod owners;
 mod parts;
 mod passes;
