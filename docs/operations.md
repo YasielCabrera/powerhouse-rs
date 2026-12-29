@@ -2017,9 +2017,14 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 | `maxRetries` | 3 | 0 to 10 | New attempts of a job after a [temporary failure](#temporary-failures) |
 | `readSeconds` | 30 | 1 to 3,600 | How long a request waits for its job, or for a write that it wants to read |
 
-**Jobs with more than 100 actions use at most half of the executors at once.** Such a job can run for many seconds, and the edits of other documents go on beside it. A server with one executor has no free one, so the edits wait there. The jobs of one document keep their order in all cases. Many small jobs give the other clients more turns than one job with thousands of actions.
+**Large jobs use at most half of the executors at once.** Such a job can run for many seconds, and the edits of other documents go on beside it. A job is large in two cases:
 
-**Packages whose models run in Node or QuickJS leave at least one executor for the others.** The engine of such a package has one call at a time, and the other edits of its documents wait for that call. So slow packages do not hold up the documents of the built-in models. This needs at least two executors. With one, all documents wait for each call. With three or more, one slow package also leaves an executor for the other packages. For jobs with more than 100 actions, both need twice as many executors, because such jobs can use only half of them.
+- It has more than 100 actions.
+- Its number of actions times the size of the document is above 16 MiB. The size is that of the `global` and `local` state before the job, counted about as for `maxStateBytes`. The files and folders of a document-drive do not count, because an edit does little with each of them: to add one file to a drive with 20,000 takes 4 ms. So 100 edits of a text of 200 KB are large, and also one edit of a state of 17 MiB.
+
+A server with one executor has no free one, so the edits wait there. That is the default with three CPUs or fewer. If such a server has large documents, set `REACTOR_WORKERS` to 2. The jobs of one document keep their order in all cases. A job is one commit, so nothing divides it. If its state grows while it runs, or its history has to run again, it can turn out to be longer than expected. It then keeps its executor until its end. Many small jobs give the other clients more turns than one long job.
+
+**Packages whose models run in Node or QuickJS leave at least one executor for the others.** The engine of such a package has one call at a time, and the other edits of its documents wait for that call. So slow packages do not hold up the documents of the built-in models. This needs at least two executors. With one, all documents wait for each call. With three or more, one slow package also leaves an executor for the other packages. For large jobs, both need twice as many executors, because such jobs can use only half of them.
 
 `node.modelLimits` bounds the code of model packages. TypeScript runs this code inside the server and has no such limits:
 

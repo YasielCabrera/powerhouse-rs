@@ -159,6 +159,9 @@ impl Reactor {
         batch: &BatchMeta,
         direct: &Direct,
     ) -> Result<Turn> {
+        if input.is_large() {
+            return Ok(Turn::Idle);
+        }
         self.settle_held().await?;
         // Both see no queue with this job, so they have to wait for its end.
         let _admission = self.0.model_gate.read().await;
@@ -194,13 +197,6 @@ impl Reactor {
             return Ok(Turn::Idle);
         }
         let Ok(turn) = self.0.scheduler.permits.try_acquire() else {
-            return Ok(Turn::Idle);
-        };
-        let large = match input.is_large() {
-            true => self.0.scheduler.large.try_acquire().map(Some),
-            false => Ok(None),
-        };
-        let Ok(_large) = large else {
             return Ok(Turn::Idle);
         };
         let begun = Begun {

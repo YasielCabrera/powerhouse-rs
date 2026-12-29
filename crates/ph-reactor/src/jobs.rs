@@ -349,8 +349,8 @@ pub(crate) enum Turn {
     Crowded,
     /// Somebody runs this job now, and the first job has to wait for its end.
     Held(String),
-    /// The first job has many actions, and has to wait for one of the places
-    /// for such jobs.
+    /// The first job is large, and has to wait for one of the places for such
+    /// jobs.
     Large,
 }
 
@@ -571,6 +571,16 @@ impl Known<'_> {
     }
 }
 
+/// What a run of a queue waits for. The other documents of a recovery wait
+/// meanwhile, so it leaves such a job to a worker of its own.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Waits {
+    Nothing,
+    /// The other jobs of this process, which all end. Another computer can stay
+    /// away.
+    Jobs,
+    All,
+}
 /// New jobs for one commit.
 struct Offer<'a> {
     jobs: &'a [Job],
@@ -1059,7 +1069,7 @@ impl Reactor {
     pub async fn run(&self, key: &DocumentKey) -> Result<usize> {
         let mut count = 0;
         loop {
-            let (ended, later) = self.run_ready(key, true).await?;
+            let (ended, later) = self.run_ready(key, Waits::All).await?;
             count += ended;
             let Some(delay) = later else {
                 return Ok(count);
@@ -1070,31 +1080,34 @@ impl Reactor {
         }
     }
 
-    /// Run the queue until it is empty, blocked or waits for a retry. Without
-    /// `asks`, a job that needs another computer or the place of another large
-    /// job is also one that waits.
+    /// Run the queue until it is empty, blocked or waits for a retry, or for
+    /// something that `waits` leaves to a later run.
     pub(crate) async fn run_ready(
         &self,
         key: &DocumentKey,
-        asks: bool,
+        waits: Waits,
     ) -> Result<(usize, Option<Duration>)> {
         let ahead = self.ahead();
-        let ran = ahead.run_turns(key, asks).await;
+        let ran = ahead.run_turns(key, waits).await;
         ahead.settle().await?;
         ran
     }
     fn run_turns<'a>(
         &'a self,
         key: &'a DocumentKey,
-        asks: bool,
+        waits: Waits,
     ) -> Boxed<'a, (usize, Option<Duration>)> {
-        Box::pin(self.take_turns(key, asks))
+        Box::pin(self.take_turns(key, waits))
     }
-    async fn take_turns(&self, key: &DocumentKey, asks: bool) -> Result<(usize, Option<Duration>)> {
+    async fn take_turns(
+        &self,
+        key: &DocumentKey,
+        waits: Waits,
+    ) -> Result<(usize, Option<Duration>)> {
         self.verify_profile().await?;
         self.report_unsure(key).await?;
         let answers = self.3.clone().unwrap_or_default();
-        let (mut place, mut large) = (None, None);
+        let mut place = None;
         let mut count = 0;
         let mut conflicts = 0;
         loop {
@@ -1111,7 +1124,7 @@ impl Reactor {
                 }
                 let watched = std::sync::OnceLock::new();
                 let again = conflicts > 0;
-                let turn = self.advance(key, turn, !again, &mut large, &watched);
+                let turn = self.advance(key, turn, !again, &watched);
                 let turn = self.watch_job(&watched, turn).await;
                 if let Some(job) = watched.into_inner() {
                     self.leave_job(job).await?;
@@ -1120,7 +1133,10 @@ impl Reactor {
             };
             match result {
                 Ok(Turn::Idle) => return Ok((count, None)),
-                Ok(Turn::Large | Turn::Asks | Turn::Crowded) if !asks => {
+                Ok(Turn::Asks) if waits != Waits::All => {
+                    return Ok((count, Some(Duration::ZERO)));
+                }
+                Ok(Turn::Large | Turn::Crowded | Turn::Held(_)) if waits == Waits::Nothing => {
                     return Ok((count, Some(Duration::ZERO)));
                 }
                 // Other documents use the executor meanwhile.
@@ -1128,24 +1144,24 @@ impl Reactor {
                     // A large job can wait for this place.
                     place = None;
                     answers.leave_engine();
-                    large = Some(self.0.scheduler.large.acquire().await?);
+                    answers.wait_for_large(&self.0.scheduler).await?;
                 }
                 Ok(Turn::Crowded) => {
                     // Jobs that have a place of the engine can wait for these.
                     place = None;
-                    drop(large.take());
-                    large = answers.wait_for_engine(&self.0.scheduler.large).await?;
+                    answers.wait_for_engine(&self.0.scheduler).await?;
                 }
                 // Other documents use the executor and these places meanwhile.
                 Ok(Turn::Held(job)) => {
-                    (place, large) = (None, None);
-                    answers.leave_engine();
+                    place = None;
+                    answers.leave_all();
                     self.0.scheduler.job_ended(&job).await;
                 }
                 Ok(Turn::Later(delay)) => return Ok((count, Some(delay))),
                 Ok(Turn::Done) => {
                     answers.clear();
-                    (place, large) = (None, None);
+                    answers.leave_all();
+                    place = None;
                     count += 1;
                     conflicts = 0;
                 }
@@ -1182,12 +1198,11 @@ impl Reactor {
 
     /// `join` is false after a conflict. The publication then gets a commit of
     /// its own, so that another change of a drive cannot refuse the write.
-    async fn advance<'a>(
-        &'a self,
+    async fn advance(
+        &self,
         key: &DocumentKey,
         turn: tokio::sync::SemaphorePermit<'_>,
         join: bool,
-        large: &mut Option<tokio::sync::SemaphorePermit<'a>>,
         watched: &std::sync::OnceLock<crate::careful::Watched>,
     ) -> Result<Turn> {
         let slot = key.storage_key();
@@ -1254,11 +1269,8 @@ impl Reactor {
         if let Some(delay) = job.pause() {
             return Ok(Turn::Later(delay));
         }
-        if input.is_large() && large.is_none() {
-            let Ok(free) = self.0.scheduler.large.try_acquire() else {
-                return Ok(Turn::Large);
-            };
-            *large = Some(free);
+        if input.is_large() && !self.enter_large() {
+            return Ok(Turn::Large);
         }
         if let Some(job) = self.enter_job(&id).await? {
             let _ = watched.set(job);
@@ -1330,7 +1342,10 @@ impl Reactor {
         let mut made = Vec::new();
         let followed = self.0.states.followed();
         if let Some(answers) = &self.3 {
-            answers.begin(input.is_large());
+            answers.begin();
+            if !queued {
+                answers.is_unqueued();
+            }
         }
         let decided = self.execute_input(input, &mut job, &mut batch, &mut made);
         let decided = match queued {
@@ -1343,6 +1358,9 @@ impl Reactor {
         // Whatever the job did without them does not count.
         if self.3.as_ref().is_some_and(|answers| answers.asks()) {
             return Ok(Turn::Asks);
+        }
+        if self.3.as_ref().is_some_and(|own| own.waits_for_large()) {
+            return Ok(Turn::Large);
         }
         if self.3.as_ref().is_some_and(|answers| answers.is_crowded()) {
             return Ok(Turn::Crowded);

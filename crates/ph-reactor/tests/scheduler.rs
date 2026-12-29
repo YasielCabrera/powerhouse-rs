@@ -940,9 +940,18 @@ async fn one_executor_runs_the_models_of_an_engine() -> Result<()> {
 }
 
 /// The first action of a large job here waits until the test opens the gate.
+/// A job is large with many actions, or with a few on a large state.
 #[tokio::test]
 async fn large_jobs_leave_executors_free_for_small_ones() -> Result<()> {
-    for queued in [true, false] {
+    let few = [change("wait"), change("1")].into_iter();
+    let few: Vec<_> = few.chain((2..10).map(|n| change(&n.to_string()))).collect();
+    let state = "x".repeat(2 * 1024 * 1024);
+    for (queued, actions, before) in [
+        (true, many("wait"), ""),
+        (false, many("wait"), ""),
+        (true, few.clone(), &state),
+        (false, few, &state),
+    ] {
         let (gate, catalog) = Gate::new()?;
         let config = Config {
             executors: 4,
@@ -950,11 +959,16 @@ async fn large_jobs_leave_executors_free_for_small_ones() -> Result<()> {
         };
         let r = Reactor::builder(catalog).config(config).build()?;
         let small = [sprint(&r).await?, sprint(&r).await?];
-        let mut large = vec![];
+        let (mut large, mut keys) = (vec![], vec![]);
         for n in 0..5 {
-            let mut plan = plan(&format!("large-{n}"), &sprint(&r).await?, &[]);
-            plan.actions = many("wait");
+            let key = sprint(&r).await?;
+            r.execute(&key, vec![change(before)])
+                .await?
+                .ensure_applied()?;
+            let mut plan = plan(&format!("large-{n}"), &key, &[]);
+            plan.actions = actions.clone();
             large.push(plan);
+            keys.push(key);
         }
         let mut jobs = tokio::task::JoinSet::new();
         if queued {
@@ -987,17 +1001,57 @@ async fn large_jobs_leave_executors_free_for_small_ones() -> Result<()> {
                 one.ensure_applied()?;
                 two.ensure_applied()?;
             }
-            Ok::<_, anyhow::Error>(())
+            // A small job of the same document comes after its large one.
+            let mut behind = vec![];
+            for key in &keys {
+                behind.push(r.submit(key, vec![change("behind")]).await?);
+            }
+            Ok::<_, anyhow::Error>(behind)
         };
         let edits = tokio::time::timeout(Duration::from_secs(30), edits).await;
         let at_once = gate.running();
         gate.open();
-        edits.expect("small edits wait for the large jobs")?;
-        assert_eq!(at_once, 2, "half of the executors, queued: {queued}");
+        let behind = edits.expect("small edits wait for the large jobs")?;
+        let case = format!("queued: {queued}, {} actions", actions.len());
+        assert_eq!(at_once, 2, "half of the executors, {case}");
         while let Some(done) = jobs.join_next().await {
             done??;
         }
         assert_eq!(gate.running(), 5);
+        for (job, key) in behind.into_iter().zip(&keys) {
+            job.readable().await?.ensure_applied()?;
+            let document = r.local().require(key).await?;
+            assert_eq!(document.state["global"]["goal"], "behind", "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// A caller waits a few seconds for a write, and then the write gets into a
+/// queue and starts again. The first attempt of a model does not stop, so a large
+/// write would have two executors.
+#[tokio::test]
+async fn a_large_write_of_a_caller_that_waits_runs_once() -> Result<()> {
+    let state = "x".repeat(2 * 1024 * 1024);
+    let few: Vec<_> = many("wait").into_iter().take(10).collect();
+    for (actions, before) in [(many("wait"), ""), (few, &state)] {
+        let (gate, catalog) = Gate::new()?;
+        let r = Reactor::builder(catalog).config(config()).build()?;
+        let (key, small) = (sprint(&r).await?, sprint(&r).await?);
+        r.execute(&key, vec![change(before)]).await?;
+        let large = r.submit_awaited(&key, actions, Admission::Local).await?;
+        let edit = async {
+            while gate.running() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            r.execute(&small, vec![change("small")]).await
+        };
+        let edit = tokio::time::timeout(Duration::from_secs(30), edit).await;
+        gate.open();
+        edit.expect("the small edit waits for the large one")?
+            .ensure_applied()?;
+        large.readable().await?.ensure_applied()?;
+        assert_eq!(gate.running(), 1);
     }
     Ok(())
 }
@@ -1005,6 +1059,34 @@ async fn large_jobs_leave_executors_free_for_small_ones() -> Result<()> {
 fn many(first: &str) -> Vec<Action> {
     let rest = (1..101).map(|n: usize| change(&n.to_string()));
     std::iter::once(change(first)).chain(rest).collect()
+}
+
+/// A host that ends waits for its large jobs, also for one that has no place yet.
+#[tokio::test]
+async fn the_end_of_a_host_waits_for_large_jobs() -> Result<()> {
+    let (gate, catalog) = Gate::new()?;
+    let r = Reactor::builder(catalog).config(config()).build()?;
+    let mut keys = [sprint(&r).await?, sprint(&r).await?];
+    // The end of the host comes to the one that waits first.
+    keys.sort_by_key(DocumentKey::storage_key);
+    let [waits, runs] = keys;
+    let state = "x".repeat(2 * 1024 * 1024);
+    r.execute(&waits, vec![change(&state)]).await?;
+    r.submit(&runs, many("wait")).await?;
+    while gate.running() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let few = (0..10).map(|n: usize| change(&n.to_string())).collect();
+    r.accept(&waits, few, Admission::Local).await?;
+    let mut end = Box::pin(r.finish());
+    let early = tokio::time::timeout(Duration::from_millis(50), &mut end).await;
+    gate.open();
+    assert!(early.is_err());
+    tokio::time::timeout(Duration::from_secs(30), end).await??;
+    for (key, goal) in [(waits, "9"), (runs, "100")] {
+        assert_eq!(r.local().require(&key).await?.state["global"]["goal"], goal);
+    }
+    Ok(())
 }
 
 /// A job that is refused must leave the only place for large jobs.
@@ -1050,13 +1132,14 @@ async fn a_recovery_does_not_wait_behind_a_large_job() -> Result<()> {
     let ended = Reactor::builder(ph_examples::registry()?)
         .store(store.clone())
         .build()?;
-    let live = sprint(&ended).await?;
     let mut keys = vec![];
-    for _ in 0..8 {
+    for _ in 0..9 {
         keys.push(sprint(&ended).await?);
     }
-    // The first one in the order of the queues is large.
+    // In the order of the queues, the first one runs already, and the second one
+    // is large.
     keys.sort_by_key(DocumentKey::storage_key);
+    let live = keys.remove(0);
     for (n, key) in keys.iter().enumerate() {
         let actions = if n == 0 {
             many("large")
@@ -1080,8 +1163,10 @@ async fn a_recovery_does_not_wait_behind_a_large_job() -> Result<()> {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let recovered = tokio::time::timeout(Duration::from_secs(30), r.recover()).await;
+    let waits = r.local().require(&keys[0]).await?;
     gate.open();
     assert_eq!(recovered.expect("the recovery waits for the large job")?, 7);
+    assert_ne!(waits.state["global"]["goal"], "100");
     job.await??;
     while r.local().require(&keys[0]).await?.state["global"]["goal"] != "100" {
         tokio::time::sleep(Duration::from_millis(5)).await;
