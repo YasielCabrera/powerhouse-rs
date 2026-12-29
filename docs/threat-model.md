@@ -72,7 +72,7 @@ A token is a statement that the app key of the user signed. The server checks th
 | Act as another account | The signature of the token, and the credential that the wallet of the account signed |
 | Continue after a revocation | The server asks Renown again after `node.renown.cacheTtlMs`, 60 seconds by default. A revocation also closes open WebSockets |
 | Read or change a document of somebody else | The grants of the document, for queries, subscriptions, sync, search, MCP and attachments |
-| Change grants | Only an account that may manage the document |
+| Change grants | Only an account that may manage the document. A document has at most [1,000 grants](operations.md#request-limits) of each kind |
 | Read a file by its hash | A readable document must use the file |
 | Fill the attachment store | `attachments.maxBytes`, `attachments.maxOpenReservations`. **The byte limits for each account and for the server are off by default**. On an `OPEN` server everybody can store files, and all callers without an account share the limits of one |
 

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use ph_api::{Api, Host, Identity, Value, json};
 use ph_identity::{
     AppKey, Authorization, AuthorizationPolicy, Claims, Credentials, DocumentPermissions,
+    PermissionLevel,
 };
 use ph_reactor::{Admission, DocumentKey, Guardian, MemoryStore};
 use ph_sdk::{Creation, Reactor};
@@ -1114,5 +1115,58 @@ async fn the_processor_context_reads_everything_and_changes_nothing_more() -> Re
         let refused = server.query_index("r", &deep, &Value::Null).await;
         assert!(refused.unwrap_err().to_string().contains("nested levels"));
     }
+    Ok(())
+}
+
+/// All grants of a document are in the memory of the server.
+#[tokio::test]
+async fn a_document_has_a_number_of_grants() -> Result<()> {
+    let reactor = common::memory(ph_examples::registry()?)?;
+    let rules = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true);
+    let host = Host::new(reactor, rules, Credentials::default());
+    let alice = login(&host, ALICE)?;
+    let options = Creation {
+        slug: "plan".into(),
+        ..Default::default()
+    };
+    let request = host.request(alice.clone());
+    let doc = request.create(ph_examples::SPRINT, options).await?;
+    let id = doc.header.id;
+    let users: Vec<_> = (0..1000).map(|n| format!("0x{n:040x}")).collect();
+    host.edit_permissions(|rules: &mut Authorization| {
+        // The owner has a grant too.
+        for user in &users[1..] {
+            rules.grant(&id, user, PermissionLevel::Read);
+        }
+        for user in &users {
+            rules.grant_operation_by(&id, "SET_GOAL", user, ALICE, "");
+        }
+    })
+    .await?;
+    let api = Api::new(host)?;
+    let document = |user: &str, level: &str| {
+        format!(
+            r#"mutation{{grantDocumentPermission(documentIdOrSlug:"plan",userAddress:"{user}",permission:{level}){{permission}}}}"#
+        )
+    };
+    let operation = |kind: &str, user: &str| {
+        format!(
+            r#"mutation{{grantOperationPermission(documentId:"plan",operationType:"{kind}",userAddress:"{user}"){{userAddress}}}}"#
+        )
+    };
+    for query in [document(BOB, "READ"), operation("SET_GOAL", BOB)] {
+        let error = run(&api, &alice, &query).await.unwrap_err().to_string();
+        assert!(error.contains("The limit is 1000"), "{error}");
+    }
+    // Another level for one of them is no new grant.
+    run(&api, &alice, &document(&users[1], "WRITE")).await?;
+    run(&api, &alice, &operation("SET_GOAL", &users[1])).await?;
+    run(&api, &alice, &operation("ADD_TASK", BOB)).await?;
+    let revoke = format!(
+        r#"mutation{{revokeDocumentPermission(documentIdOrSlug:"plan",userAddress:"{}")}}"#,
+        users[2]
+    );
+    run(&api, &alice, &revoke).await?;
+    run(&api, &alice, &document(BOB, "READ")).await?;
     Ok(())
 }

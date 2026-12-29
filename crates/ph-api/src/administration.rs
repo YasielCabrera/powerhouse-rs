@@ -60,6 +60,21 @@ fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     Ok(value)
 }
 
+/// The most accounts with a grant for one document, the most operations with
+/// grants of their own, and the most accounts of one operation. All of them stay
+/// in the memory. A longer list of an earlier version stays as it is.
+const MAX_GRANTS: usize = 1000;
+/// Refuse one more entry in a full list. An entry that is there can change.
+fn has_room(known: bool, count: usize, what: &str) -> Result<()> {
+    ensure!(
+        known || count < MAX_GRANTS,
+        Fault::BAD_USER_INPUT.because(format!(
+            "{what}. The limit is {MAX_GRANTS}. Revoke one first"
+        ))
+    );
+    Ok(())
+}
+
 fn change(
     policy: &mut Authorization,
     actor: &str,
@@ -90,6 +105,14 @@ fn change(
         "grantDocumentPermission" => {
             let level = crate::reactor::input(&args["permission"], "permission")?;
             let user = user()?;
+            if let Some(row) = policy.permissions(id) {
+                let (known, count) = (row.grants.contains_key(&user), row.grants.len());
+                has_room(
+                    known,
+                    count,
+                    "too many accounts have a grant for this document",
+                )?;
+            }
             policy.grant_by(id, &user, level, actor, &now);
             document(
                 id,
@@ -101,6 +124,18 @@ fn change(
         "grantOperationPermission" => {
             let user = user()?;
             let op = op()?;
+            if let Some(row) = policy.permissions(id) {
+                let users = row.operations.get(op);
+                let what = "too many operations of this document have their own grants";
+                has_room(users.is_some(), row.operations.len(), what)?;
+                let known = users.is_some_and(|users| users.contains(&user));
+                let count = users.map_or(0, |users| users.len());
+                has_room(
+                    known,
+                    count,
+                    "too many accounts have a grant for this operation",
+                )?;
+            }
             policy.grant_operation_by(id, op, &user, actor, &now);
             operation(
                 id,

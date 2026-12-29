@@ -1880,6 +1880,7 @@ Other limits have their own place:
 | Actions in one MCP call | 256 |
 | Filter of an MCP tool | 512 bytes, 16 nested levels, and a number of steps that grows with the size of the value. A usual filter needs few of them. A larger one gets an error that says so |
 | Candidates in one `evaluateActions` query | `node.limits.maxActions`, 4,096. More get `BAD_USER_INPUT` with the limit, because no job takes so many actions either |
+| Grants of one document | 1,000 accounts, 1,000 operations with grants of their own, and 1,000 accounts for each of these operations. The next one gets `BAD_USER_INPUT` until somebody revokes one. A longer list of an earlier version stays |
 | Size of one job, jobs that wait and the time of a read | [`node.limits`](#job-and-model-limits) |
 | Memory, time and message size of a package model | [`node.modelLimits`](#job-and-model-limits) |
 | Exported document file | 64 MiB, packed and expanded. No setting changes this limit |
