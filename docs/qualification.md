@@ -224,7 +224,7 @@ A profile with many small edits of one document, in Chrome 159 on a Windows comp
 
 The Reactor needed 537 MiB for 100,000 edits when it read the complete text before it decoded the first edit. An empty profile has 2 MiB in the Reactor and about 206 MiB in the database, most of it for PGlite itself. To repeat this, run the test with `--small`.
 
-One small edit writes 2.2 MiB on average and at most 3.5 MiB, with the largest table at 1, 4, 8, 15 and 32 MiB. The time of an edit does not grow with the table either. [This test](../crates/ph-connect-worker/tests/growth.mjs) counts the bytes.
+One small edit writes at most 2.6 MiB on average and 4.2 MiB at once, with the largest table at 1, 4, 8, 15 and 32 MiB. Most of this is the write-ahead log. A file below 2 MiB is written whole when it gets longer, so the table of the records and an index of the events sometimes add 1 MiB each. PostgreSQL uses the space of replaced records again only in part, so that table grows with the edits until its next cleanup. The time of an edit does not grow with the table either. [This test](../crates/ph-connect-worker/tests/growth.mjs) counts the bytes.
 
 408 MiB of attached files add 1 MiB to the memory of the database and nothing to that of the Reactor. The profile opens in 1.5 to 1.7 seconds with and without them. [The test of the files](../crates/ph-connect-worker/tests/stored-files.mjs) also covers a full browser, a page that closes between the two writes, and the files of an earlier release.
 
