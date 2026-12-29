@@ -703,6 +703,38 @@ async fn a_list_of_candidates_has_a_limit() -> Result<()> {
     Ok(())
 }
 
+/// The import of a file has no such limit, but no request can use it.
+#[tokio::test]
+async fn a_request_cannot_have_more_actions_than_a_job() -> Result<()> {
+    let api = api()?;
+    let create = r#"mutation{Sprint{createDocument(name:"Any",slug:"a"){id}}}"#;
+    graphql(&api, create, json!({})).await?;
+    let reactor = &api.host.reactor;
+    let key = reactor.resolve(&DocumentKey::main("a")).await?;
+    let before = json!(reactor.local().require(&key).await?);
+    let author = ph_signing::Identity::ephemeral();
+    let mut goal = Action::new("SET_GOAL", json!({"goal":"No"}));
+    author.sign(&key.document_id, &mut goal, "")?;
+    let actions = json!({"a": vec![goal; 4097]});
+    for (kind, field) in [
+        (
+            "ActionInput",
+            "execute(documentIdOrSlug:\"a\",actions:$a){id}",
+        ),
+        (
+            "JSONObject",
+            "mutateDocument(documentIdentifier:\"a\",actions:$a){id}",
+        ),
+    ] {
+        let query = format!("mutation($a:[{kind}!]!){{{field}}}");
+        let error = graphql(&api, &query, actions.clone()).await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("node.limits.maxActions is 4096"), "{error}");
+    }
+    assert_eq!(json!(reactor.local().require(&key).await?), before);
+    Ok(())
+}
+
 /// The text of a state can have megabytes, so a request must not read it more
 /// often than it needs to.
 #[tokio::test]

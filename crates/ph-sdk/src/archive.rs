@@ -1,8 +1,8 @@
-use crate::{
-    Admission, Client, Creation, Document, DocumentKey, OperationFilter, Outcome, WriteHandle,
-};
+use crate::{Client, Creation, Document, DocumentKey, OperationFilter, WriteHandle};
 use anyhow::{Context, Result, ensure};
+use ph_reactor::{Config, ImportedHistory};
 use ph_wire::{Operation, expand_signatures, normalize_signatures};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -10,9 +10,8 @@ use std::{
 };
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-/// The packed and the expanded size of one archive. No setting changes it.
+/// The packed size of one archive. No setting changes it.
 pub const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
-const TOO_LARGE: &str = "document archive too large: the packed and the expanded file can have at most 64 MiB, a fixed limit";
 /// One document with its history, as in a `.phd` file.
 pub struct Archive {
     /// The header of the document.
@@ -63,54 +62,63 @@ impl Archive {
                 "current-state.json",
                 self.state.as_ref().unwrap_or(&self.initial_state),
             ),
-            ("operations.json", &operations),
+            (HISTORY, &operations),
         ] {
             archive.start_file(name, SimpleFileOptions::default())?;
             archive.write_all(&serde_json::to_vec_pretty(value)?)?;
         }
         Ok(archive.finish()?.into_inner())
     }
-    /// Read the bytes of a file.
+    /// Read the bytes of a file. [`Client::read_archive`] uses the limit of its
+    /// host instead of the default.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        ensure!(bytes.len() as u64 <= MAX_ARCHIVE_BYTES, TOO_LARGE);
+        let most = Config::default().max_import_bytes;
+        Self::decode_within(bytes, most, |what| {
+            format!("{what}. The limit is {most} bytes")
+        })
+    }
+    fn decode_within(bytes: &[u8], most: usize, exceeded: impl Fn(&str) -> String) -> Result<Self> {
+        ensure!(
+            bytes.len() as u64 <= MAX_ARCHIVE_BYTES,
+            "document archive too large: a packed file can have at most 64 MiB, a fixed limit"
+        );
+        let too_large = || exceeded("document archive too large when it is unpacked");
         let mut archive = ZipArchive::new(Cursor::new(bytes))?;
         ensure!(archive.len() <= 16, "unexpected archive entries");
-        let mut remaining = MAX_ARCHIVE_BYTES;
-        let mut files = BTreeMap::new();
+        let mut remaining = most as u64;
+        let mut files = BTreeMap::<String, Value>::new();
+        let mut history = None;
         for i in 0..archive.len() {
             let file = archive.by_index(i)?;
             let name = file.name()?.into_owned();
             if !matches!(
                 name.as_str(),
-                "header.json" | "state.json" | "current-state.json" | "operations.json"
+                "header.json" | "state.json" | "current-state.json" | HISTORY
             ) {
                 continue;
             }
-            ensure!(!files.contains_key(&name), "duplicate archive member");
-            ensure!(file.size() <= remaining, TOO_LARGE);
+            let known = files.contains_key(&name) || name == HISTORY && history.is_some();
+            ensure!(!known, "duplicate archive member");
+            ensure!(file.size() <= remaining, too_large());
             let mut raw = vec![];
             file.take(remaining + 1).read_to_end(&mut raw)?;
-            remaining = remaining.checked_sub(raw.len() as u64).context(TOO_LARGE)?;
-            files.insert(name, serde_json::from_slice::<Value>(&raw)?);
-        }
-        let mut operations = files.remove("operations.json").context("missing history")?;
-        for (scope, rows) in operations.as_object_mut().context("invalid operations")? {
-            for row in rows.as_array_mut().context("invalid operation stream")? {
-                // An earlier protocol also has signatures of another form.
-                if row["action"]["type"] == "CREATE_DOCUMENT" {
-                    ph_wire::check_protocol(&row["action"]["input"]["protocolVersions"])?;
-                }
-                ensure!(row["action"]["scope"] == *scope, "action scope mismatch");
-                normalize_signatures(&mut row["action"])?;
+            remaining = remaining
+                .checked_sub(raw.len() as u64)
+                .with_context(too_large)?;
+            if name == HISTORY {
+                history = Some(read_history(&raw)?);
+            } else {
+                files.insert(name, serde_json::from_slice(&raw)?);
             }
         }
+        let operations = history.context("missing history")?;
         let value = Self {
             header: files.remove("header.json").context("missing header")?,
             initial_state: files
                 .remove("state.json")
                 .context("missing initial state")?,
             state: files.remove("current-state.json"),
-            operations: serde_json::from_value(operations)?,
+            operations,
         };
         let key = value.key()?;
         for row in value.operations.values().flatten() {
@@ -119,7 +127,52 @@ impl Archive {
         Ok(value)
     }
 }
+
+const HISTORY: &str = "operations.json";
+/// One operation at a time, because the JSON of a long history needs several
+/// times the memory of its operations.
+fn read_history(raw: &[u8]) -> Result<BTreeMap<String, Vec<Operation>>> {
+    #[derive(Deserialize)]
+    #[serde(try_from = "Value")]
+    struct Entry(Operation);
+    impl TryFrom<Value> for Entry {
+        type Error = String;
+        fn try_from(mut row: Value) -> Result<Self, String> {
+            let read = || {
+                let action = row.get_mut("action").context("missing action")?;
+                // An earlier protocol also has signatures of another form.
+                if action["type"] == "CREATE_DOCUMENT" {
+                    ph_wire::check_protocol(&action["input"]["protocolVersions"])?;
+                }
+                normalize_signatures(action)?;
+                anyhow::Ok(serde_json::from_value(row)?)
+            };
+            read().map(Self).map_err(|error| format!("{error:#}"))
+        }
+    }
+    let streams: BTreeMap<String, Vec<Entry>> =
+        serde_json::from_slice(raw).context("invalid operations")?;
+    let mut operations = BTreeMap::new();
+    for (scope, rows) in streams {
+        let rows: Vec<_> = rows.into_iter().map(|Entry(row)| row).collect();
+        ensure!(
+            rows.iter().all(|row| row.action.scope == scope),
+            "action scope mismatch"
+        );
+        operations.insert(scope, rows);
+    }
+    Ok(operations)
+}
+
 impl Client {
+    /// Read the bytes of a file for an import, with the limit of this host.
+    pub fn read_archive(&self, bytes: &[u8]) -> Result<Archive> {
+        let reactor = self.reactor();
+        let most = reactor.config().max_import_bytes;
+        Archive::decode_within(bytes, most, |what| {
+            reactor.exceeded(what, "maxImportBytes", most)
+        })
+    }
     /// Read a document of this store with its history.
     pub async fn export(&self, key: &DocumentKey) -> Result<Archive> {
         let view = self.read();
@@ -155,37 +208,31 @@ impl Client {
             operations,
         })
     }
-    /// Add an archive to this store with its ID and its history.
+    /// Add an archive to this store with its ID and its history, in one commit.
+    /// Only the host itself may call this, for a file that its user chose, see
+    /// [`ph_reactor::Reactor::import_history`].
     pub async fn import(&self, archive: Archive) -> Result<WriteHandle> {
+        Ok(self.store_archive(archive).await?.handle)
+    }
+    async fn store_archive(&self, archive: Archive) -> Result<ImportedHistory> {
         let key = archive.key()?;
         let document_type = archive.header["documentType"]
             .as_str()
             .context("missing document type")?
             .to_owned();
-        self.reactor()
-            .check_hashes(&key, archive.operations.values().flatten().cloned())
-            .await?;
-        let mut actions = vec![];
-        for (scope, mut stream) in archive.operations {
-            stream.sort_by_key(|op| op.index);
+        for (scope, stream) in &archive.operations {
             for op in stream {
                 op.validate(&key)?;
-                ensure!(op.action.scope == scope, "operation stream mismatch");
-                actions.push(op.action);
+                ensure!(op.action.scope == *scope, "operation stream mismatch");
             }
         }
+        let rows = archive.operations.into_values().flatten().collect();
+        let rows = self.reactor().check_hashes(&key, rows).await?;
+        let actions = rows.into_iter().map(|op| op.action).collect();
         // The current-state file is a cache. Only signed operations establish
         // content, creation protocol, policy, relationships and model version.
-        self.reactor()
-            .submit_as(
-                &key,
-                actions,
-                Admission::Peer {
-                    channel: "archive".into(),
-                    document_type,
-                },
-            )
-            .await
+        let import = self.reactor().import_history(&key, document_type, actions);
+        import.await
     }
     /// Add the content of an archive as a new document with an ID of its own,
     /// for example because this store has the document already. The operations
@@ -196,10 +243,10 @@ impl Client {
         let header = &archive.header;
         let document_type = header["documentType"].as_str();
         let document_type = document_type.context("missing document type")?;
-        let rows = || archive.operations.values().flatten().cloned();
-        self.reactor().check_hashes(&key, rows()).await?;
+        let rows = archive.operations.into_values().flatten().collect();
+        let rows = self.reactor().check_hashes(&key, rows).await?;
         // The current-state file is a cache, as in `import`.
-        let state = self.reactor().replay_rows(&key, rows()).await?.state;
+        let state = self.reactor().replay_rows(&key, rows).await?.state;
         let options = Creation {
             name: name.into(),
             branch: key.branch.clone(),
@@ -216,22 +263,15 @@ impl Client {
     /// Store the document of an archive. An action that its reducer or an access
     /// rule refused is a normal part of a history, so it is no failure here.
     pub async fn import_bytes(&self, bytes: &[u8]) -> Result<Imported> {
-        self.import_archive(Archive::decode(bytes)?).await
+        self.import_archive(self.read_archive(bytes)?).await
     }
     /// As `import_bytes`, for a file that is already read.
     pub async fn import_archive(&self, archive: Archive) -> Result<Imported> {
-        let handle = self.import(archive).await?;
-        let job = handle.readable().await?;
-        job.ensure_success()?;
-        let outcomes = job
-            .result
-            .iter()
-            .flat_map(|result| result.outcomes.values());
+        let ImportedHistory { handle, rejected } = self.store_archive(archive).await?;
+        handle.readable().await?;
         Ok(Imported {
-            rejected: outcomes
-                .filter(|outcome| !matches!(outcome, Outcome::Applied))
-                .count(),
             document: self.read().require(&handle.key).await?,
+            rejected,
         })
     }
 }

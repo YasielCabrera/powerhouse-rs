@@ -13,6 +13,10 @@ pub struct Limits {
     /// The actions of one job as JSON.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_job_bytes: Option<usize>,
+    /// The unpacked size of a document file that the host imports. The other
+    /// limits of a job do not count for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_import_bytes: Option<usize>,
     /// The `global` and `local` state of one document: the bytes of its JSON,
     /// with 32 more for each value and 320 for each object. The state and an
     /// edit of it can have half as much again together. No limit if absent,
@@ -45,6 +49,7 @@ impl Limits {
         };
         check("maxActions", self.max_actions, 10..=100_000)?;
         check("maxJobBytes", self.max_job_bytes, 1 << 20..=512 << 20)?;
+        check("maxImportBytes", self.max_import_bytes, 1 << 20..=2 << 30)?;
         check("maxStateBytes", self.max_state_bytes, 1 << 20..=512 << 20)?;
         check("maxQueuedJobs", self.max_queued_jobs, 1..=100_000)?;
         check("maxRetries", self.max_retries, 0..=10)?;
@@ -54,6 +59,7 @@ impl Limits {
         for (field, value) in [
             (&mut config.max_actions, self.max_actions),
             (&mut config.max_job_bytes, self.max_job_bytes),
+            (&mut config.max_import_bytes, self.max_import_bytes),
             (&mut config.queue_capacity, self.max_queued_jobs),
             (&mut config.max_retries, self.max_retries),
         ] {

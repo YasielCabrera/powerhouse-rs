@@ -749,6 +749,7 @@ impl Reactor {
                     submitter: None,
                     arrived: None,
                     head: None,
+                    import: false,
                 });
                 index
             });
@@ -955,8 +956,11 @@ impl Reactor {
                 None => Err(missing.into()),
             };
         }
-        self.check_edit(&input.key, previous.as_deref(), &actions)
-            .await?;
+        // The size of its file already limits the memory of an import.
+        if !input.import {
+            self.check_edit(&input.key, previous.as_deref(), &actions)
+                .await?;
+        }
         let result = self.evaluate_input(input, previous.as_ref(), &actions, batch);
         let Evaluated {
             delta,
@@ -1132,13 +1136,27 @@ impl Reactor {
             let op = *by_id
                 .get(id.as_str())
                 .context("operation not present in result")?;
-            result.outcomes.insert(id, Outcome::from(op));
-            result.operations.push(op.clone());
+            let outcome = Outcome::from(op);
+            // The caller of an import only asks for these.
+            if input.import && matches!(outcome, Outcome::Applied) {
+                continue;
+            }
+            result.outcomes.insert(id, outcome);
+            if !input.import {
+                result.operations.push(op.clone());
+            }
         }
         // A job describes each physical append, including any replayed
         // suffix. Only combining separate jobs reduces to per-stream maxima.
         let mut token = ConsistencyToken::default();
-        for row in &delta.rows {
+        let mut last = BTreeMap::new();
+        for (n, row) in delta.rows.iter().enumerate() {
+            last.insert(&row.scope, n);
+        }
+        for (n, row) in delta.rows.iter().enumerate() {
+            if input.import && last.get(&row.scope) != Some(&n) {
+                continue;
+            }
             token.coordinates.push(Coordinate {
                 document_id: key.document_id.clone(),
                 branch: key.branch.clone(),

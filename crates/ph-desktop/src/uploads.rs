@@ -370,7 +370,7 @@ pub(crate) enum Seen {
 /// This waits for the disk.
 pub(crate) fn look(path: &Path, registry: &Registry) -> Seen {
     let source = Source::File(path.to_owned());
-    let archive = match read(&source, &CancellationToken::new()) {
+    let archive = match read(&source, &CancellationToken::new(), Archive::decode) {
         Err(_) => return Seen::Invalid,
         Ok(Content::Parts(..)) => return Seen::Folders,
         Ok(Content::Document(archive)) => archive,
@@ -417,7 +417,11 @@ fn part(zip: &mut ZipArchive<File>, name: &str) -> Result<Vec<u8>> {
     file.take(MAX_ARCHIVE_BYTES + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
-fn read(source: &Source, token: &CancellationToken) -> Result<Content> {
+fn read(
+    source: &Source,
+    token: &CancellationToken,
+    decode: impl Fn(&[u8]) -> Result<Archive>,
+) -> Result<Content> {
     let bytes = match source {
         Source::Part { archive, name } => {
             let mut zip = archive.lock().unwrap_or_else(|error| error.into_inner());
@@ -436,7 +440,7 @@ fn read(source: &Source, token: &CancellationToken) -> Result<Content> {
             std::fs::read(path)?
         }
     };
-    Ok(Content::Document(Box::new(Archive::decode(&bytes)?)))
+    Ok(Content::Document(Box::new(decode(&bytes)?)))
 }
 /// The documents in an archive with folders. Connect also refuses an archive
 /// without a document, before it makes a folder.
@@ -496,7 +500,9 @@ impl Import {
             return Ok(End::Cancelled);
         }
         let (source, token) = (self.entry.source.clone(), self.token.clone());
-        let content = tokio::task::spawn_blocking(move || read(&source, &token)).await?;
+        let client = self.client.clone();
+        let decode = move |bytes: &[u8]| client.read_archive(bytes);
+        let content = tokio::task::spawn_blocking(move || read(&source, &token, decode)).await?;
         if self.token.is_cancelled() {
             return Ok(End::Cancelled);
         }

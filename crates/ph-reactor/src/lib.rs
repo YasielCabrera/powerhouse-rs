@@ -32,6 +32,7 @@ mod distant;
 mod drives;
 mod execution;
 pub mod files;
+mod history_import;
 mod index;
 pub use drives::{DrivePages, Page, Place};
 pub use index::Summary;
@@ -89,6 +90,7 @@ pub use admission::{Admission, Answers, Questions, SignerTrust, UnknownSigner, c
 use anyhow::{Result, ensure};
 pub use batch::{Batch, LoadPlan, Plan};
 pub use execution::{Dispatch, event_row, is_replay};
+pub use history_import::ImportedHistory;
 pub use inspection::{QueueEntry, QueueState, Validation, managed_only_by, permissions};
 pub use jobs::{BatchMeta, Job, JobStatus, Outcome, ResultSet, Unanswered, WriteHandle};
 use ph_history::SubjectBindings;
@@ -156,6 +158,9 @@ pub struct Config {
     /// The actions of one job as JSON. Leave room for the envelope around the
     /// largest request body that a server accepts.
     pub max_job_bytes: usize,
+    /// The files in a document file together, when it is unpacked. An import has
+    /// its whole history in memory several times.
+    pub max_import_bytes: usize,
     /// How large an edit can make the `global` and `local` state of a document,
     /// as the bytes of its JSON with 32 more for each value and 320 for each
     /// object. The nodes of a drive that the store has apart do not count. The
@@ -209,6 +214,7 @@ impl Default for Config {
             max_rewind: 1000,
             max_actions: 4096,
             max_job_bytes: 64 * 1024 * 1024,
+            max_import_bytes: 256 * 1024 * 1024,
             max_state_bytes: None,
             queue_capacity: 8192,
             max_retries: 3,

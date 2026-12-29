@@ -58,6 +58,7 @@ image = { version = "0.25", default-features = false, features = ["ico","png"] }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
+ph-examples = { path = "../ph-examples" }
 
 [[bin]]
 name = "ph-rs"
