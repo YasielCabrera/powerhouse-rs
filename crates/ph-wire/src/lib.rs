@@ -19,52 +19,40 @@ pub fn take_hashed() -> usize {
 }
 #[derive(Default)]
 struct StateSum(Sha1);
-impl StateSum {
-    fn update(&mut self, bytes: impl AsRef<[u8]>) {
+impl std::io::Write for StateSum {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         #[cfg(debug_assertions)]
-        HASHED.set(HASHED.get().wrapping_add(bytes.as_ref().len()));
+        HASHED.set(HASHED.get().wrapping_add(bytes.len()));
         self.0.update(bytes);
+        Ok(bytes.len())
     }
-    fn finish(self) -> String {
-        STANDARD.encode(self.0.finalize())
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 /// Powerhouse's state checksum is over sorted JSON of the selected scope.
 pub fn state_hash(global: &Value) -> Result<String> {
-    let mut sum = StateSum::default();
-    sum.update(serde_json_canonicalizer::to_vec(global)?);
-    Ok(sum.finish())
+    state_hash_of(global.into())
+}
+/// The `state_hash` of a value in pieces. Nobody needs its text, so it goes
+/// into the sum in small parts.
+pub fn state_hash_of(state: Canonical<'_>) -> Result<String> {
+    let mut sum = std::io::BufWriter::with_capacity(4096, StateSum::default());
+    state.write(&mut sum)?;
+    let sum = sum.into_inner().map_err(|error| error.into_error())?;
+    Ok(STANDARD.encode(sum.0.finalize()))
 }
 /// The `state_hash` of a state whose list `key` is elsewhere, as one canonical
 /// text for each item. It needs no copy of the list.
 pub fn state_hash_with<'a>(
-    rest: &serde_json::Map<String, Value>,
-    key: &str,
-    items: impl IntoIterator<Item = &'a str>,
+    rest: &'a serde_json::Map<String, Value>,
+    key: &'a str,
+    items: impl IntoIterator<Item = &'a str> + 'a,
 ) -> Result<String> {
-    let mut items = Some(items);
-    let mut names: Vec<&str> = rest.keys().map(String::as_str).collect();
-    names.retain(|name| *name != key);
-    names.push(key);
-    names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    let mut sum = StateSum::default();
-    for (n, name) in names.into_iter().enumerate() {
-        sum.update(if n == 0 { "{" } else { "," });
-        sum.update(serde_json_canonicalizer::to_vec(&name)?);
-        sum.update(":");
-        if let Some(items) = items.take_if(|_| name == key) {
-            sum.update("[");
-            for (n, item) in items.into_iter().enumerate() {
-                sum.update(if n == 0 { "" } else { "," });
-                sum.update(item);
-            }
-            sum.update("]");
-        } else {
-            sum.update(serde_json_canonicalizer::to_vec(&rest[name])?);
-        }
-    }
-    sum.update("}");
-    Ok(sum.finish())
+    let mut fields = Canonical::fields(rest);
+    fields.retain(|(name, _)| *name != key);
+    fields.push((key, Canonical::Texts(Box::new(items.into_iter()))));
+    state_hash_of(Canonical::Object(fields))
 }
 
 /// Shared's deriveOperationId uses the first 32 hex characters.
@@ -222,6 +210,7 @@ pub struct Operation {
     pub denied_reason: Option<String>,
 }
 
+mod canonical;
 mod channel;
 mod fault;
 mod formats;
@@ -229,6 +218,7 @@ mod reason;
 mod weight;
 use anyhow::{Context, ensure};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+pub use canonical::{Canonical, canonical};
 pub use channel::*;
 pub use fault::Fault;
 pub use formats::{action_from_json, expand_signatures, graphql_operation, normalize_signatures};
@@ -346,7 +336,7 @@ pub fn millis_iso(ms: i64) -> Result<String> {
 }
 
 pub fn digest(value: &Value) -> Result<String> {
-    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(serde_json_canonicalizer::to_vec(value)?)))
+    Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(canonical(value)?)))
 }
 
 pub fn document_id(model: &str, created: &str, nonce: &str, versions: &Value) -> Result<String> {
