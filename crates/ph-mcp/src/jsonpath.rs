@@ -20,7 +20,7 @@ const TEXT: usize = 64;
 /// The same for a pattern with one state. One with more states reads less.
 const PATTERN_TEXT: usize = 16;
 /// The memory for one compiled pattern.
-const PATTERN: usize = 256 * 1024;
+const PATTERN: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct Path(Query);
@@ -236,7 +236,9 @@ impl<'a> Parser<'a> {
                 bail!("expected a number and not {}", self.near());
             };
             self.needs(")")?;
-            return Ok(Selector::Index(-back));
+            // No item is after the last one.
+            let index = if back == 0 { i64::MAX } else { -back };
+            return Ok(Selector::Index(index));
         }
         let start = self.integer()?;
         if !self.takes(":") {
@@ -266,6 +268,11 @@ impl<'a> Parser<'a> {
     }
     fn string(&mut self) -> Result<String> {
         self.space();
+        ensure!(
+            self.text.starts_with(['\'', '"']),
+            "expected a text in quotes and not {}",
+            self.near()
+        );
         let mut chars = self.text.char_indices();
         let quote = chars.next().map(|(_, quote)| quote);
         // The same text for the parser of JSON.
@@ -724,6 +731,7 @@ mod tests {
             ("$.modules.*.name", json!(["base", "items"])),
             ("$.versions[-1]", json!([3])),
             ("$.versions[(@.length-2)]", json!([2])),
+            ("$.versions[(@.length-0)]", json!([])),
             ("$.versions[0,2]", json!([1, 3])),
             (
                 "$..operations[*].name",
@@ -802,6 +810,8 @@ mod tests {
             "$[?!@.a == 1]",
             "$[01]",
             "$[-0]",
+            "$[?search(@.a, xabcx)]",
+            "$[?match(@.a, @.b)]",
             &long,
             &deep,
         ] {
@@ -839,6 +849,10 @@ mod tests {
         ));
         let named = ask(&texts, r"$[?match(@, '\\w+ [a-z]+ [0-9]{1,4}')]");
         assert_eq!(named.as_array().map(Vec::len), Some(10_000));
+        // `\\w` has many ranges, so such a pattern needs much memory.
+        let id = "0b7f9a52-7a43-4a4e-9a63-0c1df6b1a111";
+        let ids = r"$[?match(@, '\\w{8}-\\w{4}-\\w{4}-\\w{4}-\\w{12}')]";
+        assert_eq!(ask(&json!([id, "other"]), ids), json!([id]));
         // One look at each value is always fine, also at a long list or text.
         let large = json!({"items": Vec::from_iter(0..300_000), "text": "é".repeat(20_000_000)});
         assert_eq!(
