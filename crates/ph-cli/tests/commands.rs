@@ -777,7 +777,9 @@ fn a_protected_document_survives_the_key_that_created_it() {
 #[tokio::test]
 async fn an_import_that_ends_in_the_middle_stores_nothing() -> anyhow::Result<()> {
     use ph_sdk::{Action, Client, Reactor};
-    // Long texts, because the time goes into the database then.
+    use sqlx::{ConnectOptions, Connection, sqlite::SqliteConnectOptions};
+    // SQLite only writes to its log before the end of a commit when the rows
+    // have more bytes than its cache.
     let source = Client::new(Reactor::memory(ph_examples::registry()?)?);
     let plan = source.create_named(ph_examples::SPRINT, "Plan").await?;
     let goal = |n: usize| {
@@ -786,7 +788,7 @@ async fn an_import_that_ends_in_the_middle_stores_nothing() -> anyhow::Result<()
             json!({"goal": format!("{n} {}", "x".repeat(20_000))}),
         )
     };
-    let goals: Vec<_> = (0..400).map(goal).collect();
+    let goals: Vec<_> = (0..300).map(goal).collect();
     let id = plan.header.id.as_str();
     source.reactor().execute(&plan.key(), goals).await?;
     let state = source.read().require(&plan.key()).await?.state;
@@ -798,31 +800,45 @@ async fn an_import_that_ends_in_the_middle_stores_nothing() -> anyhow::Result<()
     let db = root.path().join("data");
     ph(&db, &["document", "create", "lab/sprint", "Other"]);
     let before = ph(&db, &["doctor"]);
+
+    // The insert of this row never ends, so the commit cannot be over before
+    // the kill, on any computer.
+    let store = SqliteConnectOptions::new().filename(db.join("reactor.sqlite3"));
+    let trigger = "CREATE TRIGGER halfway AFTER INSERT ON ph_store_events
+        WHEN NEW.scope = 'global' AND NEW.stream_index = 200
+        BEGIN
+            SELECT count(*) FROM (
+                WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n)
+                SELECT i FROM n
+            );
+        END";
+    let mut raw = store.connect().await?;
+    sqlx::raw_sql(trigger).execute(&mut raw).await?;
+    raw.close().await?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ph-rs"))
+        .args(["--data-dir", db.to_str().unwrap()])
+        .args(import)
+        .stdout(Stdio::null())
+        .spawn()?;
+    // The log has rows of a commit that did not end.
     let log = db.join("reactor.sqlite3-wal");
-    let is_there = || invoke(&db, &["document", "get", id]).status.success();
-    let mut early = false;
-    // The kill can come too late on a busy computer.
-    for _ in 0..5 {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ph-rs"))
-            .args(["--data-dir", db.to_str().unwrap()])
-            .args(import)
-            .stdout(Stdio::null())
-            .spawn()?;
-        // The database gets the first rows, and most of them are still to come.
-        while fs::metadata(&log).map_or(0, |log| log.len()) < 2 << 20 {
-            assert!(child.try_wait()?.is_none(), "the import ended early");
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    let started = std::time::Instant::now();
+    while fs::metadata(&log).map_or(0, |log| log.len()) < 1 << 20 {
+        assert!(child.try_wait()?.is_none(), "the import ended");
+        if started.elapsed().as_secs() > 90 {
+            child.kill()?;
+            panic!("the import wrote nothing");
         }
-        child.kill()?;
-        child.wait()?;
-        early = !is_there();
-        if early {
-            break;
-        }
-        let end = ["document", "delete", id];
-        ph(&db, &end);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert!(early, "each kill came after the commit");
+    child.kill()?;
+    child.wait()?;
+    let mut raw = store.connect().await?;
+    sqlx::raw_sql("DROP TRIGGER halfway")
+        .execute(&mut raw)
+        .await?;
+    raw.close().await?;
+    assert!(!invoke(&db, &["document", "get", id]).status.success());
     assert_eq!(ph(&db, &["doctor"]), before);
     let imported = ph(&db, &import);
     assert_eq!(imported["header"]["id"], id);
