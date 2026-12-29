@@ -103,15 +103,21 @@ export const tests = [
         documentIdOrSlug: "${id}",
         input: { name: "a", attachment: "attachment://v1:${hash}" }
       ) { id } } }`);
+      const holds = (entry) => {
+        try {
+          return readFileSync(join(entry.parentPath, entry.name)).equals(data);
+        } catch (error) {
+          // Another test uploads at the same time, and its file left the
+          // folder `staging` after the list. This file must not stay there.
+          if (error.code === "ENOENT") return false;
+          throw error;
+        }
+      };
       const files = () =>
         globSync("**/{attachments,objects,blobs}/**", {
           cwd: server.disk,
           withFileTypes: true,
-        }).filter(
-          (entry) =>
-            entry.isFile() &&
-            readFileSync(join(entry.parentPath, entry.name)).equals(data),
-        );
+        }).filter((entry) => entry.isFile() && holds(entry));
       assert.equal(files().length, 1);
 
       const { address } = server.people.first;
