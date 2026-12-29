@@ -248,9 +248,13 @@ impl Reduction {
             }
             if actions.len() > 1 {
                 let answers = model.reduce_batch(state, &actions);
-                if answers.is_empty() {
-                    self.most = 1;
-                }
+                // A batch that ends early needs more time than it saves.
+                self.most = match answers.len() {
+                    0 => 1,
+                    all if all == actions.len() => 256.min(self.most * 2),
+                    1 | 2 => self.most / 4,
+                    _ => self.most,
+                };
                 self.ahead = ids.into_iter().zip(answers).collect();
             }
         }
