@@ -86,7 +86,7 @@ fn show(ui: &mut Ui, name: &mut String) -> bool {
 - **Tokens:** the fields of `Tokens` have the names that Connect uses in its CSS, such as `background`, `muted_foreground` and `destructive`.
 - **Controls:** the module `theme` has the buttons, fields, select, menus, tooltip, switch, checkbox, tabs, dialog and message of Connect.
 - **Icons:** `icons` has each icon of Connect that has one color. An icon is a character of a font, so it can be a part of a text. An icon with more colors, such as `icons::DEFAULT_FILE`, is a list of such characters, each with its color. egui draws only the sizes that a window shows, and keeps them in the picture that it has for letters anyway.
-- **Font:** the app contains Inter with all weights, for the same writing systems as Connect. For other writing systems it reads a font of the computer when a text needs it. `theme::weighted` sets the weight, for example 600. `RichText::strong` changes only the color.
+- **Font:** the app contains Inter with all weights, for the same writing systems as Connect. For other writing systems it reads a font of the computer when a text needs it. Until the system gives the list of its fonts, the text shows boxes, and the window does not wait. `theme::weighted` sets the weight, for example 600. `RichText::strong` changes only the color.
 
 An app that used an earlier version of the SDK needs these changes:
 

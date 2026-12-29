@@ -1007,3 +1007,37 @@ fn an_error_after_the_dialog_closed_is_not_lost() -> Result<()> {
     window.close()?;
     Ok(())
 }
+
+/// A second panic would end the program without the message of the first one.
+#[test]
+fn a_panic_of_the_work_does_not_wait_for_the_lock_of_the_window() -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let ws = runtime.block_on(async {
+        let runtime = Runtime::open(Config::in_memory()).await?;
+        Workspace::open(runtime).await
+    })?;
+    let context = egui::Context::default();
+    let (target, updates) = mpsc::channel();
+    let (online, _) = watch::channel(Online::new(&ws));
+    let back = ReturnPath {
+        context: context.clone(),
+        target,
+        online,
+        changes: Default::default(),
+        closing: false,
+    };
+    let ended = context.data(|_| {
+        let work = std::thread::spawn(move || {
+            let _back = back;
+            panic!("the work fails");
+        });
+        let end = Instant::now() + Duration::from_secs(5);
+        while !work.is_finished() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        work.is_finished()
+    });
+    assert!(ended, "it waits for the lock");
+    assert!(matches!(updates.recv_timeout(SOON)?, Update::Closed));
+    runtime.block_on(ws.close())
+}
