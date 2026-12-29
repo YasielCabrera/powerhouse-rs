@@ -450,7 +450,7 @@ A server always enforces signatures. The TypeScript setting `signatureVerificati
 
 ### Keep the identity in the store
 
-A server keeps its account, its owner and the credentials that it accepts in private files in `node.dataDir`. A host without a disk of its own loses them. With `"identityStore": "store"` in `node`, or `PH_IDENTITY_STORE=store`, they are records in the store of the documents, in SQLite, PostgreSQL or Hypercore. The default stays `file`, and an existing data directory works as before.
+A server keeps its account, its owner and the credentials that it accepts in private files in `node.dataDir`. A host without a disk of its own loses them. With `"identityStore": "store"` in `node`, or `PH_IDENTITY_STORE=store`, they are records in the store of the documents, in SQLite, PostgreSQL or Hypercore. The default stays `file`, and an existing data directory works as before. Use `store` if the folder is on a network file system. There, a server can see a credential that another computer revoked in the file up to a minute later.
 
 **The keys never go into the store**, so a copy of the database does not contain them:
 

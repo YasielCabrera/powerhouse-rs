@@ -220,7 +220,7 @@ async fn serve(socket: WebSocket, connection: Connection) {
                         } else {
                             awaited.once.insert(key);
                         }
-                        running.begin(key, connection.run(identity, *request));
+                        running.begin(key, connection.run_unchecked(identity, *request));
                     }
                     started = true;
                 }

@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
 };
 use zeroize::Zeroizing;
 
@@ -141,16 +141,43 @@ struct Parsed {
 
 enum Storage {
     Memory(Mutex<Registry>),
-    Disk(PathBuf, Mutex<Option<Parsed>>),
+    Disk(PathBuf, RwLock<Option<Parsed>>),
     Stored(Stored),
+}
+
+/// The registry in memory, if the file is still the one that it came from. This
+/// takes no lock: a writer replaces the file at once, so it is the old one or the
+/// new one. It does not open the file either, because many threads that open the
+/// same file wait for each other.
+#[cfg(unix)]
+fn unchanged<'a>(
+    path: &Path,
+    parsed: &'a RwLock<Option<Parsed>>,
+) -> Option<RwLockReadGuard<'a, Option<Parsed>>> {
+    let version = crate::key::store::version_at(path)?;
+    let last = parsed.read().unwrap_or_else(PoisonError::into_inner);
+    let is_same = last.as_ref()?.version == Some(version);
+    is_same.then_some(last)
+}
+/// Only an open file tells its version on Windows, and an open file cannot
+/// always be replaced there. A revocation must not fail because of a check, so
+/// each check takes the lock.
+#[cfg(not(unix))]
+fn unchanged<'a>(
+    _: &Path,
+    _: &'a RwLock<Option<Parsed>>,
+) -> Option<RwLockReadGuard<'a, Option<Parsed>>> {
+    None
 }
 
 /// Local authority over which accounts a key may represent. Each disk-backed
 /// check sees the current registry, including revocations by another process.
-/// It opens the file and reads it only if it is another file than at the last
-/// read, or has another size or time. Two changes within a short time can share
-/// all of these, so for a moment after a change each check reads the file. It
-/// parses the file again only when the bytes differ.
+/// It asks for the state of the file, and locks and reads it only if it is
+/// another one than at the last read, or has another size or time. Two changes
+/// within a short time can share all of these, so for a moment after a change
+/// each check reads the file. It parses the file again only when the bytes
+/// differ. On Windows each check takes the lock. A network file system can tell
+/// an old state for a while, so servers on several computers need a store.
 /// Missing or malformed authority data never grants access.
 ///
 /// A registry in a store is read into memory. Call [`Self::refresh`] before the
@@ -173,7 +200,10 @@ impl Credentials {
     /// Create an empty registry if needed. An existing invalid registry is an error.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
         let storage = Self(
-            Arc::new(Storage::Disk(path.as_ref().to_path_buf(), Mutex::default())),
+            Arc::new(Storage::Disk(
+                path.as_ref().to_path_buf(),
+                RwLock::default(),
+            )),
             None,
         );
         storage.edit(|_| ())?;
@@ -245,7 +275,13 @@ impl Credentials {
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Registry) -> T) -> Result<T> {
         match self.0.as_ref() {
             Storage::Stored(stored) => Ok(f(&stored.registry())),
-            Storage::Memory(_) | Storage::Disk(..) => self.access(false, |registry| f(registry)),
+            Storage::Disk(path, parsed) => {
+                if let Some(Some(last)) = unchanged(path, parsed).as_deref() {
+                    return Ok(f(&last.registry));
+                }
+                self.access(false, |registry| f(registry))
+            }
+            Storage::Memory(_) => self.access(false, |registry| f(registry)),
         }
     }
     pub(crate) fn edit<T>(&self, f: impl FnOnce(&mut Registry) -> T) -> Result<T> {
@@ -261,7 +297,8 @@ impl Credentials {
             Storage::Disk(path, parsed) => {
                 let file = LockedFile::acquire(path)?;
                 // Taken out, so that a failure below leaves nothing behind.
-                let last = parsed.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let last = parsed.write();
+                let last = last.unwrap_or_else(PoisonError::into_inner).take();
                 let mut current = match (file.find()?, last) {
                     (Some(found), Some(last))
                         if found.version.is_some() && found.version == last.version =>
@@ -296,7 +333,7 @@ impl Credentials {
                         current.version = None;
                     }
                 }
-                *parsed.lock().unwrap_or_else(PoisonError::into_inner) = Some(current);
+                *parsed.write().unwrap_or_else(PoisonError::into_inner) = Some(current);
                 Ok(result)
             }
         }
@@ -528,11 +565,37 @@ impl IssuedCredentials {
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
-    use std::{thread::sleep, time::Duration};
+    use std::{
+        sync::atomic::{AtomicBool, Ordering::SeqCst},
+        thread::sleep,
+        time::Duration,
+    };
+
+    const NOW: i64 = 1_800_000_000;
+
+    /// The memory of these credentials as soon as it knows the version of the
+    /// file. Right after a change each check reads the file.
+    fn known(server: &Credentials) -> &RwLock<Option<Parsed>> {
+        let Storage::Disk(_, parsed) = server.0.as_ref() else {
+            panic!("the registry must be in a file");
+        };
+        let knows_the_version = (0..600).any(|_| {
+            server.read(|_| ()).unwrap();
+            let known = parsed.read().unwrap().as_ref().unwrap().version.is_some();
+            if !known {
+                sleep(Duration::from_millis(100));
+            }
+            known
+        });
+        assert!(
+            knows_the_version,
+            "the file system of the temporary folder does not tell when a file changed"
+        );
+        parsed
+    }
 
     #[test]
     fn checks_do_not_read_a_file_that_nobody_changed() {
-        const NOW: i64 = 1_800_000_000;
         let folder = tempfile::tempdir().unwrap();
         let [server, other] =
             [(); 2].map(|()| Credentials::open_or_create(folder.path().join("a.json")).unwrap());
@@ -545,30 +608,24 @@ mod tests {
         });
         let is_admitted = |claims: &Claims| server.is_authorized(claims, NOW).unwrap();
         server.grant(&ada, None).unwrap();
-        let Storage::Disk(_, parsed) = server.0.as_ref() else {
-            panic!("the registry must be in a file");
-        };
-        // Right after a change each check reads the file.
-        let knows_the_version = (0..600).any(|_| {
-            assert!(is_admitted(&ada));
-            let known = parsed.lock().unwrap().as_ref().unwrap().version.is_some();
-            if !known {
-                sleep(Duration::from_millis(100));
-            }
-            known
-        });
-        assert!(
-            knows_the_version,
-            "the file system of the temporary folder does not tell when a file changed"
-        );
+        let parsed = known(&server);
+        assert!(is_admitted(&ada));
         // This account is only in memory, so a read would forget it.
-        let mut memory = parsed.lock().unwrap();
+        let mut memory = parsed.write().unwrap();
         let grants = &mut memory.as_mut().unwrap().registry.grants;
         grants.insert((&eve).into(), None);
         drop(memory);
-        for _ in 0..1000 {
-            assert!(is_admitted(&eve));
-        }
+        // They do not wait for the lock of the file either.
+        let path = folder.path().join("a.json");
+        let lock = cfg!(unix).then(|| LockedFile::acquire(&path).unwrap());
+        let (done, checks) = std::sync::mpsc::channel();
+        let (again, who) = (server.clone(), eve.clone());
+        std::thread::spawn(move || {
+            let all = (0..1000).all(|_| again.is_authorized(&who, NOW).unwrap());
+            done.send(all).unwrap();
+        });
+        assert!(checks.recv_timeout(Duration::from_secs(30)).unwrap());
+        drop(lock);
         assert!(other.revoke(&ada).unwrap());
         assert!(!is_admitted(&ada));
         assert!(!is_admitted(&eve));
@@ -577,5 +634,46 @@ mod tests {
         assert!(is_admitted(&ada));
         assert!(other.revoke(&ada).unwrap());
         assert!(!is_admitted(&ada));
+    }
+
+    /// Another process grants an account while others read without a lock. After
+    /// a change they need the lock for a moment, so there are many files.
+    #[test]
+    fn readers_never_see_an_older_file_after_a_newer_one() {
+        let folder = tempfile::tempdir().unwrap();
+        let key = crate::AppKey::generate();
+        let account = |n: usize| Claims {
+            address: format!("0x{n:040}"),
+            chain_id: 1,
+            network_id: "eip155".into(),
+            app_key: key.did().into(),
+            expires_at: None,
+        };
+        let files = Vec::from_iter((0..30).map(|n| {
+            let path = folder.path().join(n.to_string());
+            let [server, other] = [(); 2].map(|()| Credentials::open_or_create(&path).unwrap());
+            other.grant(&account(0), None).unwrap();
+            (server, other)
+        }));
+        for (server, _) in &files {
+            known(server);
+        }
+        for (server, other) in &files {
+            let is_written = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let mut last = 1;
+                        while last < 2 {
+                            let least = if is_written.load(SeqCst) { 2 } else { last };
+                            last = server.read(|registry| registry.grants.len()).unwrap();
+                            assert!(last >= least, "{last} after {least}");
+                        }
+                    });
+                }
+                other.grant(&account(1), None).unwrap();
+                is_written.store(true, SeqCst);
+            });
+        }
     }
 }

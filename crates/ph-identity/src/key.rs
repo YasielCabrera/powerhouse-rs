@@ -202,8 +202,17 @@ pub(crate) mod store {
     }
     #[cfg(unix)]
     fn version(file: &File) -> Option<Version> {
+        version_of(&file.metadata().ok()?)
+    }
+    /// The version of the file at this path, which nobody has to open. A link has
+    /// another one than its file.
+    #[cfg(unix)]
+    pub(crate) fn version_at(path: &Path) -> Option<Version> {
+        version_of(&std::fs::symlink_metadata(path).ok()?)
+    }
+    #[cfg(unix)]
+    fn version_of(meta: &std::fs::Metadata) -> Option<Version> {
         use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata().ok()?;
         // Unlike the time of the content, a program cannot set this one.
         is_still(meta.ctime()).then(|| {
             [

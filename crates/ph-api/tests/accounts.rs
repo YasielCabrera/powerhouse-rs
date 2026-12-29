@@ -1,7 +1,7 @@
 //! Accounts in a file that another process can change at any time.
 use crate::common;
 use anyhow::{Context, Result, ensure};
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use ph_api::{Api, Host, Identity, Value, json, sdk::Client};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use std::{
@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http::HeaderValue};
 
 const BOB: &str = "0x000000000000000000000000000000000000bbbb";
 
@@ -101,6 +102,7 @@ async fn a_lost_account_ends_its_requests_and_its_open_subscription() -> Result<
         ("malformed", |file, _| Ok(fs::write(file, "{")?)),
     ];
     let http = reqwest::Client::new();
+    let limit = Duration::from_secs(5);
     for (name, change) in changes {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("credentials.json");
@@ -119,17 +121,44 @@ async fn a_lost_account_ends_its_requests_and_its_open_subscription() -> Result<
         };
         let list = r#"{findDocuments(search:{type:"lab/sprint"}){items{id}}}"#;
         ensure!(send("/r", list).await?.status().is_success(), "{name}");
-        let events = "subscription{documentChanges{type}}";
-        let events = send("/stream", events).await?.error_for_status()?;
+        let query = "subscription{documentChanges{type}}";
+        let events = send("/stream", query).await?.error_for_status()?;
         let mut events = events.bytes_stream();
+        let mut address =
+            format!("ws://{}/graphql/subscriptions", server.address).into_client_request()?;
+        let protocol = HeaderValue::from_static("graphql-transport-ws");
+        let headers = address.headers_mut();
+        headers.insert("sec-websocket-protocol", protocol);
+        headers.insert("authorization", token.parse()?);
+        let (mut socket, _) = tokio_tungstenite::connect_async(address).await?;
+        for message in [
+            json!({"type": "connection_init"}),
+            json!({"id": "1", "type": "subscribe", "payload": {"query": query}}),
+            // The answer says that the subscription listens.
+            json!({"type": "ping"}),
+        ] {
+            socket.send(Message::text(message.to_string())).await?;
+        }
+        let mut hear = async || {
+            let next = tokio::time::timeout(limit, socket.next()).await?;
+            anyhow::Ok(next.context("no close message")??)
+        };
+        while !hear().await?.to_string().contains("pong") {}
         client.create_named("lab/sprint", "Before").await?;
-        let limit = Duration::from_secs(5);
+        while !hear().await?.to_string().contains("CREATED") {}
         let mut text = String::new();
         while !text.contains("CREATED") {
             let next = tokio::time::timeout(limit, events.next()).await?;
             text += std::str::from_utf8(&next.context("ended too early")??)?;
         }
 
+        if name == "revoked" {
+            // The server trusts its memory only when the file is a while old.
+            while fs::metadata(&file)?.modified()?.elapsed()? < Duration::from_secs(4) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            ensure!(send("/r", list).await?.status().is_success());
+        }
         change(&file, &claims(&app))?;
         let refused = send("/r", list).await?;
         assert!(!refused.status().is_success(), "{name}");
@@ -140,6 +169,14 @@ async fn a_lost_account_ends_its_requests_and_its_open_subscription() -> Result<
         }
         assert!(text.contains("UNAUTHENTICATED"), "{name}: {text}");
         assert!(!text.contains("CREATED"), "{name}: {text}");
+        // A socket ends without the event too.
+        let close = loop {
+            match hear().await? {
+                Message::Close(close) => break close.context("no reason")?,
+                other => assert!(!other.to_string().contains("CREATED"), "{name}"),
+            }
+        };
+        assert_eq!(close.reason.as_str(), "credential-revoked", "{name}");
         server.stop().await?;
     }
     Ok(())
