@@ -6,12 +6,11 @@
 //! [`Calls::during`]. A task of their own would lose what belongs to the pass,
 //! such as its turn in a group of servers. A read of the store also never waits
 //! for a call that stands still.
-use crate::{GuestEnded, HandlerFailed, Processor, Result, Value};
+use crate::{GuestEnded, HandlerFailed, Processor, Result, Value, hold::Hold};
 use anyhow::Context;
 use futures::{StreamExt, stream::FuturesUnordered};
 use ph_rt::time::Instant;
 use ph_sdk::DocumentKey;
-use ph_store::Lease;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -182,10 +181,7 @@ pub(crate) struct Air {
     pub blamed: Option<Instant>,
     /// None waits for every call.
     pub patience: Option<Duration>,
-    pub exclusive: Option<OwnedMutexGuard<()>>,
-    pub lease: Option<Lease>,
-    /// When the lease was last known to be fresh.
-    pub renewed: Instant,
+    pub exclusive: Option<OwnedMutexGuard<Hold>>,
 }
 impl Air {
     pub fn new(patience: Option<Duration>) -> (Self, Calls) {
@@ -200,8 +196,6 @@ impl Air {
             blamed: None,
             patience,
             exclusive: None,
-            lease: None,
-            renewed: Instant::now(),
         };
         let calls = Calls {
             begun,

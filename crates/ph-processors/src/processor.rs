@@ -2,6 +2,7 @@ use crate::{
     CancellationToken, FactoryHost, Installation, Priority, Succession, Value,
     air::{Air, PATIENCE},
     drives::{Pass, RUN, Sessions, known},
+    hold::{Hold, Rest},
     json,
     records::{Drive, Drives, new_run, prefix, put_drive},
     timing::{Measurement, Timing},
@@ -13,7 +14,7 @@ use ph_rt::{
     time::{Instant, SystemTime},
 };
 use ph_sdk::{DocumentKey, Reactor, reactor::PurgeRecord};
-use ph_store::{Commit, Event, Lease, StoreError};
+use ph_store::{Commit, Event, StoreError};
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -160,7 +161,8 @@ pub struct Runner {
     timings: Arc<Mutex<BTreeMap<String, Timing>>>,
     pub(crate) sessions: Arc<Mutex<Sessions>>,
     /// Held as long as a handler can run. A command takes it with `stopped`.
-    exclusive: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) exclusive: Arc<tokio::sync::Mutex<Hold>>,
+    pub(crate) rest: Arc<Mutex<Rest>>,
     /// Held for one page. Nobody waits for a slow handler here.
     pub(crate) round: Arc<tokio::sync::Mutex<()>>,
     /// How many commands wait for `exclusive`.
@@ -200,6 +202,7 @@ impl Runner {
             timings: Default::default(),
             sessions: Default::default(),
             exclusive: Default::default(),
+            rest: Default::default(),
             round: Default::default(),
             commands: Default::default(),
             prepared: Default::default(),
@@ -264,11 +267,11 @@ impl Runner {
         self.wake.notify_one();
     }
     /// Wait until no handler runs. The pass that is under way begins no other
-    /// one then.
-    pub(crate) async fn stopped(&self) -> OwnedMutexGuard<()> {
+    /// one then. The lease is free after this, and the store has the position.
+    pub(crate) async fn stopped(&self) -> OwnedMutexGuard<Hold> {
         self.commands.send_modify(|waiting| *waiting += 1);
         let _command = Command(self.commands.clone());
-        self.exclusive.clone().lock_owned().await
+        self.give_all_back().await
     }
     /// Whether a command waits for the end of the pass.
     pub(crate) fn is_called(&self) -> bool {
@@ -310,7 +313,7 @@ impl Runner {
                 .await
         }
         .await;
-        let release = self.reactor.store().release_lease(&lease).await;
+        let release = self.release(lease).await;
         result?;
         release?;
         self.timing.restart(from);
@@ -322,7 +325,7 @@ impl Runner {
         Ok(self.load().await?.1)
     }
     /// A processor can publish the last ordinal inside a still-running page.
-    /// A completed rerun also requires that page's timing and lease release.
+    /// A completed rerun also requires that page's timing.
     /// A slow processor has its own position, and counts too.
     /// Timing out cancels just this read-only observer.
     pub async fn wait_through(&self, target: u64, timeout: Duration) -> Result<bool> {
@@ -347,7 +350,7 @@ impl Runner {
     pub(crate) async fn load(&self) -> Result<(u64, Checkpoint, bool)> {
         let record = self.reactor.store().get(CHECKPOINTS, self.name()).await?;
         let installed = record.value.is_some();
-        let checkpoint: Checkpoint = if let Some(v) = record.value {
+        let mut checkpoint: Checkpoint = if let Some(v) = record.value {
             serde_json::from_value(v)?
         } else {
             Checkpoint {
@@ -363,6 +366,7 @@ impl Runner {
                 || self.processor.succession() != Succession::Refuse,
             "processor revision changed, rebuild or migrate the checkpoint explicitly"
         );
+        self.add_place(record.revision, &mut checkpoint);
         Ok((record.revision, checkpoint, installed))
     }
     /// Whether this code can go on with the checkpoint as it is.
@@ -374,7 +378,7 @@ impl Runner {
     }
     /// Load the checkpoint to change it. If other code left it, this code takes
     /// over. It fails if another build has taken its place.
-    pub(crate) async fn enter(&self, lease: &mut Lease) -> Result<(u64, Checkpoint, bool)> {
+    pub(crate) async fn enter(&self, lease: &mut Hold) -> Result<(u64, Checkpoint, bool)> {
         let (mut revision, mut cp, installed) = self.load().await?;
         let mut batch = Commit::default();
         let current = match &self.installation {
@@ -501,14 +505,13 @@ impl Runner {
                 let fresh = self.restarted(&serde_json::from_value(value)?)?;
                 batch.put(CHECKPOINTS, self.name(), json!(fresh));
             }
-            batch
-                .guard(CHECKPOINTS, self.name(), saved.revision)
-                .fence(&lease);
+            batch.guard(CHECKPOINTS, self.name(), saved.revision);
+            lease.fence(&mut batch)?;
             self.reactor.store().commit(batch).await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
-        let release = self.reactor.store().release_lease(&lease).await;
+        let release = self.release(lease).await;
         result?;
         release?;
         self.timing.restart(0);
@@ -552,14 +555,6 @@ impl Runner {
     }
     pub(crate) fn ttl(&self) -> u64 {
         (self.timeout.as_millis().min(86_400_000) as u64) + 10_000
-    }
-    pub(crate) async fn acquire(&self) -> Result<Lease> {
-        Ok(self.lease(self.ttl()).await?)
-    }
-    pub(crate) async fn lease(&self, ttl: u64) -> ph_store::Result<Lease> {
-        let name = format!("processor/{}", self.name());
-        let owner = uuid::Uuid::new_v4().to_string();
-        self.reactor.store().acquire_lease(&name, &owner, ttl).await
     }
     fn effect_key(&self, cp: &Checkpoint, id: &str, part: impl Serialize) -> String {
         let revision = cp.keys.as_ref().unwrap_or(&cp.revision);
@@ -611,31 +606,6 @@ impl Runner {
             markers,
         })
     }
-    pub(crate) async fn persist(
-        &self,
-        lease: &mut Lease,
-        revision: &mut u64,
-        checkpoint: &Checkpoint,
-        mut batch: Commit,
-    ) -> Result<()> {
-        if lease
-            .expires_at_ms
-            .saturating_sub(self.reactor.store().now_ms().await?)
-            <= self.ttl() - 5000
-        {
-            *lease = self.reactor.store().renew_lease(lease, self.ttl()).await?;
-        }
-        batch
-            .fence(lease)
-            .guard(CHECKPOINTS, self.name(), *revision)
-            .put(CHECKPOINTS, self.name(), json!(checkpoint));
-        let receipt = self.reactor.store().commit(batch).await?;
-        *revision = *receipt
-            .revisions
-            .last()
-            .context("missing checkpoint revision")?;
-        Ok(())
-    }
     async fn dispatch(
         &self,
         d: &Delivery,
@@ -663,7 +633,7 @@ impl Runner {
     }
     async fn drain(
         &self,
-        lease: &mut Lease,
+        lease: &mut Hold,
         measurement: &mut Measurement,
         budget: &Budget,
         air: &mut Air,
@@ -684,6 +654,9 @@ impl Runner {
         if !installed {
             self.persist(lease, &mut revision, &cp, Commit::default())
                 .await?;
+        }
+        if cp.clear || !self.prepared.initialized() {
+            self.claim(lease, revision).await?;
         }
         self.prepare().await?;
         if cp.clear {
@@ -715,6 +688,7 @@ impl Runner {
                 event: None,
                 correction: true,
             };
+            self.claim(lease, revision).await?;
             let mut batch = self.dispatch(&d, &mut cp, measurement).await?;
             cp.purged += 1;
             if cp.purges_through.is_some() {
@@ -752,6 +726,7 @@ impl Runner {
                 event: Some(event),
                 correction,
             };
+            self.claim(lease, revision).await?;
             let batch = self.dispatch(&d, &mut cp, measurement).await?;
             self.persist(lease, &mut revision, &cp, batch).await?;
             measurement.to = cp.ordinal;
@@ -763,8 +738,7 @@ impl Runner {
             advanced = true;
         }
         if advanced {
-            self.persist(lease, &mut revision, &cp, Commit::default())
-                .await?;
+            self.move_on(lease, &mut revision, &cp).await?;
             measurement.to = cp.ordinal;
         }
         Ok(count)
@@ -803,20 +777,22 @@ impl Runner {
             air.exclusive = None;
             return Ok(0);
         }
-        let mut lease = match air.lease.take() {
-            Some(lease) => lease,
-            None => {
-                let lease = self.acquire().await?;
-                air.renewed = Instant::now();
-                lease
-            }
-        };
+        let held = air.exclusive.as_deref_mut();
+        let mut lease = held.map(std::mem::take).unwrap_or_default();
+        // The computer can have slept since the last pass.
+        let mut kept = !lease.is_empty() && air.count() == 0;
+        // Another server can install a new build or run a command until this
+        // one has the lease, so it takes it before it reads the checkpoint.
+        if lease.is_empty() && self.reactor.store().shared().is_some() {
+            lease = self.acquire().await?;
+        }
         let mut conflicts = 0;
         let mut m = Measurement::new(replay, wait);
         let result = loop {
             match self.drain(&mut lease, &mut m, budget, air).await {
                 Err(error)
                     if conflicts < 12
+                        && self.waits_for_other(&error).is_none()
                         && error
                             .downcast_ref::<StoreError>()
                             .is_some_and(StoreError::is_conflict) =>
@@ -824,16 +800,36 @@ impl Runner {
                     conflicts += 1;
                     ph_rt::yield_now().await;
                 }
+                Err(error)
+                    if kept && matches!(error.downcast_ref(), Some(StoreError::LeaseLost(_))) =>
+                {
+                    kept = false;
+                    lease.lose();
+                }
                 result => break result,
             }
         };
         let done = air.count() == 0 || result.is_err() && air.open() == 0;
-        let release = if done {
-            self.reactor.store().release_lease(&lease).await
-        } else {
-            air.lease = Some(lease);
+        let release = if !done {
             Ok(())
+        } else if result.is_ok() && air.patience.is_some() {
+            self.put_down(&mut lease).await
+        } else {
+            self.give_back(&mut lease).await
         };
+        if let Some(held) = air.exclusive.as_deref_mut() {
+            *held = lease;
+        }
+        // A running program tries again later, and nothing failed.
+        if let Err(error) = &result
+            && air.patience.is_some()
+            && self.waits_for_other(error).is_some()
+        {
+            if done {
+                air.exclusive = None;
+            }
+            return result;
+        }
         self.reactor
             .observe(ph_sdk::reactor::Observation::Processor {
                 name: self.name(),
@@ -893,21 +889,8 @@ impl Runner {
         self.keep(air).await;
     }
     async fn keep(&self, air: &mut Air) {
-        let part = Duration::from_millis(self.ttl() / 3);
-        let Some(lease) = air.lease.as_ref().filter(|_| air.renewed.elapsed() >= part) else {
-            return;
-        };
-        let renewed = self.reactor.store().renew_lease(lease, self.ttl()).await;
-        match renewed {
-            Ok(lease) => {
-                air.lease = Some(lease);
-                air.renewed = Instant::now();
-            }
-            Err(StoreError::LeaseLost(_)) => air.lease = None,
-            // It can still be good, and each commit looks at it.
-            Err(error) => {
-                tracing::debug!(processor = self.name(), %error, "a lease was not renewed");
-            }
+        if let Some(hold) = air.exclusive.as_deref_mut() {
+            self.refresh(hold).await;
         }
     }
     /// Fail if this processor cannot run at all: its checkpoint is from another
@@ -928,7 +911,12 @@ impl Runner {
     }
     /// Deliver until `cancel`. Each pass is one page.
     pub async fn run(&self, cancel: CancellationToken) -> Result<()> {
-        ph_rt::duty::run(self, self.reactor.growth(), &cancel).await
+        let ended = ph_rt::duty::run(self, self.reactor.growth(), &cancel).await;
+        if ended.is_err() {
+            // The caller can also stop instead of another run.
+            self.close().await?;
+        }
+        ended
     }
     fn waits(&self) -> MutexGuard<'_, Option<Wait>> {
         self.waits.lock().unwrap_or_else(|e| e.into_inner())
@@ -998,7 +986,7 @@ impl Runner {
         let wait = self.waits().take();
         let landed = air.has_landed();
         if !(behind || replay || waiting || outdated || landed) {
-            return Ok(self.idle());
+            return self.quiet_down().await;
         }
         let controller = self.priority.as_ref();
         let Some(controller) = controller.filter(|_| replay || behind && waiting) else {
@@ -1058,6 +1046,15 @@ impl Runner {
             self.behind.store(true, Ordering::Release);
             return Ok(more);
         }
+        self.quiet_down().await
+    }
+    /// Nothing is left to deliver. What the last pass kept goes back later.
+    async fn quiet_down(&self) -> Result<Next> {
+        match self.keeps_for() {
+            Some(left) if !left.is_zero() => return Ok(self.idle().or(Next::change_within(left))),
+            Some(_) => self.end_rest().await?,
+            None => {}
+        }
         Ok(self.idle())
     }
     fn quiet(&self) -> MutexGuard<'_, Quiet> {
@@ -1093,7 +1090,21 @@ impl Duty for Runner {
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         let (mut air, calls) = Air::new(Some(PATIENCE));
         let rounds = Box::pin(self.rounds(budget, &mut air));
-        calls.during(rounds).await
+        let next = calls.during(rounds).await;
+        match &next {
+            Err(error) => self
+                .waits_for_other(error)
+                .map(Next::after)
+                .map_or(next, Ok),
+            Ok(_) => next,
+        }
+    }
+    async fn close(&self) -> Result<()> {
+        // The lease ends by itself if the store is closed already.
+        if let Err(error) = self.end_rest().await {
+            tracing::debug!(processor = self.name(), %error, "the lease ends later");
+        }
+        Ok(())
     }
     async fn woken(&self) {
         let turn = self.waits().as_ref().map(|wait| wait.turn.clone());

@@ -35,8 +35,8 @@ async fn an_idle_processor_leaves_the_store_alone() -> Result<()> {
         });
         let head = client.reactor().store().head().await?;
         assert!(runner.wait_through(head, Duration::from_secs(20)).await?);
-        // It settles after the first step.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Some seconds after the last step it gives its lease back.
+        tokio::time::sleep(Duration::from_secs(8)).await;
         store.take();
         store.take_reads();
         store.commits.store(0, SeqCst);

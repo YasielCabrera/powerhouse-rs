@@ -6,6 +6,7 @@ use crate::{
     DriveFactory, FactoryHost, Result, Runner, TablesConflict, Value,
     air::{Air, Answer, Flight, Id, Work},
     earlier::{self, is_link},
+    hold::Hold,
     json,
     processor::{Checkpoint, LAYOUT},
     records::{
@@ -20,7 +21,7 @@ use ph_sdk::{
     DocumentKey, Filter,
     reactor::{PurgeRecord, Row, event_row},
 };
-use ph_store::{Commit, Event, Lease};
+use ph_store::{Commit, Event};
 use ph_wire::Fault;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -146,13 +147,19 @@ impl Sessions {
                 .as_ref()
                 .is_none_or(|kept| kept.revision != revision)
     }
+    /// The position went into the store, and nothing else changed.
+    pub fn stored(&mut self, before: u64, revision: u64) {
+        if let Some(kept) = self.kept.as_mut().filter(|kept| kept.revision == before) {
+            kept.revision = revision;
+        }
+    }
 }
 impl Opened {
     fn find(&self, slot: &str) -> Option<&Descriptor> {
         self.records.iter().find(|d| d.slot == slot)
     }
 }
-pub(crate) fn lock(sessions: &Mutex<Sessions>) -> MutexGuard<'_, Sessions> {
+pub(crate) fn lock<T>(sessions: &Mutex<T>) -> MutexGuard<'_, T> {
     sessions.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -200,7 +207,7 @@ pub(crate) struct Slow {
 pub(crate) struct Pass<'a> {
     runner: &'a Runner,
     host: &'a dyn FactoryHost,
-    lease: &'a mut Lease,
+    lease: &'a mut Hold,
     measurement: &'a mut Measurement,
     budget: &'a Budget,
     air: &'a mut Air,
@@ -210,6 +217,8 @@ pub(crate) struct Pass<'a> {
     cp: Checkpoint,
     saved: (u64, Option<u64>),
     saved_at: Instant,
+    /// The deliveries that the store knows of.
+    saved_count: usize,
     drives: Drives,
     dirty: BTreeSet<String>,
     /// Drives with a record that is ahead of the checkpoint until the page
@@ -248,7 +257,7 @@ impl<'a> Pass<'a> {
     pub async fn open(
         runner: &'a Runner,
         host: &'a dyn FactoryHost,
-        lease: &'a mut Lease,
+        lease: &'a mut Hold,
         measurement: &'a mut Measurement,
         budget: &'a Budget,
         air: &'a mut Air,
@@ -289,6 +298,7 @@ impl<'a> Pass<'a> {
             listed,
             saved: (cp.ordinal, cp.purges_through),
             saved_at: Instant::now(),
+            saved_count: 0,
             places: host.places().max(1),
             runner,
             host,
@@ -454,6 +464,7 @@ impl<'a> Pass<'a> {
             self.ensure_open()?;
             // The clear is a commit of its own, and a purge comes only once.
             self.save().await?;
+            self.renew().await?;
             let mut batch = Commit::default();
             self.runner.clear(&mut batch).await?;
             self.cp.clear = false;
@@ -630,13 +641,7 @@ impl<'a> Pass<'a> {
     }
     /// Many short calls can also take longer than the lease.
     async fn renew(&mut self) -> Result<()> {
-        let ttl = self.runner.ttl();
-        if self.air.renewed.elapsed() >= Duration::from_millis(ttl / 3) {
-            let store = self.runner.reactor.store();
-            *self.lease = store.renew_lease(self.lease, ttl).await?;
-            self.air.renewed = Instant::now();
-        }
-        Ok(())
+        self.runner.claim(self.lease, self.revision).await
     }
     /// Wait until no call is open. Nobody has looked at their answers then.
     pub async fn quiet(&mut self) -> Result<()> {
@@ -1890,8 +1895,15 @@ impl<'a> Pass<'a> {
             && self.ahead.is_empty()
             && self.erased.is_empty()
             && !self.old.values().any(|old| old.changed)
-            && self.saved == (self.cp.ordinal, self.cp.purges_through)
+            && self.saved_count == self.count
         {
+            if self.saved != (self.cp.ordinal, self.cp.purges_through) {
+                let moved = self
+                    .runner
+                    .move_on(self.lease, &mut self.revision, &self.cp);
+                moved.await?;
+                self.saved = (self.cp.ordinal, self.cp.purges_through);
+            }
             return Ok(());
         }
         self.write().await
@@ -1946,6 +1958,7 @@ impl<'a> Pass<'a> {
         self.early.append(&mut self.dirty);
         self.saved = (self.cp.ordinal, self.cp.purges_through);
         self.saved_at = Instant::now();
+        self.saved_count = self.count;
         Ok(())
     }
 }
@@ -2131,7 +2144,7 @@ impl Runner {
             self.persist(&mut lease, &mut revision, &cp, batch).await
         }
         .await;
-        let release = self.reactor.store().release_lease(&lease).await;
+        let release = self.release(lease).await;
         result?;
         release?;
         lock(&self.sessions).waiting = true;
@@ -2220,7 +2233,7 @@ impl Runner {
         if host.on_demand().is_some() {
             let mut lease = self.acquire().await?;
             let opened = self.open_drives(host.as_ref(), &mut lease).await;
-            let release = self.reactor.store().release_lease(&lease).await;
+            let release = self.release(lease).await;
             opened?;
             release?;
         }
@@ -2289,11 +2302,7 @@ impl Runner {
     }
 
     /// Open the processors of every drive, so that a clear reaches them all.
-    pub(crate) async fn open_drives(
-        &self,
-        host: &dyn FactoryHost,
-        lease: &mut Lease,
-    ) -> Result<()> {
+    pub(crate) async fn open_drives(&self, host: &dyn FactoryHost, lease: &mut Hold) -> Result<()> {
         let mut measurement = Measurement::new(true, 0.);
         let budget = Budget::unlimited();
         let (mut air, calls) = Air::new(None);

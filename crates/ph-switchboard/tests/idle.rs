@@ -36,7 +36,8 @@ async fn an_idle_server_leaves_its_store_alone() -> Result<()> {
     let server = Builder::new(config).mount(&runtime, &files).await?;
     let client = runtime.client.clone();
     client.create_named(ph_examples::DRIVE, "Drive").await?;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // A processor gives its lease back some seconds after its last work.
+    tokio::time::sleep(Duration::from_secs(8)).await;
 
     store.take_reads();
     tokio::time::sleep(Duration::from_secs(10)).await;

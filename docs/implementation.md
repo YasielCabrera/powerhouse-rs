@@ -174,6 +174,15 @@ A batch is a dependency graph of individual jobs. A job can touch several target
 
 Jobs with more than 100 actions share `Scheduler::large`, which has places for half of the executors. A job waits for a place without an executor, and never the other way round, so two jobs cannot hold each other up. A recovery does not wait for a place. It goes on with the other documents, and the large job runs after it.
 
+**A processor writes nothing for an operation that it does not want.** [The module of the leases](../crates/ph-processors/src/hold.rs) has the rules:
+
+- A processor keeps its lease after a pass. It gives it back after five idle seconds, at a stop and before a command such as `retry` or `replay`. A lease that lasts for more than a minute goes back after each pass, because after a crash the next process waits for its end.
+- A position without a new delivery is only in memory for these seconds. After a crash, the processor looks at the same operations again and still does not want them. The commit of a delivery always has the position, so the idempotency keys stay the same.
+- If several servers share the store, or on a Worker, both go to the store at the end of each pass. Another server cannot ask for them, and a Worker can end at any time.
+- On such a store, a pass takes the lease before it reads its position. Another server can install a new build or run a command until then.
+- Nobody takes the lease of another process before its time is over, because a handler can still run there. A running processor looks again every five seconds, and this wait is no failure.
+- A pass that takes the lease after it read its position reads the revision of the checkpoint again. If somebody changed it meanwhile, the pass begins again.
+
 ## Follow a synchronization round
 
 ```mermaid
