@@ -1,6 +1,6 @@
 //! The listener of a native program: its socket, its limits, and its answers
 //! while it waits for the store.
-use super::{connections, router, stream};
+use super::{connections, router, sending::STALLED, stream};
 use crate::{Api, Limits};
 use anyhow::Result;
 use axum::{Router, http::StatusCode, response::IntoResponse};
@@ -110,6 +110,7 @@ async fn listen(router: Router, address: SocketAddr, limits: &Limits, any: &str)
         max: limits.max_connections,
         streams: limits.max_streams(),
         header: Duration::from_secs(limits.header_seconds),
+        patience: STALLED,
     };
     let task = ph_rt::spawn(async move {
         let stopping = async {

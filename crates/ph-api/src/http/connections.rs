@@ -2,8 +2,9 @@
 //! costs a file and does no work, so close the longest waiting one when
 //! somebody else needs its place. Requests, event streams and WebSockets in
 //! progress keep theirs. Streams last for as long as the client likes, so
-//! they cannot take the last places.
-use super::*;
+//! they cannot take the last places. A client that does not take its answer
+//! loses its place too.
+use super::{sending::LEAST, *};
 use axum::body::{Body, HttpBody};
 use hyper::{
     body::{Frame, Incoming, SizeHint},
@@ -11,6 +12,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
+use ph_rt::time::Sleep;
 use ph_sdk::CancellationToken;
 use std::{
     collections::BTreeMap,
@@ -163,11 +165,63 @@ impl HttpBody for Tracked {
     }
 }
 
+/// A client that has more of an answer to take than the system keeps for it.
+/// Each time that it has to take [`LEAST`] bytes ends when the server has nothing
+/// more to send.
+struct Blocked {
+    end: Pin<Box<Sleep>>,
+    taken: usize,
+}
+impl Blocked {
+    fn new(patience: Duration) -> Self {
+        Self {
+            end: Box::pin(ph_rt::time::sleep(patience)),
+            taken: 0,
+        }
+    }
+    /// Ready when the client took too little.
+    fn poll(&mut self, patience: Duration, cx: &mut Poller<'_>) -> Poll<()> {
+        while self.end.as_mut().poll(cx).is_ready() {
+            if self.taken < LEAST {
+                return Poll::Ready(());
+            }
+            *self = Self::new(patience);
+        }
+        Poll::Pending
+    }
+}
+
 /// A WebSocket outlives its HTTP connection. Its socket keeps the place.
 struct Socket {
     stream: TcpStream,
+    /// Only while the client takes less than it gets, so that a usual answer
+    /// needs no timer.
+    blocked: Option<Blocked>,
+    patience: Duration,
     turn: Arc<Turn>,
     _place: OwnedSemaphorePermit,
+}
+impl Socket {
+    fn wrote(
+        &mut self,
+        written: Poll<io::Result<usize>>,
+        cx: &mut Poller<'_>,
+    ) -> Poll<io::Result<usize>> {
+        match (&written, &mut self.blocked) {
+            (Poll::Pending, blocked) => {
+                let blocked = blocked.get_or_insert_with(|| Blocked::new(self.patience));
+                blocked.poll(self.patience, cx).map(|()| {
+                    let error = "the client took too long for the answer";
+                    Err(io::Error::new(io::ErrorKind::TimedOut, error))
+                })
+            }
+            (Poll::Ready(Ok(taken)), Some(blocked)) => {
+                blocked.taken += taken;
+                written
+            }
+            _ => written,
+        }
+    }
 }
 impl AsyncRead for Socket {
     fn poll_read(
@@ -184,14 +238,16 @@ impl AsyncWrite for Socket {
         cx: &mut Poller<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, bytes)
+        let written = Pin::new(&mut self.stream).poll_write(cx, bytes);
+        self.wrote(written, cx)
     }
     fn poll_write_vectored(
         mut self: Pin<&mut Self>,
         cx: &mut Poller<'_>,
         parts: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write_vectored(cx, parts)
+        let written = Pin::new(&mut self.stream).poll_write_vectored(cx, parts);
+        self.wrote(written, cx)
     }
     fn is_write_vectored(&self) -> bool {
         self.stream.is_write_vectored()
@@ -200,6 +256,7 @@ impl AsyncWrite for Socket {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Poller<'_>) -> Poll<io::Result<()>> {
         let result = Pin::new(&mut self.stream).poll_flush(cx);
         if matches!(result, Poll::Ready(Ok(()))) {
+            self.blocked = None;
             self.turn.flushed();
         }
         result
@@ -215,6 +272,8 @@ pub(super) struct Listener {
     pub max: usize,
     pub streams: usize,
     pub header: Duration,
+    /// How long a client can take for [`LEAST`] bytes of an answer.
+    pub patience: Duration,
 }
 impl Listener {
     /// Serve until `stop`, then let running requests finish.
@@ -240,6 +299,8 @@ impl Listener {
                 let turn = Arc::new(Turn::new(&queue, &streams));
                 let socket = Socket {
                     stream,
+                    blocked: None,
+                    patience: self.patience,
                     turn: turn.clone(),
                     _place: place,
                 };
@@ -346,5 +407,81 @@ async fn connection(
     tokio::select! {
         _ = connection => {}
         _ = turn.close.cancelled() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::timeout,
+    };
+
+    const PATIENCE: Duration = Duration::from_millis(400);
+    const LONG: Duration = Duration::from_secs(20);
+
+    async fn ask(address: SocketAddr, path: &str) -> io::Result<TcpStream> {
+        let mut stream = TcpStream::connect(address).await?;
+        let request = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\n\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        let mut first = [0; 12];
+        stream.read_exact(&mut first).await?;
+        assert_eq!(&first, b"HTTP/1.1 200");
+        Ok(stream)
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_reads_loses_its_place() -> io::Result<()> {
+        let events = || async {
+            let first = futures::stream::iter([Ok::<_, Infallible>("data: 1\n\n")]);
+            let body = Body::from_stream(first.chain(futures::stream::pending()));
+            ([(header::CONTENT_TYPE, "text/event-stream")], body)
+        };
+        let router = Router::new()
+            .route("/large", get(|| async { vec![b'x'; 32 * 1024 * 1024] }))
+            .route("/events", get(events))
+            .route("/health", get(|| async { "OK" }));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let listener = Listener {
+            listener,
+            router,
+            max: 3,
+            streams: 2,
+            header: LONG * 3,
+            patience: PATIENCE,
+        };
+        let stop = CancellationToken::new();
+        let server = ph_rt::spawn(listener.run(stop.clone()));
+
+        let mut events = ask(address, "/events").await?;
+        let _silent = (ask(address, "/large").await?, ask(address, "/large").await?);
+        timeout(LONG, ask(address, "/health")).await??;
+        // A stream without events has nothing that its client could take.
+        let mut rest = vec![];
+        let end = timeout(PATIENCE * 2, events.read_to_end(&mut rest)).await;
+        assert!(end.is_err(), "the event stream ended");
+        drop(events);
+
+        // Such a client also holds up a stop only for this time.
+        let _silent = ask(address, "/large").await?;
+        stop.cancel();
+        timeout(LONG, server).await??;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_client_has_time_again_after_each_part() {
+        const MINUTE: Duration = Duration::from_secs(60);
+        let mut blocked = Blocked::new(MINUTE);
+        for _ in 0..3 {
+            blocked.taken += LEAST;
+            let end = timeout(MINUTE, poll_fn(|cx| blocked.poll(MINUTE, cx)));
+            assert!(end.await.is_err());
+        }
+        blocked.taken += LEAST - 1;
+        poll_fn(|cx| blocked.poll(MINUTE, cx)).await;
     }
 }
