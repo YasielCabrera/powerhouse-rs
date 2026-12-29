@@ -664,6 +664,16 @@ impl Reactor {
             batch: job.meta,
         })
     }
+    /// The job of an [`Unanswered`] commit. The store can have it or not.
+    pub fn unanswered(&self, key: &DocumentKey, error: &anyhow::Error) -> Option<WriteHandle> {
+        let id = error.downcast_ref::<Unanswered>()?.job.clone();
+        Some(WriteHandle {
+            reactor: self.durable(),
+            id: id.clone(),
+            key: key.clone(),
+            batch: BatchMeta::of(vec![id]),
+        })
+    }
     pub(crate) fn enqueue<'a>(
         &'a self,
         inputs: Vec<Input>,
@@ -1472,6 +1482,11 @@ impl Reactor {
             && let Some(unsure) = self.0.scheduler.next_unsure(key)
         {
             let id = &unsure.id;
+            if let Some(document) = &unsure.created
+                && self.never_came(id).await?
+            {
+                self.adopt_creation(document).await;
+            }
             let (_, job) = self.record::<Job>(JOB, id).await?;
             if let Some(job) = job.filter(|job| job.status.finished()) {
                 if let Some(document) = &unsure.created {
@@ -1481,7 +1496,7 @@ impl Reactor {
                     // The commit reached the store, and nobody heard of it.
                     job.notify(self);
                     if job.status == JobStatus::ReadReady {
-                        self.emit(Event::Missed);
+                        self.tell_gap(unsure.created.as_deref());
                         self.refresh_later().await;
                     }
                 } else if self.projections_enabled() {
@@ -1494,6 +1509,39 @@ impl Reactor {
             self.0.scheduler.sure(key, id);
         }
         Ok(())
+    }
+
+    /// Look what became of the job of a new document when the store answers
+    /// again. Until then the document stays hidden.
+    pub fn ask_later(&self, job: &WriteHandle) {
+        let unsure = Unsure {
+            id: job.id.clone(),
+            others: vec![],
+            created: Some(job.key.document_id.clone()),
+        };
+        self.0.scheduler.unsure(&job.key, unsure);
+        self.start(job.key.clone());
+    }
+    /// Whether the store lacks this job. From then on its commit cannot arrive
+    /// any more. Only right after the last attempt to store it.
+    pub async fn never_came(&self, id: &str) -> Result<bool> {
+        for _ in 0..MAX_TRIES {
+            let (revision, job) = self.record::<Job>(JOB, id).await?;
+            if job.is_some() {
+                return Ok(false);
+            }
+            if revision > 0 {
+                return Ok(true);
+            }
+            let mut batch = Commit::default();
+            batch.guard(JOB, id, 0).delete(JOB, id);
+            match self.store().commit(batch).await {
+                Ok(_) => return Ok(true),
+                Err(error) if error.is_conflict() => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(over_limit())
     }
 
     /// Fail a job that did not end, without running it. It is the first of its

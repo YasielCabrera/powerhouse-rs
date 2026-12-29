@@ -209,7 +209,7 @@ impl RequestContext {
             .admission_with_drafts(parent, &changes, pending)
             .await?;
         let reactor = &self.host.reactor;
-        let link = reactor.submit_as(parent, changes, admission).await?;
+        let link = reactor.submit_awaited(parent, changes, admission).await?;
         self.accepted.job(&link.id);
         // The caller reads the result. Whatever it is, the documents appear now.
         let _ = link.readable().await;
@@ -378,11 +378,18 @@ impl RequestContext {
                 }
                 let accepted = host
                     .reactor
-                    .accept_creation(&key, actions, admission, receipt)
+                    .create_awaited(&key, actions, admission, receipt)
                     .await;
                 if let Err(error) = accepted {
                     if restricted {
-                        host.publish_id(&key.document_id)?;
+                        match host.reactor.unanswered(&key, &error) {
+                            // The store can have the document without its owner.
+                            Some(lost) => host.leave_creation(&lost).await,
+                            None => {
+                                host.publish_id(&key.document_id)?;
+                                host.adopt_left(&key.document_id).await;
+                            }
+                        }
                     }
                     return Err(error);
                 }
@@ -481,11 +488,19 @@ impl Host {
     }
     /// Run the creation, record the owner, and only then show the document.
     async fn finish_creation(&self, handle: &WriteHandle) -> Result<()> {
-        if self.run_creation(handle).await? {
-            self.apply_creation(&handle.key.document_id).await?;
+        let id = &handle.key.document_id;
+        let written = self.run_creation(handle).await?;
+        // An earlier request can have left it without an answer. Its job ended
+        // before this one, and can be the one that made the document.
+        if written || self.permissions.hidden()?.left.contains(id) {
+            self.apply_creation(id).await?;
             self.reactor.renew().await?;
+            return self.show(id, |hidden| {
+                hidden.here.remove(id);
+                hidden.left.remove(id);
+            });
         }
-        self.publish_id(&handle.key.document_id)
+        self.publish_id(id)
     }
     /// No request waits for this creation any more, for example after a timeout.
     /// Whoever ends its job stores the owner.
@@ -503,23 +518,54 @@ impl Host {
             return self.reactor.release(id);
         }
         if let Err(error) = self.adopt_ended(handle).await {
+            if is_outage(&error) {
+                // The worker of the document asks when the store is back.
+                return self.reactor.ask_later(handle);
+            }
             tracing::error!(document = %id, "the document stays hidden, because its owner could not be recorded: {error:#}");
         }
     }
     /// A job stores the owner at its end, unless a request still waits for it.
     /// So do that for one that ended before the request gave up. A document
-    /// whose job goes on has to stay hidden until then.
+    /// whose job goes on has to stay hidden until then. Without a job there is
+    /// no document, and a peer can still send one with this ID.
     async fn adopt_ended(&self, handle: &WriteHandle) -> Result<()> {
-        if !handle.info().await?.status.finished() {
+        let never_came = self.reactor.never_came(&handle.id).await?;
+        if !never_came && !handle.info().await?.status.finished() {
             return Ok(());
         }
         self.apply_creation(&handle.key.document_id).await?;
         self.show_left(&handle.key.document_id)
     }
+    /// The job of an earlier request can have ended while this one hid the
+    /// document, and then nobody else stores the owner.
+    async fn adopt_left(&self, id: &str) {
+        let adopted = async {
+            let left = self.permissions.hidden()?.left.contains(id);
+            if left && self.reactor.store().get(CREATED, id).await?.value.is_some() {
+                self.apply_creation(id).await?;
+                self.show_left(id)?;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(error) = adopted.await {
+            tracing::error!(document = %id, "the document stays hidden, because its owner could not be recorded: {error:#}");
+        }
+    }
     /// The document that no request finished has its owner.
     pub(super) fn show_left(&self, id: &str) -> Result<()> {
-        self.permissions.edit_hidden([id])?.left.remove(id);
-        self.reactor.release(id);
+        self.show(id, |hidden| _ = hidden.left.remove(id))
+    }
+    /// End one reason to hide the document. Its news go out with the last one:
+    /// a subscriber drops the news of a document that it cannot see, and nobody
+    /// tells it again.
+    fn show(&self, id: &str, end: impl FnOnce(&mut Hidden)) -> Result<()> {
+        let mut hidden = self.permissions.edit_hidden([id])?;
+        end(&mut hidden);
+        // Under the lock, so that no other request hides it before its news.
+        if !hidden.here.contains(id) && !hidden.left.contains(id) {
+            self.reactor.release(id);
+        }
         Ok(())
     }
     fn hide_id(&self, id: &str) -> Result<bool> {
@@ -531,9 +577,7 @@ impl Host {
         Ok(new)
     }
     fn publish_id(&self, id: &str) -> Result<()> {
-        self.permissions.edit_hidden([id])?.here.remove(id);
-        self.reactor.release(id);
-        Ok(())
+        self.show(id, |hidden| _ = hidden.here.remove(id))
     }
     pub(super) async fn apply_creation(&self, id: &str) -> Result<()> {
         let applied = self.apply_receipt(id).await;

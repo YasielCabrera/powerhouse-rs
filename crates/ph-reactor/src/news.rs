@@ -230,6 +230,18 @@ impl Reactor {
             }
         }
     }
+    /// Tell that there was a change that nobody can name. The subscribers then
+    /// read everything again, so a new document must be visible before that.
+    pub(crate) fn tell_gap(&self, created: Option<&str>) {
+        let mut ownerless = self.ownerless();
+        match created.and_then(|id| ownerless.get_mut(id)) {
+            Some(events) => events.push(Event::Missed),
+            None => {
+                drop(ownerless);
+                self.emit(Event::Missed);
+            }
+        }
+    }
     /// The documents of these jobs that are new and have no owner yet.
     async fn without_owner(&self, jobs: impl Iterator<Item = &Job>) -> Result<BTreeSet<String>> {
         let ids: BTreeSet<_> = jobs.flat_map(Job::may_wait_for).collect();
