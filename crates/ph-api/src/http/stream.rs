@@ -237,7 +237,7 @@ fn run(
         let mut visit=None;
         // One that ran before the host slept had this check at its begin.
         if let (Some(addressed),None)=(addressed,&again){
-            match ctx.host.stays(&mut request,addressed).await{
+            match ctx.host.stays(&mut request,addressed,&ctx.identity).await{
                 Ok(Ok(given))=>visit=given,
                 Ok(Err(lost))=>{yield lost.payload();return;}
                 Err(_)=>{yield problem(crate::objects::OBJECT_UNAVAILABLE);return;}

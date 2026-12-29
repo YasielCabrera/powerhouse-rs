@@ -33,6 +33,8 @@ const MEMBER: &str = "0x000000000000000000000000000000000000aaaa";
 const CREATE: &str = r#"mutation($type:String!,$parent:String){
     createEmptyDocument(documentType:$type,parentIdOrSlug:$parent){id}}"#;
 const READ: &str = "query($id:String!){document(idOrSlug:$id){document{id}}}";
+const BOTH: &str = "query($id:String!,$other:String!){
+    a:document(idOrSlug:$id){document{id}} b:document(idOrSlug:$other){document{id}}}";
 const FIND: &str = r#"query($cursor:String,$limit:Int){findDocuments(search:{type:"lab/sprint"},
     paging:{cursor:$cursor,limit:$limit}){items{id} hasNextPage cursor}}"#;
 
@@ -264,10 +266,8 @@ async fn each_document_lives_in_the_object_of_its_drive() -> Result<()> {
     );
     let (status, _) = pair.call(1, Some(far), false, CREATE, child).await?;
     assert_eq!(status, 200);
-    let both = "query($id:String!,$other:String!){
-        a:document(idOrSlug:$id){document{id}} b:document(idOrSlug:$other){document{id}}}";
     let names = json!({"id":near,"other":far});
-    let (status, answer) = pair.call(HOME, None, false, both, names).await?;
+    let (status, answer) = pair.call(HOME, None, false, BOTH, names).await?;
     assert_eq!(status, 400);
     assert_eq!(answer["errors"][0]["extensions"]["code"], "DRIVES_APART");
     // Nobody has it, which is an ordinary answer.
@@ -285,6 +285,64 @@ async fn each_document_lives_in_the_object_of_its_drive() -> Result<()> {
     );
     pair.data(HOME, READ, json!({"id":near})).await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn a_hidden_document_of_another_object_looks_like_a_missing_one() -> Result<()> {
+    let pair = Pair::open().await?;
+    pair.login().await?;
+    let group = pair.group().await?;
+    let open = pair.client(HOME).create_named(DRIVE, "Open").await?.key();
+    let open = open.document_id;
+    let listing = r#"query($id:String!,$other:String!){a:document(idOrSlug:$id){document{id}}
+        b:document(idOrSlug:$other){document{id}}
+        findDocuments(search:{type:"lab/sprint"}){items{id}}}"#;
+    let alone = "query($other:String!){document(idOrSlug:$other){document{id}}}";
+    let api = pair.wire.api(HOME)?.clone();
+    let server = ph_api::serve(api, "127.0.0.1:0".parse()?).await?;
+    let address = server.address.to_string();
+    for owner in [HOME, 1] {
+        let hidden = pair.guarded(owner, &group).await?.document_id;
+        let readable = match owner {
+            HOME => {
+                let far = pair.client(1).create_named(DRIVE, "Far").await?;
+                far.key().document_id
+            }
+            _ => open.clone(),
+        };
+        let asks = |other: &str| json!({"id":readable,"other":other});
+        // Without the name, which the answer repeats.
+        let unnamed = |answer: &Value| answer.to_string().replace(&hidden, "absent");
+        // The object with the drive, as the host in front selects it.
+        let here = 1 - owner;
+        for (object, drive, query) in [
+            (HOME, None, BOTH),
+            (here, Some(readable.as_str()), BOTH),
+            (here, Some(readable.as_str()), alone),
+            (HOME, None, listing),
+        ] {
+            let answer = pair.call(object, drive, false, query, asks(&hidden));
+            let (status, answer) = answer.await?;
+            let missing = pair.call(object, drive, false, query, asks("absent"));
+            let missing = missing.await?;
+            assert_eq!((status, unnamed(&answer)), (missing.0, unnamed(&missing.1)));
+            // Somebody who can read both learns what to do.
+            let (_, answer) = pair.call(object, drive, true, query, asks(&hidden)).await?;
+            let expected = match query == alone {
+                true => "WRONG_OBJECT",
+                false => "DRIVES_APART",
+            };
+            assert_eq!(answer["errors"][0]["extensions"]["code"], expected);
+        }
+        // A connection cannot move to the other object.
+        let over_socket = async |id: &str| {
+            let query = format!("{{document(idOrSlug:\"{id}\"){{document{{id}}}}}}");
+            crate::query_limits::websocket(&address, &query).await
+        };
+        let missing = over_socket("absent").await?;
+        assert_eq!(unnamed(&over_socket(&hidden).await?), unnamed(&missing));
+    }
+    server.stop().await
 }
 
 /// The limits of a query come before the work to find its object.

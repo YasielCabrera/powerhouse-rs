@@ -376,7 +376,7 @@ Usually nothing. All objects have one address, and the server finds the object o
 | Download of a file | Works, because it always names the document |
 | Webhooks and other pages of [workflows](#workflows) | Reach the first object only. Add `?drive-id=` to the address for a workflow document in another one |
 
-A request can also get one of these answers:
+A request can also get one of these answers. **`DRIVES_APART` and `WRONG_OBJECT` come only for documents that the caller may read.** For another one, the answer is the same as for a document that does not exist.
 
 | Code | Status | Meaning |
 | --- | --- | --- |
