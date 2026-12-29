@@ -180,6 +180,7 @@ impl Engine {
 
 type InputValidator = dyn Fn(&Value, &Value) -> Result<()> + Send + Sync;
 type StateValidator = dyn Fn(&str, &Value) -> Result<()> + Send + Sync;
+type OutputError = dyn Fn(&str, &Value, ModelError) -> ModelError + Send + Sync;
 type Reducer = dyn Fn(&Value, &Value, &Value) -> Result<Transition> + Send + Sync;
 type Batch = dyn Fn(&Value, &[Value]) -> Vec<Result<Edit>> + Send + Sync;
 type Health = dyn Fn() -> Option<String> + Send + Sync;
@@ -198,6 +199,7 @@ pub struct Model {
     raw_dispatch: bool,
     input_validator: Option<Arc<InputValidator>>,
     state_validator: Option<Arc<StateValidator>>,
+    output_error: Option<Arc<OutputError>>,
     checks_replay: bool,
     health: Option<Arc<Health>>,
     engine: Option<Engine>,
@@ -232,6 +234,7 @@ impl Model {
             raw_dispatch: false,
             input_validator: None,
             state_validator: None,
+            output_error: None,
             checks_replay: true,
             health: None,
             engine: None,
@@ -386,6 +389,16 @@ impl Model {
             self.validate(scope, self.initial(scope))?;
         }
         Ok(self)
+    }
+
+    /// The error for a reducer that returns a state outside of the schema. The
+    /// callback gets the scope, that state and why the schema refuses it.
+    pub fn with_output_error(
+        mut self,
+        error: impl Fn(&str, &Value, ModelError) -> ModelError + Send + Sync + 'static,
+    ) -> Self {
+        self.output_error = Some(Arc::new(error));
+        self
     }
 
     /// Bind a host's executable scalar predicates. Each scope validation
@@ -563,17 +576,12 @@ impl Model {
         Ok(result)
     }
 
-    /// What an action changes in a state that this model accepted. If the
-    /// package has code of its own for scalars, this runs it as often as
-    /// [`Self::reduce`]. The other checks of the states are up to the caller.
+    /// What an action changes in a state that this model accepted. The checks
+    /// of both states are up to the caller.
     /// The memory of the guest ends after this answer, so nobody frees the state.
     pub(crate) fn change(&self, state: &Value, action: &Value) -> Result<Edit> {
-        let has_code = !self.contract.predicates.is_empty();
-        let scope = self.accept(state, &mut !has_code, action)?;
+        self.accept(state, &mut true, action)?;
         let next = catch_host(|| (self.reducer)(state, action, &Value::Null))?;
-        if has_code {
-            self.check_result(scope, &next.state)?;
-        }
         let change = Change::between(state, &next.state);
         std::mem::forget(next.state);
         Ok(Edit {
@@ -608,23 +616,22 @@ impl Model {
         }
         object(scope, state)
     }
-    /// Whether [`Self::change`] leaves the checks of the states to the caller.
-    fn leaves_checks(&self) -> bool {
-        self.contract.predicates.is_empty() && !self.raw_dispatch && self.checks_replay
-    }
-    /// Check a state of a batch, if nothing else does.
+    /// Check a state of a batch, which [`Self::change`] does not.
     pub(crate) fn check_kept(&self, scope: &str, state: &Value) -> Result<()> {
-        match self.leaves_checks() {
-            true => self.check_state(scope, state),
-            false => Ok(()),
+        match self.raw_dispatch {
+            true => Ok(()),
+            false => self.check_state(scope, state),
         }
     }
-    /// Check what this change made of a state of a batch, if nothing else does.
+    /// Check what this change made of a state of a batch. The caller has to
+    /// check the scalars with code of the package, because that code must not
+    /// run beside the states.
     pub(crate) fn check_changed(&self, scope: &str, change: &Change, state: &Value) -> Result<()> {
         let root = &self.specification()["state"][scope]["root"];
-        match self.leaves_checks() && !root.is_null() {
-            true => self.contract.validate_change(root, change, state),
-            false => Ok(()),
+        let own = !self.contract.predicates.is_empty() || self.raw_dispatch || !self.checks_replay;
+        match own || root.is_null() {
+            true => Ok(()),
+            false => self.contract.validate_change(root, change, state),
         }
     }
     fn check_result(&self, scope: &str, state: &Value) -> Result<()> {
@@ -632,7 +639,10 @@ impl Model {
             return Ok(());
         }
         self.check_state(scope, state)
-            .map_err(|err| ModelError::Host(format!("invalid {scope} reducer output: {err}")))
+            .map_err(|error| match &self.output_error {
+                Some(named) => named(scope, state, error),
+                None => ModelError::Host(format!("invalid {scope} reducer output: {error}")),
+            })
     }
 }
 

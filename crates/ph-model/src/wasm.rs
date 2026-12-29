@@ -48,8 +48,9 @@ impl Chain {
             }
             Some("check") => {
                 let model = models.get(self.index).ok_or_else(missing)?;
-                // What a single call does with the whole state, and `reduce`
-                // does not. The host asks how much fuel and memory this needs.
+                // What `run` does with the whole state, and `reduce` does not.
+                // A host that uses `run` for single calls asks how much fuel
+                // and memory this needs.
                 for (scope, state) in std::mem::take(&mut self.states) {
                     model.check_kept(&scope, &state)?;
                     let next = json!(Transition::new(state.clone()));
@@ -66,7 +67,7 @@ impl Chain {
             }
             Some("apply") => {
                 let model = models.get(self.index).ok_or_else(missing)?;
-                // A single call checks and writes the new values too.
+                // `run` checks and writes the new values too.
                 std::hint::black_box(request["change"].to_string());
                 let change = serde_json::from_value::<Change>(request["change"].take())
                     .map_err(|e| ModelError::Invalid(e.to_string()))?;
