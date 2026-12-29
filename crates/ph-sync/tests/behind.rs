@@ -1,16 +1,22 @@
 //! A follower that is far behind its server and has edits of its own.
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
+use ph_rt::duty::Budget;
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Reactor, Subject};
-use ph_sync::{Envelope, LocalPeer, Page, Poll, Remote, SyncManager, Touch, Touched, Transport};
+use ph_sync::{
+    Envelope, LocalPeer, Page, Poll, Remote, Role, SyncManager, Touch, Touched, Transport,
+};
 use serde_json::{Value, json};
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
 };
+
+use crate::watched::Watched;
+use tokio::time::timeout;
 
 const TIME: Duration = Duration::from_secs(20);
 
@@ -81,7 +87,9 @@ impl Pair {
             peer: self.server.sync.peer(Subject::default()),
             calls: Mutex::default(),
             late: AtomicU64::new(0),
-            busy: AtomicBool::new(false),
+            busy: AtomicUsize::new(0),
+            behind: AtomicBool::new(false),
+            confirmed: AtomicU64::new(0),
         }
     }
     async fn exchange(&self) -> Result<()> {
@@ -112,8 +120,11 @@ struct Line {
     calls: Mutex<Vec<Call>>,
     /// How many milliseconds each answer takes.
     late: AtomicU64,
-    /// The server takes no operations now.
-    busy: AtomicBool,
+    /// The server takes no operations for so many pushes.
+    busy: AtomicUsize,
+    /// It confirms with the next answer what it did before this one.
+    behind: AtomicBool,
+    confirmed: AtomicU64,
 }
 impl Line {
     fn note(&self, call: Call) {
@@ -133,13 +144,19 @@ impl Transport for Line {
     }
     async fn poll(&self, input: Poll) -> Result<Page> {
         tokio::time::sleep(Duration::from_millis(self.late.load(SeqCst))).await;
-        let page = self.peer.poll(input).await?;
+        let mut page = self.peer.poll(input).await?;
+        let last = self.confirmed.swap(page.ack_ordinal, SeqCst);
+        if self.behind.load(SeqCst) {
+            page.ack_ordinal = last;
+        }
         let count = page.envelopes.iter().map(|e| e.rows().len()).sum();
         self.note(Call::Page(count, page.has_more));
         Ok(page)
     }
     async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
-        ensure!(!self.busy.load(SeqCst), "GraphQL HTTP 503");
+        let left = |left: usize| left.checked_sub(1);
+        let busy = self.busy.try_update(SeqCst, SeqCst, left).is_ok();
+        ensure!(!busy, "GraphQL HTTP 503");
         let pushed = self.peer.push(envelopes, revision).await?;
         self.note(Call::Push(envelopes.iter().map(|e| e.rows().len()).sum()));
         Ok(pushed)
@@ -188,7 +205,7 @@ async fn a_server_that_takes_nothing_still_sends_all_pages() -> Result<()> {
         .add(&pair.documents[0], "follower", &[now()])
         .await?;
     let line = pair.peer();
-    line.busy.store(true, SeqCst);
+    line.busy.store(usize::MAX, SeqCst);
     let sync = &pair.follower.sync;
     let error = sync.sync(&pair.remote, &line, TIME).await.unwrap_err();
     assert_eq!(error.to_string(), "GraphQL HTTP 503");
@@ -238,6 +255,138 @@ async fn an_exchange_ends_only_without_progress() -> Result<()> {
     let error = sync.sync(&pair.remote, &Empty(&line), limit).await;
     assert_eq!(error.unwrap_err().to_string(), "SyncTimeoutError");
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_failed_push_does_not_hold_up_own_edits() -> Result<()> {
+    let pair = pair(4, 10).await?;
+    for key in &pair.documents {
+        pair.server.add(key, "server", &[now(); 20]).await?;
+    }
+    pair.follower
+        .add(&pair.documents[0], "follower", &[now()])
+        .await?;
+    let line = pair.peer();
+    line.late.store(1000, SeqCst);
+    line.busy.store(1, SeqCst);
+    pair.follower.sync.sync(&pair.remote, &line, TIME).await?;
+    let calls = line.calls();
+    let own = calls.iter().position(|call| *call == Call::Push(1));
+    let last = calls
+        .iter()
+        .position(|call| matches!(call, Call::Page(_, false)));
+    assert!(own < last, "{calls:?}");
+    pair.assert_same("all").await
+}
+
+#[tokio::test]
+async fn a_limit_for_pages_also_counts_with_own_edits() -> Result<()> {
+    let pair = pair(4, 10).await?;
+    for key in &pair.documents {
+        pair.server.add(key, "server", &[now(); 20]).await?;
+        pair.follower.add(key, "follower", &[now(); 15]).await?;
+    }
+    let sync = &pair.follower.sync;
+    let mut passes = 0;
+    loop {
+        let line = pair.peer();
+        let budget = Budget::new(3, u64::MAX);
+        let report = sync.sync_within(&pair.remote, &line, TIME, &budget).await?;
+        passes += 1;
+        if !report.paused {
+            break;
+        }
+        let more = |call: &Call| matches!(call, Call::Page(_, true));
+        if line
+            .calls()
+            .iter()
+            .all(|c| more(c) || matches!(c, Call::Push(_)))
+        {
+            assert_eq!(report.polls, 3);
+        }
+        assert!(passes < 100);
+    }
+    assert!(passes > 2, "{passes}");
+    pair.assert_same("all").await
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_work_with_a_page_is_no_failure_of_the_server() -> Result<()> {
+    let mut pair = pair(1, 10).await?;
+    let key = pair.documents[0].clone();
+    let store = Watched::new(pair.follower.client.reactor().store().clone());
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    pair.follower = Side {
+        client: reactor.clone().into(),
+        sync: SyncManager::new(reactor).with_page_size(10),
+    };
+    pair.server.add(&key, "server", &[now(); 15]).await?;
+    pair.follower.add(&key, "follower", &[now()]).await?;
+    // Each read needs longer than the server has for a confirmation.
+    store.slow.store(true, SeqCst);
+    /// Looks before each request whether the follower blames the server.
+    struct Fair<'a>(&'a SyncManager, Line, &'a Watched);
+    #[async_trait]
+    impl Transport for Fair<'_> {
+        fn source(&self) -> Option<String> {
+            self.1.source()
+        }
+        async fn touch(&self, input: Touch) -> Result<Touched> {
+            self.1.touch(input).await
+        }
+        async fn poll(&self, input: Poll) -> Result<Page> {
+            // This is no time of the server.
+            self.2.slow.store(false, SeqCst);
+            let channel = self.0.load(Role::Request, "laptop").await?;
+            assert_eq!(channel.dead_letters, []);
+            self.2.slow.store(true, SeqCst);
+            self.1.poll(input).await
+        }
+        async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
+            self.1.push(envelopes, revision).await
+        }
+    }
+    let sync = &pair.follower.sync;
+    let line = Fair(sync, pair.peer(), &store);
+    line.1.behind.store(true, SeqCst);
+    let limit = Duration::from_millis(60);
+    sync.sync(&pair.remote, &line, limit).await?;
+    store.slow.store(false, SeqCst);
+    let calls = line.1.calls();
+    assert_eq!(calls[1], Call::Push(1), "{calls:?}");
+    pair.assert_same("all").await
+}
+
+#[tokio::test]
+async fn an_exchange_ends_while_somebody_edits_here() -> Result<()> {
+    /// Each answer comes together with a new edit of the user.
+    struct Busy<'a>(&'a Pair, Line);
+    #[async_trait]
+    impl Transport for Busy<'_> {
+        fn source(&self) -> Option<String> {
+            self.1.source()
+        }
+        async fn touch(&self, input: Touch) -> Result<Touched> {
+            self.1.touch(input).await
+        }
+        async fn poll(&self, input: Poll) -> Result<Page> {
+            let name = format!("edit-{}", self.1.calls().len());
+            let Self(Pair { follower, .. }, _) = self;
+            follower.add(&self.0.documents[0], &name, &[now()]).await?;
+            self.1.poll(input).await
+        }
+        async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
+            self.1.push(envelopes, revision).await
+        }
+    }
+    let pair = pair(1, 10).await?;
+    let sync = &pair.follower.sync;
+    let line = Busy(&pair, pair.peer());
+    let report = timeout(TIME, sync.sync(&pair.remote, &line, TIME)).await??;
+    assert!((5..30).contains(&report.pushed), "{}", report.pushed);
+    pair.exchange().await?;
+    pair.assert_same("later").await
 }
 
 /// The same numbers for the same seed.

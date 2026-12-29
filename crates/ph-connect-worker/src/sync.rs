@@ -1,11 +1,13 @@
 use super::*;
-use ph_rt::{async_trait, duty::Budget};
+use ph_rt::{async_trait, duty::Budget, time::Instant};
 use ph_sync::{Envelope, Page, Poll, Remote, Role, Touch, Touched, Transport};
 use ph_sync_graphql::Graphql;
 use std::{collections::BTreeMap, future::Future, sync::Mutex, time::Duration};
 use tokio::sync::watch;
 
-/// The longest time for one exchange, unless one request can take longer.
+/// An exchange that still moves pauses after this time. The page goes on with a
+/// new token, which is valid for a minute. One that stands still ends with an
+/// error after this time, unless one request can take longer.
 const EXCHANGE: Duration = Duration::from_secs(20);
 /// The longest time for one request, as in TypeScript. A slow connection needs
 /// it for a page of a large drive.
@@ -206,12 +208,21 @@ impl Service {
                 if name == "greet" {
                     self.sync.greet(&target, &peer).await?;
                     Value::Null
-                } else if args[2] == true {
-                    let budget = Budget::unlimited();
-                    let first = self.sync.sync_after_restore(&target, &peer, limit, &budget);
-                    json!(first.await?)
                 } else {
-                    json!(self.sync.sync(&target, &peer, limit).await?)
+                    let budget = Budget::unlimited().until(Instant::now() + EXCHANGE);
+                    let sync = &self.sync;
+                    let report = match args[2] == true {
+                        true => {
+                            sync.sync_after_restore(&target, &peer, limit, &budget)
+                                .await
+                        }
+                        false => sync.sync_within(&target, &peer, limit, &budget).await,
+                    }?;
+                    let mut result = json!(report);
+                    if report.paused {
+                        result["paused"] = true.into();
+                    }
+                    result
                 }
             }
             "abort" => {
