@@ -425,7 +425,7 @@ impl Store for MemoryStore {
     }
 
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
-        Ok(self.decide(batch)?.0)
+        Ok(self.decide(batch, |_| Ok(()))?.0)
     }
     /// The rows of this moment. The export shares them with the store.
     async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
@@ -720,10 +720,16 @@ impl Change {
 
 impl MemoryStore {
     /// Commit, and say what the commit did, so that `apply` can repeat it.
-    pub(crate) fn decide(&self, batch: Commit) -> Result<(Receipt, Change)> {
+    /// Nothing changes if `check` refuses that.
+    pub(crate) fn decide(
+        &self,
+        batch: Commit,
+        check: impl FnOnce(&Change) -> Result<()>,
+    ) -> Result<(Receipt, Change)> {
         let mut data = self.write()?;
         let receipt = decide(&data, &batch)?;
         let change = Change::new(batch, &receipt)?;
+        check(&change)?;
         apply(&mut data, &change);
         Ok((receipt, change))
     }
