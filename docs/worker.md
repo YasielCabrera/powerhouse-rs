@@ -438,7 +438,7 @@ The number is the one from `/objects/2`, and the first object is 1. The answer c
 - **No accepted write is lost, and none is there twice.** Either object can end at any moment. The next start continues the move.
 - If the other object gives no answer for about 30 seconds, the move ends, and the drive takes writes again. The same mutation begins a new one. After an end in `SWITCHING` or `CLEANING`, the server tries again until it works.
 - `cancelDriveMove` leaves the drive in its object, until the state is `SWITCHING`. The state is `FAILED` when it has done so. Repeat it if the object ended before that. It also removes the note about a move that failed.
-- Drives move one after the other.
+- Drives move one after the other. An object that does not answer holds up the drives for other objects only for a part of the time.
 - **Deploy no version without `moveDrive` while a drive moves**, also not with `rollback`. It does not know the move, and could show the drive in both objects.
 
 **These move with the drive:** its documents with their operations, signatures, slugs and relations, the permissions of the documents, the marks of erased documents, the files, and how far each processor of the drive is. No processor of the drive gets an operation twice.
@@ -573,7 +573,7 @@ The server exchanges documents with [other servers](operations.md#enroll-a-clien
 - **At most four exchanges run at the same time.** The others wait for a place.
 - **A server that does not answer holds up nothing.** This server starts and works without it, and tries again like [other work after an error](#the-alarm): after 10 seconds, and then after twice as long each time, up to an hour. A start or an edit does not shorten this pause.
 - **The configuration needs the compatibility flag `global_fetch_strictly_public`**, which `ph-rs cloud init` writes. Without it, a Worker cannot reach another one in the same zone, for example two under one `workers.dev` name. The log then names the error 1042. The same error comes when no Worker runs at the address.
-- A start is no news for the peers. They negotiate again only after `ph-rs restore`, or a change of the version, the models, the replay rules or the limit for a request.
+- A start is no news for the peers. They negotiate again only after `ph-rs restore`, or a change of the version, the models, the replay rules, the limit for a request or the keys in `authorization.purgeAuthorities`.
 
 ### TypeScript clients
 
