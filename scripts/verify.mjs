@@ -365,10 +365,12 @@ if (hosts) {
       "test",
       "-p",
       "ph-model-wasm",
+      "--lib",
       "--test",
       "all",
       "--",
       "--ignored",
+      "a_batch_counts",
       "artifacts::",
     );
     cargo(

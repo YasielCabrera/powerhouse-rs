@@ -1,4 +1,4 @@
-use crate::{ModelError, Result, Value, catch_host, equals, json, types::runs};
+use crate::{Change, ModelError, Result, Value, catch_host, equals, json, types::runs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use unicode_normalization::is_nfc;
@@ -739,6 +739,34 @@ impl Contract {
         let mut checks = vec![];
         self.validate_value(root, state, &Path::Root(scope), 0, &mut checks)?;
         self.validate_package(scope, &checks)
+    }
+    /// Check only the parts of a state that this change made.
+    pub fn validate_change(&self, ty: &Value, change: &Change, value: &Value) -> Result<()> {
+        let whole =
+            |ty, value| self.validate_value(ty, value, &Path::Root("change"), 0, &mut vec![]);
+        match change {
+            Change::Fields(changes, gone) if gone.is_empty() && ty["kind"] != "scalar" => {
+                let owner = &self.types[field(ty, "name")?];
+                let fields = owner["fields"]
+                    .as_array()
+                    .filter(|_| owner["kind"] != "union");
+                for (key, change) in changes {
+                    let own = fields.and_then(|fields| fields.iter().find(|f| f["key"] == *key));
+                    let Some(own) = own else {
+                        return whole(ty, value);
+                    };
+                    self.validate_change(&own["type"], change, &value[key])?;
+                }
+                Ok(())
+            }
+            Change::Each(changes) if ty["kind"] == "list" => changes
+                .iter()
+                .try_for_each(|(n, change)| self.validate_change(&ty["item"], change, &value[*n])),
+            Change::List(start, _, added) if ty["kind"] == "list" => {
+                (*start..start + added.len()).try_for_each(|n| whole(&ty["item"], &value[n]))
+            }
+            _ => whole(ty, value),
+        }
     }
     fn validate_package(&self, path: &str, checks: &[(&str, &Value)]) -> Result<()> {
         if !checks.is_empty()

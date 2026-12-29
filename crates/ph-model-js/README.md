@@ -33,7 +33,7 @@ Every restart logs one line with the model and the cause. A call that finds a pr
 
 ## Batches
 
-A replay asks `Model::reduce_batch` for many operations at once. The Node host sends the states and the actions in one message, and [chain.mjs](chain.mjs) answers each action with only what it changed. The states, hashes and errors are the same as with one call for each operation. A message ends after 100 ms or 4 MiB of answers, and the next one has the rest. So an edit of another document does not wait for a long replay. It also ends before a state could pass `maxMessageBytes`, so the limit is the same as for single calls. A single edit, QuickJS and WebAssembly use one call for each operation. The [remote host](src/remote.rs) has the same program on its other side.
+A replay asks `Model::reduce_batch` for many operations at once. The Node host sends the states and the actions in one message, and [chain.mjs](chain.mjs) answers each action with only what it changed. The states, hashes and errors are the same as with one call for each operation. A message ends after 100 ms or 4 MiB of answers, and the next one has the rest. So an edit of another document does not wait for a long replay. It also ends before a state could pass `maxMessageBytes`, so the limit is the same as for single calls. A single edit and QuickJS use one call for each operation. [WebAssembly](../ph-model-wasm/README.md#mount-a-model) has batches of its own. The [remote host](src/remote.rs) has the same program on its other side.
 
 ## Optional QuickJS bundles
 
