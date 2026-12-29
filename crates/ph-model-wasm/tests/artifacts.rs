@@ -373,11 +373,53 @@ fn a_batch_ends_after_some_bytes() {
 fn a_batch_checks_the_scalars_of_the_package_as_single_calls() {
     let [_, model, _] = statics(WasmOptions::default());
     let set = |value: &str| json!({"type":"SET_ITEM", "scope":"global", "input":{"value":value}});
-    let actions = ["one", "two", "wrong", "three"].map(set);
+    let mut actions = ["one", "two", "wrong", "three"].map(set).to_vec();
     let (rows, batches) = both_ways(&model, &actions);
-    assert_eq!(rows.len(), 3);
-    assert!(matches!(&rows[2], Err(ModelError::Host(error)) if error.contains("scalar")));
-    assert!(batches[0] > 1);
+    assert_eq!(rows, vec![Ok(vec![]); 4]);
+    assert_eq!(batches, [4]);
+    // No other member takes this one.
+    let mark = json!({"type":"ADD_MARK", "scope":"global", "input":{"value":"wrong"}});
+    actions.insert(3, mark);
+    let (rows, _) = both_ways(&model, &actions);
+    assert_eq!(rows.len(), 4);
+    let refused = "Wasm: invalid global reducer output: global.marks[0].value: expected Mark";
+    assert_eq!(rows[3], Err(ModelError::Host(refused.into())));
+}
+
+/// A union with a scalar of the package takes the next member that fits. The
+/// hash is the one of `js/model.test.mjs`, where TypeScript has this model too.
+#[tokio::test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+async fn a_union_takes_a_value_that_the_package_refuses_for_one_member() -> anyhow::Result<()> {
+    let [_, guest, _] = statics(WasmOptions::default());
+    let native = ph_sprint_example::statics::marks()?;
+    for model in [native, guest] {
+        let state = |value: Value| json!({"item":{"value":value}, "marks":[]});
+        model.validate("global", &state(json!("wrong")))?;
+        for refused in [
+            state(json!(7)),
+            json!({"item":{"value":"wrong"}, "marks":[{"value":"wrong"}]}),
+        ] {
+            let error = model.validate("global", &refused).unwrap_err();
+            assert!(matches!(error, ModelError::Invalid(_)), "{error}");
+        }
+        let mut registry = Registry::new();
+        registry.register(model)?;
+        let reactor = Reactor::memory(registry)?;
+        let key = reactor.create("lab/marks", Default::default()).await?;
+        let key = key.document().await?.key();
+        let set = |value| Action::new("SET_ITEM", json!({"value":value}));
+        let job = reactor.submit(&key, vec![set("wrong"), set("right"), set("wrong")]);
+        job.await?.written().await?.ensure_success()?;
+        let replayed = reactor.replay(&key).await?;
+        let hashes: Vec<_> = replayed.rows.iter().skip(2).map(|row| &*row.hash).collect();
+        let [wrong, right] = [
+            "/TGpN4BEtvpl9N9Ku1NKrMn+PF0=",
+            "um92PnzvxH6oEYEkUAFJXcO2qlk=",
+        ];
+        assert_eq!(hashes, [wrong, right, wrong]);
+    }
+    Ok(())
 }
 
 /// Random values in two scopes give the same texts, also `null` beside a

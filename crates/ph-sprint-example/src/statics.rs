@@ -192,18 +192,28 @@ struct Plain {
 #[derive(Serialize, Deserialize, ModelType)]
 struct Marks {
     item: Item,
+    marks: Vec<Marked>,
 }
 
 pub fn marks() -> Result<Model> {
     let item = Item::Plain(Plain {
         value: "first".into(),
     });
-    ModelBuilder::new("lab/marks", "Marks", 1, Marks { item })
+    let first = Marks {
+        item,
+        marks: vec![],
+    };
+    ModelBuilder::new("lab/marks", "Marks", 1, first)
         .scalar(Scalar::new("Mark", Representation::String, |value| {
             value != "wrong"
         }))
         .global::<Plain>("marks", "setItem", |state, input, _| {
             state.item = Item::Plain(input);
+            Ok(())
+        })
+        .global::<Plain>("marks", "addMark", |state, input, _| {
+            let value = input.value;
+            state.marks.push(Marked { value });
             Ok(())
         })
         .build()

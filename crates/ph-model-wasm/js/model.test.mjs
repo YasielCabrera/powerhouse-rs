@@ -2,13 +2,18 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
+  defineDocumentModel,
   hashDocumentStateForScope,
   inspectDocumentModelDefinition,
+  materialize,
+  ph,
   reduceOne,
   stateReducerOf,
 } from "document-model";
+import { defineScalar } from "document-model/scalars";
+import { z } from "zod";
 import { Sprint } from "../../../interop/sprint.ts";
-import { loadRustModel } from "./model.mjs";
+import { loadRustModel, loadRustModels } from "./model.mjs";
 
 const bytes = readFileSync(
   new URL(
@@ -109,5 +114,87 @@ test("real base-reducer 3 state, domain errors, and hashes agree", () => {
       name: "DuplicateTask",
       errorCode: "DUPLICATE_TASK",
     });
+  }
+});
+
+/** The model `marks` of `ph-sprint-example/src/statics.rs`. */
+function marks() {
+  const required = { required: true };
+  const Mark = defineScalar({
+    name: "Mark",
+    description: "",
+    representation: "string",
+    schema: z.string().refine((value) => value !== "wrong"),
+  });
+  const marked = ph.object("Marked", { fields: { value: Mark(required) } });
+  const plain = ph.object("Plain", { fields: { value: ph.String(required) } });
+  const item = ph.union("Item", { members: [marked, plain] });
+  const state = ph.object("MarksState", {
+    fields: {
+      item: ph.ref(() => item, required),
+      marks: ph.list(
+        ph.ref(() => marked, required),
+        required,
+      ),
+    },
+  });
+  const model = defineDocumentModel({
+    id: "lab/marks",
+    name: "Marks",
+    version: 1,
+    description: "",
+    extension: "marks",
+    author: { name: "Powerhouse Rust Lab" },
+    scopes: {
+      global: {
+        schema: state,
+        initialValue: { item: { value: "first" }, marks: [] },
+      },
+      local: { schema: null, initialValue: {} },
+    },
+  });
+  const operations = model.module("marks", {
+    operations: ({ global }) => ({
+      setItem: global({
+        input: ph.input({ fields: { value: ph.String(required) } }),
+        reduce(state, input) {
+          state.item = input;
+        },
+      }),
+    }),
+  });
+  return {
+    model: materialize(model.version({ modules: [operations] })),
+    validator: state.validator,
+  };
+}
+
+test("a union takes a value that the package refuses for one member", () => {
+  const { model: typescript, validator } = marks();
+  const bytes = readFileSync(
+    new URL(
+      "../../../target/wasm32-unknown-unknown/release/examples/statics_model.wasm",
+      import.meta.url,
+    ),
+  );
+  const guest = loadRustModels(bytes).documentModels.find(
+    (model) => model.documentModel.global.id === "lab/marks",
+  );
+  const wrong = { value: "wrong" };
+  assert.ok(validator.safeParse({ item: wrong, marks: [] }).success);
+  assert.ok(!validator.safeParse({ item: wrong, marks: [wrong] }).success);
+  assert.ok(!validator.safeParse({ item: { value: 7 }, marks: [] }).success);
+  // `tests/artifacts.rs` has the same hashes for native and WebAssembly models.
+  const hashes = [
+    "/TGpN4BEtvpl9N9Ku1NKrMn+PF0=",
+    "um92PnzvxH6oEYEkUAFJXcO2qlk=",
+  ];
+  for (const model of [typescript, guest]) {
+    let document = model.utils.createDocument();
+    for (const [n, value] of ["wrong", "right", "wrong"].entries()) {
+      document = model.reducer(document, model.actions.setItem({ value }));
+      assert.deepEqual(document.state.global.item, { value });
+      assert.equal(hashDocumentStateForScope(document), hashes[n % 2]);
+    }
   }
 });

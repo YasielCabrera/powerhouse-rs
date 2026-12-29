@@ -53,7 +53,7 @@ The guest owns its memory and a request buffer. Call `prepare(len)` and copy UTF
 | `validateState` | `index`, `scope`, `state` | `true` or a validation error |
 | `validateInput` | `index`, `scope`, `actionType`, `input` | `true` or a validation error |
 | `scalar` | `index`, `name`, `value` | Whether the declared scalar accepts the value |
-| `validateScalars` | `index`, `checks` as `[name, value]` pairs | Whether every value in a scope matches its package-defined scalar |
+| `validateScalars` | `index`, `checks` as `[name, value]` pairs | Whether every value in a scope matches its package-defined scalar. If it is `false` and one of the values is in a union, ask `validateState`, because the state can fit another member |
 
 The runtime ABI is independent of network protocol versions. A successful model load establishes the locally approved definition and execution surface. It does not prove full Reactor compatibility.
 
