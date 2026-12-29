@@ -30,7 +30,7 @@ use axum::{
 use futures::{Stream, StreamExt};
 use ph_store::Share;
 use ph_wire::Fault;
-use serde_json::{Value, json};
+use serde_json::json;
 use socket::Upgrade;
 use std::{collections::BTreeSet, convert::Infallible, net::IpAddr, time::Duration};
 
@@ -562,13 +562,14 @@ async fn execute(
         ticket,
         ..
     } = arrived;
+    // The search for the right object is work for this caller too.
+    let _running = client.enter(&api.host, &identity).await;
     let place = crate::objects::elsewhere(&api.host, route, &headers, &mut request);
     let _visit = match place.await {
         Ok(visit) => visit,
         Err(answer) => return answer,
     };
     let origin = origin(&headers);
-    let _running = client.enter(&api.host, &identity).await;
     let caller = client.caller(Some(&identity));
     let answer = api.host.answer(&caller);
     let identity = identity.for_request(&headers);
@@ -689,36 +690,29 @@ fn only_field(
     }
 }
 fn creating_drive(request: &mut Request, id: &str) -> bool {
+    use crate::objects::{Argument, Known};
     use async_graphql_parser::types::OperationType;
-    let variables = request.variables.clone();
     let Some(field) = only_field(request, OperationType::Mutation) else {
         return false;
     };
-    let value = |key: &str| -> Option<Value> {
-        let arg = field.get_argument(key)?;
-        let v = arg
-            .node
-            .clone()
-            .into_const_with(|name| variables.get(&name).cloned().ok_or(()))
-            .ok()?;
-        serde_json::to_value(v).ok()
+    let known = Known::new(&request.variables, None);
+    let value = |key: &str| {
+        let value = field.get_argument(key)?;
+        Some(Argument::new(&value.node, &known))
     };
+    let kind = |value: Argument| value.text().is_some_and(crate::drives::is_drive);
     if ["parentIdOrSlug", "parentIdentifier"]
         .iter()
-        .any(|k| value(k).is_some_and(|v| !v.is_null()))
+        .any(|key| value(key).is_some_and(|value| !value.is_null()))
     {
         return false;
     }
     match field.name.node.as_str() {
-        "createDocument" => value("document").is_some_and(|v| {
-            v["header"]["id"] == id
-                && v["header"]["documentType"]
-                    .as_str()
-                    .is_some_and(crate::drives::is_drive)
+        "createDocument" => value("document").is_some_and(|draft| {
+            let header = draft.get("header");
+            header.get("id").text() == Some(id) && kind(header.get("documentType"))
         }),
-        "createEmptyDocument" => {
-            value("documentType").is_some_and(|v| v.as_str().is_some_and(crate::drives::is_drive))
-        }
+        "createEmptyDocument" => value("documentType").is_some_and(kind),
         _ => false,
     }
 }

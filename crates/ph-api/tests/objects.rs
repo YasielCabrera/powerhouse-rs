@@ -287,6 +287,74 @@ async fn each_document_lives_in_the_object_of_its_drive() -> Result<()> {
     Ok(())
 }
 
+/// The limits of a query come before the work to find its object.
+#[tokio::test]
+async fn a_request_that_asks_for_too_much_reaches_no_other_object() -> Result<()> {
+    let pair = Pair::open().await?;
+    let api = pair.wire.api(HOME)?.clone();
+    let server = ph_api::serve(api, "127.0.0.1:0".parse()?).await?;
+    let address = server.address.to_string();
+    let named = |count: usize| {
+        let field = |n| format!("n{n}:document(idOrSlug:\"absent-{n}\"){{document{{id}}}}");
+        format!("{{{}}}", (0..count).map(field).collect::<String>())
+    };
+    // The same names again and again are no reason to refuse it later.
+    let field = |n| format!("n{n}:documentOperations(filter:$filter){{items{{id}}}}");
+    let fields: String = (0..10_001).map(field).collect();
+    let large = format!("query($filter:OperationsFilterInput!){{{fields}}}");
+    let filter = json!({"filter":{"documentId":"absent"}});
+    let client = reqwest::Client::new();
+    let stream = async |query: &str, variables: &Value| -> Result<String> {
+        let url = format!("http://{address}/graphql/stream");
+        let body = json!({"query":query,"variables":variables});
+        let request = client.post(url).header("accept", "text/event-stream");
+        Ok(request.json(&body).send().await?.text().await?)
+    };
+    for (query, variables, code) in [
+        (large, filter, "QUERY_TOO_COMPLEX"),
+        (named(1001), Value::Null, "TOO_MANY_NAMES"),
+    ] {
+        let (_, answer) = pair
+            .call(HOME, None, false, &query, variables.clone())
+            .await?;
+        assert_eq!(answer["errors"][0]["extensions"]["code"], code);
+        let answer = stream(&query, &variables).await?;
+        assert!(answer.contains(code), "{answer}");
+        if variables.is_null() {
+            let answer = crate::query_limits::websocket(&address, &query).await?;
+            assert!(answer.to_string().contains(code), "{answer}");
+        }
+        assert_eq!(pair.questions(), 0);
+    }
+    let (_, answer) = pair
+        .call(HOME, None, false, &named(1000), Value::Null)
+        .await?;
+    assert!(!answer.to_string().contains("TOO_MANY"), "{answer}");
+    assert_eq!(pair.questions(), 1);
+    server.stop().await
+}
+
+#[tokio::test]
+async fn a_caller_waits_for_its_turn_before_a_search_in_all_objects() -> Result<()> {
+    let pair = Pair::open().await?;
+    let host = pair.host(HOME);
+    let (parts, ()) = axum::http::Request::new(()).into_parts();
+    let mut turns = vec![];
+    for _ in 0..host.limits.max_running_queries {
+        turns.push(host.turn(&parts, &Default::default()).await);
+    }
+    let mut read = std::pin::pin!(pair.call(HOME, None, false, READ, json!({"id":"absent"})));
+    for _ in 0..1000 {
+        assert!(futures::poll!(&mut read).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(pair.questions(), 0);
+    turns.pop();
+    assert_eq!(read.await?.0, 200);
+    assert_eq!(pair.questions(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_chosen_id_is_never_in_two_objects() -> Result<()> {
     let pair = Pair::open().await?;

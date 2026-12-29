@@ -148,7 +148,7 @@ For most errors, the answer says what is wrong. If the server does not start or 
 | `WriteRefusedError` for a large document | Its state is above the limit | Make it smaller, or [raise the limit](worker.md#memory) with care |
 | `StoreFullError` | The database has 9.5 GB | [Make room](worker.md#a-database-that-is-nearly-full) |
 | `EXECUTOR_CRASHED` | This job ended the whole server several times | [Find the job](worker.md#work-that-ends-the-server), and correct the model |
-| `DRIVE_NEEDED`, `DRIVES_APART`, `WRONG_OBJECT`, `DRIVE_MOVING`, `OBJECT_UNAVAILABLE` | The server has several objects | [Read what each code means](worker.md#what-a-client-has-to-do) |
+| `DRIVE_NEEDED`, `DRIVES_APART`, `WRONG_OBJECT`, `TOO_MANY_NAMES`, `DRIVE_MOVING`, `OBJECT_UNAVAILABLE` | The server has several objects | [Read what each code means](worker.md#what-a-client-has-to-do) |
 | `/ready` names a package | Its code did not start, or it needs Node or a database | [Read what is missing](worker.md#start-of-a-package). The server tries it again by itself |
 | The error 1042 in the log, for a peer | The Worker cannot reach another one in the same zone | Add [the compatibility flag](worker.md#other-switchboards) |
 | Edits of a peer arrive late | A quiet peer waits longer each time, up to a minute | Set a smaller [`idleMs`](worker.md#other-switchboards) |
