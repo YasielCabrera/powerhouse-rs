@@ -229,20 +229,16 @@ pub(crate) async fn resolve(
         }
         "peerAgreement" => {
             let collection = id(args, &["collectionId"])?;
-            ph_drive::parse_collection(collection)?;
             let sync = &ctx.host.sync;
+            let channels = sync.states_in(collection).await?;
             // It names all peers of the collection.
             if !ctx.is_admin()? {
-                let own = |ch: &ph_sync::Channel| {
-                    ch.collection_id == collection
-                        && ch.role == Role::Serve
-                        && ch.is_owned_by(&ctx.subject)
-                };
+                let own = |ch: &Channel| ch.role == Role::Serve && ch.is_owned_by(&ctx.subject);
                 let known = ctx.subject != Default::default();
-                let member = known && !sync.states_where(own).await?.is_empty();
+                let member = known && channels.iter().any(own);
                 ensure!(member, Fault::FORBIDDEN);
             }
-            sync.agreement(collection).await
+            Ok(sync.agreement(collection, &channels))
         }
         "driveNodes" | "driveNode" | "driveDescendants" => drive(ctx, field, args).await,
         _ => bail!("unknown query {field}"),

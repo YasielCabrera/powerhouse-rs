@@ -707,12 +707,13 @@ impl SyncManager {
     pub fn agreement_basis(&self) -> Value {
         json!({"local":self.manifest(),"legacy":{"protocols":{"base-reducer":[1,2],"signature":[2],"document-purge":[]},"features":{"marker-refusal":[]}},"wanted":ph_wire::protocols()})
     }
-    pub async fn agreement(&self, collection: &str) -> Result<Value> {
+    /// What the peers of a collection can do, from its
+    /// [`SyncManager::states_in`].
+    pub fn agreement(&self, collection: &str, channels: &[Channel]) -> Value {
         let basis = self.agreement_basis();
         let mut members = vec![];
         let mut limits = BTreeMap::<String, Vec<String>>::new();
-        let ours = self.states_where(|ch| ch.collection_id == collection);
-        for ch in ours.await? {
+        for ch in channels {
             let peer = ch.peer.as_ref();
             let support = peer
                 .map(|p| json!(p))
@@ -736,9 +737,7 @@ impl SyncManager {
             .into_iter()
             .map(|(protocol, names)| json!({"protocol":protocol,"remoteNames":names}))
             .collect();
-        Ok(
-            json!({"collectionId":collection,"local":self.manifest(),"members":members,"limitedBy":limited}),
-        )
+        json!({"collectionId":collection,"local":self.manifest(),"members":members,"limitedBy":limited})
     }
 }
 
