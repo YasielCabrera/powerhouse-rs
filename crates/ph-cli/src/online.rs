@@ -264,8 +264,8 @@ pub fn check(command: &Command, branch: &str) -> Result<()> {
         Command::Drive(Drive::Create { protected, .. }) => &[(*protected, "--protected")],
         Command::Drive(Drive::Remove { delete_files, .. }) => &[(*delete_files, "--delete-files")],
         Command::Drive(Drive::Copy { .. }) => &[(true, "drive copy")],
-        Command::Doctor
-        | Command::Rebuild
+        Command::Doctor { attachments } => &[(*attachments, "--attachments")],
+        Command::Rebuild
         | Command::Compact
         | Command::Processors(_)
         | Command::Workflow(_)

@@ -164,6 +164,26 @@ fn a_backup_of_an_earlier_version_restores() {
     assert_eq!(ph(&again, &["restore", backup])["head"], 11);
     assert_eq!(ph(&again, &["document", "list"]), json!(documents));
 
+    // A changed file is found without a look at its size.
+    let report = ph(&data, &["doctor", "--attachments"]);
+    assert_eq!(report["verifiedAttachments"], 1);
+    let content = data.join("attachments/content");
+    let folder = fs::read_dir(content).unwrap().next().unwrap().unwrap();
+    let file = fs::read_dir(folder.path()).unwrap().next().unwrap();
+    let file = file.unwrap().path();
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&file, bytes).unwrap();
+    ph(&data, &["doctor"]);
+    let out = invoke(&data, &["doctor", "--attachments"]);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{error}");
+    let line = format!(
+        "{}: attachment checksum mismatch",
+        file.file_name().unwrap().display()
+    );
+    assert!(error.contains(&line), "{error}");
+
     // The archive alone has no attachments.
     let archive = Path::new(backup).join("store.jsonl.gz");
     let archive = archive.to_str().unwrap();

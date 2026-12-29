@@ -43,7 +43,7 @@ use objects::Objects;
 use ph_rt::time::Instant;
 use ph_sdk::{Reactor, Subject, reactor::PURGED};
 use ph_store::Commit;
-use ph_wire::{millis_iso, parse_millis, timestamp};
+use ph_wire::{millis_iso, parse_millis, timestamp, validate_name};
 pub use references::DownloadSigner;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -275,6 +275,8 @@ impl Service {
         Ok(pending.reservation)
     }
     async fn pending(&self, user: &Subject, id: &str) -> Result<(u64, Pending)> {
+        // The store refuses such a key, and no reservation can have it.
+        validate_name(id).map_err(|_| Error::Missing)?;
         let record = self.reactor.store().get(RESERVATION, id).await?;
         let stored: Pending = serde_json::from_value(record.value.ok_or(Error::Missing)?)?;
         ensure!(
@@ -287,6 +289,9 @@ impl Service {
     }
     /// Whether an upload with this reservation is open here, whoever may use it.
     pub async fn has_reservation(&self, id: &str) -> Result<bool> {
+        if validate_name(id).is_err() {
+            return Ok(false);
+        }
         let record = self.reactor.store().get(RESERVATION, id).await?;
         Ok(record.value.is_some())
     }
@@ -547,8 +552,12 @@ impl Service {
         ensure!(header.status == Status::Available, Error::Missing);
         let name = self.place(hash).await?;
         let object = self.blobs.open(&name, None).await?;
-        let object = object.context("the attachment is not in the storage")?;
-        ensure!(object.size == header.size_bytes, "attachment size changed");
+        let object = object.with_context(|| format!("the file {name} is not in the storage"))?;
+        let (size, stored) = (header.size_bytes, object.size);
+        ensure!(
+            stored == size,
+            "the file {name} has {stored} bytes in the storage, and it had {size} when it was stored"
+        );
         // Nothing needs the exact time, and each one is a write. An imported
         // store can have a time that nobody can read, and this corrects it.
         let now = parse_millis(&timestamp())?;

@@ -16,11 +16,11 @@ const BODY: &str = "Body must be { mimeType: string (type/subtype), fileName: st
 const DOCUMENT_ID: &str = "documentId is required exactly once as a non-empty query parameter";
 const EXPIRES_IN: &str = "expiresIn must be a single positive integer number of seconds";
 
-struct Site {
+pub struct Site {
     _server: ph_api::Server,
     url: String,
     client: Client,
-    service: Service,
+    pub service: Service,
     routes: Routes,
     token: String,
 }
@@ -28,7 +28,7 @@ impl Site {
     async fn open(policy: AuthorizationPolicy) -> Result<Self> {
         Self::with(policy, |_| {}).await
     }
-    async fn with(policy: AuthorizationPolicy, set: impl FnOnce(&mut Routes)) -> Result<Self> {
+    pub async fn with(policy: AuthorizationPolicy, set: impl FnOnce(&mut Routes)) -> Result<Self> {
         let mut models = Registry::new();
         models.register(files::model()?)?;
         let reactor = Reactor::memory(models)?;
@@ -59,15 +59,18 @@ impl Site {
             token,
         })
     }
-    fn ask(&self, method: Method, path: &str) -> RequestBuilder {
+    pub fn routes(&self) -> &Routes {
+        &self.routes
+    }
+    pub fn ask(&self, method: Method, path: &str) -> RequestBuilder {
         reqwest::Client::new().request(method, format!("{}{path}", self.url))
     }
-    fn reserve(&self) -> RequestBuilder {
+    pub fn reserve(&self) -> RequestBuilder {
         let options = json!({"fileName":"note.txt","mimeType":"text/plain"});
         self.ask(Method::POST, "/reservations").json(&options)
     }
     /// A document that uses a file, without a token.
-    async fn store(&self, contents: &'static str) -> Result<(String, String)> {
+    pub async fn store(&self, contents: &'static str) -> Result<(String, String)> {
         let reserved: Value = answer(self.reserve().send().await?, 201).await?;
         let id = reserved["reservationId"].as_str().context("id")?;
         let upload = self.ask(Method::PUT, &format!("/reservations/{id}"));
@@ -80,7 +83,7 @@ impl Site {
         Ok((hash, document.header.id))
     }
 }
-async fn answer(response: Response, status: u16) -> Result<Value> {
+pub async fn answer(response: Response, status: u16) -> Result<Value> {
     let found = response.status();
     let text = response.text().await?;
     assert_eq!(found, status, "{text}");
@@ -337,6 +340,17 @@ async fn an_answer_says_what_is_wrong() -> Result<()> {
         (target("documentId=a&documentId=b"), 400, DOCUMENT_ID),
         (target(&format!("documentId={long}")), 400, DOCUMENT_ID),
         (target("documentId=unknown"), 404, "Attachment not found"),
+        (target("documentId=%00"), 404, "Attachment not found"),
+        (
+            site.ask(Method::GET, &format!("/{hash}?documentId=%00")),
+            404,
+            "Attachment not found",
+        ),
+        (
+            site.ask(Method::GET, "/reservations/%00"),
+            404,
+            "Reservation not found: \0",
+        ),
         (link("&expiresIn=0"), 400, EXPIRES_IN),
         (link("&expiresIn=1.5"), 400, EXPIRES_IN),
         (link("&expiresIn=soon"), 400, EXPIRES_IN),

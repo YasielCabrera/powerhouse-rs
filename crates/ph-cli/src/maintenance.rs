@@ -1,13 +1,14 @@
 //! The commands for a whole store: `doctor`, `compact` and `rebuild`. They take
 //! the same steps on a store that no server uses, and in a running server.
 use crate::{
-    Command,
+    Command, backup,
     online::{Admin, Server},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Subcommand;
 use ph_runtime::Runtime;
 use ph_sdk::reactor::Check;
+use ph_switchboard::Attachments;
 use ph_switchboard::maintenance::{self, Compact, Facts, Kind, Rebuild};
 use ph_sync::SyncManager;
 use ph_sync_graphql::Refused;
@@ -36,10 +37,14 @@ impl Maintenance {
 }
 
 /// The report of a command on a store that no server uses.
-pub async fn offline(runtime: &Runtime, command: &Command) -> Result<Option<Value>> {
+pub async fn offline(
+    runtime: &Runtime,
+    command: &Command,
+    attachments: &Attachments,
+) -> Result<Option<Value>> {
     let reactor = runtime.reactor().clone();
     let kind: Box<dyn Kind> = match command {
-        Command::Doctor => {
+        Command::Doctor { .. } => {
             let facts = Facts::of(runtime, SyncManager::new(reactor.clone()));
             let most = usize::MAX;
             Box::new(maintenance::Check {
@@ -55,13 +60,28 @@ pub async fn offline(runtime: &Runtime, command: &Command) -> Result<Option<Valu
         Command::Rebuild => Box::new(Rebuild { reactor }),
         _ => return Ok(None),
     };
-    report(command, maintenance::run(&*kind).await?).map(Some)
+    let found = report(command, maintenance::run(&*kind).await?);
+    let Command::Doctor { attachments: true } = command else {
+        return found.map(Some);
+    };
+    let (count, problems) = backup::check_files(runtime, attachments).await;
+    if problems.is_empty() {
+        let mut found = found?;
+        found["verifiedAttachments"] = json!(count);
+        return Ok(Some(found));
+    }
+    let lines: String = problems.iter().map(|line| format!("\n  {line}")).collect();
+    let files = format!("found {} problems with attachments:{lines}", problems.len());
+    Err(match found {
+        Ok(_) => anyhow!(files),
+        Err(error) => anyhow!("{error:#}\n{files}"),
+    })
 }
 
 /// The report of a command that a running server does.
 pub async fn online(server: &Server, command: &Command) -> Result<Option<Value>> {
     let kind = match command {
-        Command::Doctor => "check",
+        Command::Doctor { .. } => "check",
         Command::Compact => "compact",
         Command::Rebuild => "rebuild",
         Command::Workflow(_) => "vault-rotation",
@@ -92,7 +112,7 @@ pub async fn rotate_key(server: &Server) -> Result<Value> {
 }
 
 fn report(command: &Command, found: Value) -> Result<Value> {
-    let Command::Doctor = command else {
+    let Command::Doctor { .. } = command else {
         return Ok(found);
     };
     let check: Check = serde_json::from_value(found["check"].clone())

@@ -245,7 +245,11 @@ enum Command {
     /// Print the schema version of a store, and check its documents against a
     /// fresh replay. It runs no migration.
     #[command(args = uses(shared::MAINTENANCE))]
-    Doctor,
+    Doctor {
+        /// Also read every attachment, and compare its contents with its hash.
+        #[arg(long)]
+        attachments: bool,
+    },
     /// Show model IDs and pinned versions.
     #[command(args = uses(shared::CATALOG))]
     Models,
@@ -343,7 +347,7 @@ impl Command {
                 | Self::RegistryLogin(_)
                 | Self::Publish(_)
                 | Self::Unpublish(_)
-                | Self::Doctor
+                | Self::Doctor { .. }
                 | Self::Document(_)
                 | Self::Drive(_)
                 | Self::Sync { .. }
@@ -865,7 +869,7 @@ async fn execute(options: Options) -> Result<()> {
         _ => {}
     }
     let schema = match options.command {
-        Command::Doctor => config.schema().await?,
+        Command::Doctor { .. } => config.schema().await?,
         _ => None,
     };
     if let Some(found) = schema.filter(|found| !found.pending.is_empty()) {
@@ -893,7 +897,7 @@ async fn execute(options: Options) -> Result<()> {
             "another process uses this store, and this command needs the store for itself. Stop that process first. Commands such as `ph-rs document list` can use a running server with `--url`"
         })
     })?;
-    let repairs = !matches!(options.command, Command::Doctor);
+    let repairs = !matches!(options.command, Command::Doctor { .. });
     // The settings of a server name the keys that may erase its documents.
     let trusted = options
         .server_folder()
@@ -956,7 +960,7 @@ async fn run(
     attachments: &ph_switchboard::Attachments,
     trusted: Option<Vec<String>>,
 ) -> Result<Value> {
-    if let Some(report) = maintenance::offline(runtime, &command).await? {
+    if let Some(report) = maintenance::offline(runtime, &command, attachments).await? {
         return Ok(report);
     }
     let c = &runtime.client;

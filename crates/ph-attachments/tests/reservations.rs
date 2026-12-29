@@ -120,3 +120,14 @@ async fn an_account_has_a_number_of_open_reservations() -> Result<()> {
     assert_eq!(service.sweep().await?, 1);
     Ok(())
 }
+
+/// The front of a Worker asks each object for the ID in the address.
+#[tokio::test]
+async fn no_object_has_a_reservation_that_cannot_exist() -> Result<()> {
+    let (_, service) = service()?;
+    let options = Options::new("note.txt", "text/plain");
+    let reserved = service.reserve(&user("ann"), options).await?;
+    assert!(service.has_reservation(&reserved.reservation_id).await?);
+    assert!(!service.has_reservation("\0").await?);
+    Ok(())
+}

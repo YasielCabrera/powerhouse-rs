@@ -3,22 +3,36 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{Path, RawQuery, State, rejection::JsonRejection},
+    extract::{MatchedPath, Path, RawQuery, State, rejection::JsonRejection},
     http::{HeaderMap, Method, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use futures::TryStreamExt;
 use ph_api::{Host, Identity, RequestContext, gate::NO_LICENCE};
+use ph_rt::time::Instant;
 use ph_sdk::{DocumentKey, Fault, Subject};
 use ph_store::StoreError;
+use ph_wire::validate_name;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    collections::BTreeSet,
+    io::ErrorKind,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use url::Url;
 
 /// No link lives longer, because S3 permits no more.
 const MAX_LINK_SECONDS: u32 = 7 * 24 * 60 * 60;
 const MAX_DOCUMENT_ID: usize = 512;
+/// A client can repeat a request that fails, so the log takes only so many
+/// lines in this time.
+const LINES: usize = 10;
+/// How many reasons it remembers in this time.
+const REASONS: usize = 100;
+const LINES_TIME: Duration = Duration::from_secs(60);
 
 // The texts of TypeScript.
 const BODY: &str = "Body must be { mimeType: string (type/subtype), fileName: string (no control characters, max 255 chars), extension?: string|null, clientHash?: string (64 hex chars), sizeBytes?: number (required with clientHash) }";
@@ -114,6 +128,7 @@ impl Routes {
         allow_signed: bool,
     ) -> Result<String> {
         let id = params.document_id().ok_or(Error::Missing)?;
+        validate_name(id).map_err(|_| Error::Missing)?;
         self.host.settled(id).await?;
         let key = DocumentKey::main(id);
         let signed = allow_signed && (params.has("expires") || params.has("signature"));
@@ -192,7 +207,84 @@ pub fn router(config: Routes) -> Router {
         )
         .route("/attachments/{hash}", get(download))
         .route("/attachments/{hash}/download-target", get(target))
+        .route_layer(from_fn_with_state(Arc::<Lines>::default(), log_failure))
         .with_state(config)
+}
+/// The cause of an answer that only the log explains.
+#[derive(Clone)]
+struct Unexpected(String);
+/// The lines of the last [`LINES_TIME`].
+#[derive(Default)]
+struct Lines(Mutex<Recent>);
+#[derive(Default)]
+struct Recent {
+    since: Option<Instant>,
+    written: usize,
+    left_out: usize,
+    reasons: BTreeSet<String>,
+}
+impl Lines {
+    /// Gives the number of lines that were left out before this one, or
+    /// `None` if this one is left out too. Many lines with one reason must not
+    /// hide another reason, so each one gets a line of its own.
+    fn next(&self, reason: &str) -> Option<usize> {
+        let mut recent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if recent.since.is_none_or(|at| at.elapsed() >= LINES_TIME) {
+            recent.since = Some(Instant::now());
+            recent.written = 0;
+            recent.reasons.clear();
+        }
+        let is_new = recent.reasons.len() < REASONS && recent.reasons.insert(reason.to_owned());
+        if !is_new && recent.written >= LINES {
+            recent.left_out += 1;
+            return None;
+        }
+        recent.written += 1;
+        Some(std::mem::take(&mut recent.left_out))
+    }
+}
+/// Writes why one request failed.
+#[derive(Clone)]
+struct Log {
+    lines: Arc<Lines>,
+    method: Method,
+    path: MatchedPath,
+}
+impl Log {
+    fn write(&self, reason: &str) {
+        let Some(left_out) = self.lines.next(reason) else {
+            return;
+        };
+        let (method, path) = (&self.method, self.path.as_str());
+        tracing::error!(%method, path, left_out, "a request for an attachment failed: {reason}");
+    }
+}
+async fn log_failure(
+    State(lines): State<Arc<Lines>>,
+    path: MatchedPath,
+    mut request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let method = request.method().clone();
+    let log = Log {
+        lines,
+        method,
+        path,
+    };
+    request.extensions_mut().insert(log.clone());
+    let mut response = next.run(request).await;
+    if let Some(Unexpected(reason)) = response.extensions_mut().remove() {
+        log.write(&reason);
+    }
+    response
+}
+/// Whether the disk has no space left for this file.
+fn is_full(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded))
+    })
 }
 /// Without the store and the sign-in service, nobody can tell whether the
 /// caller is valid.
@@ -225,6 +317,7 @@ impl IntoResponse for Failure {
         }) {
             return ph_api::moved(to);
         }
+        let mut unexpected = None;
         let (status, value) = match self.0.downcast_ref::<Error>() {
             Some(Error::AlreadyExists(r)) => (409, json!({"error":"already_exists","ref":r})),
             Some(Error::HashMismatch { claimed, actual }) => (
@@ -274,11 +367,19 @@ impl IntoResponse for Failure {
                 let status = StatusCode::SERVICE_UNAVAILABLE;
                 return ph_api::later((status, headers, answer).into_response());
             }
-            None => (500, json!({"error":"Internal error"})),
+            None => {
+                let answer = match is_full(&self.0) {
+                    true => (507, "The server has no space left for files"),
+                    false => (500, "Internal error"),
+                };
+                unexpected = Some(Extension(Unexpected(ph_wire::reason(&self.0))));
+                (answer.0, json!({"error":answer.1}))
+            }
         };
         (
             StatusCode::from_u16(status).unwrap(),
             [(header::CACHE_CONTROL, "no-store")],
+            unexpected,
             Json(value),
         )
             .into_response()
@@ -349,7 +450,9 @@ async fn upload(
             return reported(&c, &id, &headers, report).await;
         }
         let user = c.contributor(&headers).await?;
-        let body = body.into_data_stream().map_err(Into::into);
+        // The client went away, and the storage is fine.
+        let body = body.into_data_stream();
+        let body = body.map_err(|_| Error::Invalid("The file did not arrive completely").into());
         let result = c.service.upload(&user, &id, body).await?;
         anyhow::Ok(Json(result).into_response())
     };
@@ -459,6 +562,7 @@ async fn download(
     RawQuery(query): RawQuery,
     method: Method,
     report: Option<Extension<Report>>,
+    Extension(log): Extension<Log>,
 ) -> Reply {
     let hash = hash.to_ascii_lowercase();
     let identity = c.identity(&headers).await?;
@@ -490,7 +594,10 @@ async fn download(
         (meta, Body::empty())
     } else {
         let (meta, bytes) = c.service.get(&hash).await?;
-        (meta, Body::from_stream(bytes.into_stream()))
+        // The status is already sent, so only the log can tell the cause.
+        let bytes = bytes.into_stream();
+        let bytes = bytes.inspect_err(move |error| log.write(&ph_wire::reason(error)));
+        (meta, Body::from_stream(bytes))
     };
     let description = ascii_json(
         json!({"mimeType":meta.mime_type,"fileName":meta.file_name,"sizeBytes":meta.size_bytes,
