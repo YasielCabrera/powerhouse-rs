@@ -1183,7 +1183,7 @@ These parts of the server stay in memory between two requests. All have a limit 
 
 | What | Limit | Setting |
 | --- | --- | --- |
-| Pages of SQLite | 2 MB for each of 4 connections | None. PostgreSQL has its own |
+| Pages of SQLite | 2 MB for each connection. There is one for each processor, but at least 4 and at most 10. One opens only while all others are busy. It closes some time after its last use, or at the latest after about 40 minutes, and opens again only if it is needed | None. PostgreSQL has its own |
 | Changes for subscribers | The last 1,024 changes, once for all subscribers. [A subscriber that is further behind](applications.md#follow-changes-without-a-gap) must subscribe again | None |
 | The documents of each client that synchronizes | Forgotten 10 to 20 minutes after the last exchange. The next exchange reads the drive again | `node.channelCacheMinutes` or `PH_CHANNEL_CACHE_MINUTES` |
 | Document states for the processors of packages | 32 MB. Nothing until a processor asks for a state. The server builds a state again that is not there | `node.stateCacheMb` or `PH_STATE_CACHE_MB` |
