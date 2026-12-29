@@ -604,6 +604,8 @@ The Rust worker has its own browser database and never writes to the TypeScript 
 
 At the first start, a user with earlier documents in this browser sees one screen with their names. **Copy documents** adds them to the new store, and **Start empty** continues without them. The page `/?copy-documents` below the base path of the site opens the screen again at any time. If a tab of the TypeScript site is still open, the page asks the user to close it, because two workers must not use one database.
 
+A browser can also have the offline copy of the TypeScript site, with its worker. The first page of the Rust site then removes this copy and loads once more. A tab of the TypeScript site that is still open keeps its files and its edits. If the browser still gives the earlier worker after that, the page asks the user to close all tabs of the site and to open it again.
+
 | Part | What the copy does |
 | --- | --- |
 | Documents, drives and edits that no server received | Copies them. Operation IDs, timestamps, hashes and signatures stay the same. |

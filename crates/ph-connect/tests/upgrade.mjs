@@ -84,6 +84,18 @@ async function stop() {
 const types = { wasm: "application/wasm", mjs: "text/javascript" };
 let offline = false;
 let hub;
+// The parts of the TypeScript service worker that matter here. It keeps the
+// files of its release, asks the server for the page, and a next one waits.
+const earlierServiceWorker = `
+  const kept = "/__reactor_worker__/reactor.worker.js";
+  const opened = caches.open("earlier-precache");
+  addEventListener("install", (event) =>
+    event.waitUntil(opened.then((cache) => cache.add(kept))));
+  addEventListener("activate", (event) => event.waitUntil(clients.claim()));
+  addEventListener("fetch", (event) => {
+    if (new URL(event.request.url).pathname === kept)
+      event.respondWith(opened.then((cache) => cache.match(kept)));
+  });`;
 // The earlier deployment: a page with the TypeScript worker, and a Switchboard.
 const earlier = createServer(async (request, response) => {
   // The TypeScript site has its worker at the same address as the Rust site.
@@ -102,6 +114,10 @@ const earlier = createServer(async (request, response) => {
     if (!reply) return response.writeHead(503).end();
     response.writeHead(reply.status, { "content-type": "application/json" });
     return response.end(await reply.text());
+  }
+  if (name === "service-worker.js") {
+    response.writeHead(200, { "content-type": "text/javascript" });
+    return response.end(earlierServiceWorker);
   }
   if (!name) {
     response.writeHead(200, { "content-type": "text/html" });
@@ -336,6 +352,14 @@ async function moves() {
     return JSON.stringify(data.document).includes("Unsent task");
   };
   assert(!(await stored(hub)), "The task was sent too early");
+  await old.evaluate(async () => {
+    const { serviceWorker } = navigator;
+    const controlled = new Promise((resolve) => {
+      serviceWorker.oncontrollerchange = resolve;
+    });
+    await serviceWorker.register("/service-worker.js");
+    await controlled;
+  });
   await closeEarlier();
   await stop();
   await rustSite();
@@ -612,7 +636,9 @@ function release(file, { mark = file, fixed = false, page = "", drop } = {}) {
     }),
     change("worker", ".js", "reactor.worker.js", (bytes) =>
       Buffer.from(
-        `navigator.locks.request("release-${mark}:"+self.name,{mode:"shared"},()=>new Promise(()=>{}));` +
+        // The page here is not an earlier one, and it looks for this name.
+        `/* asset-worker- */` +
+          `navigator.locks.request("release-${mark}:"+self.name,{mode:"shared"},()=>new Promise(()=>{}));` +
           text(bytes),
       ),
     ),

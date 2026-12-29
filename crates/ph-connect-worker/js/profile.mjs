@@ -27,7 +27,7 @@ export async function attachProfile({
       );
       // WebKit cancels the script when the user leaves the page, and reports
       // that before `pagehide`. A page that leaves never runs this timer.
-      worker.onerror = (event) =>
+      owner.onerror = worker.onerror = (event) =>
         setTimeout(() => {
           const reason = event.message ? ": " + event.message : "";
           reject(new Error("Profile worker failed to start" + reason));
