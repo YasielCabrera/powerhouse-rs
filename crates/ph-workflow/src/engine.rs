@@ -180,6 +180,8 @@ pub struct Engine {
     pub(crate) sources_wake: Arc<Notify>,
     /// For the number of webhook calls that wait.
     pub(crate) calls: Arc<tokio::sync::Mutex<()>>,
+    /// See [`Engine::pool_turn`].
+    pub(crate) turns: Arc<tokio::sync::Mutex<()>>,
     pub(crate) states: crate::watching::States,
     pub(crate) around: Option<Around>,
     /// The longest time for one attempt of a step.
@@ -221,6 +223,7 @@ impl Builder {
             wake: Arc::new(Notify::new()),
             sources_wake: Arc::new(Notify::new()),
             calls: Default::default(),
+            turns: Default::default(),
             states: Default::default(),
             around: None,
             step_limit: crate::pieces::MAX_TIMEOUT,

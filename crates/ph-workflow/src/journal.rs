@@ -443,6 +443,7 @@ impl Engine {
                 }
                 None => None,
             };
+            let turn = self.pool_turn().await;
             let (revision, mut pool) = self.pool().await?;
             let queue = queue_of(id, test.as_ref().is_some_and(|test| test.person.is_some()));
             let queued = pool.queued(&queue);
@@ -545,7 +546,9 @@ impl Engine {
                 .guard(RUNS, &run_id, 0)
                 .put(POOL, "slots", json!(pool))
                 .put(CLAIMS, &claim, json!(run_id));
-            match self.store.commit(b).await {
+            let stored = self.store.commit(b).await;
+            drop(turn);
+            match stored {
                 Ok(_) => {
                     if run.status.terminal() {
                         self.leg_ended(Leg::of(&run), run.status, now);
@@ -573,6 +576,7 @@ impl Engine {
     pub async fn unpark(&self, id: &str) -> Result<()> {
         ensure!(self.is_known(id), "workflow not registered");
         for _ in 0..32 {
+            let _turn = self.pool_turn().await;
             let (rev, mut pool) = self.pool().await?;
             pool.unpark(id);
             let mut b = Commit::default();
@@ -683,6 +687,7 @@ impl Engine {
         link: Option<&StoredLink>,
         now: u64,
     ) -> Result<Run> {
+        let _turn = self.pool_turn().await;
         let (revision, mut pool) = self.pool().await?;
         let run = &job.entry.run;
         let waiting = run.waiting.as_ref().context("no pending waitpoint")?;
@@ -771,6 +776,7 @@ impl Engine {
         let name = &r.queue();
         let limit = flow.policy.places();
         for _ in 0..32 {
+            let _turn = self.pool_turn().await;
             let (rev, mut pool) = self.pool().await?;
             if pool.active.get(&r.id) == Some(name) {
                 return Ok(Slot::Taken);
@@ -871,7 +877,9 @@ impl Engine {
             if let Some((key, callback)) = failure_callback(run)? {
                 b.put(CALLBACKS, key, callback);
             }
+            let mut _turn = None;
             if run.status.terminal() || run.status == Status::Waiting {
+                _turn = Some(self.pool_turn().await);
                 let (rev, mut pool) = self.pool().await?;
                 self.leave(&mut pool, &run.id, &mut b).await?;
                 if run.status == Status::Waiting {

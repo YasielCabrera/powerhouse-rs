@@ -294,6 +294,7 @@ impl Engine {
     }
     async fn note_indexed(&self) -> Result<()> {
         for _ in 0..32 {
+            let _turn = self.pool_turn().await;
             let (revision, mut pool) = self.stored_pool().await?;
             pool.indexed = true;
             let mut batch = Commit::default();

@@ -120,6 +120,13 @@ impl Pool {
     }
 }
 impl Engine {
+    /// Every start, end and wait of a run changes the same small row. Take this
+    /// from the read of the pool to its commit, so that the changes of this
+    /// process wait for each other and do not use up their tries. Then only
+    /// another server can be faster.
+    pub(crate) async fn pool_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.turns.lock().await
+    }
     pub(crate) async fn stored_pool(&self) -> Result<(u64, Pool)> {
         let row = self.store.get(POOL, "slots").await?;
         Ok((
