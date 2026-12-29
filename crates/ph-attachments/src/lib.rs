@@ -491,7 +491,7 @@ impl Service {
             if let Some(order) = order {
                 commit
                     .guard(orders::ORDERS, name, order)
-                    .delete(orders::ORDERS, name);
+                    .forget(orders::ORDERS, name);
             }
             match self.reactor.store().commit(commit).await {
                 Err(e) if e.is_conflict() => {

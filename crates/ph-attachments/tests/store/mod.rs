@@ -52,6 +52,9 @@ impl Store for TestStore {
         self.rows.fetch_add(1, Ordering::Relaxed);
         self.inner.get(namespace, key).await
     }
+    async fn deleted(&self, ns: &str, after: Option<&str>, limit: u32) -> Stored<Deleted> {
+        self.inner.deleted(ns, after, limit).await
+    }
     async fn scan(
         &self,
         namespace: &str,

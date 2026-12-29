@@ -2,6 +2,8 @@
 //! uploads left behind, and the files that no document uses.
 use crate::{
     Pending, RESERVATION, Service,
+    claims::CLAIMS,
+    orders::ORDERS,
     places::Strays,
     unused::{Removal, Start},
 };
@@ -27,6 +29,14 @@ const SHORTEST: i64 = 60_000;
 /// Uploads that lost their reservation are found without a time of their own.
 const LONGEST: i64 = 60 * 60_000;
 const PAGE: u32 = 512;
+/// The records of an upload. Each key has a new name, so no key returns.
+const OF_UPLOADS: &[&str] = &[
+    RESERVATION,
+    CLAIMS,
+    ORDERS,
+    #[cfg(feature = "s3")]
+    crate::s3::direct::CLEANUP,
+];
 /// The clocks of two servers, or of a server and its storage, can differ.
 const MARGIN: Duration = Duration::from_secs(60);
 /// Something else has to end first, such as the removal of another server or
@@ -68,6 +78,8 @@ enum Step {
     Orders,
     Leaving,
     Staging,
+    /// The keys of [`OF_UPLOADS`] that an earlier version left.
+    Keys(usize),
     Done,
 }
 /// What one page of a list needs next.
@@ -108,6 +120,13 @@ impl Service {
             }
             Step::Orders => (self.sweep_orders(after, rows).await?, Step::Leaving),
             Step::Leaving => (self.sweep_leaving(now, after, rows).await?, Step::Staging),
+            Step::Keys(index) => match OF_UPLOADS.get(index) {
+                Some(namespace) => {
+                    let page = self.forget_keys(namespace, after, rows).await?;
+                    (page, Step::Keys(index + 1))
+                }
+                None => (Page::LAST, Step::Done),
+            },
             Step::Staging | Step::Done => {
                 let next = self.sweep_unfinished().await;
                 let next = next.and_then(|next| i64::try_from(next.as_millis()).ok());
@@ -115,7 +134,7 @@ impl Service {
                     soonest: next.map(|next| now.saturating_add(next)),
                     ..Page::LAST
                 };
-                (page, Step::Done)
+                (page, Step::Keys(0))
             }
         };
         sweep.soonest = earlier(sweep.soonest, page.soonest);
@@ -124,6 +143,30 @@ impl Service {
             after => sweep.after = after,
         }
         Ok(())
+    }
+    /// Forget the deleted records among the next ones of this number.
+    async fn forget_keys(&self, namespace: &str, after: Option<String>, rows: u32) -> Result<Page> {
+        let store = self.reactor.store();
+        let found = store.deleted(namespace, after.as_deref(), rows).await?;
+        if !found.keys.is_empty() {
+            let mut batch = Commit::default();
+            for (key, revision) in found.keys {
+                batch
+                    .guard(namespace, &key, revision)
+                    .forget(namespace, key);
+            }
+            match store.commit(batch).await {
+                // Another server had the same turn.
+                Err(error) if error.is_conflict() => {}
+                result => {
+                    result?;
+                }
+            }
+        }
+        Ok(Page {
+            after: found.next,
+            soonest: None,
+        })
     }
     /// Remove what no upload has written to for longer than a reservation or a
     /// check lasts. Returns the time until the next of them has to go. A failure is no

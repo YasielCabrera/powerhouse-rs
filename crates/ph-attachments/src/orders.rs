@@ -249,7 +249,7 @@ impl Service {
         // The bytes first, so that a failure leaves the note about them.
         self.blobs.delete(name).await?;
         let mut batch = Commit::default();
-        batch.delete(ORDERS, name);
+        batch.forget(ORDERS, name);
         store.commit(batch).await?;
         Ok(())
     }

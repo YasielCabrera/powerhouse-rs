@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
 
-const CLAIMS: &str = "attachments.claims";
+pub(crate) const CLAIMS: &str = "attachments.claims";
 /// Moves with each reservation of an account, so that two requests cannot
 /// both take the last place.
 const ACCOUNTS: &str = "attachments.accounts";
@@ -61,10 +61,12 @@ impl Pending {
             batch.put(CLAIMS, key, claim.clone());
         }
     }
+    /// Nobody writes these keys again. A guard of another upload or server has
+    /// the revision that it read, which is never the 0 of a forgotten record.
     pub(crate) fn remove(&self, batch: &mut Commit) {
-        batch.delete(RESERVATION, &self.reservation.reservation_id);
+        batch.forget(RESERVATION, &self.reservation.reservation_id);
         for key in self.claims() {
-            batch.delete(CLAIMS, key);
+            batch.forget(CLAIMS, key);
         }
     }
 }
@@ -286,7 +288,7 @@ impl Service {
             let mut batch = Commit::default();
             batch
                 .guard(CLAIMS, &row.key, row.revision)
-                .delete(CLAIMS, &row.key);
+                .forget(CLAIMS, &row.key);
             match store.commit(batch).await {
                 Err(error) if error.is_conflict() => {}
                 result => {

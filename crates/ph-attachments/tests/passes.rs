@@ -84,6 +84,54 @@ async fn expired_reservations_end_in_small_passes(form: Form) -> Result<()> {
     Ok(())
 }
 
+/// The keys of deleted records.
+async fn left(store: &TestStore) -> Result<usize> {
+    let mut count = 0;
+    for name in ["reservations", "claims", "orders", "incoming"] {
+        let space = format!("attachments.{name}");
+        count += store.deleted(&space, None, 1000).await?.keys.len();
+    }
+    Ok(count)
+}
+async fn uploads_leave_no_keys(form: Form) -> Result<()> {
+    const EARLIER: usize = 5;
+    let store = Arc::new(TestStore::default());
+    let mut service = service(&store, form)?;
+    // An earlier version kept the keys.
+    for n in 0..EARLIER {
+        for space in ["attachments.reservations", "attachments.claims"] {
+            let mut batch = Commit::default();
+            batch.put(space, n.to_string(), json!({}));
+            store.commit(batch).await?;
+            let mut batch = Commit::default();
+            batch.delete(space, n.to_string());
+            store.commit(batch).await?;
+        }
+    }
+    for n in 0..3 {
+        let contents = format!("file {n}");
+        let options = Options::new("note.txt", "text/plain")
+            .hash_first(&ph_attachments::hash(contents.as_bytes()), 6);
+        let id = service.reserve(&user(), options).await?.reservation_id;
+        service.put(&user(), &id, contents.into()).await?;
+        // Nobody can use the reservation again.
+        let again = service.put(&user(), &id, "again".into()).await;
+        assert!(again.is_err());
+    }
+    let plain = || Options::new("note.txt", "text/plain");
+    let id = service.reserve(&user(), plain()).await?.reservation_id;
+    service.cancel(&user(), &id).await?;
+    service.ttl_seconds = 0;
+    service.reserve(&user(), plain()).await?;
+    assert_eq!(left(&store).await?, 2 * EARLIER);
+
+    let sweeper = duty(&service, "powerhouse/attachments");
+    let (count, _) = passes(&*sweeper).await?;
+    assert!(count > 2 * EARLIER, "{count} passes are no small steps");
+    assert_eq!(left(&store).await?, 0);
+    Ok(())
+}
+
 async fn unused_files_go_in_small_passes(form: Form) -> Result<()> {
     let store = Arc::new(TestStore::default());
     let mut service = service(&store, form)?;
@@ -126,5 +174,6 @@ async fn unused_files_go_in_small_passes(form: Form) -> Result<()> {
 
 over_all_forms!(
     expired_reservations_end_in_small_passes,
+    uploads_leave_no_keys,
     unused_files_go_in_small_passes,
 );
