@@ -112,7 +112,10 @@ fn run(args: Options) -> Result<()> {
         config.resolve_paths(path.parent().unwrap_or(std::path::Path::new(".")));
         config
     } else {
-        service_profile.unwrap_or_else(|| Config::at(".powerhouse-desktop"))
+        service_profile.unwrap_or_else(|| Config {
+            place: "",
+            ..Config::at(".powerhouse-desktop")
+        })
     };
     let data_dir = args
         .data_dir
