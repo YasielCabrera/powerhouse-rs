@@ -393,7 +393,9 @@ async fn several_writers<B: Backend>(a: &Watched<B>, b: &Watched<B>) -> Result<(
 where
     Watched<B>: Store,
 {
-    const EACH: u64 = 60;
+    // With SQLite, one store can wait until the other one has all of its rounds.
+    // It gives up after 15 seconds, and each round needs a flush.
+    const EACH: u64 = 20;
     let head = a.head().await?;
     let work = [a, b].into_iter().enumerate().flat_map(|(server, store)| {
         (0..EACH).map(move |n| async move {
