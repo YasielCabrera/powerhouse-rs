@@ -1,6 +1,6 @@
 use crate::check::SavedRows;
 use crate::{
-    ACCOUNTS, ConsistencyToken, Document, DocumentKey, Edge, HEAD, History, Job, JobStatus,
+    ACCOUNTS, Boxed, ConsistencyToken, Document, DocumentKey, Edge, HEAD, History, Job, JobStatus,
     Outcome, Projection, Reactor, ResultSet, Targets, admission::Input, links::Linked,
     members::OTHER_REFERENCES,
 };
@@ -396,7 +396,14 @@ impl Reactor {
     }
     /// Rebuild the physical prefix visible to an ordinal-based consumer.
     /// Rewrites and retractions after the requested event are excluded.
-    pub async fn replay_through(&self, key: &DocumentKey, ordinal: u64) -> Result<Projection> {
+    pub fn replay_through<'a>(
+        &'a self,
+        key: &'a DocumentKey,
+        ordinal: u64,
+    ) -> Boxed<'a, Projection> {
+        Box::pin(self.replay_prefix(key, ordinal))
+    }
+    async fn replay_prefix(&self, key: &DocumentKey, ordinal: u64) -> Result<Projection> {
         let (_, head) = self.head(key).await?;
         let head = head.context(Fault::DOCUMENT_NOT_FOUND)?;
         let log = self.log_through(key, Some(&head), ordinal).await?;
@@ -610,7 +617,16 @@ impl Reactor {
 
     /// Decide about a job. `made` gets the new head of each document, and the
     /// place of its last operation in `batch.appends`.
-    pub(crate) async fn execute_input(
+    pub(crate) fn execute_input<'a>(
+        &'a self,
+        input: &'a Input,
+        job: &'a mut Job,
+        batch: &'a mut Commit,
+        made: &'a mut Vec<(usize, Head)>,
+    ) -> Boxed<'a, ()> {
+        Box::pin(self.decide_input(input, job, batch, made))
+    }
+    async fn decide_input(
         &self,
         input: &Input,
         job: &mut Job,

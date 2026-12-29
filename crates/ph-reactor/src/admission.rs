@@ -1,6 +1,6 @@
 use crate::{
-    Action, Arrival, Creation, DocumentKey, Job, Reactor, Row, Subject, WriteHandle, exceeded,
-    execution::Head,
+    Action, Arrival, Boxed, Creation, DocumentKey, Job, Reactor, Row, Subject, WriteHandle,
+    exceeded, execution::Head,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::SubjectBindings;
@@ -740,7 +740,16 @@ impl Reactor {
     /// Also gives the head that it read. Only a job that runs at once can use
     /// it. A job that waits must not keep it: a batch has many, and each head has
     /// the whole state of a document.
-    pub(crate) async fn prepare_with(
+    pub(crate) fn prepare_with<'a>(
+        &'a self,
+        key: &'a DocumentKey,
+        actions: Vec<Action>,
+        admission: Admission,
+        checks: Checks<'a>,
+    ) -> Boxed<'a, (Input, Seen)> {
+        Box::pin(self.check_input(key, actions, admission, checks))
+    }
+    async fn check_input(
         &self,
         key: &DocumentKey,
         mut actions: Vec<Action>,

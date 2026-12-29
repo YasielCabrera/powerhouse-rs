@@ -1,6 +1,6 @@
 use crate::{
-    Change, Document, DocumentKey, HEAD, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor, State,
-    SubjectBindings, VIEW,
+    Boxed, Change, Document, DocumentKey, HEAD, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor,
+    State, SubjectBindings, VIEW,
     admission::check_signature,
     check::{SavedRows, rebuilt_through},
     conflict,
@@ -282,7 +282,16 @@ impl Reactor {
         self.calculate(key, verify, found, None).await
     }
     /// `listed` is the time of the last change if the view is lost.
-    async fn calculate(
+    fn calculate<'a>(
+        &'a self,
+        key: &'a DocumentKey,
+        verify: bool,
+        found: &'a SubjectBindings,
+        listed: Option<Arrival>,
+    ) -> Boxed<'a, Document> {
+        Box::pin(self.calculate_all(key, verify, found, listed))
+    }
+    async fn calculate_all(
         &self,
         key: &DocumentKey,
         verify: bool,

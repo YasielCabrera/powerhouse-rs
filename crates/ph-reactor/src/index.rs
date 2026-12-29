@@ -3,7 +3,7 @@
 //! node or one page is read without the other files, and without any document.
 //! The commit that publishes a document also changes its entries here.
 use crate::{
-    Document, DocumentKey, HEAD, MAX_TRIES, Reactor, VIEW,
+    Boxed, Document, DocumentKey, HEAD, MAX_TRIES, Reactor, VIEW,
     check::{ACCESS_LABEL, PAGES},
     conflict,
     execution::Head,
@@ -453,7 +453,16 @@ impl<'a> Index<'a> {
 
     /// The read view of a document changes. With all of its links as `repair`,
     /// also replace entries that do not follow from them.
-    pub async fn publish(
+    pub fn publish<'b>(
+        &'b mut self,
+        previous: Option<&'b Published>,
+        view: &'b Published,
+        repair: Option<&'b [Link]>,
+        batch: &'b mut Commit,
+    ) -> Boxed<'b, ()> {
+        Box::pin(self.publish_view(previous, view, repair, batch))
+    }
+    async fn publish_view(
         &mut self,
         previous: Option<&Published>,
         view: &Published,

@@ -4,8 +4,8 @@
 //! each, and only a replay reads them. All of this changes in the commit that
 //! also changes the head of the group, whose revision guards it.
 use crate::{
-    Action, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, State, SubjectBindings,
-    conflict,
+    Action, Boxed, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, State,
+    SubjectBindings, conflict,
     execution::{Head, reference_key},
     is_outage, over_limit,
     protocol::SETTINGS,
@@ -201,7 +201,10 @@ impl Reactor {
         Ok(document.map(|mut doc| doc.state[GLOBAL].take()))
     }
     /// The present members of the groups that these permissions name.
-    pub async fn groups(&self, state: &Value) -> Result<Groups> {
+    pub fn groups<'a>(&'a self, state: &'a Value) -> Boxed<'a, Groups> {
+        Box::pin(self.read_groups(state))
+    }
+    async fn read_groups(&self, state: &Value) -> Result<Groups> {
         let mut groups = Groups::new();
         if self.config().replay.auth_groups {
             let named = referenced_group_ids(&state[AUTH]);
