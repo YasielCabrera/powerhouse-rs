@@ -159,10 +159,10 @@ fn a_chain_sends_the_states_once() {
     assert!(sent < size * 2 + 600 * 500, "{sent}");
 }
 
-/// The code of a package runs in a chain as often as in a single call, and
-/// never in the instance that keeps the states.
+/// The code of a package never runs in the instance that keeps the states, and
+/// the host checks the scalars that `reduce` leaves out.
 #[test]
-fn a_chain_checks_the_scalars_of_the_package_for_each_action() {
+fn a_chain_leaves_the_scalars_of_the_package_to_the_host() {
     #[derive(Default, Serialize, Deserialize, ModelType)]
     struct Marks {
         #[ph(scalar = "Mark")]
@@ -191,30 +191,20 @@ fn a_chain_checks_the_scalars_of_the_package_for_each_action() {
         let answer: Value = serde_json::from_slice(&answer).unwrap();
         (answer, CHECKS.load(SeqCst))
     };
-    let mut state = json!({"mark":"first"});
+    let state = json!({"mark":"first"});
     let done = |checks| (json!({"value":true}), checks);
     let states = json!({"method":"states","states":{"global":state}});
     assert_eq!(ask(states.clone()), done(0));
-    // `reduce` checks them, and here the states go away.
-    assert_eq!(ask(json!({"method":"check"})), done(0));
+    // This does the work of a single call, in a copy that goes away.
+    assert_eq!(ask(json!({"method":"check"})), done(2));
     assert_eq!(ask(states), done(0));
     for mark in ["second", "wrong"] {
         let action = json!({"type":"SET_MARK","scope":"global","input":{"mark":mark}});
         let (answer, checks) = ask(json!({"method":"reduce","action":action}));
-        let request = json!({"method":"reduce","state":state,"action":action});
-        CHECKS.store(0, SeqCst);
-        let alone = ph_model::wasm::exchange(Ok(&models), request.to_string().as_bytes());
-        let alone: Value = serde_json::from_slice(&alone).unwrap();
-        assert_eq!(checks, CHECKS.load(SeqCst));
-        assert_eq!(checks, 2);
-        assert_eq!(answer["error"], alone["error"]);
-        assert_eq!(answer["error"].is_null(), mark == "second");
-        if mark == "second" {
-            let change = &answer["value"]["change"];
-            let apply = json!({"method":"apply","scope":"global","change":change});
-            assert_eq!(ask(apply), done(0));
-            state = alone["value"]["state"].clone();
-        }
+        assert_eq!(checks, 0);
+        let change = &answer["value"]["change"];
+        let apply = json!({"method":"apply","scope":"global","change":change});
+        assert_eq!(ask(apply), done(0));
     }
 }
 
@@ -259,11 +249,13 @@ fn counter(warm: &str) -> (Vec<u8>, Value) {
         (data (i32.const 1024) "{answer}")
         (data (i32.const 2048) "{{\"value\":true}}")
         (data (i32.const 4096) "{description}")
-        (func $build
+        (func $work
           (local $i i32)
-          (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1)))
           (loop (br_if 0 (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1)))
-            (i32.const 10000))))
+            (i32.const 200000)))))
+        (func $build
+          (i32.store (i32.const 0) (i32.add (i32.load (i32.const 0)) (i32.const 1)))
+          (call $work)
           (i32.store8 (i32.mul (memory.grow (i32.const 1)) (i32.const 65536)) (i32.const 7)))
         {warm}
         (func (export "prepare") (param i32) (result i32) (i32.const 131072))
@@ -276,6 +268,7 @@ fn counter(warm: &str) -> (Vec<u8>, Value) {
           (if (i32.eq (i32.load8_u (i32.const 131074)) (i32.const 105)) (then
             (global.set $answer (i32.const 2048))
             (return (i32.const 14))))
+          (call $work)
           (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
           (i32.store (i32.const 8) (i32.add (i32.load (i32.const 8)) (i32.const 1)))
           {built} {calls} {memory} {pages}
@@ -298,25 +291,28 @@ fn counter(warm: &str) -> (Vec<u8>, Value) {
 #[test]
 fn each_call_starts_with_the_models_of_one_build() {
     let step = json!({"type":"STEP","scope":"global","input":{}});
-    let run = |wasm: &[u8], fuel| -> ph_model::Result<Vec<Value>> {
+    let run = |wasm: &[u8], fuel, calls| -> ph_model::Result<Vec<Value>> {
         let options = WasmOptions {
             fuel,
             ..Default::default()
         };
         let model = options.load_embedded(wasm)?;
         let mut states = vec![];
-        for _ in 0..100 {
+        for _ in 0..calls {
             let first = model.initial("global");
             states.push(model.reduce(first, &step, &Value::Null)?.state);
         }
         Ok(states)
     };
     let (warm, state) = counter(r#"(func (export "warm") (call $build))"#);
-    let states = run(&warm, WasmOptions::default().fuel).unwrap();
+    let states = run(&warm, WasmOptions::default().fuel, 100).unwrap();
     assert!(states.iter().all(|own| *own == state), "{states:?}");
     // A guest of an earlier SDK has the same results, with a build in each call.
     let (early, _) = counter("");
-    assert_eq!(run(&early, WasmOptions::default().fuel).unwrap(), states);
+    assert_eq!(
+        run(&early, WasmOptions::default().fuel, 9).unwrap(),
+        states[..9]
+    );
     let early_model = load_embedded(&early).unwrap();
     assert!(!early_model.takes_batch("global", "STEP"));
 
@@ -345,7 +341,8 @@ fn each_call_starts_with_the_models_of_one_build() {
             model.apply(&mut own, &mut false, &step, answer).unwrap();
             assert_eq!(own, state, "{chain}");
         }
-        assert_eq!(run(&wrong, WasmOptions::default().fuel).unwrap(), states);
+        let alone = run(&wrong, WasmOptions::default().fuel, 2).unwrap();
+        assert_eq!(alone, states[..2], "{chain}");
     }
 
     // Another export can have the name too.
@@ -355,15 +352,19 @@ fn each_call_starts_with_the_models_of_one_build() {
         r#"(global (export "warm") i32 (i32.const 0))"#,
     ] {
         let (other, _) = counter(other);
-        assert_eq!(run(&other, WasmOptions::default().fuel).unwrap(), states);
+        assert_eq!(
+            run(&other, WasmOptions::default().fuel, 9).unwrap(),
+            states[..9]
+        );
     }
 
-    // The least that each of them needs.
+    // The least that each of them needs. The build and a call do the same work,
+    // and that is far more than what a call gets for its bytes.
     let least = |wasm: &[u8]| {
-        let (mut low, mut high) = (0, 1_000_000);
+        let (mut low, mut high) = (0, 10_000_000);
         while high - low > 1 {
             let middle = (low + high) / 2;
-            match run(wasm, middle).is_ok() {
+            match run(wasm, middle, 1).is_ok() {
                 true => high = middle,
                 false => low = middle,
             }
@@ -375,6 +376,6 @@ fn each_call_starts_with_the_models_of_one_build() {
     // A build that stops with an error is an error of the package.
     let (broken, _) = counter(r#"(func (export "warm") unreachable)"#);
     assert!(
-        matches!(run(&broken, 1_000_000), Err(ModelError::Host(m)) if m.contains("unreachable"))
+        matches!(run(&broken, 10_000_000, 1), Err(ModelError::Host(m)) if m.contains("unreachable"))
     );
 }

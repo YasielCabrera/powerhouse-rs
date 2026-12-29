@@ -1987,7 +1987,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 
 | `node.modelLimits` | Variable | Default | Range | Applies to |
 | --- | --- | --- | --- | --- |
-| `callSeconds` | `PH_MODEL_CALL_SECONDS` | 10 in Node, 2 in QuickJS, 1 in WebAssembly | 1 to 3,600 | One call of a reducer, a validator or an upgrade. WebAssembly counts instructions, and one second stands for 100 million of them. In QuickJS, [some functions can end later](packages.md#the-time-limit-in-quickjs) |
+| `callSeconds` | `PH_MODEL_CALL_SECONDS` | 10 in Node, 2 in QuickJS, 1 in WebAssembly | 1 to 3,600 | One call of a reducer, a validator or an upgrade. WebAssembly counts instructions, and one second stands for 100 million of them. A large state gets more, as described below. In QuickJS, [some functions can end later](packages.md#the-time-limit-in-quickjs) |
 | `workerMemoryMb` | `PH_MODEL_WORKER_MEMORY_MB` | 256 in Node, 64 in QuickJS and WebAssembly | 128 to 65,536 | The heap of the model |
 | `maxMessageBytes` | `PH_MODEL_MAX_MESSAGE_BYTES` | 16 MiB in Node, 8 MiB in QuickJS and WebAssembly | 1 MiB to 256 MiB | One message between the server and the model |
 
@@ -2008,6 +2008,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 
 - A value outside its range stops startup. The error of a limit names the limit, its value and the setting.
 - **Large documents need a higher `maxMessageBytes`.** Each call of a model sends the state of the document once, and the answer has it too. A document of 10 MB therefore needs more than 10 MB for one message. When a server replays a history, one message to a Node process has up to 256 operations and 1 MiB of actions. If that is more than the limit, each operation goes in a message of its own. Raise `workerMemoryMb` with it.
+- **A model in WebAssembly gets 1,000 more instructions for each byte of the state and the action**, up to ten times `callSeconds`. They are for reading and writing the values. With the default limits, an edit of a document with 1 MB takes about half a second, and a reducer that never ends stops after 1 to 2 seconds. Documents with many numbers or small records can need a higher `callSeconds` or `workerMemoryMb` from about 1 MB on, and documents with long texts from about 6 MB on. Build a package with the current version of the tools, because one of an earlier version can need three times as many instructions.
 - The import of a package has 2 minutes. No setting changes this limit.
 
 ### Temporary failures

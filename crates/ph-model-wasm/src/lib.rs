@@ -5,8 +5,7 @@ use ph_model::{
     Change, DomainError, Edit, Model, ModelError, Registry, Result, Transition, Value, json, limit,
     wasm::ABI_VERSION,
 };
-use serde::Deserialize;
-use serde_json::Map;
+use serde::{Deserialize, Serialize};
 mod schema;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,8 +22,17 @@ pub struct WasmOptions {
     pub max_memory_bytes: usize,
     pub max_frame_bytes: usize,
     pub max_table_elements: usize,
+    /// The instructions of one call. It gets 1,000 more for each byte of its
+    /// state and its request, up to ten times this number.
     pub fuel: u64,
 }
+/// The guest reads, copies, compares and writes the values. A state of 1 MB
+/// needs 60 to 940 instructions for each byte in one request, and more only if
+/// it also needs too much memory.
+const PER_BYTE: u64 = 1000;
+/// A call never gets more than so many times the limit for its bytes. So a
+/// reducer without an end stops soon, also with the largest state.
+const MOST: u64 = 10;
 
 impl Default for WasmOptions {
     fn default() -> Self {
@@ -35,6 +43,15 @@ impl Default for WasmOptions {
             max_table_elements: 65536,
             fuel: 100_000_000,
         }
+    }
+}
+
+impl WasmOptions {
+    /// The instructions of a call with so many bytes.
+    fn fuel(&self, bytes: usize) -> u64 {
+        let more = PER_BYTE.saturating_mul(bytes as u64);
+        let most = MOST.saturating_mul(self.fuel);
+        self.fuel.saturating_add(more.min(most))
     }
 }
 
@@ -66,12 +83,64 @@ fn trap(options: &WasmOptions, error: wasmi::Error) -> ModelError {
     }
 }
 
+/// Why a guest gave no value.
+enum Stop {
+    /// It needed too many instructions.
+    Fuel(ModelError),
+    /// The model refused the action.
+    Refusal(ModelError),
+    /// Another limit, or a fault of the guest.
+    Host(ModelError),
+}
+impl From<ModelError> for Stop {
+    fn from(error: ModelError) -> Self {
+        match error {
+            ModelError::Domain(_) | ModelError::Invalid(_) => Self::Refusal(error),
+            _ => Self::Host(error),
+        }
+    }
+}
+impl From<Stop> for ModelError {
+    fn from(stop: Stop) -> Self {
+        match stop {
+            Stop::Fuel(error) | Stop::Refusal(error) | Stop::Host(error) => error,
+        }
+    }
+}
+
+/// The request of a single call. The names have the order of a JSON object.
+#[derive(Serialize)]
+struct Reduce<'a> {
+    action: &'a Value,
+    index: usize,
+    method: &'static str,
+    state: &'a Value,
+}
+/// Gives a guest the states that it keeps.
+#[derive(Serialize)]
+struct States<'a> {
+    index: usize,
+    method: &'static str,
+    states: BTreeMap<&'a str, &'a Value>,
+}
+#[derive(Serialize)]
+struct Answer<'a> {
+    value: &'a Transition,
+}
+fn text(value: &impl Serialize) -> Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(fault)
+}
+/// The bytes of a value as JSON.
+fn length(value: &impl Serialize) -> Result<usize> {
+    Ok(text(value)?.len())
+}
+
 struct Guest {
     module: Module,
     options: WasmOptions,
     warm: Option<Image>,
-    /// Whether it can reduce many actions with the states that it keeps.
-    chains: bool,
+    /// Whether it can keep a state between two requests.
+    keeps: bool,
 }
 
 /// What a guest wrote into its memory while it built its models.
@@ -92,31 +161,30 @@ const ANSWERS: usize = 4 * 1024 * 1024;
 const ENVELOPE: usize = 256;
 /// What a batch counts for a single call, and why it is never too low:
 ///
-/// - The request `check` does all that a single call does with the first states
-///   and `reduce` does not: it reads, checks, copies and writes them. This fuel
-///   and this memory are measured, and the host adds a part to be sure.
-/// - To `apply` a change, the guest reads, copies and writes the new values, and
-///   checks each whole value that has another content, by its own type. A union
-///   is one value. This fuel is measured too. A single call reads and writes the
-///   values once, and checks and copies them twice, so it needs less than
-///   `CHANGED` times this fuel. The part that an empty change needs too is not
+/// - A single call reads the state in one request, and reduces it in the next
+///   one with a limit of its own. The batch sends the same second request. The
+///   free places in its memory are others, so it gets only `SURE` of the limit.
+/// - The fuel to read the first states is measured, and the host adds a part to
+///   be sure. To `apply` a change, the guest reads and copies the new values.
+///   This fuel is measured too, and a single call needs less than `CHANGED`
+///   times as much to read them. The part that an empty change needs too is not
 ///   for the values.
-/// - If the package has code for its scalars, `reduce` does both checks, as a
-///   single call. Its fuel is measured for each action.
 /// - The memory for the new values is the most that their trees can have, for
-///   each of `COPIES`, which includes the text of the answer.
+///   each of `COPIES`.
 /// - Values that an action takes away never lower a sum.
 const MORE: u64 = 16;
 const CHANGED: u64 = 3;
+const SURE: [u64; 2] = [3, 4];
 const COPIES: usize = 3;
 
 /// The states of a batch in an instance that runs no code of the model.
 struct Kept {
     base: Running,
-    /// The most bytes that each state can have as JSON.
-    sizes: BTreeMap<String, usize>,
-    /// The fuel and the memory that only a single call needs.
-    spared: u64,
+    /// The same states, and their bytes as JSON.
+    states: BTreeMap<String, (Value, usize)>,
+    /// The fuel to read these states.
+    reading: u64,
+    /// The memory for the new values.
     room: usize,
     /// The fuel to apply a change of nothing.
     idle: u64,
@@ -124,8 +192,10 @@ struct Kept {
     answers: usize,
 }
 /// The most that a single call for an action of a batch needs.
+#[cfg_attr(not(test), allow(dead_code))]
 struct Need {
-    fuel: u64,
+    reading: u64,
+    reducing: u64,
     memory: usize,
 }
 /// What one exchange with a guest needed.
@@ -205,10 +275,10 @@ impl Guest {
             module,
             options: options.clone(),
             warm: None,
-            chains: false,
+            keeps: false,
         };
         guest.warm = guest.image()?;
-        guest.chains = guest.chains()?;
+        guest.keeps = guest.keeps()?;
         Ok(Arc::new(guest))
     }
 
@@ -234,16 +304,20 @@ impl Guest {
         )))
     }
 
-    /// A guest of an earlier SDK has no such function. Each action gets a copy
-    /// of a memory, as with `warm`, and a very large one costs more than the
-    /// states.
-    fn chains(&self) -> Result<bool> {
+    /// A guest of an earlier SDK has no such function.
+    fn keeps(&self) -> Result<bool> {
         let Running {
             store, instance, ..
         } = self.instance()?;
         let chain = instance.get_typed_func::<(), u32>(&store, "chain");
+        Ok(self.warm.is_some() && chain.is_ok())
+    }
+
+    /// Whether it gets batches. Each action of a batch gets a copy of a memory,
+    /// as with `warm`, and a very large one costs more than the states.
+    fn chains(&self) -> bool {
         let small = |warm: &Image| warm.pages <= PAGES;
-        Ok(self.warm.as_ref().is_some_and(small) && chain.is_ok())
+        self.keeps && self.warm.as_ref().is_some_and(small)
     }
 
     fn instance(&self) -> Result<Running> {
@@ -294,9 +368,22 @@ impl Guest {
         })
     }
 
-    fn invoke(&self, request: Value) -> Result<Value> {
-        let (value, _) = self.ask(&mut self.instance()?, "run", &request, &self.options)?;
+    fn invoke(&self, request: impl Serialize) -> Result<Value> {
+        let request = text(&request)?;
+        let fuel = self.options.fuel(request.len());
+        let most = self.options.max_frame_bytes;
+        let (value, _) = self.ask(&mut self.instance()?, "run", &request, fuel, most)?;
         Ok(value)
+    }
+
+    fn validate_state(&self, index: usize, scope: &str, state: &Value) -> Result<()> {
+        let result = self.invoke(json!({
+            "method":"validateState", "index":index, "scope":scope, "state":state
+        }))?;
+        if result != true {
+            return Err(fault("invalid state response"));
+        }
+        Ok(())
     }
 
     /// Reduce the first of these actions, or more. Each one runs in an instance
@@ -308,7 +395,8 @@ impl Guest {
         let scopes: BTreeSet<_> = actions.iter().map(scope_of).collect();
         let kept = scopes.into_iter().filter_map(|scope| {
             let state = states.get(scope)?.clone();
-            Some((scope.to_owned(), state))
+            let size = length(&state).ok()?;
+            Some((scope.to_owned(), (state, size)))
         });
         // The next actions have no better chance with these states.
         let Ok(mut kept) = self.keep(index, kept.collect()) else {
@@ -331,31 +419,36 @@ impl Guest {
         edits
     }
 
-    fn keep(&self, index: usize, states: Map<String, Value>) -> Result<Kept> {
-        let sizes = states.iter().map(|(scope, state)| {
-            let bytes = serde_json::to_vec(state).map_err(fault)?;
-            Ok((scope.clone(), bytes.len()))
-        });
-        let sizes = sizes.collect::<Result<_>>()?;
+    fn keep(&self, index: usize, states: BTreeMap<String, (Value, usize)>) -> Result<Kept> {
         let mut base = self.instance()?;
-        let request = json!({"method":"states", "index":index, "states":states});
-        let sent = self.tell(&mut base, &request)?;
-        let mut copy = self.copy(&base)?;
-        let written = self.tell(&mut copy, &json!({"method":"check"}))?;
-        let room = copy.memory.data_size(&copy.store) - base.memory.data_size(&base.store);
+        let reading = self.give(&mut base, index, states.iter().map(|(k, v)| (&**k, &v.0)))?;
         let scope = states.keys().next();
         let nothing = Change::Fields(BTreeMap::new(), vec![]);
         let request = json!({"method":"apply", "scope":scope, "change":nothing});
         let idle = self.tell(&mut base, &request)?.fuel;
-        let spared = sent.fuel + written.fuel;
         Ok(Kept {
             base,
-            sizes,
-            spared: spared + spared / MORE,
-            room,
+            states,
+            reading: reading + reading / MORE,
+            room: 0,
             idle,
             answers: 0,
         })
+    }
+
+    /// Let the guest keep these states. Returns the fuel for it.
+    fn give<'a>(
+        &self,
+        running: &mut Running,
+        index: usize,
+        states: impl Iterator<Item = (&'a str, &'a Value)>,
+    ) -> Result<u64> {
+        let request = States {
+            index,
+            method: "states",
+            states: states.collect(),
+        };
+        Ok(self.tell(running, &request)?.fuel)
     }
 
     /// `None` if a single call has to give this answer, or if the answers of
@@ -365,25 +458,40 @@ impl Guest {
             return None;
         }
         let limits = &self.options;
-        let size = kept.sizes.get_mut(scope_of(action))?;
-        // What the state leaves of the limits of a single call.
-        let rest = WasmOptions {
-            fuel: limits.fuel.checked_sub(kept.spared)?,
-            max_frame_bytes: limits.max_frame_bytes.checked_sub(*size + ENVELOPE)?,
-            ..limits.clone()
-        };
-        let request = json!({"method":"reduce", "action":action});
-        let mut own = self.copy(&kept.base).ok()?;
-        let answer = self.ask(&mut own, "chain", &request, &rest);
-        // At most, the change makes the state so much larger.
-        if let Ok((edit, cost)) = &answer {
-            *size += cost.received;
-            kept.room += COPIES * (cost.received + tree(edit));
+        let (state, size) = kept.states.get_mut(scope_of(action))?;
+        if kept.reading > limits.fuel(*size) {
+            return None;
         }
+        // What the state leaves of the limit of a single call.
+        let rest = limits.max_frame_bytes.checked_sub(*size + ENVELOPE)?;
+        let request = text(&json!({"method":"reduce", "action":action})).ok()?;
+        let [part, whole] = SURE;
+        let fuel = limits.fuel(request.len() + *size) / whole * part;
+        let mut own = self.copy(&kept.base).ok()?;
+        let answer = self.ask(&mut own, "chain", &request, fuel, rest);
+        let first = *size;
+        let answer = match answer {
+            Ok((edit, cost)) => {
+                kept.room += COPIES * (cost.received + tree(&edit));
+                let edit: Edit = serde_json::from_value(edit).ok()?;
+                if let Some(change) = &edit.change {
+                    change.clone().apply(state)?;
+                    *size = length(state).ok()?;
+                    // The next state is in the answer of a single call.
+                    if *size + cost.received + ENVELOPE > limits.max_frame_bytes {
+                        return None;
+                    }
+                }
+                Ok((edit, cost))
+            }
+            Err(Stop::Refusal(error)) => Err(error),
+            Err(_) => return None,
+        };
         // The guest frees the text of the states, and uses its place again.
-        let memory = own.memory.data_size(&own.store) + kept.room + 4 * *size;
-        let mut need = Need {
-            fuel: kept.spared,
+        let memory = own.memory.data_size(&own.store) + kept.room + 4 * first.max(*size);
+        let need = Need {
+            reading: kept.reading,
+            reducing: answer.as_ref().map_or(0, |(_, cost)| cost.fuel) / part * whole,
             memory: memory + memory / 8,
         };
         if need.memory > limits.max_memory_bytes {
@@ -391,52 +499,88 @@ impl Guest {
         }
         let (edit, cost) = match answer {
             Ok(answer) => answer,
-            Err(error @ (ModelError::Domain(_) | ModelError::Invalid(_))) => {
-                return Some((Err(error), need));
-            }
-            Err(_) => return None,
+            Err(error) => return Some((Err(error), need)),
         };
-        let edit: Edit = serde_json::from_value(edit).ok()?;
         if let Some(change) = &edit.change {
             let request = json!({"method":"apply", "scope":action["scope"], "change":change});
             let applied = self.tell(&mut kept.base, &request).ok()?;
-            kept.spared += CHANGED * applied.fuel.saturating_sub(kept.idle);
-        }
-        need.fuel = cost.fuel + kept.spared;
-        if need.fuel > limits.fuel {
-            return None;
+            kept.reading += CHANGED * applied.fuel.saturating_sub(kept.idle);
         }
         kept.answers += cost.received;
         Some((Ok(edit), need))
     }
 
     fn single(&self, index: usize, state: &Value, action: &Value) -> Result<Transition> {
-        let response = self.invoke(json!({
-            "method":"reduce", "index":index, "state":state, "action":action
-        }))?;
-        serde_json::from_value(response).map_err(fault)
+        let request = Reduce {
+            action,
+            index,
+            method: "reduce",
+            state,
+        };
+        let most = self.options.max_frame_bytes;
+        let size = length(&request)?;
+        if size > most {
+            return Err(too_large("a call", size, most));
+        }
+        if self.keeps
+            && let Some(answer) = self.brief(index, state, action)
+        {
+            let next = answer?;
+            let size = length(&Answer { value: &next })?;
+            return match size > most {
+                true => Err(too_large("an answer", size, most)),
+                false => Ok(next),
+            };
+        }
+        serde_json::from_value(self.invoke(request)?).map_err(fault)
+    }
+
+    /// A single call in two requests, so that the guest does not write the whole
+    /// state, and does not check it as the host does. `None` if one request has
+    /// to give the answer. A change can need more memory than the whole state.
+    fn brief(&self, index: usize, state: &Value, action: &Value) -> Option<Result<Transition>> {
+        let mut own = self.instance().ok()?;
+        let states = std::iter::once((scope_of(action), state));
+        self.give(&mut own, index, states).ok()?;
+        let request = text(&json!({"method":"reduce", "action":action})).ok()?;
+        let fuel = self.options.fuel(request.len() + length(state).ok()?);
+        let most = self.options.max_frame_bytes;
+        let edit = match self.ask(&mut own, "chain", &request, fuel, most) {
+            Ok((edit, _)) => serde_json::from_value::<Edit>(edit).ok()?,
+            Err(Stop::Fuel(error) | Stop::Refusal(error)) => return Some(Err(error)),
+            Err(Stop::Host(_)) => return None,
+        };
+        let mut next = Transition::new(state.clone());
+        if let Some(change) = edit.change {
+            change.apply(&mut next.state)?;
+        }
+        next.dispatches = edit.dispatches;
+        Some(Ok(next))
     }
 
     /// A request of a batch that has no answer.
-    fn tell(&self, running: &mut Running, request: &Value) -> Result<Cost> {
-        match self.ask(running, "chain", request, &self.options)? {
+    fn tell(&self, running: &mut Running, request: &impl Serialize) -> Result<Cost> {
+        let request = text(request)?;
+        let fuel = self.options.fuel(request.len());
+        let most = self.options.max_frame_bytes;
+        match self.ask(running, "chain", &request, fuel, most)? {
             (Value::Bool(true), cost) => Ok(cost),
             _ => Err(fault("invalid answer to a part of a batch")),
         }
     }
 
-    /// Exchange one request and its answer with this function of the guest.
+    /// Exchange one request and its answer with this function of the guest. Both
+    /// have at most `most` bytes.
     fn ask(
         &self,
         running: &mut Running,
         function: &str,
-        request: &Value,
-        limits: &WasmOptions,
-    ) -> Result<(Value, Cost)> {
-        let (fuel, most) = (limits.fuel, limits.max_frame_bytes);
-        let data = serde_json::to_vec(request).map_err(fault)?;
-        if data.len() > most {
-            return Err(too_large("a call", data.len(), most));
+        request: &[u8],
+        fuel: u64,
+        most: usize,
+    ) -> std::result::Result<(Value, Cost), Stop> {
+        if request.len() > most {
+            return Err(too_large("a call", request.len(), most).into());
         }
         let Running {
             store,
@@ -453,16 +597,22 @@ impl Guest {
         let output = instance
             .get_typed_func::<(), u32>(&*store, "output")
             .map_err(fault)?;
-        let trap = |error| trap(&self.options, error);
+        let trap = |error: wasmi::Error| {
+            let spent = matches!(error.as_trap_code(), Some(TrapCode::OutOfFuel));
+            match (spent, trap(&self.options, error)) {
+                (true, error) => Stop::Fuel(error),
+                (false, error) => Stop::Host(error),
+            }
+        };
         let ptr = prepare
-            .call(&mut *store, u32::try_from(data.len()).map_err(fault)?)
+            .call(&mut *store, u32::try_from(request.len()).map_err(fault)?)
             .map_err(trap)?;
         memory
-            .write(&mut *store, ptr as usize, &data)
+            .write(&mut *store, ptr as usize, request)
             .map_err(fault)?;
         let len = run.call(&mut *store, ()).map_err(trap)? as usize;
         if len > most {
-            return Err(too_large("an answer", len, most));
+            return Err(too_large("an answer", len, most).into());
         }
         let start = output.call(&mut *store, ()).map_err(trap)? as usize;
         let end = start
@@ -484,7 +634,7 @@ impl Guest {
                 Ok((value, cost))
             }
             (None, Some(Value::String(error))) => {
-                Err(DomainError::new("REDUCER_ERROR", error).into())
+                Err(ModelError::from(DomainError::new("REDUCER_ERROR", error)).into())
             }
             (None, Some(error)) => {
                 let message = error["message"]
@@ -502,9 +652,10 @@ impl Guest {
                     Some("unavailable") => ModelError::Unavailable(message.to_owned()),
                     Some("host") => fault(message),
                     _ => fault("unknown guest error"),
-                })
+                }
+                .into())
             }
-            _ => Err(fault("malformed response envelope")),
+            _ => Err(fault("malformed response envelope").into()),
         }
     }
 }
@@ -532,6 +683,7 @@ fn embedded(guest: Arc<Guest>, description: Value) -> Result<Vec<Model>> {
         let validation = guest.clone();
         let scalars = guest.clone();
         let state_validation = guest.clone();
+        let outputs = guest.clone();
         let mut model = Model::new(
             descriptor.definition,
             descriptor.version,
@@ -550,14 +702,16 @@ fn embedded(guest: Arc<Guest>, description: Value) -> Result<Vec<Model>> {
             Ok(())
         })
         .with_state_validator(move |scope, state| {
-            let result = state_validation.invoke(json!({
-                "method":"validateState", "index":index, "scope":scope, "state":state
-            }))?;
-            if result != true {
-                return Err(fault("invalid state response"));
-            }
-            Ok(())
+            state_validation.validate_state(index, scope, state)
         })?
+        .with_output_error(move |scope, state, error| {
+            // The guest also knows the place of a wrong scalar of the package.
+            let error = match outputs.validate_state(index, scope, state) {
+                Err(ModelError::Invalid(text)) => text,
+                _ => error.to_string(),
+            };
+            fault(format!("invalid {scope} reducer output: {error}"))
+        })
         .with_package_validator(move |checks| {
             let accepted = scalars.invoke(json!({
                 "method":"validateScalars", "index":index, "checks":checks
@@ -566,7 +720,7 @@ fn embedded(guest: Arc<Guest>, description: Value) -> Result<Vec<Model>> {
                 .as_bool()
                 .ok_or_else(|| fault("invalid scalar response"))
         })?;
-        if guest.chains {
+        if guest.chains() {
             let runner = guest.clone();
             model = model.with_batch(move |states, actions| runner.reduce(index, states, actions));
         }
@@ -645,8 +799,79 @@ pub fn load(bytes: &[u8], definition: Value) -> Result<Model> {
 }
 
 #[cfg(test)]
+#[path = "../tests/both_ways.rs"]
+mod both_ways;
+
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{both_ways::both_ways, *};
+
+    fn statics() -> Vec<u8> {
+        let target = std::env::var_os("PH_GUEST_TARGET").unwrap_or("../../target".into());
+        let wasm = "wasm32-unknown-unknown/release/examples/statics_model.wasm";
+        std::fs::read(std::path::Path::new(&target).join(wasm)).unwrap()
+    }
+
+    /// The first model, with a limit that is too low to load it.
+    fn with_fuel(wasm: &[u8], fuel: u64, keeps: bool) -> Model {
+        let options = WasmOptions::default();
+        let mut guest = Guest::compile(wasm, &options).unwrap();
+        let description = guest.invoke(json!({"method":"describe"})).unwrap();
+        // The first use of a function also needs the fuel to compile it.
+        let first = description["models"][0]["definition"]["specifications"][0]["state"]["global"]
+            ["initialValue"]
+            .clone();
+        let states = json!({"global":first});
+        for kind in kinds() {
+            let actions = vec![grow(&kind, 40, 1); 3];
+            guest.reduce(0, &states, &actions);
+            let next = guest.single(0, &first, &actions[0]).unwrap();
+            for method in ["reduce", "validateState"] {
+                let request = json!({
+                    "method":method, "index":0, "scope":"global",
+                    "state":next.state, "action":actions[0]
+                });
+                guest.invoke(request).unwrap();
+            }
+        }
+        let own = Arc::get_mut(&mut guest).unwrap();
+        own.options.fuel = fuel;
+        own.keeps &= keeps;
+        embedded(guest, description).unwrap().remove(0)
+    }
+
+    /// A batch, single calls and the calls of a guest that keeps no state give
+    /// the same, until the instructions are not enough.
+    #[test]
+    #[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+    fn a_batch_has_the_instructions_of_single_calls() {
+        let (wasm, kinds) = (&statics(), &kinds());
+        let run = |kind: usize| {
+            let mut seed = 7 + kind;
+            let actions = (2..70).map(|times| {
+                seed = seed * 48271 % 0x7fff_ffff;
+                match kinds.get(kind) {
+                    Some(kind) => grow(kind, times, 0),
+                    None => grow(&kinds[seed % 8], times, seed as u32 % 3),
+                }
+            });
+            let actions: Vec<_> = actions.collect();
+            let (rows, batches) = both_ways(&with_fuel(wasm, 2_000_000, true), &actions);
+            // A guest that keeps no state accepts less, and gives the same.
+            let (whole, _) = both_ways(&with_fuel(wasm, 2_000_000, false), &actions);
+            let last = whole.len() - 1;
+            assert!(last < rows.len() && whole[..last] == rows[..last], "{kind}");
+            let ends = matches!(rows.last(), Some(Err(ModelError::Host(_))));
+            println!("{kind}: {} and {last} rows, {batches:?}", rows.len());
+            [ends, batches.iter().any(|rows| *rows > 2)]
+        };
+        let ends = std::thread::scope(|threads| {
+            let runs = [0, 1, 2, 3, 5, 6, 8, 9].map(|kind| threads.spawn(move || run(kind)));
+            runs.map(|run| run.join().unwrap())
+        });
+        let count = |n: usize| ends.iter().filter(|kind| kind[n]).count();
+        assert!(count(0) > 3 && count(1) > 3, "{ends:?}");
+    }
 
     /// Values of all kinds of types.
     fn kinds() -> [Value; 8] {
@@ -677,10 +902,10 @@ mod tests {
         json!({"type":"GROW", "scope":"global", "input":input})
     }
 
-    /// The lowest ratio of what a batch counts to what the single call needs,
-    /// for fuel and for memory. First, all actions have one kind of values. The
+    /// The lowest ratio of what a batch counts to what the single call needs: to
+    /// read the state, to reduce it, and for memory. First, all actions have one kind of values. The
     /// last third has all kinds, and takes values away.
-    fn lowest(wasm: &[u8], kind: usize, times: usize, rows: usize) -> [f64; 2] {
+    fn lowest(wasm: &[u8], kind: usize, times: usize, rows: usize) -> [f64; 3] {
         let options = WasmOptions {
             fuel: 1_000_000_000_000,
             max_memory_bytes: 1 << 30,
@@ -688,10 +913,11 @@ mod tests {
         };
         let guest = Guest::compile(wasm, &options).unwrap();
         let mut state = options.load_all(wasm).unwrap()[0].initial("global").clone();
-        let states = Map::from_iter([("global".to_owned(), state.clone())]);
+        let first = (state.clone(), length(&state).unwrap());
+        let states = BTreeMap::from([("global".to_owned(), first)]);
         let mut kept = guest.keep(0, states).unwrap();
         let mut seed = 7 + kind;
-        let mut lowest = [f64::MAX; 2];
+        let mut lowest = [f64::MAX; 3];
         for row in 0..rows {
             seed = seed * 48271 % 0x7fff_ffff;
             let action = match row > rows / 3 * 2 {
@@ -699,15 +925,25 @@ mod tests {
                 false => grow(&kinds()[kind], times, 0),
             };
             let (edit, need) = guest.step(&mut kept, &action).expect("no limit");
-            let request = json!({"method":"reduce", "index":0, "state":state, "action":action});
             let mut alone = guest.instance().unwrap();
-            let (next, cost) = guest.ask(&mut alone, "run", &request, &options).unwrap();
-            edit.unwrap().change.unwrap().apply(&mut state).unwrap();
-            assert_eq!(state, next["state"]);
+            let states = std::iter::once(("global", &state));
+            let reading = guest.give(&mut alone, 0, states).unwrap();
+            let request = text(&json!({"method":"reduce", "action":action})).unwrap();
+            let most = options.max_frame_bytes;
+            let next = guest.ask(&mut alone, "chain", &request, options.fuel, most);
+            let (next, cost) = next.ok().unwrap();
+            let edit = edit.unwrap();
+            assert_eq!(json!(edit.change), next["change"]);
+            edit.change.unwrap().apply(&mut state).unwrap();
             let memory = alone.memory.data_size(&alone.store);
-            let fuel = need.fuel as f64 / cost.fuel as f64;
-            lowest[0] = lowest[0].min(fuel);
-            lowest[1] = lowest[1].min(need.memory as f64 / memory as f64);
+            let ratios = [
+                need.reading as f64 / reading as f64,
+                need.reducing as f64 / cost.fuel as f64,
+                need.memory as f64 / memory as f64,
+            ];
+            for (lowest, ratio) in lowest.iter_mut().zip(ratios) {
+                *lowest = lowest.min(ratio);
+            }
         }
         lowest
     }
@@ -715,9 +951,7 @@ mod tests {
     #[test]
     #[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
     fn a_batch_counts_more_than_a_single_call_needs() {
-        let target = std::env::var_os("PH_GUEST_TARGET").unwrap_or("../../target".into());
-        let wasm = "wasm32-unknown-unknown/release/examples/statics_model.wasm";
-        let wasm = std::fs::read(std::path::Path::new(&target).join(wasm)).unwrap();
+        let wasm = statics();
         let runs = [(1, 60), (40, 24)];
         let runs = runs
             .iter()
@@ -731,11 +965,8 @@ mod tests {
             runs.into_iter().map(|run| run.join().unwrap()).collect()
         });
         let least = |n: usize| ratios.iter().map(|ratio| ratio[n]).fold(f64::MAX, f64::min);
-        let message = format!("fuel {:.3}, memory {:.3}", least(0), least(1));
-        println!("the closest ratios: {message}");
-        assert!(
-            least(0) >= 1.1 && least(1) >= 1.1,
-            "{message}: {ratios:.2?}"
-        );
+        let least = [0, 1, 2].map(least);
+        println!("the closest ratios: {least:.3?}");
+        assert!(least.iter().all(|ratio| *ratio >= 1.1), "{ratios:.2?}");
     }
 }
