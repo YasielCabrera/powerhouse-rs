@@ -34,7 +34,7 @@ An uninitialized scope has version 0. A v1 policy denies by default. The last ma
 
 - Call `apply_auth` only after action verification, signer authorization, deletion checks and permission evaluation. Preserve a failed grant edit as a reducer error, separately from `Decision::denied_reason`.
 - Use the header's public JWK when initializing a signed document. With no creator, a reachable grant must keep `SET_GRANT` available on `auth`. Moving a deny after the final administration grant can lock a policy just as removing it can.
-- `AuthClock::next` orders local bursts and follows a clock rollback. The Reactor must separately compare each incoming auth timestamp with the stored stream head and its preceding batch entry.
+- `AuthClock::next` orders local bursts and follows a clock rollback. `ph_wire::Action::scoped` has the clock of the process and uses it for each `auth` action, so do not make a second one. The Reactor must separately compare each incoming auth timestamp with the stored stream head and its preceding batch entry.
 - `resolve_snapshot_auth` protects the complete existing policy during state replacement. `verify_duplicated_policy` verifies the source's version and creator binding when copying.
 
 ## Serve projections
