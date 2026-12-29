@@ -3,7 +3,7 @@
 //! its result, so the store never sees it wait. In every other case it goes
 //! through the queue, with the same ID and before every later job.
 use crate::{
-    Action, Admission, DocumentKey, Observation, QUEUE, Reactor, WriteHandle,
+    Action, Admission, DocumentKey, HEAD, Observation, QUEUE, Reactor, WriteHandle,
     admission::Input,
     jobs::{BatchMeta, Begun, Job, Known, Turn, Unanswered},
     refusal::is_unknown,
@@ -127,6 +127,16 @@ impl Reactor {
                 Some((input, Some(error).filter(|e| sent && is_unknown(e))))
             }
         }
+    }
+    /// Whether the job used the head of its admission, and an earlier job has
+    /// changed the document since then. An error then says nothing: that job can
+    /// have given the permission, for example. The queue reads the head again.
+    pub(crate) async fn has_old_head(&self, input: &Input) -> Result<bool> {
+        let Some((revision, _)) = &input.head else {
+            return Ok(false);
+        };
+        let now = self.store().get(HEAD, &input.key.storage_key()).await?;
+        Ok(now.revision != *revision)
     }
     /// The job gets its time while nobody else of this process can use its
     /// queues. A write that this process accepts after that gets a later time, and

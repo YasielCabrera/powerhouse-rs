@@ -2,14 +2,14 @@ use crate::watched::Watched;
 use anyhow::Result;
 use ph_reactor::{
     Action, Admission, Creation, DocumentKey, Event, JobStatus, OperationFilter, Outcome, Plan,
-    Reactor, Row, Store, Subject,
+    Reactor, Row, SignerTrust, Store, Subject,
 };
-use ph_signing::Identity;
+use ph_signing::{Identity, User};
 use ph_store_sqlite::SqliteStore;
 use ph_wire::{AUTH, DOCUMENT, Fault, GLOBAL, Page};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn reactor() -> Result<Reactor> {
     Reactor::memory(ph_examples::registry()?)
@@ -357,6 +357,68 @@ async fn a_reader_loses_a_document_with_the_commit_that_says_so() -> Result<()> 
         assert_eq!(reader.get(&key).await?, None);
         assert!(r.local().get(&key).await?.is_some());
     }
+    Ok(())
+}
+
+/// The host asks a service about the signer of an edit, and an earlier job of
+/// the document ends before the answer comes.
+#[tokio::test]
+async fn an_edit_sees_a_permission_that_came_during_its_admission() -> Result<()> {
+    #[derive(Default)]
+    struct Service(OnceLock<(Reactor, DocumentKey, Mutex<Option<Action>>)>);
+    #[async_trait::async_trait]
+    impl SignerTrust for Service {
+        async fn authorize(&self, action: &Action) -> Result<Option<String>> {
+            if action.kind == "SET_GOAL"
+                && let Some((r, key, earlier)) = self.0.get()
+            {
+                let earlier = earlier.lock().unwrap().take();
+                if let Some(earlier) = earlier {
+                    r.execute(key, vec![earlier]).await?.ensure_applied()?;
+                    crate::idle::idle(r).await;
+                }
+            }
+            let user = &json!(action)["context"]["signer"]["user"];
+            Ok(user["address"].as_str().map(str::to_owned))
+        }
+    }
+    let service = Arc::new(Service::default());
+    let r = Reactor::builder(ph_examples::registry()?)
+        .trust(service.clone())
+        .build()?;
+    let key = sprint(&r).await?;
+    let grant = |id: &str, address: &str| {
+        json!({"id":id,"effect":"allow","description":"",
+            "capability":{"can":"execute","scope":"*"},"principal":{"address":address}})
+    };
+    let guest = User {
+        address: "0xabc".into(),
+        network_id: "eip155".into(),
+        chain_id: 1,
+    };
+    let signing = ph_identity::AppKey::generate().signing_key();
+    let guest = Identity::from_key(signing, "test", guest);
+    let rules = json!({"version":1,"grants":[grant("owner", &r.identity().user().address)]});
+    let init = Action::scoped(AUTH, "INITIALIZE_AUTH", rules);
+    r.execute(&key, vec![init]).await?.ensure_applied()?;
+
+    let mut edit = goal("allowed");
+    guest.sign_for(&key.document_id, &key.branch, &mut edit, "")?;
+    let error = r.execute(&key, vec![edit]).await.unwrap_err();
+    assert!(Fault::ACTION_DENIED.caused(&error), "{error:#}");
+
+    let allow = json!({"grant":grant("guest", "0xabc")});
+    let allow = Action::scoped(AUTH, "SET_GRANT", allow);
+    let place = (r.clone(), key.clone(), Mutex::new(Some(allow)));
+    assert!(service.0.set(place).is_ok());
+    let mut edit = goal("allowed");
+    // Its author wrote it after the permission.
+    let time = ph_wire::parse_millis(&ph_wire::timestamp())? + 10_000;
+    edit.timestamp_utc_ms = ph_wire::millis_iso(time)?;
+    guest.sign_for(&key.document_id, &key.branch, &mut edit, "")?;
+    r.execute(&key, vec![edit]).await?.ensure_applied()?;
+    let document = r.local().require(&key).await?;
+    assert_eq!(document.state[GLOBAL]["goal"], "allowed");
     Ok(())
 }
 

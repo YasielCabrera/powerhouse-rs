@@ -12,16 +12,21 @@ use std::{
     },
 };
 
-/// All bytes that were ever reserved.
+/// All bytes that were ever reserved, those in use, and the most of these.
 static ALL: AtomicUsize = AtomicUsize::new(0);
+static NOW: AtomicUsize = AtomicUsize::new(0);
+static MOST: AtomicUsize = AtomicUsize::new(0);
 struct Counting;
 // SAFETY: all work is that of the system allocator.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALL.fetch_add(layout.size(), Relaxed);
+        let now = NOW.fetch_add(layout.size(), Relaxed) + layout.size();
+        MOST.fetch_max(now, Relaxed);
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        NOW.fetch_sub(layout.size(), Relaxed);
         unsafe { System.dealloc(at, layout) }
     }
 }
@@ -58,11 +63,15 @@ async fn a_small_edit_of_a_large_document_makes_few_copies() -> Result<()> {
     edit(&api, &id, "SET_GOAL", json!({"goal":"first"})).await?;
 
     let before = ALL.load(Relaxed);
+    MOST.store(NOW.load(Relaxed), Relaxed);
     for n in 0..4 {
         edit(&api, &id, "SET_GOAL", json!({"goal":n.to_string()})).await?;
     }
     // An edit needs about 23, and each needless clone adds one to three.
     let copies = (ALL.load(Relaxed) - before) / 4 / SIZE;
     assert!(copies <= 40, "an edit reserves {copies} times the size");
+    // It is about 12, with the caches and the text of the request.
+    let peak = MOST.load(Relaxed) / SIZE;
+    assert!(peak <= 16, "the peak is {peak} times the size");
     Ok(())
 }
