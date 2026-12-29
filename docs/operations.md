@@ -1953,7 +1953,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 
 ### Job and model limits
 
-`node.limits` bounds the work that the Reactor accepts:
+`node.limits` bounds the work that the Reactor accepts. A runtime configuration has it as `limits`, and its messages use this name:
 
 | `node.limits` | Default | Range | Applies to |
 | --- | --- | --- | --- |

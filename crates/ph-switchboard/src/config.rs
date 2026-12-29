@@ -237,8 +237,7 @@ impl ConfigFile {
     /// Read runtime settings, which are the `node` part of server settings.
     pub fn read_node(path: &Path) -> Result<Self> {
         let raw = std::fs::read(path).with_context(|| format!("read config {}", path.display()))?;
-        let mut node: NodeConfig =
-            serde_json::from_slice(&raw).context("invalid runtime configuration")?;
+        let mut node = NodeConfig::from_file(&raw).context("invalid runtime configuration")?;
         let json: Value = serde_json::from_slice(&raw)?;
         node.examples &= json.get("examples").is_some();
         let config = Config {

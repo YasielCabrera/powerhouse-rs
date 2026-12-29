@@ -204,6 +204,10 @@ pub struct Config {
     /// Refuse a late edit that would reorder more operations than this.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_rewind: Option<usize>,
+    /// The part of the settings file that has these settings, for the names in
+    /// messages. It is empty if the file has nothing else.
+    #[serde(skip)]
+    pub place: &'static str,
     /// What one job can hold, and how many jobs can wait.
     pub limits: Limits,
     /// Limits of the code of model packages.
@@ -271,6 +275,7 @@ impl Default for Config {
             postgres_connections: None,
             postgres_acquire_timeout_ms: None,
             max_rewind: None,
+            place: "node.",
             limits: Default::default(),
             model_limits: Default::default(),
             job_retention_days: 7,
@@ -293,6 +298,13 @@ impl Config {
             memory: true,
             ..Default::default()
         }
+    }
+    /// Read a file that has only these settings. A server has them under `node`.
+    pub fn from_file(raw: &[u8]) -> serde_json::Result<Self> {
+        Ok(Self {
+            place: "",
+            ..serde_json::from_slice(raw)?
+        })
     }
     pub fn resolve_paths(&mut self, base: &Path) {
         self.project_root = Some(dunce::canonicalize(base).unwrap_or_else(|_| base.to_owned()));
@@ -336,8 +348,9 @@ impl Config {
             self.max_rewind.is_none_or(|n| n > 0),
             "maxRewind must be positive"
         );
-        self.limits.validate()?;
-        self.model_limits.validate("node.modelLimits")?;
+        self.limits.validate(self.place)?;
+        let place = format!("{}modelLimits", self.place);
+        self.model_limits.validate(&place)?;
         ensure!(
             [
                 self.memory,

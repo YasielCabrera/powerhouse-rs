@@ -1,6 +1,6 @@
 use crate::{
     Action, Arrival, Boxed, Creation, DocumentKey, Job, Reactor, Row, Subject, WriteHandle,
-    exceeded, execution::Head,
+    execution::Head,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::SubjectBindings;
@@ -699,7 +699,7 @@ impl Reactor {
             ensure!(value.is_object(), "invalid creation receipt");
             let (size, most) = (Weight::measure(value)?.bytes(), self.config().max_job_bytes);
             let what = || format!("a creation receipt has {size} bytes");
-            ensure!(size <= most, exceeded(what(), "maxJobBytes", most));
+            ensure!(size <= most, self.exceeded(what(), "maxJobBytes", most));
         }
         let prepared = self.prepare_with(key, actions, admission, Checks::default());
         let (mut input, seen) = prepared.await?;
@@ -789,7 +789,7 @@ impl Reactor {
         let most = self.config().max_actions;
         ensure!(
             actions.len() <= most,
-            exceeded(
+            self.exceeded(
                 format!("invalid action count: a job has {} actions", actions.len()),
                 "maxActions",
                 most
@@ -804,7 +804,7 @@ impl Reactor {
         );
         ensure!(
             size <= most,
-            exceeded(format!("a job has {size} bytes"), "maxJobBytes", most)
+            self.exceeded(format!("a job has {size} bytes"), "maxJobBytes", most)
         );
         ensure!(
             !self.store().is_purged(&key.document_id).await?,

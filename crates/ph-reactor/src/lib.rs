@@ -196,6 +196,9 @@ pub struct Config {
     /// [`Reactor::dispatches`] and confirms it. Without a reader the store grows
     /// with each message, so by default they are dropped, as in TypeScript.
     pub store_dispatches: bool,
+    /// What the messages about a limit put before `limits`: the part of the
+    /// settings file of this host that has them.
+    pub settings: &'static str,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -224,6 +227,7 @@ impl Default for Config {
             page_weight: None,
             job_retention: Some(Duration::from_secs(7 * 24 * 60 * 60)),
             store_dispatches: false,
+            settings: "node.",
         }
     }
 }
@@ -621,6 +625,11 @@ impl Reactor {
         self.refresh_later().await;
         Ok(())
     }
+    /// A limit that a request reached, with the setting that changes it.
+    pub fn exceeded(&self, what: impl std::fmt::Display, setting: &str, value: usize) -> String {
+        let place = self.config().settings;
+        format!("{what}. The limit {place}limits.{setting} is {value}")
+    }
     async fn entries(&self, namespace: &str) -> Result<Vec<Entry>> {
         self.verify_profile().await?;
         let (mut result, mut after) = (vec![], Some(String::new()));
@@ -724,10 +733,6 @@ fn conflict(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<StoreError>()
         .is_some_and(StoreError::is_conflict)
-}
-/// A limit that a request reached, with the setting that changes it.
-fn exceeded(what: impl std::fmt::Display, setting: &str, value: usize) -> String {
-    format!("{what}. The limit node.limits.{setting} is {value}")
 }
 fn over_limit() -> anyhow::Error {
     Fault::REACTOR_BUSY.because("retry budget exceeded").into()

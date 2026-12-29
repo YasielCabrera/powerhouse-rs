@@ -210,7 +210,7 @@ impl View {
         let most = self.reactor.config().max_actions;
         ensure!(
             candidates.len() <= most,
-            Fault::BAD_USER_INPUT.because(crate::exceeded(
+            Fault::BAD_USER_INPUT.because(self.reactor.exceeded(
                 format!("too many candidates: the list has {}", candidates.len()),
                 "maxActions",
                 most

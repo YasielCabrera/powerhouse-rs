@@ -33,13 +33,13 @@ pub struct Limits {
 }
 
 impl Limits {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self, place: &str) -> Result<()> {
         let check = |name: &str, value: Option<usize>, range: RangeInclusive<usize>| {
             let (low, high) = (range.start(), range.end());
             let value = value.unwrap_or(*low);
             ensure!(
                 range.contains(&value),
-                "node.limits.{name} is {value}, but it must be between {low} and {high}"
+                "{place}limits.{name} is {value}, but it must be between {low} and {high}"
             );
             Ok(())
         };

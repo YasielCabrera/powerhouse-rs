@@ -785,7 +785,7 @@ impl Reactor {
         // A peer can send again what is stored already.
         ensure!(
             state + edit <= most + most / 2 || self.are_stored(key, actions).await?,
-            Fault::WRITE_REFUSED.because(crate::exceeded(
+            Fault::WRITE_REFUSED.because(self.exceeded(
                 format!("an edit of {edit} bytes is too large beside a state of {state} bytes, with 32 more for each value and 320 for each object"),
                 "maxStateBytes",
                 most
@@ -806,7 +806,7 @@ impl Reactor {
         let before = previous.map(|head| state_weight(&head.document));
         ensure!(
             before.transpose()?.is_some_and(|before| size <= before),
-            Fault::WRITE_REFUSED.because(crate::exceeded(
+            Fault::WRITE_REFUSED.because(self.exceeded(
                 format!(
                     "the state of the document would have {size} bytes, with 32 more for each value and 320 for each object"
                 ),

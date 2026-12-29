@@ -1003,7 +1003,7 @@ impl Reactor {
             let (waiting, most) = (queue.jobs.len(), self.config().queue_capacity);
             ensure!(
                 waiting + additions.len() <= most,
-                crate::exceeded(
+                self.exceeded(
                     format!("QueueFullError: {waiting} jobs wait for this document"),
                     "maxQueuedJobs",
                     most

@@ -162,7 +162,7 @@ impl Reactor {
     fn check_batch(&self, jobs: usize) -> Result<()> {
         let most = self.config().max_actions;
         let what = || format!("a batch has {jobs} jobs");
-        ensure!(jobs <= most, crate::exceeded(what(), "maxActions", most));
+        ensure!(jobs <= most, self.exceeded(what(), "maxActions", most));
         Ok(())
     }
     pub async fn accept_batch(&self, plans: Vec<Plan>, admission: Admission) -> Result<Batch> {

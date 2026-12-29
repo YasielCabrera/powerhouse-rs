@@ -617,9 +617,12 @@ impl Options {
             };
             ph_switchboard::Config::resolve(folder, file, ph_switchboard::dotenv::variable)?
         } else {
-            let mut node = Config::default();
+            let mut node = Config {
+                place: "",
+                ..Config::default()
+            };
             if let Some(path) = &self.shared.config {
-                node = serde_json::from_slice(&fs::read(path)?)?;
+                node = Config::from_file(&fs::read(path)?)?;
                 node.resolve_paths(path.parent().unwrap_or(Path::new(".")));
             }
             let mut settings = ph_switchboard::Config {
