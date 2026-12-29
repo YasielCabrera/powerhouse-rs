@@ -144,7 +144,7 @@ pub struct SyncManager {
     locks: Arc<Mutex<BTreeMap<String, Weak<Mutex<()>>>>>,
     known: Arc<std::sync::Mutex<visible::Memory>>,
     tally: Arc<tally::Tally>,
-    /// The store has the list of the channels by their drives.
+    /// The store has the complete list of the channels by their drives.
     drives: Arc<AtomicBool>,
     forget_after: std::time::Duration,
     health: Arc<std::sync::Mutex<BTreeMap<String, Health>>>,
@@ -395,14 +395,15 @@ impl SyncManager {
     ) -> Result<Option<usize>> {
         let mut next = after.clone();
         if next.is_none() {
+            self.drives_are_complete(false);
             self.forget_staging().await?;
             self.finish_removals().await?;
         }
         let Some(channels) = self.states_page(&mut next, limit).await? else {
-            self.list_drives(None).await?;
+            self.drives_are_complete(true);
             return Ok(None);
         };
-        self.list_drives(Some(&channels)).await?;
+        self.list_drives(&channels).await?;
         let channels: Vec<_> = channels
             .iter()
             .map(|ch| (ch.storage_key(), ch.role, ch.id.clone(), ch.waits()))
