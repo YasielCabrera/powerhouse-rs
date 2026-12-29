@@ -498,7 +498,8 @@ async fn route(
                 (status, axum::Extension(Wrote), axum::Json(body)).into_response()
             }
             _ => {
-                let lost = ph_api::undecided(&error).is_some();
+                let lost = ph_sdk::reactor::damage(&error).is_none()
+                    && ph_api::undecided(&error).is_some();
                 if !lost && !error.is::<ph_api::Consequence>() {
                     let package = endpoint.node.package().unwrap_or_default();
                     tracing::warn!("an HTTP route of {package} failed: {error:#}");

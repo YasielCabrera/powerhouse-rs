@@ -3,6 +3,7 @@
 #[cfg(feature = "archive")]
 pub mod archive;
 pub mod changes;
+mod damage;
 #[cfg(feature = "embedded")]
 pub mod embedded;
 #[cfg(any(
@@ -24,6 +25,7 @@ pub mod transfer;
 mod validation;
 
 use async_trait::async_trait;
+pub use damage::{Around, Damage, feed_around, lookup_around, scan_around};
 pub use layout::Layout;
 pub use lease::{Lease, acquire as acquire_lease, lease_left, stored as stored_lease};
 pub use memory::MemoryStore;
@@ -73,6 +75,9 @@ pub enum StoreError {
     /// It has the address of the new server, see [`Moved`].
     #[error("this store moved to {0} and takes no changes any more")]
     Moved(String),
+    /// The store works, but it has a value that is not valid.
+    #[error("{0}")]
+    Damaged(Box<Damage>),
     /// The backend failed. After a commit, nobody knows whether it has it.
     #[error("storage backend failure: {0}")]
     Backend(String),
@@ -103,8 +108,8 @@ impl StoreError {
     }
     /// Whether the same request can succeed later: after an outage, a
     /// conflict, a lost lease or an update of this software. After a move, the
-    /// new server can still do it. The store refuses the others each time, so
-    /// nobody should wait for them.
+    /// new server can still do it. The others come each time, so nobody should
+    /// wait for them.
     pub fn is_temporary(&self) -> bool {
         match self {
             Self::Conflict(_)
@@ -115,7 +120,7 @@ impl StoreError {
             | Self::Moved(_)
             | Self::Backend(_)
             | Self::Unwritten(_) => true,
-            Self::Invalid(_) | Self::Purged(_) => false,
+            Self::Invalid(_) | Self::Purged(_) | Self::Damaged(_) => false,
         }
     }
 }

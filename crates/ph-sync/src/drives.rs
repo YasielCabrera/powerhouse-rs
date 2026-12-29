@@ -2,7 +2,7 @@
 //! the channels of many clients, and most have another drive.
 use crate::{Channel, STATE, SyncManager};
 use anyhow::Result;
-use ph_store::Commit;
+use ph_store::{Commit, lookup_around};
 use serde_json::json;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -87,8 +87,8 @@ impl SyncManager {
                 .iter()
                 .filter_map(|entry| entry.key.strip_prefix(&prefix))
                 .collect();
-            for entry in store.lookup(STATE, &keys).await? {
-                let channel = Channel::stored(entry)?;
+            let (states, damaged) = lookup_around(store.as_ref(), STATE, &keys).await?;
+            for channel in self.sound_states(states, damaged) {
                 if channel.drive == drive && !look(channel) {
                     return Ok(());
                 }

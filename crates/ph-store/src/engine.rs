@@ -5,8 +5,8 @@
 //! means.
 
 use crate::{
-    Commit, Deleted, Entry, Event, Keys, Layout, Moves, Receipt, Record, Result, StoreError,
-    StoredRecord, Stream, TextVisitor, Visitor, layout, moved,
+    Commit, Damage, Deleted, Entry, Event, Keys, Layout, Moves, Receipt, Record, Result,
+    StoreError, StoredRecord, Stream, TextVisitor, Visitor, layout, moved,
     transfer::{Checks, IMPORT, Line, PAGE, Page, ROW, Room, Text},
     validation,
 };
@@ -317,6 +317,11 @@ pub(crate) trait Row {
     fn int(&mut self, column: usize) -> Result<i64>;
     fn text(&mut self, column: usize) -> Result<Option<String>>;
 
+    /// The text of a JSON value. Bytes that are no text are an empty one, which
+    /// is no JSON either.
+    fn stored(&mut self, column: usize) -> Result<Option<String>> {
+        self.text(column)
+    }
     fn counter(&mut self, column: usize) -> Result<u64> {
         let n = self.int(column)?;
         n.try_into()
@@ -326,31 +331,22 @@ pub(crate) trait Row {
         self.text(column)?
             .ok_or_else(|| StoreError::Backend("missing stored text".into()))
     }
-    /// A text that a caller only reads. A row can have it without a copy.
+    /// A stored text that a caller only reads. A row can have it without a copy.
     fn with_text(&mut self, column: usize, read: impl FnOnce(&str)) -> Result<()> {
-        read(&self.name(column)?);
+        read(&self.stored(column)?.unwrap_or_default());
         Ok(())
     }
-    fn json(&mut self, column: usize) -> Result<Option<Value>> {
-        let text = self.text(column)?;
-        text.map(|text| {
-            serde_json::from_str(&text)
-                .map_err(|e| StoreError::Backend(format!("invalid stored JSON: {e}")))
-        })
-        .transpose()
+    /// `place` names the row if its value is damaged.
+    fn json(&mut self, column: usize, place: impl FnOnce() -> Damage) -> Result<Option<Value>> {
+        let text = self.stored(column)?;
+        let value = text.map(|text| serde_json::from_str(&text)).transpose();
+        value.map_err(|_| place().into())
     }
     /// The text of a JSON value, which must be one.
-    fn raw(&mut self, column: usize) -> Result<Option<Text>> {
-        let text = self.text(column)?;
-        text.map(|text| {
-            RawValue::from_string(text)
-                .map_err(|e| StoreError::Backend(format!("invalid stored JSON: {e}")))
-        })
-        .transpose()
-    }
-    fn value(&mut self, column: usize) -> Result<Value> {
-        self.json(column)?
-            .ok_or_else(|| StoreError::Backend("missing stored JSON".into()))
+    fn raw(&mut self, column: usize, place: impl FnOnce() -> Damage) -> Result<Option<Text>> {
+        let text = self.stored(column)?;
+        let value = text.map(RawValue::from_string).transpose();
+        value.map_err(|_| place().into())
     }
 }
 
@@ -623,15 +619,21 @@ pub(crate) async fn locked_head<S: Session>(s: &mut S) -> Result<Head> {
     checked(s, true).await
 }
 
-fn event<R: Row, P>(mut row: R, payload: impl Fn(&mut R) -> Result<P>) -> Result<Event<P>> {
-    let payload = payload(&mut row)?;
+fn event<R: Row, P>(
+    mut row: R,
+    payload: impl Fn(&mut R, &dyn Fn() -> Damage) -> Result<Option<P>>,
+) -> Result<Event<P>> {
+    let ordinal = row.counter(0)?;
+    let stream = Stream {
+        document_id: row.name(1)?,
+        branch: row.name(2)?,
+        scope: row.name(3)?,
+    };
+    let payload = payload(&mut row, &|| Damage::of_event(&stream, ordinal))?
+        .ok_or_else(|| StoreError::Backend("missing stored JSON".into()))?;
     Ok(Event {
-        ordinal: row.counter(0)?,
-        stream: Stream {
-            document_id: row.name(1)?,
-            branch: row.name(2)?,
-            scope: row.name(3)?,
-        },
+        ordinal,
+        stream,
         index: row.counter(4)?,
         operation_id: row.name(5)?,
         payload,
@@ -640,14 +642,16 @@ fn event<R: Row, P>(mut row: R, payload: impl Fn(&mut R) -> Result<P>) -> Result
 }
 async fn events<S: Session>(s: &mut S, statement: Statement<'_>) -> Result<Vec<Event>> {
     let rows = s.rows(statement.payload(6)).await?;
-    let read = |row: S::Row| event(row, |row| row.value(6));
+    let read = |row: S::Row| event(row, |row, place| row.json(6, place));
     rows.into_iter().map(read).collect()
 }
-fn entry<R: Row>(mut row: R) -> Result<Entry> {
+fn entry<R: Row>(namespace: &str, mut row: R) -> Result<Entry> {
+    let (key, revision) = (row.name(0)?, row.counter(1)?);
+    let value = row.json(2, || Damage::new(namespace, &key, revision))?;
     Ok(Entry {
-        key: row.name(0)?,
-        revision: row.counter(1)?,
-        value: row.value(2)?,
+        value: value.ok_or_else(|| StoreError::Backend("missing stored JSON".into()))?,
+        key,
+        revision,
     })
 }
 /// Live entries of one namespace. The caller adds the condition for the keys.
@@ -661,11 +665,10 @@ fn entries<'a>(namespace: &'a str, index: &str) -> Statement<'a> {
         .push(" AND payload IS NOT NULL AND entry_key");
     statement
 }
-fn record<R: Row>(mut row: R) -> Result<Record> {
-    Ok(Record {
-        revision: row.counter(0)?,
-        value: row.json(1)?,
-    })
+fn record<R: Row>(namespace: &str, key: &str, mut row: R) -> Result<Record> {
+    let revision = row.counter(0)?;
+    let value = row.json(1, || Damage::new(namespace, key, revision))?;
+    Ok(Record { revision, value })
 }
 
 pub(crate) async fn get<S: Session>(s: &mut S, ns: &str, key: &str) -> Result<Record> {
@@ -675,13 +678,14 @@ pub(crate) async fn get<S: Session>(s: &mut S, ns: &str, key: &str) -> Result<Re
         [ns.into(), key.into()],
     );
     let row = s.first(statement.payload(1)).await?;
-    Ok(row.map(record).transpose()?.unwrap_or_default())
+    let record = row.map(|row| record(ns, key, row)).transpose()?;
+    Ok(record.unwrap_or_default())
 }
 
 pub(crate) async fn lookup<S: Session>(s: &mut S, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
     let mut found = Vec::with_capacity(keys.len());
     let each = |row| {
-        found.push(entry(row)?);
+        found.push(entry(ns, row)?);
         Ok(())
     };
     each_of(s, ns, keys, each).await?;
@@ -740,7 +744,8 @@ pub(crate) async fn scan<S: Session>(
         statement.push(" AND entry_key<").bind(end);
     }
     statement.push(" ORDER BY entry_key LIMIT ").bind(limit);
-    s.rows(statement).await?.into_iter().map(entry).collect()
+    let rows = s.rows(statement).await?.into_iter();
+    rows.map(|row| entry(ns, row)).collect()
 }
 
 pub(crate) async fn deleted<S: Session>(
@@ -789,7 +794,7 @@ pub(crate) async fn visit<S: Session>(
             let done = rows.len() < VISIT;
             let mut last = None;
             for row in rows {
-                let entry = entry(row)?;
+                let entry = entry(range.namespace, row)?;
                 last = Some(entry.key.clone());
                 each(index, entry);
             }
@@ -1025,11 +1030,11 @@ async fn read_inputs<S: Session>(
         if rows.len() != chunk.len() {
             return Err(StoreError::Backend("inconsistent metadata lookup".into()));
         }
-        for ((_, found), mut row) in chunk.iter_mut().zip(rows) {
+        for (((ns, key), found), mut row) in chunk.iter_mut().zip(rows) {
             if time.is_some() {
                 now = Some(row.counter(2)?);
             }
-            **found = record(row)?;
+            **found = record(ns, key, row)?;
         }
     }
     let mut streams = inputs.streams.iter_mut().collect::<Vec<_>>();
@@ -1455,12 +1460,7 @@ async fn sizes<S: Session>(s: &mut S, after: u64, through: u64, limit: i64) -> R
 /// These operations with the text of their payloads.
 async fn texts<S: Session>(s: &mut S, statement: Statement<'_>) -> Result<Vec<Event<Text>>> {
     let rows = s.rows(statement.payload(6)).await?;
-    let read = |row: S::Row| {
-        event(row, |row| {
-            let payload = row.raw(6)?;
-            payload.ok_or_else(|| StoreError::Backend("missing stored JSON".into()))
-        })
-    };
+    let read = |row: S::Row| event(row, |row, place| row.raw(6, place));
     rows.into_iter().map(read).collect()
 }
 async fn page<S: Session>(s: &mut S, after: u64, through: u64) -> Result<Vec<Event<Text>>> {
@@ -1534,11 +1534,14 @@ async fn records<S: Session>(
                 ],
             );
             for mut row in s.rows(page.payload(3)).await? {
+                let (namespace, key) = (row.name(0)?, row.name(1)?);
+                let revision = row.counter(2)?;
+                let value = row.raw(3, || Damage::new(&namespace, &key, revision))?;
                 lines.push(Line::Record(StoredRecord {
-                    namespace: row.name(0)?,
-                    key: row.name(1)?,
-                    revision: row.counter(2)?,
-                    value: row.raw(3)?,
+                    namespace,
+                    key,
+                    revision,
+                    value,
                 }));
             }
             at.record = last;
@@ -1605,12 +1608,16 @@ async fn changes<S: Session>(
             [namespace.as_str().into(), key.as_str().into()],
         );
         let line = match s.first(statement.payload(1)).await? {
-            Some(mut row) => Line::Record(StoredRecord {
-                revision: row.counter(0)?,
-                value: row.raw(1)?,
-                namespace,
-                key,
-            }),
+            Some(mut row) => {
+                let revision = row.counter(0)?;
+                let value = row.raw(1, || Damage::new(&namespace, &key, revision))?;
+                Line::Record(StoredRecord {
+                    namespace,
+                    key,
+                    revision,
+                    value,
+                })
+            }
             None => Line::Forgotten { namespace, key },
         };
         room.take(line.size());

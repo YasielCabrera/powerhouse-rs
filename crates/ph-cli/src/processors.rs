@@ -2,7 +2,7 @@
 use crate::online::Server;
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use ph_processors::{Runner, Value, inspect_processors, json, stored_processors};
+use ph_processors::{Runner, Value, forget_damaged, inspect_processors, json, stored_processors};
 use ph_sdk::Reactor;
 
 #[derive(Subcommand)]
@@ -27,8 +27,15 @@ pub enum Processors {
 }
 impl Processors {
     pub async fn run(self, reactor: &Reactor) -> Result<Value> {
+        // Without its position, the processor can only start from the first
+        // operation.
+        let forgotten = match &self {
+            Self::Replay { id, from: None } => forget_damaged(reactor, id).await?,
+            _ => false,
+        };
         let runners = stored_processors(reactor).await?;
         let owner = match &self {
+            _ if forgotten => None,
             Self::List => None,
             Self::Retry { id } | Self::Replay { id, .. } => {
                 Some((Runner::owner_of(&runners, id).await?, id))

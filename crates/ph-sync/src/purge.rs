@@ -84,11 +84,12 @@ impl SyncManager {
             anyhow::bail!("PurgeMarkerNotFoundError")
         };
         let record = Erased::from(record);
-        let mut channels = self.channels().await?;
+        let mut channels = self.every_channel().await?;
         self.recall_created(&mut channels, &[id]).await?;
         Ok(channels
             .iter()
-            .filter(|ch| self.relevant(ch, &record) && !ch.knows(&record))
+            // Until somebody can decide, the peer can still have to hear of it.
+            .filter(|ch| self.relevant(ch, &record).unwrap_or(true) && !ch.knows(&record))
             .map(|ch| {
                 let held = !ch.takes_markers() || ch.marker_refusals.contains(id);
                 self.unconfirmed(ch, id, held)
@@ -140,8 +141,8 @@ impl SyncManager {
         for ids in ids.chunks(64) {
             *rows += ids.len();
             for (key, doc) in view.replication_bases(ids).await? {
-                // Nobody can tell the state of a closed group.
-                if (doc.deleted || doc.closed)
+                // Nobody can tell the state of a closed group or of a damaged one.
+                if (doc.deleted || doc.closed || doc.damaged)
                     && self.deletion_waits(ch, &key.document_id, rows).await?
                 {
                     return Ok(true);
@@ -189,7 +190,7 @@ impl SyncManager {
     /// Never substitute the feed high-water mark for the peer's own ack.
     pub async fn delete_pending(&self, id: &str) -> Result<Vec<Unconfirmed>> {
         let mut pending = Vec::new();
-        let mut channels = self.channels().await?;
+        let mut channels = self.every_channel().await?;
         self.recall_created(&mut channels, &[id]).await?;
         for ch in channels {
             if ch.drive != id
@@ -249,7 +250,7 @@ impl SyncManager {
             self.reactor.store().is_purged(id).await?,
             "erasure fence missing"
         );
-        for ch in self.channels().await? {
+        for ch in self.every_channel().await? {
             let key = ch.storage_key();
             let _guard = self.lock(&key).await;
             let Some(mut current) = self.maybe(ch.role, &ch.id).await?.1 else {
@@ -346,10 +347,10 @@ mod tests {
     #[derive(Default)]
     struct Gone(RwLock<BTreeSet<String>>);
     impl Access for Gone {
-        fn read(&self, _: &Subject, id: &str) -> bool {
-            !self.0.read().is_ok_and(|ids| ids.contains(id))
+        fn read(&self, _: &Subject, id: &str) -> Result<bool> {
+            Ok(!self.0.read().is_ok_and(|ids| ids.contains(id)))
         }
-        fn write(&self, actor: &Subject, id: &str, _: &str) -> bool {
+        fn write(&self, actor: &Subject, id: &str, _: &str) -> Result<bool> {
             self.read(actor, id)
         }
     }

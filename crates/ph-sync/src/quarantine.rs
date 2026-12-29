@@ -194,10 +194,14 @@ pub(crate) struct Quarantine {
     /// version can support them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protocols: Option<Value>,
-    /// Nobody could check the signer of the first row. The later rows wait
-    /// behind it, and none of them asks again.
+    /// Nobody could check the signer of the first row, or a record is damaged.
+    /// The later rows wait behind it, and none of them asks again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unchecked: Option<Unchecked>,
+    /// The erasure of the document, which waits for the repair of a record. It
+    /// comes before all waiting rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    marker: Option<Box<Row>>,
 }
 
 /// The protocols of the document that these rows create.
@@ -415,7 +419,11 @@ impl Kind {
 
 pub(crate) fn letter(rows: &[Row], error: &anyhow::Error) -> Result<DeadLetter> {
     let first = rows.first().context("empty dead letter")?;
-    let error = format!("{error:#}");
+    let error = match ph_reactor::damage(error) {
+        // The peer can read it, and it must not learn which record this is.
+        Some(_) => Fault::RECORD_DAMAGED.to_string(),
+        None => format!("{error:#}"),
+    };
     let scopes: BTreeSet<_> = rows.iter().map(|r| r.context.scope.clone()).collect();
     Ok(DeadLetter {
         document_id: first.context.document_id.clone(),
@@ -429,6 +437,32 @@ pub(crate) fn letter(rows: &[Row], error: &anyhow::Error) -> Result<DeadLetter> 
 }
 
 impl Channel {
+    /// Keep a marker that a damaged record stops.
+    pub(crate) fn keep_marker(&mut self, marker: &Row, error: &anyhow::Error) -> Result<()> {
+        let id = &marker.context.document_id;
+        let entry = self.quarantined.entry(id.clone());
+        let entry = entry.or_insert_with(|| Quarantine {
+            job: marker.operation.id.clone(),
+            next: 0,
+            retry: false,
+            full: false,
+            protocols: None,
+            unchecked: None,
+            marker: None,
+        });
+        entry.unchecked = Unchecked::after(error, entry.unchecked.as_ref())?;
+        entry.marker = Some(Box::new(marker.clone()));
+        Ok(())
+    }
+    /// The marker is refused for good. Older rows of the document go on.
+    pub(crate) fn drop_marker(&mut self, id: &str) {
+        if let Some(entry) = self.quarantined.get_mut(id) {
+            entry.marker = None;
+            if entry.next == 0 {
+                self.quarantined.remove(id);
+            }
+        }
+    }
     /// Names cannot contain control characters, so no prefix is ambiguous.
     fn quarantine_prefix(&self, id: Option<&str>) -> String {
         let key = self.storage_key();
@@ -459,8 +493,9 @@ impl Channel {
         let waiting = entry.filter(|entry| entry.job == letter.job_id);
         letter.error_type == HASH_MISMATCH
             || letter.error_type == SIGNATURE && waiting.is_none()
-            // It goes on by itself.
-            || waiting.is_some_and(|entry| entry.unchecked.is_some())
+            // It goes on by itself. But the peer must know that an erasure waits.
+            || letter.error_type != MARKER_REFUSED
+                && waiting.is_some_and(|entry| entry.unchecked.is_some())
     }
     pub(crate) fn report(&mut self, letter: DeadLetter) {
         self.forget_letters(&letter.document_id);
@@ -608,6 +643,9 @@ impl SyncManager {
     ) -> Result<()> {
         let letter = letter(&failure.rows, &failure.error)?;
         let unchecked = Unchecked::after(&failure.error, None)?;
+        if let Some(damage) = ph_reactor::damage(&failure.error) {
+            self.reactor.leave_out(damage);
+        }
         // The reactor has told of the signer, once for all of its documents.
         if unchecked.is_none() {
             tracing::error!(
@@ -626,6 +664,7 @@ impl SyncManager {
             full: Fault::STORE_FULL.caused(&failure.error),
             protocols: unsupported(&letter, &failure.rows),
             unchecked,
+            marker: None,
         };
         batch.put(QUARANTINE, ch.quarantine_key(&id, 0), pack(&failure.rows)?);
         ch.report(letter);
@@ -704,6 +743,15 @@ impl SyncManager {
         receipt: &mut ProgressReceipt,
         unsaved: &mut Unsaved,
     ) -> Result<bool> {
+        let waiting = ch.quarantined.get(id);
+        if let Some(marker) = waiting.and_then(|entry| entry.marker.clone()) {
+            Box::pin(self.finish_marker(ch, &marker, 0, receipt)).await?;
+            unsaved.note();
+            let entry = ch.quarantined.get(id);
+            if entry.is_none_or(|entry| entry.marker.is_some()) {
+                return Ok(!ch.quarantined.contains_key(id));
+            }
+        }
         let mut after = None;
         let mut failed: Option<DeadLetter> = None;
         let mut full = false;
@@ -769,6 +817,7 @@ impl SyncManager {
                         full,
                         protocols,
                         unchecked,
+                        marker: None,
                         job: letter.job_id,
                     };
                     unsaved.changed |= *entry != now;
@@ -907,9 +956,12 @@ impl SyncManager {
     /// Give up the rows of the dead letter and continue after them.
     pub(crate) async fn skip(&self, ch: &mut Channel, id: &str) -> Result<()> {
         let mut unsaved = Unsaved::default();
-        let mut parts = self.parts(ch, id, None, &unsaved).await?.into_iter();
-        if let Some((key, _)) = parts.next() {
-            unsaved.put(key, None)?;
+        let entry = ch.quarantined.get(id);
+        if entry.is_some_and(|entry| entry.marker.is_some()) {
+            // The erasure comes before the rows, which stay.
+            ch.drop_marker(id);
+        } else if let Some((key, _)) = self.parts(ch, id, None, &unsaved).await?.first() {
+            unsaved.put(key.clone(), None)?;
         }
         ch.forget_letters(id);
         self.save(ch, unsaved.take()).await?;

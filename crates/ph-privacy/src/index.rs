@@ -346,7 +346,7 @@ impl Privacy {
         documents.sort_by(|a, b| by(a, b, &["documentId", "role"]));
         let mut bound = vec![];
         let mut peers = vec![];
-        for channel in self.host.sync.states().await? {
+        for channel in self.host.sync.every_state(|_| true).await? {
             if channel
                 .owner
                 .address

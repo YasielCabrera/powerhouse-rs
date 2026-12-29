@@ -619,8 +619,12 @@ fn answered(response: async_graphql::Response) -> Response {
     // here, because its operations have IDs.
     let unconfirmed = has(crate::WRITE_UNCONFIRMED);
     let busy = has(Fault::SERVER_BUSY.name()) || has(Fault::TRUST_UNAVAILABLE.name());
-    let refused =
-        busy || unconfirmed || has(crate::STORE_UNAVAILABLE) || has(Fault::DRIVE_MOVING.name());
+    let refused = busy
+        || unconfirmed
+        || has(crate::STORE_UNAVAILABLE)
+        || has(Fault::DRIVE_MOVING.name())
+        // A TypeScript peer gives an operation up after an error with status 200.
+        || sync && has(Fault::RECORD_DAMAGED.name());
     let moved = has(crate::STORE_MOVED);
     let done = unconfirmed || crate::unconfirmed::is_partly_done(&response);
     let status = if done && !sync {
@@ -857,4 +861,22 @@ async fn graph_websocket(
     headers: HeaderMap,
 ) -> Response {
     upgrade.answer(api, &route, client, headers).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ph_store::{Damage, StoreError};
+
+    /// After a 401 a client throws its token away.
+    #[test]
+    fn a_damaged_record_does_not_refuse_a_token() {
+        let damage = Damage::new("identity.credentials", "a secret", 1);
+        let error = StoreError::from(damage).into();
+        let answer = unauthenticated(&error);
+        assert_eq!(answer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let (code, text) = crate::undecided(&error).unwrap();
+        assert_eq!(code, "RECORD_DAMAGED");
+        assert!(!text.contains("secret") && !text.contains("identity"));
+    }
 }

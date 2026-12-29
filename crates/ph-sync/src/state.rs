@@ -10,7 +10,7 @@ use crate::{
     visible::{Memo, Visible},
 };
 use anyhow::{Context, Result, ensure};
-use ph_store::{Commit, Entry};
+use ph_store::{Commit, Damage, Entry, StoreError, scan_around};
 use ph_wire::{HoldReason, Refusal, validate_name};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -616,14 +616,49 @@ impl SyncManager {
         self.save(ch, Commit::default()).await
     }
     pub async fn channels(&self) -> Result<Vec<Channel>> {
+        let states = self.states().await?;
+        self.with_visible(states).await
+    }
+    /// All of them, or an error if one is damaged. An erasure must know every
+    /// peer that can have the document.
+    pub(crate) async fn every_channel(&self) -> Result<Vec<Channel>> {
+        let states = self.every_state(|_| true).await?;
+        self.with_visible(states).await
+    }
+    async fn with_visible(&self, states: Vec<Channel>) -> Result<Vec<Channel>> {
         let mut result = vec![];
-        for mut channel in self.states().await? {
+        for mut channel in states {
             if self.load_visible(&mut channel).await? {
                 result.push(channel);
             } else if let (_, Some(channel)) = self.maybe(channel.role, &channel.id).await? {
                 result.push(channel);
             }
         }
+        Ok(result)
+    }
+    /// As [`SyncManager::states_where`], but a damaged one is an error. Use this
+    /// where a missing channel would give a wrong answer.
+    pub async fn every_state(
+        &self,
+        mut keep: impl FnMut(&Channel) -> bool,
+    ) -> Result<Vec<Channel>> {
+        let store = self.reactor.store();
+        let (mut result, mut after) = (vec![], None::<String>);
+        loop {
+            let page = store.scan(STATE, "", after.as_deref(), 512).await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.key.clone());
+            for entry in page {
+                let place = Damage::new(STATE, &entry.key, entry.revision);
+                let channel = Channel::stored(entry).map_err(|_| StoreError::from(place))?;
+                if keep(&channel) {
+                    result.push(channel);
+                }
+            }
+        }
+        self.recall_polls(&mut result);
         Ok(result)
     }
     /// The channels without their `candidates`, which are a record of their own.
@@ -654,13 +689,31 @@ impl SyncManager {
         limit: u32,
     ) -> Result<Option<Vec<Channel>>> {
         let store = self.reactor.store();
-        let page = store.scan(STATE, "", after.as_deref(), limit).await?;
-        let Some(last) = page.last() else {
+        let page = scan_around(store.as_ref(), STATE, "", after.as_deref(), limit).await?;
+        let keys = page.entries.iter().map(|entry| &entry.key);
+        let keys = keys.chain(page.damaged.iter().map(|damage| &damage.key));
+        let Some(last) = keys.max() else {
             return Ok(None);
         };
-        *after = Some(last.key.clone());
-        let page = page.into_iter().map(Channel::stored);
-        page.collect::<Result<_>>().map(Some)
+        *after = Some(last.clone());
+        Ok(Some(self.sound_states(page.entries, page.damaged)))
+    }
+    /// The states in these entries. A damaged one stops only its own peer.
+    pub(crate) fn sound_states(
+        &self,
+        entries: Vec<Entry>,
+        mut damaged: Vec<Damage>,
+    ) -> Vec<Channel> {
+        let mut found = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let place = Damage::new(STATE, &entry.key, entry.revision);
+            match Channel::stored(entry) {
+                Ok(channel) => found.push(channel),
+                Err(_) => damaged.push(place),
+            }
+        }
+        damaged.iter().for_each(|one| self.reactor.leave_out(one));
+        found
     }
     pub async fn remove(&self, role: Role, id: &str) -> Result<()> {
         let _guard = self.lock(&role.key(id)).await;

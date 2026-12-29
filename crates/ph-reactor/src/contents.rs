@@ -5,6 +5,7 @@
 //! entries after them.
 use crate::{
     Document, Reactor, conflict,
+    damage::parse,
     execution::Head,
     index::{DRIVE, Drive},
     links::{LINKS, Linked, Published, Slot, TYPES, slot, type_hash},
@@ -189,13 +190,14 @@ impl Reactor {
         let Some(value) = record.value else {
             return Ok(());
         };
-        let mut head: Head = serde_json::from_value(value)?;
+        let mut head: Head = parse(crate::HEAD, name, record.revision, value)?;
         let kind = &head.document.header.document_type;
         if head.document.is_apart() || !runs_apart(&self.registry(), kind) {
             return Ok(());
         }
         let view = self.store().get(crate::VIEW, name).await?;
-        let published = view.value.map(Published::parse).transpose()?;
+        let read = |value| Published::read(name, view.revision, value);
+        let published = view.value.map(read).transpose()?;
         let mut document = head.document.clone();
         document.split(&self.registry())?;
         // Only the hash tells a later reader that it has all nodes. A state

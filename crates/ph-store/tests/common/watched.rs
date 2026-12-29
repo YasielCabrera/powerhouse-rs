@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use ph_store::{
-    AtOnce, Commit, Entry, Event, Receipt, Record, Result, Snapshot, Store, StoreError, Stream,
+    AtOnce, Commit, Damage, Entry, Event, Receipt, Record, Result, Snapshot, Store, StoreError,
+    Stream,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst},
@@ -62,9 +63,14 @@ pub struct Watched {
     pub page: AtomicU32,
     /// The ordinal of an event that the disk lost. Zero is no event.
     pub lost: AtomicU64,
-    /// The ordinal of an event whose text is damaged.
+    /// The ordinal of an event that the store cannot read for a while.
     pub unreadable: AtomicU64,
-    /// How many reads of that event still fail.
+    /// The ordinal of an event whose text is damaged.
+    pub cut_event: AtomicU64,
+    /// The namespaces and keys of the records whose text is damaged. A commit
+    /// that writes one of them repairs it.
+    pub damaged: Mutex<BTreeSet<(String, String)>>,
+    /// How many reads of the unreadable event still fail.
     pub failures: AtomicUsize,
     /// The namespace and key of a row that another task changes just before the
     /// next commit that guards it.
@@ -131,6 +137,8 @@ impl Watched {
             late: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             unreadable: AtomicU64::new(0),
+            cut_event: AtomicU64::new(0),
+            damaged: Mutex::default(),
             failures: AtomicUsize::new(usize::MAX),
             rival: Mutex::new(None),
             archive: AtomicU32::new(0),
@@ -195,9 +203,22 @@ impl Watched {
         };
         read.lock().unwrap().push(key.into());
     }
-    fn entries(&self, namespace: &str, rows: Vec<Entry>) -> Vec<Entry> {
-        rows.iter().for_each(|row| self.note(namespace, &row.key));
-        self.rows(rows)
+    pub fn damage(&self, namespace: &str, key: &str) {
+        let record = (namespace.to_owned(), key.to_owned());
+        self.damaged.lock().unwrap().insert(record);
+    }
+    fn is_damaged(&self, namespace: &str, key: &str) -> bool {
+        let record = (namespace.to_owned(), key.to_owned());
+        self.damaged.lock().unwrap().contains(&record)
+    }
+    fn entries(&self, namespace: &str, rows: Vec<Entry>) -> Result<Vec<Entry>> {
+        for row in &rows {
+            self.note(namespace, &row.key);
+            if self.is_damaged(namespace, &row.key) {
+                return Err(Damage::new(namespace, &row.key, row.revision).into());
+            }
+        }
+        Ok(self.rows(rows))
     }
     fn rows<T>(&self, rows: Vec<T>) -> Vec<T> {
         self.read.fetch_add(rows.len(), SeqCst);
@@ -209,7 +230,11 @@ impl Watched {
         if rows.iter().any(|event| event.ordinal == broken)
             && self.failures.try_update(SeqCst, SeqCst, left).is_ok()
         {
-            return Err(StoreError::Backend("invalid stored JSON".into()));
+            return Err(StoreError::Backend("no answer".into()));
+        }
+        let cut = self.cut_event.load(SeqCst);
+        if let Some(event) = rows.iter().find(|event| event.ordinal == cut) {
+            return Err(Damage::of_event(&event.stream, cut).into());
         }
         let lost = self.lost.load(SeqCst);
         rows.retain(|event| event.ordinal != lost);
@@ -221,7 +246,7 @@ impl AtOnce for Watched {
     fn lookup_now(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         self.ask();
         let inner = self.inner().at_once().expect("a store in this process");
-        Ok(self.entries(namespace, inner.lookup_now(namespace, keys)?))
+        self.entries(namespace, inner.lookup_now(namespace, keys)?)
     }
     fn scan_now(
         &self,
@@ -232,7 +257,7 @@ impl AtOnce for Watched {
     ) -> Result<Vec<Entry>> {
         self.ask();
         let inner = self.inner().at_once().expect("a store in this process");
-        Ok(self.entries(namespace, inner.scan_now(namespace, prefix, after, limit)?))
+        self.entries(namespace, inner.scan_now(namespace, prefix, after, limit)?)
     }
 }
 
@@ -254,11 +279,15 @@ impl Store for Watched {
         if namespace == "reactor.head" && self.broken.swap(false, SeqCst) {
             return Err(StoreError::Backend("the connection broke".into()));
         }
-        self.inner().get(namespace, key).await
+        let record = self.inner().get(namespace, key).await?;
+        match self.is_damaged(namespace, key) {
+            true => Err(Damage::new(namespace, key, record.revision).into()),
+            false => Ok(record),
+        }
     }
     async fn lookup(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         self.ask();
-        Ok(self.entries(namespace, self.inner().lookup(namespace, keys).await?))
+        self.entries(namespace, self.inner().lookup(namespace, keys).await?)
     }
     async fn lookup_text(
         &self,
@@ -270,7 +299,10 @@ impl Store for Watched {
         let mut counted = |key: &str, revision: u64, text: &str| {
             self.read.fetch_add(1, SeqCst);
             self.note(namespace, key);
-            each(key, revision, text);
+            // The visitor gets the text as it is.
+            let cut = &text[..text.floor_char_boundary(text.len() / 2)];
+            let damaged = self.is_damaged(namespace, key);
+            each(key, revision, if damaged { cut } else { text });
         };
         self.inner()
             .lookup_text(namespace, keys, &mut counted)
@@ -296,7 +328,7 @@ impl Store for Watched {
             pause.read.notify_one();
             pause.resume.notified().await;
         }
-        Ok(self.entries(namespace, rows))
+        self.entries(namespace, rows)
     }
     async fn deleted(
         &self,
@@ -313,12 +345,20 @@ impl Store for Watched {
         each: ph_store::Visitor<'_>,
     ) -> Result<()> {
         self.ask();
+        let mut damaged = None;
         let mut counted = |index: usize, entry: Entry| {
+            let namespace = ranges[index].namespace;
             self.read.fetch_add(1, SeqCst);
-            self.note(ranges[index].namespace, &entry.key);
-            each(index, entry);
+            self.note(namespace, &entry.key);
+            if self.is_damaged(namespace, &entry.key) {
+                damaged.get_or_insert(Damage::new(namespace, &entry.key, entry.revision));
+            }
+            if damaged.is_none() {
+                each(index, entry);
+            }
         };
-        self.inner().visit(ranges, &mut counted).await
+        self.inner().visit(ranges, &mut counted).await?;
+        damaged.map_or(Ok(()), |damage| Err(damage.into()))
     }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
         self.ask();
@@ -363,13 +403,13 @@ impl Store for Watched {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let rows = self.inner().collection(ids, branch, after, through, limit);
-        Ok(self.rows(rows.await?))
+        self.events(rows.await?)
     }
     async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
         self.ask();
         let events = self.inner().events_at(ordinals).await?;
         self.fetched.fetch_add(events.len(), SeqCst);
-        Ok(self.rows(events))
+        self.events(events)
     }
     async fn head(&self) -> Result<u64> {
         self.ask();
@@ -424,6 +464,9 @@ impl Store for Watched {
         let written = batch.changes.len() + batch.appends.len();
         let appends = !batch.appends.is_empty();
         let new = batch.appends.len() as u32;
+        let repaired = batch.changes.iter();
+        let repaired = repaired.map(|(namespace, key, _)| (namespace.clone(), key.clone()));
+        let repaired: Vec<_> = repaired.collect();
         let changes = |namespace: &mut &'static str| {
             let changes = &batch.changes;
             changes.iter().any(|change| change.0 == *namespace)
@@ -433,6 +476,8 @@ impl Store for Watched {
         }
         let unanswered = self.unanswered.lock().unwrap().take_if(changes);
         let receipt = self.inner().commit(batch).await?;
+        let is_left = |record: &_| !repaired.contains(record);
+        self.damaged.lock().unwrap().retain(is_left);
         if unanswered.is_some() {
             return Err(StoreError::Backend("the connection ended".into()));
         }

@@ -3,7 +3,9 @@ use crate::{
     Action, BATCH, Boxed, ConsistencyToken, Document, DocumentKey, Event, HEAD, INPUT, JOB,
     MAX_TRIES, Operation, PROJECT, QUEUE, Reactor, State, Subject,
     admission::Input,
-    conflict, is_outage,
+    conflict,
+    damage::parse,
+    is_outage,
     links::{Arrival, Published},
     news::Told,
     over_limit,
@@ -794,7 +796,7 @@ impl Reactor {
             let slots: Vec<_> = keys.keys().map(String::as_str).collect();
             for slots in slots.chunks(HEADS_AT_ONCE) {
                 for row in self.store().lookup(HEAD, slots).await? {
-                    let head: Head = serde_json::from_value(row.value)?;
+                    let head: Head = parse(HEAD, &row.key, row.revision, row.value)?;
                     stored.insert(row.key, (row.revision, head.newest()));
                 }
             }
@@ -1605,7 +1607,9 @@ impl Reactor {
 
     /// End a job without a result. The caller drops everything else of it.
     fn fail_job(&self, job: &mut Job, error: anyhow::Error) {
-        if refusal::is_refused(&error) {
+        if let Some(damage) = crate::damage(&error) {
+            self.leave_out(damage);
+        } else if refusal::is_refused(&error) {
             tracing::error!(
                 job = job.id,
                 document = job.document_id,

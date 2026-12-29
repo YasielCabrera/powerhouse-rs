@@ -373,17 +373,35 @@ async fn a_start_goes_on_after_another_server_changed_the_channel() -> Result<()
 
 #[tokio::test]
 async fn a_damaged_document_stops_only_itself() -> Result<()> {
+    // The store can read the first head, but it is no head.
+    for unreadable in [
+        &[][..],
+        &["reactor.head"],
+        &["reactor.head", "reactor.access"],
+    ] {
+        stops_only_itself(unreadable).await?;
+    }
+    Ok(())
+}
+async fn stops_only_itself(unreadable: &[&str]) -> Result<()> {
     let documents = documents(3).await?;
     let mut server = Server::new(ph_examples::registry()?)?;
     let touch = server.touch(NAME);
     server.sync.touch(&Subject::default(), touch).await?;
     server.push(NAME, beginnings(&documents[..2])).await?;
-    // An earlier version did not write the second record.
     let key = documents[0].key.storage_key();
     let mut damage = Commit::default();
-    damage.put("reactor.head", &key, json!("damaged"));
-    damage.delete("reactor.access", &key);
+    if unreadable.is_empty() {
+        damage.put("reactor.head", &key, json!("damaged"));
+    }
+    if !unreadable.contains(&"reactor.access") {
+        // An earlier version did not write it.
+        damage.delete("reactor.access", &key);
+    }
     server.store.commit(damage).await?;
+    for namespace in unreadable {
+        server.store.damage(namespace, &key);
+    }
     server.sync = Server::start(&server.store, ph_examples::registry()?)?;
     assert!(server.push(NAME, edits(&documents, 0)).await?);
     assert_eq!(server.processed(NAME).await?, server.position);

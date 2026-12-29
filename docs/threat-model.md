@@ -103,6 +103,7 @@ Not protected:
 - **A peer that you connect gets everything that its account may read**, and nobody can take it back.
 - A peer can move its own edits to an earlier place in the history, up to the [limit for late edits](interop.md#how-late-an-edit-may-be).
 - `allowInsecureHttp` for a peer sends its token without encryption.
+- While a drive or folder is damaged, a push gets status 503 for an ID below it, and another answer for an unknown ID. So a peer that knows an ID can learn that the document exists.
 - A credential that ended or was revoked can still prove an earlier edit. The check of the live caller is separate.
 
 **The documents of a connection are those of the store, not only those of the drive.** This is the rule for the side that connects, such as an app or a server with a remote. TypeScript has the same one, and a document that moves from one drive to another needs it:

@@ -173,7 +173,27 @@ async fn unused_files_go_in_small_passes(form: Form) -> Result<()> {
 }
 
 over_all_forms!(
+    a_damaged_row_stays_and_the_others_go,
     expired_reservations_end_in_small_passes,
     uploads_leave_no_keys,
     unused_files_go_in_small_passes,
 );
+
+async fn a_damaged_row_stays_and_the_others_go(form: Form) -> Result<()> {
+    let store = Arc::new(TestStore::default());
+    let mut service = service(&store, form)?;
+    service.ttl_seconds = 0;
+    let plain = || Options::new("note.txt", "text/plain");
+    let id = service.reserve(&user(), plain()).await?.reservation_id;
+    let mut batch = Commit::default();
+    batch.put("attachments.reservations", &id, json!("cut"));
+    store.commit(batch).await?;
+    for _ in 0..3 {
+        service.reserve(&user(), plain()).await?;
+    }
+    assert_eq!(service.sweep().await?, 3);
+    let left = store.scan("attachments.reservations", "", None, 10).await?;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].key, id);
+    Ok(())
+}

@@ -1,6 +1,6 @@
 //! A drive moves to another object of its server. Its peers register there
 //! again and compare their operations, so no channel moves.
-use crate::{CREATED, Role, SyncManager};
+use crate::{CREATED, Role, SyncManager, unchecked::Unchecked};
 use anyhow::{Result, ensure};
 use ph_wire::Fault;
 use std::collections::BTreeSet;
@@ -22,7 +22,7 @@ impl SyncManager {
     /// This fails if something in a channel would get lost.
     pub async fn peers_of_drive(&self, drive: &str) -> Result<Peers> {
         let mut peers = Peers::default();
-        for channel in self.states_where(|ch| ch.drive == drive).await? {
+        for channel in self.every_state(|ch| ch.drive == drive).await? {
             ensure!(
                 channel.role == Role::Serve,
                 Fault::BAD_USER_INPUT.because(format!(
@@ -32,7 +32,7 @@ impl SyncManager {
             );
             let mut waiting = channel.quarantined.values();
             ensure!(
-                waiting.all(|entry| entry.unchecked.is_none()),
+                !waiting.any(|entry| entry.unchecked.as_ref().is_some_and(Unchecked::asks)),
                 Fault::BAD_USER_INPUT.because(format!(
                     "The server cannot check now who signed some operations of the sync peer {}. They wait here and go on by themselves when the sign-in service answers. Move the drive after that.",
                     channel.name
@@ -64,7 +64,7 @@ impl SyncManager {
     }
     /// Remove the channels of a drive that is in another object now.
     pub async fn forget_drive(&self, drive: &str) -> Result<()> {
-        for channel in self.states_where(|ch| ch.drive == drive).await? {
+        for channel in self.every_state(|ch| ch.drive == drive).await? {
             self.remove(channel.role, &channel.id).await?;
         }
         Ok(())

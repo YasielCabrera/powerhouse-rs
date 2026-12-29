@@ -260,15 +260,14 @@ impl Permissions {
         decision: impl FnOnce(&Authorization, Option<&Links>) -> bool,
     ) -> Result<Option<bool>> {
         let auth = self.0.read().map_err(caller::unavailable)?;
-        let Some(index) = &self.2 else {
+        let index = self.2.as_ref();
+        // The parents change nothing for an administrator.
+        let Some(index) = index.filter(|_| !auth.is_supreme_admin(user)) else {
             return Ok(Some(decision(&auth, None)));
         };
         let Some(rows) = &self.4 else {
             return index.decide(id, |parents| decision(&auth, Some(parents)));
         };
-        if auth.is_supreme_admin(user) {
-            return Ok(Some(decision(&auth, None)));
-        }
         loop {
             let version = index.version()?;
             let mut links = None;
@@ -292,22 +291,16 @@ impl Permissions {
         id: &str,
         user: Option<&str>,
         decision: impl FnOnce(&Authorization, Option<&Links>) -> bool,
-    ) -> bool {
+    ) -> Result<bool> {
         if !self.ready(id) || self.5.is_public(id).is_some() {
-            return false;
+            return Ok(false);
         }
-        match self.judge(id, user, decision) {
-            Ok(answer) => answer == Some(true),
-            Err(error) => {
-                tracing::error!("nobody can use {id} now: {error:#}");
-                false
-            }
-        }
+        self.judge(id, user, decision)?.ok_or_else(caller::changing)
     }
     /// Like `read`, for a caller and not for a peer: the copy of a group is no
     /// document of this server.
     fn shows(&self, actor: &Subject, id: &str) -> bool {
-        self.5.is_public(id).is_none() && self.read(actor, id)
+        self.5.is_public(id).is_none() && allows(id, self.read(actor, id))
     }
     /// Who may read this document. `None` if everybody may.
     fn audience(&self, id: &str) -> Option<Audience> {
@@ -321,7 +314,7 @@ impl Permissions {
                 true
             });
             if let Err(error) = judged {
-                tracing::error!("nobody can use {id} now: {error:#}");
+                report(id, &error);
             }
         }
         let id = id.to_owned();
@@ -350,6 +343,20 @@ impl Permissions {
             .map_err(|_| anyhow::anyhow!("authorization unavailable"))
     }
 }
+/// The answer for somebody who only has to know who gets in now.
+pub(crate) fn allows(id: &str, answer: Result<bool>) -> bool {
+    answer.unwrap_or_else(|error| {
+        report(id, &error);
+        false
+    })
+}
+/// The log has each damaged record once, and a commit soon ends.
+fn report(id: &str, error: &anyhow::Error) {
+    let changing = error.downcast_ref().is_some_and(StoreError::is_conflict);
+    if !changing && ph_sdk::reactor::damage(error).is_none() {
+        tracing::error!("nobody can use {id} now: {error:#}");
+    }
+}
 impl Access for Permissions {
     fn version(&self) -> Option<u64> {
         // Both only move up, so each change of one of them moves the sum.
@@ -376,25 +383,25 @@ impl Access for Permissions {
             (Some(rights), Some(index)) => index.touches(since.links, &rights, has).unwrap_or(true),
         }
     }
-    fn read(&self, actor: &Subject, id: &str) -> bool {
+    fn read(&self, actor: &Subject, id: &str) -> Result<bool> {
         if let Some(public) = self.5.is_public(id) {
-            return public;
+            return Ok(public);
         }
         if !self.knows(id) {
-            return false;
+            return Ok(false);
         }
         let user = actor.address.as_deref();
         self.decide(id, user, |auth, parents| {
             auth.access_via(id, user, PermissionLevel::Read, parents)
         })
     }
-    fn write(&self, actor: &Subject, id: &str, op: &str) -> bool {
+    fn write(&self, actor: &Subject, id: &str, op: &str) -> Result<bool> {
         let user = actor.address.as_deref();
         self.decide(id, user, |auth, parents| {
             auth.can_mutate_via(id, op, user, parents)
         })
     }
-    fn can_link(&self, actor: &Subject, id: &str, inherits: bool) -> bool {
+    fn can_link(&self, actor: &Subject, id: &str, inherits: bool) -> Result<bool> {
         let needed = if inherits {
             PermissionLevel::Write
         } else {
@@ -1515,9 +1522,15 @@ impl RequestContext {
             && if operation == "CREATE_DOCUMENT" {
                 let user = self.subject.address.as_deref();
                 let permissions = &self.host.permissions;
-                permissions.decide(id, user, |auth, _| auth.can_create(user))
+                allows(
+                    id,
+                    permissions.decide(id, user, |auth, _| auth.can_create(user)),
+                )
             } else {
-                self.host.permissions.write(&self.subject, id, operation)
+                allows(
+                    id,
+                    self.host.permissions.write(&self.subject, id, operation),
+                )
             }
     }
     pub fn can_admin(&self, id: &str) -> Result<bool> {

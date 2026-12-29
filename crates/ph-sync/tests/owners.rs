@@ -137,11 +137,11 @@ impl Access for Keys {
     fn version(&self) -> Option<u64> {
         Some(0)
     }
-    fn read(&self, actor: &Subject, id: &str) -> bool {
+    fn read(&self, actor: &Subject, id: &str) -> Result<bool> {
         let keys = self.0.lock().unwrap();
-        id == self.1 || actor.key.as_ref().is_some_and(|key| keys.contains(key))
+        Ok(id == self.1 || actor.key.as_ref().is_some_and(|key| keys.contains(key)))
     }
-    fn write(&self, actor: &Subject, id: &str, _: &str) -> bool {
+    fn write(&self, actor: &Subject, id: &str, _: &str) -> Result<bool> {
         self.read(actor, id)
     }
 }

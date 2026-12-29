@@ -4,6 +4,7 @@
 use crate::{
     HEAD, HELD, INPUT, MAX_TRIES, QUEUE, Reactor,
     admission::Input,
+    damage::parse,
     execution::Head,
     index::ACCESS,
     jobs::{Queue, is_own_time},
@@ -12,7 +13,7 @@ use crate::{
 };
 use anyhow::Result;
 use ph_history::ModelUnavailable;
-use ph_store::Commit;
+use ph_store::{Commit, StoreError, lookup_around};
 use ph_wire::{Action, DocumentKey, millis_iso, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -103,18 +104,24 @@ impl Reactor {
     ) -> Result<Option<Vec<ReadOnlyModel>>> {
         self.verify_profile().await?;
         let after = count.after.as_deref();
-        let page = self.store().scan(HEAD, "", after, limit).await?;
-        let done = page.len() < limit as usize;
-        for entry in page {
-            let head: Head = serde_json::from_value(entry.value)?;
+        let page = self.scan_sound(HEAD, "", after, limit).await?;
+        count.after = page.next;
+        for entry in page.entries {
+            let head = parse::<Head>(HEAD, &entry.key, entry.revision, entry.value);
+            let head = match head {
+                Err(StoreError::Damaged(damage)) => {
+                    self.leave_out(&damage);
+                    continue;
+                }
+                head => head?,
+            };
             if !head.document.deleted() && self.check_head(&head).is_err() {
                 let version = head.document.version();
                 let slot = (head.document.header.document_type, version);
                 *count.documents.entry(slot).or_default() += 1;
             }
-            count.after = Some(entry.key);
         }
-        if !done {
+        if count.after.is_some() {
             return Ok(None);
         }
         let found: Vec<_> = std::mem::take(count)
@@ -143,12 +150,20 @@ impl Reactor {
         let mut known = BTreeSet::new();
         // These records are small. A head has the state of its document.
         for slots in slots.chunks(512) {
-            let found = self.store().lookup(ACCESS, slots).await?;
+            let (found, damaged) = lookup_around(self.store().as_ref(), ACCESS, slots).await?;
             known.extend(found.into_iter().map(|entry| entry.key));
+            known.extend(damaged.into_iter().map(|damage| damage.key));
         }
         let mut unknown = BTreeSet::new();
         for key in keys {
-            if !known.contains(&key.storage_key()) && self.is_unknown(&key).await? {
+            if known.contains(&key.storage_key()) {
+                continue;
+            }
+            let is_unknown = match self.is_unknown(&key).await {
+                Err(error) if crate::damage(&error).is_some() => false,
+                answer => answer?,
+            };
+            if is_unknown {
                 unknown.insert(key);
             }
         }

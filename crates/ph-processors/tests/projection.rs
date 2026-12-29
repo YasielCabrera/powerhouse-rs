@@ -1,7 +1,7 @@
 //! A table with an entry for each document, while somebody else writes.
 use crate::every::{FILE, client, delete, goal};
 use crate::watched::{Pause, Watched};
-use ph_processors::{Projection, Result, Runner, json};
+use ph_processors::{Projection, Result, Runner, forget_damaged, json, stored_processors};
 use ph_sdk::reactor::MemoryStore;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -138,5 +138,38 @@ async fn a_replay_corrects_an_entry() -> Result<()> {
     runner.rewind(0).await?;
     runner.catch_up().await?;
     assert_eq!(rows.get(&key).await?.unwrap().data, json!("2"));
+    Ok(())
+}
+
+/// Nobody knows which operations the processor had. It does not guess, and only
+/// a command of the operator starts it from the first operation.
+#[tokio::test]
+async fn a_damaged_position_waits_for_the_operator() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let client = client(store.clone())?;
+    let reactor = client.reactor();
+    client.create_named(FILE, "Kept").await?;
+    let mut runners = vec![];
+    for name in ["cut", "sound"] {
+        let rows = Projection::new(reactor.clone(), name, "1", |doc| {
+            Ok(Some(json!(doc.header.name)))
+        });
+        let runner = Runner::new(reactor.clone(), rows)?;
+        runner.catch_up().await?;
+        runners.push(runner);
+    }
+    store.damage("processor.checkpoint", "cut");
+    let error = runners[0].catch_up().await.unwrap_err();
+    let damage = ph_sdk::reactor::damage(&error).expect("a damaged record");
+    assert_eq!(damage.namespace, "processor.checkpoint");
+    let listed = stored_processors(reactor).await?;
+    let names: Vec<_> = listed.iter().map(|runner| runner.name()).collect();
+    assert_eq!(names, ["sound"]);
+
+    assert!(!forget_damaged(reactor, "sound").await?);
+    assert!(forget_damaged(reactor, "cut").await?);
+    let head = reactor.store().head().await?;
+    assert_eq!(runners[0].catch_up().await?.ordinal, head);
+    assert_eq!(stored_processors(reactor).await?.len(), 2);
     Ok(())
 }

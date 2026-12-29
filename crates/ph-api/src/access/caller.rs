@@ -1,6 +1,6 @@
 //! What package code may ask about the caller of the current request. Every
 //! answer comes from the live permissions. An answer that the host cannot
-//! give is an error, never a refusal or an empty list.
+//! give during an outage is an error, never a refusal or an empty list.
 use super::*;
 use ph_rt::time::{Duration, Instant};
 use serde_json::Value;
@@ -35,9 +35,21 @@ pub(super) fn unavailable<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
     anyhow::anyhow!("authorization unavailable")
 }
 
+/// Another try can succeed, as after a conflict in the store.
+pub(super) fn changing() -> anyhow::Error {
+    let busy = StoreError::Conflict("the parents of a document".into());
+    anyhow::Error::new(busy)
+        .context("authorization unavailable, the parents of a document are changing")
+}
+
 impl Permissions {
     /// `None` while a commit changes the parents of the document.
-    fn answer(&self, id: &str, user: Option<&str>, right: Right<'_>) -> Result<Option<bool>> {
+    pub(super) fn answer(
+        &self,
+        id: &str,
+        user: Option<&str>,
+        right: Right<'_>,
+    ) -> Result<Option<bool>> {
         if self.1.read().map_err(unavailable)?.contains(id) {
             // Its creation has not finished, so nobody can use it yet.
             return Ok(Some(false));
@@ -77,9 +89,11 @@ impl RequestContext {
         let auth = self.host.permissions.0.read().map_err(unavailable)?;
         Ok(self.host.requires_identity() || auth.policy() != AuthorizationPolicy::Open)
     }
-    /// Whether the caller has the right on a document, by its canonical id.
+    /// Whether the caller has the right on a document, by its canonical id. Until
+    /// the repair, nobody has one below a damaged document.
     pub async fn authorize(&self, id: &str, right: Right<'_>) -> Result<bool> {
-        Ok(!self.permitted(vec![id.to_owned()], right).await?.is_empty())
+        let ids = vec![id.to_owned()];
+        Ok(!self.permitted(ids, right).await?.is_empty())
     }
     /// Whether the signed-in caller has the right on something that has an ID
     /// but is no document, such as a workflow of the settings. Administrators
@@ -138,7 +152,8 @@ impl RequestContext {
             && self.is_served(&DocumentKey::main(id), None).await?)
     }
     /// The documents that the permissions of the host let the caller read.
-    /// Only the `DOCUMENT_PERMISSIONS` policy decides per document.
+    /// Only the `DOCUMENT_PERMISSIONS` policy decides per document. Those below
+    /// a damaged one are not in the list.
     pub async fn readable_documents(&self) -> Result<Vec<String>> {
         let index = self.host.permissions.2.as_ref();
         let ids = index
@@ -158,10 +173,12 @@ impl RequestContext {
                 if n % 1024 == 1023 {
                     ph_rt::yield_now().await;
                 }
-                match self.host.permissions.answer(&id, user, right)? {
-                    Some(true) => permitted.push(id),
-                    Some(false) => {}
-                    None => waiting.push(id),
+                match self.host.permissions.answer(&id, user, right) {
+                    Ok(Some(true)) => permitted.push(id),
+                    Ok(Some(false)) => {}
+                    Ok(None) => waiting.push(id),
+                    Err(error) if ph_sdk::reactor::damage(&error).is_some() => {}
+                    Err(error) => return Err(error),
                 }
             }
             if waiting.is_empty() {
@@ -169,10 +186,7 @@ impl RequestContext {
                 return Ok(permitted);
             }
             if Instant::now() >= deadline {
-                // Another try can succeed, as after a conflict in the store.
-                let busy = StoreError::Conflict("the parents of a document".into());
-                return Err(anyhow::Error::new(busy)
-                    .context("authorization unavailable, the parents of a document are changing"));
+                return Err(changing());
             }
             ph_rt::time::sleep(Duration::from_millis(5)).await;
             ids = waiting;

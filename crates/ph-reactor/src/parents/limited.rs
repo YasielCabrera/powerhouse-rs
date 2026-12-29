@@ -8,9 +8,10 @@
 use super::{Links, unavailable};
 use crate::{
     Changed, DocumentKey, HEAD, LastUsed,
+    damage::{Reported, parse},
     links::{INCOMING, Incoming},
 };
-use ph_store::{AtOnce, Commit, Result, Store, StoreError};
+use ph_store::{AtOnce, Commit, Result, Store, StoreError, scan_around};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -78,6 +79,7 @@ impl State {
 pub(super) struct Limited {
     store: Arc<dyn Store>,
     state: Mutex<State>,
+    reported: Arc<Reported>,
 }
 
 /// What a commit can change for others, from before it until after it.
@@ -109,9 +111,10 @@ fn main(key: &str) -> Option<String> {
 }
 
 impl Limited {
-    pub fn new(store: Arc<dyn Store>, limit: usize) -> Self {
+    pub fn new(store: Arc<dyn Store>, limit: usize, reported: Arc<Reported>) -> Self {
         Self {
             store,
+            reported,
             state: Mutex::new(State {
                 named: LastUsed::new(limit),
                 parents: LastUsed::new(limit),
@@ -195,14 +198,15 @@ impl Limited {
         let mut ids = vec![];
         let mut after = None;
         loop {
-            let page = self.store.scan(HEAD, "", after.as_deref(), PAGE).await?;
-            let done = page.len() < PAGE as usize;
-            after = page.last().map(|row| row.key.clone());
+            let store = self.store.as_ref();
+            let page = scan_around(store, HEAD, "", after.as_deref(), PAGE).await?;
+            after = page.next;
             let live = page
+                .entries
                 .iter()
                 .filter(|row| super::is_live(&row.value["document"]));
             ids.extend(live.filter_map(|row| main(&row.key)));
-            if done {
+            if after.is_none() {
                 return Ok(ids);
             }
         }
@@ -222,7 +226,14 @@ impl Limited {
                 let Some(id) = id.filter(|id| last.as_ref() != Some(id)) else {
                     continue;
                 };
-                let parents = self.parents(&id)?;
+                let parents = match self.parents(&id) {
+                    // The links are there, but nobody can decide with them.
+                    Err(StoreError::Damaged(_)) => {
+                        let named = self.named(&mut *self.state()?, &id)?;
+                        Some(named.into_iter().collect())
+                    }
+                    parents => parents?,
+                };
                 if let Some(parents) = parents.filter(|parents| !parents.is_empty()) {
                     links.insert(id.clone(), parents);
                 }
@@ -243,6 +254,8 @@ impl Limited {
         }
         let mut live = BTreeSet::new();
         for id in named {
+            // An error about a damaged parent, because its grants and its
+            // protection can both count. This does not remember it.
             if self.parent(state, &id)?.live {
                 live.insert(id);
             }
@@ -259,10 +272,20 @@ impl Limited {
     }
     fn read(&self, id: &str) -> Result<Parent> {
         let key = DocumentKey::main(id).storage_key();
-        let row = self.now()?.lookup_now(HEAD, &[&key])?.pop();
-        Ok(row.map_or_else(Parent::default, |row| {
-            Parent::from_head(row.revision, Some(&row.value))
-        }))
+        let rows = self.told(self.now()?.lookup_now(HEAD, &[&key]))?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(Parent::default());
+        };
+        let parent = Parent::from_head(row.revision, Some(&row.value));
+        self.told(super::parent_head(&key, row.revision, row.value))?;
+        Ok(parent)
+    }
+    /// The log has each damaged record once.
+    fn told<T>(&self, read: Result<T>) -> Result<T> {
+        if let Err(StoreError::Damaged(damage)) = &read {
+            self.reported.report(damage);
+        }
+        read
     }
     fn named(&self, state: &mut State, id: &str) -> Result<Vec<String>> {
         if let Some(named) = state.named.get(id) {
@@ -277,14 +300,14 @@ impl Limited {
         let mut named = vec![];
         let mut after = None;
         loop {
-            let page = self
-                .now()?
-                .scan_now(INCOMING, &prefix, after.as_deref(), PAGE)?;
+            let page = self.now()?;
+            let page = page.scan_now(INCOMING, &prefix, after.as_deref(), PAGE);
+            let page = self.told(page)?;
             let done = page.len() < PAGE as usize;
             after = page.last().map(|row| row.key.clone());
             for row in page {
-                let row: Incoming = serde_json::from_value(row.value)
-                    .map_err(|error| StoreError::Backend(error.to_string()))?;
+                let row = parse::<Incoming>(INCOMING, &row.key, row.revision, row.value);
+                let row = self.told(row)?;
                 if row.kind == "child" && row.edge.is_some() {
                     named.push(row.source.document_id);
                 }
@@ -316,10 +339,14 @@ impl Limited {
             if from != Some(0) && (value.is_none() || next.linked) {
                 let known = state.parents.get(&id).copied();
                 let old = match known.filter(|known| Some(known.revision) == from) {
-                    Some(known) => known,
-                    None => self.read(&id)?,
+                    Some(known) => Some(known),
+                    None => match self.read(&id) {
+                        // This commit repairs it.
+                        Err(StoreError::Damaged(_)) => None,
+                        old => Some(old?),
+                    },
                 };
-                if !next.extends(&old) {
+                if old.is_none_or(|old| !next.extends(&old)) {
                     changing.insert(id.clone());
                 }
             }

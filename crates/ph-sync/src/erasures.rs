@@ -6,7 +6,7 @@
 //! the channel sees it for the first time.
 use crate::{
     CREATED, Channel, DeadLetter, Hold, Role, SyncManager, quarantine::MARKER_REFUSED,
-    queue::Pointer, visible::LOOKUP,
+    queue::Pointer, undecided, visible::LOOKUP,
 };
 use anyhow::{Result, ensure};
 use ph_reactor::{Erased, Erasures, Looked};
@@ -241,16 +241,21 @@ impl Channel {
 
 impl SyncManager {
     /// Whether the peer hears of this erasure also if it never had the document.
-    fn announces(&self, ch: &Channel, record: &Erased) -> bool {
+    fn announces(&self, ch: &Channel, record: &Erased) -> Result<bool> {
         // An app that has it from a server does not tell another one that never
         // had the document. That one can refuse it, and then the app holds it.
         let is_news = !self.follows(ch) || record.source_peer.is_none();
-        is_news
-            && record.collections.contains(&ch.drive)
-            && (ch.role != Role::Serve || !record.hidden && self.access.read(&ch.owner, &record.id))
+        if !is_news || !record.collections.contains(&ch.drive) {
+            return Ok(false);
+        }
+        if ch.role != Role::Serve {
+            return Ok(true);
+        }
+        let read = || self.access.read(&ch.owner, &record.id);
+        Ok(!record.hidden && read().map_err(undecided)?)
     }
-    pub(crate) fn relevant(&self, ch: &Channel, record: &Erased) -> bool {
-        ch.carries(record) && (self.announces(ch, record) || ch.had(&record.id))
+    pub(crate) fn relevant(&self, ch: &Channel, record: &Erased) -> Result<bool> {
+        Ok(ch.carries(record) && (ch.had(&record.id) || self.announces(ch, record)?))
     }
     /// Those of these erasures that the peer has to hear of, in the order of the
     /// log. `rows` gets the number of the records that this looked for.
@@ -266,7 +271,7 @@ impl SyncManager {
             if !ch.carries(record) {
                 continue;
             }
-            if self.relevant(ch, record) {
+            if self.relevant(ch, record)? {
                 found.push(record);
             } else {
                 unsure.insert(ch.created_key(&record.id), record);
@@ -342,7 +347,7 @@ impl SyncManager {
                 let id = &*record.id;
                 // The permissions of the document are gone, so another process
                 // cannot tell that the peer of this server could read it.
-                let clear = ch.role == Role::Request && self.announces(ch, record);
+                let clear = ch.role == Role::Request && self.announces(ch, record)?;
                 if record.ordinal > now.seen && !clear && ch.had(id) {
                     ch.created.insert(id.to_owned());
                 }

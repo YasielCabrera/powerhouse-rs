@@ -10,9 +10,11 @@ use crate::{
 use anyhow::Result;
 use ph_rt::duty::{Budget, Duty, Next};
 use ph_sdk::Fault;
-use ph_store::Commit;
+use ph_store::{Commit, Damage, Entry, lookup_around, scan_around};
 use ph_wire::parse_millis;
+use serde::de::DeserializeOwned;
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{
@@ -205,6 +207,41 @@ impl Service {
         let _ = (now, after, rows);
         Ok(Page::LAST)
     }
+    /// The records of a page that somebody can read. The log names the others,
+    /// and they stay.
+    pub(crate) async fn sound<T: DeserializeOwned>(
+        &self,
+        namespace: &str,
+        after: Option<String>,
+        rows: u32,
+    ) -> Result<(Vec<(Entry, T)>, Page)> {
+        let store = self.reactor.store().as_ref();
+        let found = scan_around(store, namespace, "", after.as_deref(), rows).await?;
+        let mut damaged = found.damaged;
+        let mut page = Vec::with_capacity(found.entries.len());
+        for row in found.entries {
+            match serde_json::from_value(row.value.clone()) {
+                Ok(value) => page.push((row, value)),
+                Err(_) => damaged.push(Damage::new(namespace, &row.key, row.revision)),
+            }
+        }
+        damaged
+            .iter()
+            .for_each(|damage| self.reactor.leave_out(damage));
+        let after = found.next;
+        let soonest = None;
+        Ok((page, Page { after, soonest }))
+    }
+    /// Those of these reservations that the store has. Nobody knows what a
+    /// damaged one still needs, so it counts.
+    pub(crate) async fn still_open(&self, ids: &[&str]) -> Result<BTreeSet<String>> {
+        let store = self.reactor.store().as_ref();
+        let (found, damaged) = lookup_around(store, RESERVATION, ids).await?;
+        let found = found.into_iter().map(|row| row.key);
+        Ok(found
+            .chain(damaged.into_iter().map(|row| row.key))
+            .collect())
+    }
     async fn sweep_reservations(
         &self,
         now: i64,
@@ -213,11 +250,10 @@ impl Service {
         count: &mut usize,
     ) -> Result<Page> {
         let store = self.reactor.store();
-        let page = store.scan(RESERVATION, "", after.as_deref(), rows).await?;
+        let (page, mut result) = self.sound(RESERVATION, after, rows).await?;
         self.claim_page(&page).await?;
-        let mut result = Page::of(&page, rows);
-        for record in page {
-            let pending: Pending = serde_json::from_value(record.value)?;
+        for (record, pending) in page {
+            let pending: Pending = pending;
             #[cfg(feature = "s3")]
             if pending.direct && self.direct.is_some() {
                 let finished = self.finish_direct(&pending, record.revision).await?;
@@ -274,13 +310,6 @@ impl Page {
         after: None,
         soonest: None,
     };
-    pub fn of(rows: &[ph_store::Entry], limit: u32) -> Self {
-        let last = rows.last().filter(|_| rows.len() >= limit as usize);
-        Self {
-            after: last.map(|row| row.key.clone()),
-            soonest: None,
-        }
-    }
 }
 pub(crate) fn earlier(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     a.into_iter().chain(b).min()

@@ -38,6 +38,10 @@ struct Made {
 }
 
 impl RequestContext {
+    fn can_link(&self, id: &str, inherits: bool) -> bool {
+        let permissions = &self.host.permissions;
+        super::allows(id, permissions.can_link(&self.subject, id, inherits))
+    }
     pub(super) fn authorize_action(
         &self,
         key: &DocumentKey,
@@ -59,10 +63,7 @@ impl RequestContext {
                 );
                 ensure!(
                     self.can_change(&target.document_id, &action.kind)
-                        && self
-                            .host
-                            .permissions
-                            .can_link(&self.subject, &target.document_id, true),
+                        && self.can_link(&target.document_id, true),
                     Fault::FORBIDDEN
                 );
             }
@@ -80,10 +81,7 @@ impl RequestContext {
         if let Some((id, inherits)) = action.link_target()
             && !(creating && id == key.document_id || drafts.contains(id))
         {
-            ensure!(
-                self.host.permissions.can_link(&self.subject, id, inherits),
-                Fault::FORBIDDEN
-            );
+            ensure!(self.can_link(id, inherits), Fault::FORBIDDEN);
         }
         Ok(())
     }

@@ -3,7 +3,7 @@
 //! for each row are enough. The checks, their order and the stored steps are
 //! the ones of a push that arrives as a whole.
 use crate::{
-    Channel, Envelope, INBOX, Role, Row, SyncManager,
+    Channel, Envelope, INBOX, Role, Row, SyncManager, Unrepaired,
     inbox::{Admission, Part, Step, Stored, Weighed, ordered, steps},
     moves::door,
     quarantine::{Crowds, NoRoom, temporary},
@@ -173,6 +173,8 @@ impl SyncManager {
                 }
                 Ok(Some(rows))
             }
+            // The next exchange tries again, and the others go on until then.
+            Err(error) if error.is::<Unrepaired>() => Ok(Some(0)),
             Err(error) if temporary(&error) => {
                 waiting.add(turn);
                 Err(error)

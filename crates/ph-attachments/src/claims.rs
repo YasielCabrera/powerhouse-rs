@@ -196,26 +196,21 @@ impl Service {
     /// still runs on the same store.
     async fn claim_earlier(&self) -> Result<()> {
         let all = async {
-            let mut after = None::<String>;
+            let mut after = None;
             loop {
-                let store = self.reactor.store();
-                let page = store.scan(RESERVATION, "", after.as_deref(), PAGE).await?;
+                let (page, next) = self.sound(RESERVATION, after, PAGE).await?;
                 self.claim_page(&page).await?;
-                if page.len() < PAGE as usize {
+                after = next.after;
+                if after.is_none() {
                     return Ok::<_, anyhow::Error>(());
                 }
-                after = page.last().map(|row| row.key.clone());
             }
         };
         self.claimed.get_or_try_init(|| all).await?;
         Ok(())
     }
-    pub(crate) async fn claim_page(&self, page: &[Entry]) -> Result<()> {
+    pub(crate) async fn claim_page(&self, rows: &[(Entry, Pending)]) -> Result<()> {
         let store = self.reactor.store();
-        let rows = page
-            .iter()
-            .map(|row| Ok((row, serde_json::from_value(row.value.clone())?)))
-            .collect::<Result<Vec<(&Entry, Pending)>>>()?;
         let keys: Vec<_> = rows.iter().flat_map(|(_, p)| p.claims()).collect();
         let names: Vec<_> = keys.iter().map(String::as_str).collect();
         let known: BTreeSet<_> = store
@@ -231,7 +226,7 @@ impl Service {
         if missing.is_empty() {
             return Ok(());
         }
-        let commit = async |rows: &[&(&Entry, Pending)]| {
+        let commit = async |rows: &[&(Entry, Pending)]| {
             let mut batch = Commit::default();
             for (row, pending) in rows {
                 batch.guard(RESERVATION, &row.key, row.revision);
@@ -265,22 +260,16 @@ impl Service {
         rows: u32,
     ) -> Result<Page> {
         let store = self.reactor.store();
-        let page = store.scan(CLAIMS, "", after.as_deref(), rows).await?;
+        let (page, result) = self.sound::<Claim>(CLAIMS, after, rows).await?;
         let mut stale = vec![];
-        for row in &page {
-            let claim: Claim = serde_json::from_value(row.value.clone())?;
+        for (row, claim) in &page {
             if parse_millis(&claim.expires)? <= now {
                 let id = row.key.rsplit('/').next().context("invalid claim")?;
                 stale.push((id, row));
             }
         }
         let ids: Vec<_> = stale.iter().map(|(id, _)| *id).collect();
-        let live: BTreeSet<_> = store
-            .lookup(RESERVATION, &ids)
-            .await?
-            .into_iter()
-            .map(|row| row.key)
-            .collect();
+        let live = self.still_open(&ids).await?;
         for (id, row) in stale {
             if live.contains(id) {
                 continue;
@@ -296,7 +285,7 @@ impl Service {
                 }
             }
         }
-        Ok(Page::of(&page, rows))
+        Ok(result)
     }
 }
 

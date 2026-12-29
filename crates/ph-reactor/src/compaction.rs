@@ -3,8 +3,8 @@
 //! store, so the work can stop at any point and start again later.
 use crate::{
     BATCH, DocumentKey, HEAD, INPUT, JOB, Job, JobStatus, MAX_TRIES, PROJECT, Reactor,
-    SubjectBindings, conflict, execution::Head, index::RECENT, jobs::BatchIndex, over_limit,
-    protocol::SETTINGS,
+    SubjectBindings, conflict, damage::parse, execution::Head, index::RECENT, jobs::BatchIndex,
+    over_limit, protocol::SETTINGS,
 };
 use anyhow::Result;
 use ph_store::{Commit, StoreError};
@@ -134,16 +134,18 @@ impl Reactor {
         };
         // A document can be large, and a page is in the memory as a whole.
         let rows = rows.min(64);
-        let page = self.store().scan(HEAD, "", after.as_deref(), rows).await?;
-        if page.is_empty() {
-            *place = Compacting::Receipts(Pruning::default());
+        let page = self.scan_sound(HEAD, "", after.as_deref(), rows).await?;
+        match (page.entries.is_empty(), page.next) {
+            (true, None) => *place = Compacting::Receipts(Pruning::default()),
+            (true, Some(next)) => *place = Compacting::Documents(next),
+            (false, _) => {}
         }
-        let mut seen = 0;
-        for row in page {
+        let mut seen = page.damaged.len();
+        for row in page.entries {
             if stop() {
                 break;
             }
-            let head: Head = serde_json::from_value(row.value)?;
+            let head: Head = parse(HEAD, &row.key, row.revision, row.value)?;
             let key = head.document.key();
             if !head.bindings.is_empty() {
                 total.documents += usize::from(self.shrink_head(&key).await?);

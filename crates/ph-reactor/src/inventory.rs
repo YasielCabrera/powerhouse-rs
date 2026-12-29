@@ -3,13 +3,14 @@
 //! others.
 use crate::{
     DocumentKey, HEAD, PurgeCandidate, Reactor,
+    damage::parse,
     execution::{Head, reference_key},
     links::{INCOMING, Incoming, Linked, is_child},
     members::OTHER_REFERENCES,
 };
 use anyhow::Result;
 use ph_policy::GROUP_DOCUMENT_TYPE;
-use ph_store::Keys;
+use ph_store::{Keys, scan_around};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How many keys or ranges one read asks for. A document can be large.
@@ -162,11 +163,13 @@ impl Reactor {
         self.verify_profile().await?;
         let (mut found, mut after) = (vec![], None::<String>);
         loop {
-            let page = self.store().scan(HEAD, "", after.as_deref(), 1).await?;
-            let Some(row) = page.first() else {
+            // A damaged document has a branch too.
+            let store = self.store().as_ref();
+            let page = scan_around(store, HEAD, "", after.as_deref(), 1).await?;
+            let Some(key) = page.next else {
                 return Ok(found);
             };
-            let branch = DocumentKey::from_storage_key(&row.key)?.branch;
+            let branch = DocumentKey::from_storage_key(&key)?.branch;
             // This sorts after every character of a key.
             let last = DocumentKey::new("", &branch).storage_key() + "~";
             after = Some(last);
@@ -189,7 +192,8 @@ impl Reactor {
             let names: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();
             let names: Vec<_> = names.iter().map(String::as_str).collect();
             for row in self.store().lookup(HEAD, &names).await? {
-                heads.push((row.revision, serde_json::from_value(row.value)?));
+                let head = parse(HEAD, &row.key, row.revision, row.value)?;
+                heads.push((row.revision, head));
             }
         }
         Ok(heads)
@@ -211,10 +215,10 @@ impl Reactor {
                 .collect();
             let mut rows = vec![];
             self.store()
-                .visit(&ranges, &mut |_, row| rows.push(row.value))
+                .visit(&ranges, &mut |_, row| rows.push(row))
                 .await?;
             for row in rows {
-                let link: Incoming = serde_json::from_value(row)?;
+                let link: Incoming = parse(INCOMING, &row.key, row.revision, row.value)?;
                 if is_child(&link.kind) {
                     found.push(link);
                 }

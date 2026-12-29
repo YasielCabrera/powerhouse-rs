@@ -1,7 +1,8 @@
 //! Replay the documents of which an earlier version stored another result.
 use crate::{
-    Action, Boxed, DocumentKey, HEAD, Reactor, State, SubjectBindings, conflict, distant::is_away,
-    event_row, execution::Head, protocol::SETTINGS, refusal::is_passing, wait,
+    Action, Boxed, DocumentKey, HEAD, Reactor, State, SubjectBindings, conflict,
+    damage::unless_damaged, distant::is_away, event_row, execution::Head, protocol::SETTINGS,
+    refusal::is_passing, wait,
 };
 use anyhow::Result;
 use futures::future::BoxFuture;
@@ -125,10 +126,13 @@ impl Reactor {
                 }
             }
             while let Some(after) = decided.after.take() {
-                let page = self.store().scan(HEAD, "", Some(&after), 64).await?;
-                decided.after = page.last().map(|row| row.key.clone());
-                let mut found = false;
-                for row in page {
+                let page = self.scan_sound(HEAD, "", Some(&after), 64).await?;
+                decided.after = page.next;
+                let mut found = !page.damaged.is_empty();
+                decided
+                    .left
+                    .extend(page.damaged.into_iter().map(|head| head.key));
+                for row in page.entries {
                     let differs = match setting {
                         DECIDED if can_differ(&row.value) => self.is_upgraded(&row.key).await,
                         REPEATED if row.value["links"]["count"] != 0 => {
@@ -258,8 +262,9 @@ impl Reactor {
                 }
                 Err(e) => e,
             };
-            let row = self.store().get(HEAD, &name).await?;
-            let Some(value) = row.value else {
+            let (row, damaged) = unless_damaged(self.store().get(HEAD, &name).await)?;
+            // Without its head a document also waits, for a rebuild.
+            let Some(value) = row.value.or(damaged.then_some(Value::Null)) else {
                 return Ok(());
             };
             let mut batch = Commit::default();

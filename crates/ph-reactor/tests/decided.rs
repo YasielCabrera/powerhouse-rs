@@ -1,9 +1,10 @@
 //! A store of the version that used the revisions of an upgrade for the order
 //! of the permissions. It wrote `fixtures/decided-by-revision.json`.
+use crate::watched::Watched;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
-use ph_reactor::{Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Store};
+use ph_reactor::{Action, Config, Creation, DocumentKey, MemoryStore, Reactor, Rebuilding, Store};
 use ph_signing::{Identity, User};
 use ph_store::{
     Commit, Entry, Event, Keys, Receipt, Record, Result as Read, Snapshot, StoreError, Stream,
@@ -405,6 +406,46 @@ async fn a_damaged_document_does_not_stop_the_start() -> Result<()> {
     let r = open(repaired, &[KIND, OTHER])?;
     r.check().await?.passed()?;
     expect(&r, other, LATE).await
+}
+
+/// The head of an earlier version can have the only copy of the accounts.
+#[tokio::test]
+async fn only_a_rebuild_replaces_a_damaged_head() -> Result<()> {
+    let mut fixture: Fixture = serde_json::from_str(FIXTURE)?;
+    let (other, late) = (&fixture.keys["other"], &fixture.keys["late"]);
+    let slot = other.storage_key();
+    let mut accounts = BTreeMap::new();
+    for event in &mut fixture.store.events {
+        if event.stream.document_id == other.document_id {
+            let account = event.payload.as_object_mut().unwrap().remove("account");
+            accounts.insert(event.operation_id.clone(), account.context("an account")?);
+        }
+    }
+    let mut records = fixture.store.records.iter_mut();
+    let head = records.find(|row| row.namespace == "reactor.head" && row.key == slot);
+    head.unwrap().value.as_mut().unwrap()["bindings"] = json!(accounts);
+    let sound = Arc::new(MemoryStore::resume(fixture.store.clone())?);
+    expect(&open(sound, &[KIND, OTHER])?, other, LATE).await?;
+
+    let store = Watched::new(Arc::new(MemoryStore::resume(fixture.store.clone())?));
+    store.damage("reactor.head", &slot);
+    for _ in 0..3 {
+        let r = open(store.clone(), &[KIND, OTHER])?;
+        r.verify_profile().await?;
+        expect(&r, late, LATE).await?;
+        let error = r.check().await?.passed().unwrap_err().to_string();
+        assert!(error.contains("reactor.head"), "{error}");
+    }
+    let r = open(store, &[KIND, OTHER])?;
+    let (mut place, mut lost) = (Rebuilding::default(), vec![]);
+    while !place.is_done() {
+        let page = r.rebuild_page(&mut place, 2).await?;
+        assert!(page.failed.is_empty(), "{:?}", page.failed);
+        lost.extend(page.lost);
+    }
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert!(lost[0].contains(&other.document_id) && lost[0].contains("from a backup"));
+    Ok(())
 }
 
 /// A document that waits for the rest of an upgrade has no checkpoint. Its head

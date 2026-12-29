@@ -2,6 +2,7 @@
 
 #[path = "../../ph-store/tests/common/closed.rs"]
 mod closed;
+mod damaged;
 mod erasures;
 mod follow;
 mod idle;

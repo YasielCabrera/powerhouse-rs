@@ -4,7 +4,7 @@
 use crate::{Channel, Role, STATE, SyncManager};
 use anyhow::Result;
 use ph_rt::time::Instant;
-use ph_store::StoreError;
+use ph_store::{StoreError, lookup_around};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
@@ -193,9 +193,9 @@ impl SyncManager {
         let mut found = BTreeMap::new();
         for part in keys.chunks(PAGE as usize) {
             let part: Vec<_> = part.iter().map(String::as_str).collect();
-            for entry in store.lookup(STATE, &part).await? {
-                found.insert(entry.key.clone(), Channel::stored(entry)?);
-            }
+            let (states, damaged) = lookup_around(store.as_ref(), STATE, &part).await?;
+            let states = self.sound_states(states, damaged).into_iter();
+            found.extend(states.map(|channel| (channel.storage_key(), channel)));
         }
         let mut channels: Vec<_> = keys.iter().filter_map(|key| found.remove(key)).collect();
         self.recall_polls(&mut channels);

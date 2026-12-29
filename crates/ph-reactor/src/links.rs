@@ -7,6 +7,7 @@ use crate::{
     check::{RELATIONSHIPS, TYPES_LABEL},
     conflict,
     contents::visible,
+    damage::parse,
     execution::Head,
     jobs::now_ms,
     over_limit,
@@ -14,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::{EdgeChange, Link};
-use ph_store::{Commit, Entry};
+use ph_store::{Commit, Damage, Entry, StoreError, lookup_around, scan_around};
 use ph_wire::{DOCUMENT, Fault, Relationship, millis_iso, parse_millis};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -171,6 +172,10 @@ impl Published {
             document,
             links,
         }
+    }
+    /// Read the view of this document. One of another form is damaged.
+    pub fn read(key: &str, revision: u64, value: Value) -> Result<Self, StoreError> {
+        Self::parse(value).map_err(|_| Damage::new(VIEW, key, revision).into())
     }
     pub fn parse(mut value: Value) -> Result<Self> {
         let mut take = |name| value.get_mut(name).map(Value::take).unwrap_or_default();
@@ -334,7 +339,7 @@ impl Reactor {
                 if row.key != slot(key, first + slots.len()) {
                     return Ok(None);
                 }
-                slots.push(serde_json::from_value(row.value)?);
+                slots.push(parse(LINKS, &row.key, row.revision, row.value)?);
             }
         }
         for position in 0..count {
@@ -426,8 +431,8 @@ impl Reactor {
     pub(crate) async fn published(&self, key: &str) -> Result<(u64, Option<Published>)> {
         self.verify_profile().await?;
         let record = self.latest(VIEW, key).await?;
-        let view = record.value.map(Published::parse).transpose()?;
-        Ok((record.revision, view))
+        let read = |value| Published::read(key, record.revision, value);
+        Ok((record.revision, record.value.map(read).transpose()?))
     }
     /// The read view with the links of the document.
     pub(crate) async fn linked_view(&self, key: &str) -> Result<(u64, Option<Document>)> {
@@ -470,7 +475,7 @@ impl Reactor {
         let rows = self.store().lookup(INCOMING, &keys).await?;
         let edges = rows
             .into_iter()
-            .map(|row| Ok(serde_json::from_value::<Incoming>(row.value)?.edge));
+            .map(|row| Ok(parse::<Incoming>(INCOMING, &row.key, row.revision, row.value)?.edge));
         edges.filter_map(Result::transpose).collect()
     }
     /// Refuse the update of a relationship that is not there. Its operation
@@ -511,7 +516,7 @@ impl Reactor {
         let rows = self.prefixed(INCOMING, &prefix).await?;
         let rows = rows
             .into_iter()
-            .map(|row| Ok(serde_json::from_value(row.value)?));
+            .map(|row| Ok(parse(INCOMING, &row.key, row.revision, row.value)?));
         rows.collect()
     }
     /// Whether the source has a relationship of any kind to the target.
@@ -560,6 +565,38 @@ impl Reactor {
         }
     }
 
+    /// These records, and the places of the damaged ones.
+    pub(crate) async fn prefixed_around(
+        &self,
+        namespace: &str,
+        prefix: &str,
+    ) -> Result<(Vec<Entry>, Vec<Damage>)> {
+        let (mut rows, mut damaged, mut after) = (vec![], vec![], None);
+        loop {
+            let store = self.store().as_ref();
+            let page = scan_around(store, namespace, prefix, after.as_deref(), 512).await?;
+            rows.extend(page.entries);
+            damaged.extend(page.damaged);
+            after = page.next;
+            if after.is_none() {
+                return Ok((rows, damaged));
+            }
+        }
+    }
+    /// Delete these records, also the damaged ones.
+    pub(crate) async fn delete_prefixed(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let (rows, damaged) = self.prefixed_around(namespace, prefix).await?;
+        let keys = rows.into_iter().map(|row| row.key);
+        for key in keys.chain(damaged.into_iter().map(|row| row.key)) {
+            batch.delete(namespace, key);
+        }
+        Ok(())
+    }
     /// Add what an append changed to the entries of the previous head.
     pub(crate) fn append_links(
         &self,
@@ -602,7 +639,7 @@ impl Reactor {
             batch.put(TYPES, new_type, json!(name));
         }
         let before = previous.map(|old| old.links).unwrap_or_default();
-        let changed = || ph_store::StoreError::Conflict("the links changed".into());
+        let changed = || StoreError::Conflict("the links changed".into());
         let slots = self.slots(&name, before).await?.ok_or_else(changed)?;
         self.rewrite_links(before, slots, head, links, batch).await
     }
@@ -677,6 +714,84 @@ impl Reactor {
             batch.delete(REPLACED, key);
         }
     }
+    /// The relationships of a document whose head nobody can read. `None` if one
+    /// of their own records is damaged too.
+    async fn links_beside(&self, key: &DocumentKey) -> Result<Option<Vec<Edge>>> {
+        let own = format!("{}:", key.storage_key());
+        let (rows, damaged) = self.prefixed_around(LINKS, &own).await?;
+        let slots = rows
+            .into_iter()
+            .map(|row| serde_json::from_value(row.value));
+        let slots: Result<Vec<Slot>, _> = slots.collect();
+        let slots = slots.ok().filter(|_| damaged.is_empty());
+        Ok(slots.map(|slots| {
+            let changes = last(slots.iter().map(|slot| &slot.link));
+            let edges = changes.into_values().filter_map(EdgeChange::present);
+            edges.cloned().collect()
+        }))
+    }
+    /// Whether this damaged document has children. A relationship that nobody
+    /// can read counts as one.
+    pub(crate) async fn leads(&self, key: &DocumentKey) -> Result<bool> {
+        let links = self.links_beside(key).await?;
+        Ok(links.is_none_or(|links| links.iter().any(|edge| is_child(&edge.relationship_type))))
+    }
+    /// The children of documents whose head or links nobody can read.
+    pub(crate) async fn children_beside(
+        &self,
+        keys: &[DocumentKey],
+    ) -> Result<BTreeMap<DocumentKey, BTreeSet<String>>> {
+        const CHILD: &str = "child";
+        // The other record of a relationship has the target and a hash of the
+        // source in its key, so also a damaged one tells of a child.
+        let (mut found, mut hashes) = (BTreeMap::new(), BTreeMap::new());
+        for key in keys {
+            let links = self.links_beside(key).await?;
+            if links.is_none() {
+                let hash = hash(&json!([key.document_id, CHILD]));
+                hashes.insert((hash, &key.branch), key);
+            }
+            let links = links.into_iter().flatten();
+            let children = links.filter(|edge| edge.relationship_type == CHILD);
+            let children = children.map(|edge| edge.target_id).collect();
+            found.insert(key.clone(), children);
+        }
+        if hashes.is_empty() {
+            return Ok(found);
+        }
+        let mut after = None;
+        loop {
+            let page = self.scan_sound(INCOMING, "", after.as_deref(), 512).await?;
+            let rows = page.entries.into_iter();
+            let rows = rows.filter(|row| !row.value["edge"].is_null());
+            let keys = rows.map(|row| row.key);
+            for name in keys.chain(page.damaged.into_iter().map(|damage| damage.key)) {
+                if let Some((target, hash)) = name.rsplit_once(':')
+                    && let Ok(target) = DocumentKey::from_storage_key(target)
+                    && let Some(source) = hashes.get(&(hash.to_owned(), &target.branch))
+                    && let Some(children) = found.get_mut(*source)
+                {
+                    children.insert(target.document_id);
+                }
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(found);
+            }
+        }
+    }
+    /// Which entries belong to a document whose head nobody can read. `view` is
+    /// what its read view says.
+    pub(crate) async fn found_links(&self, name: &str, view: Linked) -> Result<Linked> {
+        let mut found = Linked { count: 0, ..view };
+        let (rows, damaged) = self.prefixed_around(LINKS, &format!("{name}:")).await?;
+        for row in &rows {
+            let generation = row.value["generation"].as_u64().unwrap_or_default();
+            found.generation = found.generation.max(u32::try_from(generation)?);
+        }
+        found.count = u32::try_from(rows.len() + damaged.len())?;
+        Ok(found)
+    }
     /// Write the entries of a replay together with both of their indexes, even
     /// if the stored ones are damaged. The same commit renews the read view.
     pub(crate) async fn repair_links(
@@ -688,15 +803,18 @@ impl Reactor {
     ) -> Result<()> {
         let name = head.document.key().storage_key();
         let index = links.clone();
-        match self.slots(&name, before).await? {
+        let slots = match self.slots(&name, before).await {
+            Err(error) if crate::damage(&error).is_some() => None,
+            slots => slots?,
+        };
+        match slots {
             Some(slots) => {
                 self.rewrite_links(before, slots, head, links, batch)
                     .await?
             }
             None => {
-                for row in self.prefixed(LINKS, &format!("{name}:")).await? {
-                    batch.delete(LINKS, row.key);
-                }
+                self.delete_prefixed(LINKS, &format!("{name}:"), batch)
+                    .await?;
                 head.links = Linked {
                     count: 0,
                     generation: before.generation + 1,
@@ -759,7 +877,7 @@ impl Reactor {
                     return Ok(None);
                 }
                 for row in page.into_iter().take(after.count as usize - position) {
-                    let row: Slot = serde_json::from_value(row.value)?;
+                    let row: Slot = parse(LINKS, &row.key, row.revision, row.value)?;
                     if row.generation > after.generation {
                         return Ok(None);
                     }
@@ -850,14 +968,14 @@ impl Reactor {
         let mut found = vec![];
         let names: Vec<_> = expected.keys().map(String::as_str).collect();
         for names in names.chunks(256) {
-            let rows = self.store().lookup(INCOMING, names).await?;
+            let (rows, _) = lookup_around(self.store().as_ref(), INCOMING, names).await?;
             let right = rows.iter().filter(|row| expected[&row.key] == row.value);
             if right.count() < names.len() {
                 found.push(RELATIONSHIPS);
                 break;
             }
         }
-        let entry = self.store().get(TYPES, &type_key(document)).await?.value;
+        let entry = self.value_or_null(TYPES, &type_key(document)).await?;
         if entry != Some(json!(document.key().storage_key())) {
             found.push(TYPES_LABEL);
         }
@@ -879,7 +997,7 @@ impl Reactor {
             let owner = DocumentKey::from_storage_key(&format!("{branch}:{id}"))
                 .unwrap_or_else(|_| DocumentKey::new(key, "unknown"));
             let name = owner.storage_key();
-            let head = self.store().get(HEAD, &name).await?.value;
+            let head = self.value_or_null(HEAD, &name).await?;
             let head = head.map(serde_json::from_value::<Head>);
             let right = match head {
                 Some(Ok(head)) => type_key(&head.document) == key && *value == json!(name),
@@ -897,7 +1015,7 @@ impl Reactor {
         };
         if source.as_ref().is_none_or(|known| known.key != owner) {
             let name = owner.storage_key();
-            let head = self.store().get(HEAD, &name).await?.value;
+            let head = self.value_or_null(HEAD, &name).await?;
             let rows = match head.map(serde_json::from_value::<Head>) {
                 Some(Ok(head)) => {
                     let slots = self.readable(self.slots(&name, head.links).await).await?;
@@ -990,9 +1108,11 @@ impl Reactor {
             let mut converted = 0;
             let mut after: Option<String> = None;
             loop {
-                let page = self.store().scan(HEAD, "", after.as_deref(), 64).await?;
-                let Some(last) = page.last() else { break };
-                let next = last.key.clone();
+                let page = self.scan_sound(HEAD, "", after.as_deref(), 64).await?;
+                let (next, page) = (page.next, page.entries);
+                if page.is_empty() && next.is_none() {
+                    break;
+                }
                 if converted == 0 {
                     tracing::info!("preparing the stored documents for this version");
                 }
@@ -1001,7 +1121,10 @@ impl Reactor {
                     Err(e) if conflict(&e) => continue,
                     result => result?,
                 }
-                after = Some(next);
+                after = next;
+                if after.is_none() {
+                    break;
+                }
             }
             if converted == 0 {
                 // The first write creates the record together with its own.

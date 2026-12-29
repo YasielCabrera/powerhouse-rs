@@ -591,17 +591,16 @@ impl Service {
         rows: u32,
     ) -> Result<Page> {
         let store = self.reactor.store();
-        let page = store.scan(CLEANUP, "", after.as_deref(), rows).await?;
-        let mut result = Page::of(&page, rows);
-        for record in page {
-            let expiry = parse_millis(record.value.as_str().context("invalid S3 cleanup")?)?;
+        let (page, mut result) = self.sound::<String>(CLEANUP, after, rows).await?;
+        for (record, expiry) in page {
+            let expiry = parse_millis(&expiry)?;
             let due = expiry.saturating_add(60_000);
             if now < due {
                 result.soonest = earlier(result.soonest, Some(due));
                 continue;
             }
             let id = &record.key;
-            if store.get(RESERVATION, id).await?.value.is_some() {
+            if !self.still_open(&[id]).await?.is_empty() {
                 result.soonest = Some(now);
                 continue;
             }

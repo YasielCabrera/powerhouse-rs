@@ -23,6 +23,7 @@ mod copies;
 pub use compaction::{Compacting, Compaction, Pruning, Sweep};
 pub use copies::{GroupHome, GroupPage, GroupPlace, group_elsewhere};
 pub use maintenance::{Rebuilding, Rebuilt};
+mod damage;
 mod deletion;
 pub use client::{
     ActionCandidate, ActionEvaluations, Evaluation, UndoRedoAvailability, WriteTargetDescription,
@@ -76,6 +77,7 @@ mod reads;
 mod receipts;
 mod recovery;
 mod refusal;
+pub use damage::{damage, explained};
 pub use readonly::{ReadOnlyCount, ReadOnlyModel};
 pub use refusal::is_outage;
 mod taken;
@@ -355,6 +357,7 @@ struct Inner {
     upgrading: tokio::sync::Mutex<()>,
     /// One at a time decides again about the documents of changed groups.
     refreshing: tokio::sync::Mutex<()>,
+    reported: Arc<damage::Reported>,
     refresh_waits: AtomicBool,
     refresh_retries: AtomicBool,
     /// How long the upgrades of this start waited for the store.
@@ -470,6 +473,7 @@ impl Builder {
                 records_checked: AtomicBool::new(false),
                 upgrading: Default::default(),
                 refreshing: Default::default(),
+                reported: Default::default(),
                 refresh_waits: AtomicBool::new(false),
                 refresh_retries: AtomicBool::new(false),
                 upgrade_waits: AtomicU32::new(0),
@@ -684,7 +688,10 @@ impl Reactor {
     }
     async fn record<T: DeserializeOwned>(&self, ns: &str, key: &str) -> Result<(u64, Option<T>)> {
         let r = self.store().get(ns, key).await?;
-        Ok((r.revision, r.value.map(serde_json::from_value).transpose()?))
+        let value = r
+            .value
+            .map(|value| damage::parse(ns, key, r.revision, value));
+        Ok((r.revision, value.transpose()?))
     }
 }
 

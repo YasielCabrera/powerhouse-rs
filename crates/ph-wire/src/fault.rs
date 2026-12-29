@@ -47,6 +47,8 @@ faults! {
     MODEL_UNAVAILABLE = "ModelUnavailable",
     PEER_PROTOCOL_UNSUPPORTED = "PEER_PROTOCOL_UNSUPPORTED",
     PURGE_BUSY = "PurgeBusyError",
+    // The store works, but it cannot read a record. Only an operator can help.
+    RECORD_DAMAGED = "RECORD_DAMAGED",
     REACTOR_BUSY = "ReactorBusyError",
     REDUCER = "ReducerError",
     RELATIONSHIP_NOT_FOUND = "RelationshipNotFoundError",

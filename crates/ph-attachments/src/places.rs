@@ -168,10 +168,8 @@ impl Service {
     ) -> Result<Page> {
         let store = self.reactor.store();
         let rows = rows.min(DELETIONS);
-        let page = store.scan(LEAVING, "", after.as_deref(), rows).await?;
-        let mut result = Page::of(&page, rows);
-        for row in page {
-            let Leaving { until } = serde_json::from_value(row.value)?;
+        let (page, mut result) = self.sound(LEAVING, after, rows).await?;
+        for (row, Leaving { until }) in page {
             if until > now {
                 result.soonest = crate::duty::earlier(result.soonest, Some(until));
                 continue;

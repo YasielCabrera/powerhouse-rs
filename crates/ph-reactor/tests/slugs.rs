@@ -1,9 +1,10 @@
 //! Two peers can give one slug to two documents before they know of each other.
+use crate::watched::Watched;
 use anyhow::Result;
-use ph_reactor::{Action, Admission, Creation, DocumentKey, Plan, Reactor};
+use ph_reactor::{Action, Admission, Creation, DocumentKey, MemoryStore, Plan, Reactor};
 use ph_wire::Fault;
 use serde_json::json;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const SLUG: &str = "plan";
 
@@ -185,6 +186,45 @@ async fn an_id_that_is_also_a_slug_is_ambiguous() -> Result<()> {
         delete(&here, &document).await?;
         send(&here, &document, &r).await?;
         assert_eq!(r.resolve(&document).await?, other);
+    }
+    Ok(())
+}
+
+/// Without the holder nobody can compare the claims, so its rebuild does it. If
+/// the entry of the slug is damaged, all documents have to tell.
+#[tokio::test]
+async fn a_rebuild_gives_a_slug_to_its_last_claim() -> Result<()> {
+    let (first, second) = (reactor()?, reactor()?);
+    let early = create(&first, SLUG).await?;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let late = create(&second, SLUG).await?;
+    // One of them holds the slug when the damage comes, and then a peer sends
+    // the other one.
+    for (holder, from, other, to) in [
+        (&early, &first, &late, &second),
+        (&late, &second, &early, &first),
+    ] {
+        for whole in [false, true] {
+            let store = Watched::new(Arc::new(MemoryStore::default()));
+            let r = Reactor::builder(ph_examples::registry()?).store(store.clone());
+            let r = r.build()?;
+            send(from, holder, &r).await?;
+            if whole {
+                store.damage("reactor.slug", &DocumentKey::main(SLUG).storage_key());
+            } else {
+                store.damage("reactor.head", &holder.storage_key());
+            }
+            send(to, other, &r).await?;
+            if whole {
+                let error = named(&r, SLUG).await.unwrap_err();
+                assert!(ph_reactor::damage(&error).is_some(), "{error:#}");
+                r.rebuild_all().await?;
+            } else {
+                r.rebuild(holder).await?;
+            }
+            assert_eq!(named(&r, SLUG).await?, late.document_id);
+            r.check().await?.passed()?;
+        }
     }
     Ok(())
 }

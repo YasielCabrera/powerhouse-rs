@@ -215,11 +215,20 @@ impl Kind for Rebuild {
         let began = ph_rt::time::Instant::now();
         let mut place: Rebuilding = read(&work.place)?;
         let mut total = work.report["rebuilt"].as_u64().unwrap_or(0);
+        let mut failed: Vec<String> = read(&work.report["failed"])?;
+        let mut lost: Vec<String> = read(&work.report["lost"])?;
+        let mut more = work.report["more"].as_u64().unwrap_or(0);
         while !place.is_done() {
             // A document can be large, and a page is in the memory as a whole.
             let documents = u32::try_from(budget.batch(8)).context("a page")?;
             let page = self.reactor.rebuild_page(&mut place, documents).await?;
             total += page.rebuilt as u64;
+            failed.extend(page.failed);
+            more += failed.len().saturating_sub(Check::ONLINE) as u64;
+            failed.truncate(Check::ONLINE);
+            page.lost.iter().for_each(|lost| tracing::warn!("{lost}"));
+            lost.extend(page.lost);
+            lost.truncate(Check::ONLINE);
             for _ in 0..page.rebuilt {
                 budget.item();
             }
@@ -229,6 +238,13 @@ impl Kind for Rebuild {
             }
         }
         work.report = json!({"rebuilt": total});
+        if !failed.is_empty() {
+            work.report["failed"] = json!(failed);
+            work.report["more"] = json!(more);
+        }
+        if !lost.is_empty() {
+            work.report["lost"] = json!(lost);
+        }
         work.documents = total;
         work.place = json!(place);
         Ok(if place.is_done() {

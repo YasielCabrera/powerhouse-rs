@@ -8,7 +8,8 @@ use ph_reactor::{
 use ph_store::{Commit, Snapshot};
 use ph_system_models::document_drive;
 use ph_wire::{
-    AUTH, Coordinates, DOCUMENT, GLOBAL, Operation, Row, millis_iso, parse_millis, timestamp,
+    AUTH, Coordinates, DOCUMENT, GLOBAL, Operation, Relationship, Row, millis_iso, parse_millis,
+    timestamp,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -198,6 +199,7 @@ async fn a_lost_or_unreadable_operation_is_named() -> Result<()> {
     for (damage, place) in [
         (&store.lost, at(&first, GLOBAL, 1)),
         (&store.unreadable, (first.clone(), None)),
+        (&store.cut_event, (first.clone(), None)),
     ] {
         damage.store(row, SeqCst);
         let check = r.check().await?;
@@ -561,5 +563,197 @@ async fn a_time_with_an_offset_stays_readable_and_is_named() -> Result<()> {
     r.rebuild_all().await?;
     // The present version multiplies by 4 and adds 1, three times.
     assert_eq!(r.local().require(&keys[0]).await?.state[GLOBAL]["n"], 21);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_head_is_named_and_a_rebuild_repairs_it() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open_on(store.clone(), 31)?;
+    let mut clock = Clock::new()?;
+    let first = folds(&r, &mut clock, 3).await?;
+    let second = folds(&r, &mut clock, 3).await?;
+    let slot = first.storage_key();
+    let head = store.get("reactor.head", &slot).await?.value;
+    for namespace in ["reactor.view", "reactor.card", "reactor.access"] {
+        store.damage(namespace, &slot);
+    }
+    store.damage("reactor.head", &slot);
+    store.damage("identity.credentials", "a secret");
+    store.damage("reactor.job", "a job");
+
+    let check = r.check().await?;
+    let named: Vec<_> = check.problems.iter().map(|p| &p.document).collect();
+    assert!(!named.is_empty() && named.iter().all(|key| **key == first));
+    assert_eq!(check.documents, 2);
+    let error = check.passed().unwrap_err().to_string();
+    assert!(error.contains("reactor.head"), "{error}");
+    assert!(!error.contains("a secret"), "{error}");
+    assert!(!error.contains(&second.document_id), "{error}");
+
+    // The document is not a new one, and nobody can erase it like this.
+    let edit = send(&r, &first, vec![clock.fold(1)?]).await;
+    assert!(edit.is_err());
+    assert!(
+        store
+            .damaged
+            .lock()
+            .unwrap()
+            .contains(&("reactor.head".into(), slot.clone()))
+    );
+    send(&r, &second, vec![clock.fold(1)?]).await?;
+
+    store
+        .damaged
+        .lock()
+        .unwrap()
+        .retain(|(space, _)| space.starts_with("reactor."));
+    store
+        .damaged
+        .lock()
+        .unwrap()
+        .remove(&("reactor.job".into(), "a job".into()));
+    let done = r.rebuild_all().await?;
+    assert_eq!(done, 2);
+    assert_eq!(store.get("reactor.head", &slot).await?.value, head);
+    assert_sound(&r.check().await?);
+    send(&r, &first, vec![clock.fold(1)?]).await
+}
+
+/// The operations tell everything that these say too.
+#[tokio::test]
+async fn damaged_links_do_not_end_the_check_and_a_rebuild_repairs_them() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open_on(store.clone(), 31)?;
+    let mut clock = Clock::new()?;
+    let (first, second) = (create(&r, KIND).await?, create(&r, KIND).await?);
+    let link = Relationship::new(&first, &second.document_id, "child");
+    let link = clock.stamp(link.action("ADD_RELATIONSHIP"))?;
+    send(&r, &first, vec![link]).await?;
+    let linked = json!(r.local().unrestricted().require(&first).await?);
+    assert_ne!(linked["relationships"], json!([]));
+
+    for namespace in ["reactor.link", "reactor.link-incoming", "reactor.type"] {
+        let rows = store.scan(namespace, "", None, 10).await?;
+        store.damage(namespace, &rows.first().context(namespace)?.key);
+        let error = r.check().await?.passed().unwrap_err().to_string();
+        let named = format!("a record in {namespace} is damaged");
+        assert!(error.contains(&named), "{error}");
+        assert_eq!(r.rebuild_all().await?, 2, "{namespace}");
+        assert!(store.damaged.lock().unwrap().is_empty(), "{namespace}");
+        assert_sound(&r.check().await?);
+        let now = r.local().unrestricted().require(&first).await?;
+        assert_eq!(json!(now), linked);
+    }
+    Ok(())
+}
+
+/// The entry of a file also says which drives have it.
+#[tokio::test]
+async fn a_repaired_entry_of_a_file_keeps_its_drives() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open_on(store.clone(), 31)?;
+    let mut clock = Clock::new()?;
+    let drive = create(&r, document_drive::ID).await?;
+    let file = folds(&r, &mut clock, 1).await?;
+    let link = Relationship::new(&drive, &file.document_id, "child");
+    let link = link.metadata(ph_drive::metadata(KIND, None));
+    let link = clock.stamp(link.action("ADD_RELATIONSHIP"))?;
+    send(&r, &drive, vec![link]).await?;
+    let node = json!({"id":file.document_id,"name":"File","documentType":KIND});
+    let node = clock.stamp(Action::new("ADD_FILE", node))?;
+    send(&r, &drive, vec![node]).await?;
+    let slot = file.storage_key();
+    let card = store.get("reactor.card", &slot).await?.value;
+    let drives = card.context("no entry")?["drives"].clone();
+    assert_eq!(drives, json!([drive.storage_key()]));
+
+    store.damage("reactor.card", &slot);
+    let name = Action::new("SET_NAME", json!({"name":"New name"}));
+    let name = clock.stamp(name)?;
+    send(&r, &file, vec![name]).await?;
+    assert_sound(&r.check().await?);
+    let now = store.get("reactor.card", &slot).await?.value;
+    assert_eq!(now.context("no entry")?["drives"], drives);
+
+    let folders = create(&r, ph_drive::DRIVE).await?;
+    let folder = json!({"folderId":"a","name":"A"});
+    let folder = clock.stamp(Action::scoped(DOCUMENT, "ADD_FOLDER", folder))?;
+    send(&r, &folders, vec![folder]).await?;
+    for namespace in [
+        "reactor.drive-node",
+        "reactor.drive-name",
+        "reactor.drive-order",
+    ] {
+        let rows = store.scan(namespace, "", None, 10).await?;
+        store.damage(namespace, &rows.first().context(namespace)?.key);
+        r.rebuild_all().await?;
+        assert!(store.damaged.lock().unwrap().is_empty(), "{namespace}");
+        assert_sound(&r.check().await?);
+    }
+    Ok(())
+}
+
+/// One that nobody can rebuild does not hide behind the others, nor they behind
+/// it.
+#[tokio::test]
+async fn a_rebuild_goes_on_after_a_document_that_it_cannot_repair() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open_on(store.clone(), 31)?;
+    let mut clock = Clock::new()?;
+    let mut keys = vec![];
+    for _ in 0..3 {
+        keys.push(folds(&r, &mut clock, 1).await?);
+    }
+    keys.sort_by_key(DocumentKey::storage_key);
+    // The first one has no operations, and only the others can be repaired.
+    let lost = DocumentKey::new("!", "main");
+    let mut batch = Commit::default();
+    batch.put("reactor.head", lost.storage_key(), json!({}));
+    store.commit(batch).await?;
+    for key in keys.iter().chain([&lost]) {
+        store.damage("reactor.head", &key.storage_key());
+    }
+    let error = r.rebuild_all().await.unwrap_err().to_string();
+    assert_eq!(
+        error.matches("operations are missing").count(),
+        1,
+        "{error}"
+    );
+    let left: Vec<_> = store.damaged.lock().unwrap().iter().cloned().collect();
+    assert_eq!(left, [("reactor.head".to_owned(), lost.storage_key())]);
+    Ok(())
+}
+
+/// Nobody can wait for an operator here, and the operations tell everything.
+#[tokio::test]
+async fn a_write_repairs_the_damaged_pages_of_its_document() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open_on(store.clone(), 31)?;
+    let mut clock = Clock::new()?;
+    let first = folds(&r, &mut clock, 3).await?;
+    let slot = first.storage_key();
+    for namespace in ["reactor.view", "reactor.card"] {
+        store.damage(namespace, &slot);
+        send(&r, &first, vec![clock.fold(1)?]).await?;
+        assert!(store.damaged.lock().unwrap().is_empty(), "{namespace}");
+        assert_sound(&r.check().await?);
+    }
+    Ok(())
+}
+
+/// Then nothing tells what the document was.
+#[tokio::test]
+async fn a_damaged_head_without_operations_is_no_new_document() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open_on(store.clone(), 31)?;
+    let key = DocumentKey::new("empty", "main");
+    let mut batch = Commit::default();
+    batch.put("reactor.head", key.storage_key(), json!({}));
+    store.commit(batch).await?;
+    store.damage("reactor.head", &key.storage_key());
+    let error = r.rebuild(&key).await.unwrap_err().to_string();
+    assert!(error.contains("operations are missing"), "{error}");
+    assert!(!store.damaged.lock().unwrap().is_empty());
     Ok(())
 }

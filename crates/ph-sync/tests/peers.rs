@@ -867,11 +867,11 @@ async fn refused_calls_tell_a_peer_that_access_is_missing() -> Result<()> {
         read: bool,
     }
     impl ph_sync::Access for Only {
-        fn read(&self, _: &Subject, _: &str) -> bool {
-            self.read
+        fn read(&self, _: &Subject, _: &str) -> Result<bool> {
+            Ok(self.read)
         }
-        fn write(&self, _: &Subject, _: &str, _: &str) -> bool {
-            false
+        fn write(&self, _: &Subject, _: &str, _: &str) -> Result<bool> {
+            Ok(false)
         }
     }
     let (host, _) = app()?;
@@ -920,11 +920,11 @@ async fn refused_calls_tell_a_peer_that_access_is_missing() -> Result<()> {
 async fn tightened_access_reports_a_waiting_document_and_keeps_it() -> Result<()> {
     struct Closed;
     impl ph_sync::Access for Closed {
-        fn read(&self, _: &Subject, _: &str) -> bool {
-            true
+        fn read(&self, _: &Subject, _: &str) -> Result<bool> {
+            Ok(true)
         }
-        fn write(&self, _: &Subject, _: &str, _: &str) -> bool {
-            false
+        fn write(&self, _: &Subject, _: &str, _: &str) -> Result<bool> {
+            Ok(false)
         }
     }
     let (host, _) = app()?;

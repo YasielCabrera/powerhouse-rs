@@ -2,7 +2,9 @@ use crate::common;
 use crate::groups::{self, Watched};
 use crate::migration;
 use crate::places;
-use ph_store::{Commit, Result, Store, StoreError, sql::Backend};
+use ph_store::{
+    Append, Commit, Result, Store, StoreError, Stream, lookup_around, scan_around, sql::Backend,
+};
 use ph_store_sqlite::SqliteStore;
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
@@ -369,5 +371,88 @@ async fn all_kinds_of_work_end_with_many_connections_and_with_one() -> anyhow::R
     tokio::try_join!(work(&many), work(&one))?;
     many.close().await;
     one.close().await;
+    Ok(())
+}
+
+/// The store works, and nobody waits for a record that no later read can have.
+#[tokio::test]
+async fn a_damaged_record_has_a_name_and_hides_no_other() -> Result<()> {
+    let store = SqliteStore::memory().await?;
+    // The text of a document name in a storage key is Base64.
+    let head = |n: usize| ["main:YQ", "main:Yg", "main:Yw", "main:ZA"][n];
+    let mut batch = Commit::default();
+    for n in 0..4 {
+        batch.put("reactor.head", head(n), json!({"n": n}));
+    }
+    let stream = Stream {
+        document_id: "a".into(),
+        branch: "main".into(),
+        scope: "global".into(),
+    };
+    batch.append(Append {
+        stream,
+        index: 0,
+        operation_id: "first".into(),
+        payload: json!({}),
+        source_peer: None,
+    });
+    store.commit(batch).await?;
+    for cut in [
+        "UPDATE ph_store_kv SET payload='{\"n\":' WHERE entry_key IN ('main:Yg','main:ZA')",
+        "UPDATE ph_store_events SET payload=''",
+    ] {
+        sqlx::query(cut).execute(store.pool()).await.unwrap();
+    }
+
+    let error = store.get("reactor.head", head(1)).await.unwrap_err();
+    assert!(!error.is_temporary() && !error.is_conflict());
+    let text = error.to_string();
+    assert!(
+        text.contains("reactor.head") && text.contains("document b"),
+        "{text}"
+    );
+    let StoreError::Damaged(damage) = error else {
+        panic!("{error}")
+    };
+    assert_eq!((&*damage.key, damage.revision), (head(1), 1));
+    // The key can be a secret, and then only the namespace is in the text.
+    let secret = ph_store::Damage::new("identity.credentials", "secret", 1);
+    assert!(!format!("{secret} {secret:?}").contains("secret"));
+
+    for size in [1, 2, 3, 10] {
+        let (mut sound, mut damaged, mut after) = (vec![], vec![], None);
+        loop {
+            let page = scan_around(&store, "reactor.head", "", after.as_deref(), size).await?;
+            sound.extend(page.entries.into_iter().map(|row| row.key));
+            damaged.extend(page.damaged.into_iter().map(|row| row.key));
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(sound, [head(0), head(2)], "{size}");
+        assert_eq!(damaged, [head(1), head(3)], "{size}");
+    }
+    let keys = [head(3), head(2), head(1)];
+    let (sound, damaged) = lookup_around(&store, "reactor.head", &keys).await?;
+    assert_eq!((sound.len(), damaged.len()), (1, 2));
+
+    let error = store.feed(0, 10).await.unwrap_err();
+    let StoreError::Damaged(damage) = error else {
+        panic!("{error}")
+    };
+    assert_eq!(damage.document().as_deref(), Some("a"));
+    assert_eq!(damage.position(), Some(1));
+    // A copy must not lack something without a word.
+    assert!(matches!(store.export().await, Err(StoreError::Damaged(_))));
+
+    // Its revision is enough to write it again.
+    let mut batch = Commit::default();
+    batch
+        .guard("reactor.head", head(1), 1)
+        .put("reactor.head", head(1), json!({}));
+    store.commit(batch).await?;
+    assert_eq!(store.get("reactor.head", head(1)).await?.revision, 2);
+    store.close().await;
     Ok(())
 }

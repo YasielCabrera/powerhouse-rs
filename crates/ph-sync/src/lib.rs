@@ -38,6 +38,7 @@ use ph_reactor::{Reactor, Subject};
 use ph_rt::{duty::CancellationToken, time::Duration};
 use ph_store::transfer::Line;
 use ph_store::{Commit, StoreError};
+use ph_wire::Fault;
 pub use ph_wire::{Envelope, EnvelopeType, Filter, Manifest, Page, Poll, Row, Touch, Touched};
 pub use requester::{Exchange, Remote, Transport};
 pub use responder::LocalPeer;
@@ -70,9 +71,11 @@ pub struct AccessVersion {
 }
 
 /// Host ACLs are independent of document policy and signature verification.
+/// `false` is final for a peer. An error says that nobody can decide now, so
+/// the peer has to ask again.
 pub trait Access: Send + Sync {
-    fn read(&self, actor: &Subject, id: &str) -> bool;
-    fn write(&self, actor: &Subject, id: &str, operation: &str) -> bool;
+    fn read(&self, actor: &Subject, id: &str) -> Result<bool>;
+    fn write(&self, actor: &Subject, id: &str, operation: &str) -> Result<bool>;
     /// Moves with each change that can affect `read`. A channel uses it to skip
     /// the checks of documents that nothing changed. Without one, every poll
     /// checks every document.
@@ -90,7 +93,7 @@ pub trait Access: Send + Sync {
     fn changed(&self, since: AccessVersion, _has: &dyn Fn(&str) -> bool) -> bool {
         self.versions() != Some(since)
     }
-    fn can_link(&self, actor: &Subject, id: &str, inherits: bool) -> bool {
+    fn can_link(&self, actor: &Subject, id: &str, inherits: bool) -> Result<bool> {
         if inherits {
             self.write(actor, id, "ADD_RELATIONSHIP")
         } else {
@@ -102,25 +105,57 @@ pub trait Access: Send + Sync {
         actor: &Subject,
         key: &ph_wire::DocumentKey,
         action: &ph_wire::Action,
-    ) -> bool {
+    ) -> Result<bool> {
         let target = action.write_key(key);
-        self.write(actor, &key.document_id, &action.kind)
-            && (target == *key || self.write(actor, &target.document_id, &action.kind))
-            && action
-                .link_target()
-                .is_none_or(|(id, inherits)| self.can_link(actor, id, inherits))
+        if !self.write(actor, &key.document_id, &action.kind)?
+            || target != *key && !self.write(actor, &target.document_id, &action.kind)?
+        {
+            return Ok(false);
+        }
+        match action.link_target() {
+            Some((id, inherits)) => self.can_link(actor, id, inherits),
+            None => Ok(true),
+        }
     }
+}
+/// A damaged record above a document, so nothing goes on before its repair. The
+/// peer gets the same answer as for an outage, and keeps what it has.
+#[derive(Debug)]
+pub(crate) struct Unrepaired(String);
+impl std::fmt::Display for Unrepaired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unrepaired {}
+impl Unrepaired {
+    fn error(what: impl ToString) -> anyhow::Error {
+        let busy = Fault::SERVER_BUSY.because(
+            "This drive waits for the repair of a damaged record. The operator can find it with `ph-rs doctor`. Try again later.",
+        );
+        anyhow::Error::new(Self(what.to_string())).context(busy)
+    }
+}
+/// Nobody can decide now about a document.
+pub(crate) fn undecided(error: anyhow::Error) -> anyhow::Error {
+    if let Some(damage) = ph_reactor::damage(&error) {
+        return Unrepaired::error(damage);
+    }
+    error.context(
+        Fault::SERVER_BUSY
+            .because("The server cannot decide about a document at this moment. Try again later."),
+    )
 }
 struct Open;
 impl Access for Open {
     fn version(&self) -> Option<u64> {
         Some(0)
     }
-    fn read(&self, _: &Subject, _: &str) -> bool {
-        true
+    fn read(&self, _: &Subject, _: &str) -> Result<bool> {
+        Ok(true)
     }
-    fn write(&self, _: &Subject, _: &str, _: &str) -> bool {
-        true
+    fn write(&self, _: &Subject, _: &str, _: &str) -> Result<bool> {
+        Ok(true)
     }
 }
 
@@ -160,6 +195,8 @@ pub struct SyncManager {
     timers: unchecked::Timers,
     max_waiting: usize,
     crowds: quarantine::Crowds,
+    /// The documents with an operation that nobody can read, by its position.
+    unreadable: Arc<std::sync::Mutex<BTreeMap<u64, String>>>,
 }
 /// A 50 MiB request, the default limit of a server, holds fewer operations.
 pub const MAX_PUSH_OPERATIONS: usize = 100_000;
@@ -213,6 +250,7 @@ impl SyncManager {
             timers: Default::default(),
             max_waiting: quarantine::MAX_WAITING,
             crowds: Default::default(),
+            unreadable: Default::default(),
         }
     }
     /// The most operations that one received page can hold.
@@ -279,11 +317,20 @@ impl SyncManager {
         let shared = store.shared().is_some();
         let basis = self.manifest_basis()?;
         loop {
-            let record = store.get(GROUP, GROUP).await?;
-            let known = record.value.map(serde_json::from_value::<Announced>);
+            // The sequence is the time of the start, so a lost one is no
+            // problem. The peers only negotiate again.
+            let (revision, known) = match store.get(GROUP, GROUP).await {
+                Err(StoreError::Damaged(damage)) => {
+                    tracing::warn!("{damage}, so the peers get a new one");
+                    (damage.revision, None)
+                }
+                record => record.map(|record| (record.revision, record.value))?,
+            };
+            // One of another form is lost too.
+            let known = known.and_then(|known| serde_json::from_value::<Announced>(known).ok());
             let own = &*self.manifest;
             let mut next = own.clone();
-            if let Some(known) = known.transpose()? {
+            if let Some(known) = known {
                 next.sequence = known.manifest.sequence;
                 next.refresh();
                 if next == known.manifest && (shared || known.basis.as_ref() == Some(&basis)) {
@@ -298,11 +345,9 @@ impl SyncManager {
                 basis: Some(basis.clone()),
             };
             let mut batch = Commit::default();
-            batch.guard(GROUP, GROUP, record.revision).put(
-                GROUP,
-                GROUP,
-                serde_json::json!(announced),
-            );
+            batch
+                .guard(GROUP, GROUP, revision)
+                .put(GROUP, GROUP, serde_json::json!(announced));
             match store.commit(batch).await {
                 Err(error) if error.is_conflict() => {}
                 stored => {
@@ -354,7 +399,13 @@ impl SyncManager {
     /// begins again with what that one stored. A TypeScript client gives up
     /// the operations of a request with an error.
     async fn raced(&self, error: &anyhow::Error, tries: &mut u32) -> bool {
-        if !self.lost_race(error) || *tries >= 32 {
+        if self.is_new_damage(error) {
+            return true;
+        }
+        // A commit can change who may use a document, also without other servers.
+        let changing = Fault::SERVER_BUSY.caused(error)
+            && error.downcast_ref().is_some_and(StoreError::is_conflict);
+        if !(changing || self.lost_race(error)) || *tries >= 32 {
             return false;
         }
         *tries += 1;
