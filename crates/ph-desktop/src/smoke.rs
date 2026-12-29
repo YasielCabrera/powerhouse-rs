@@ -476,6 +476,10 @@ impl Still {
             .map(|path| Arc::new(Dropped(path)) as _)
             .collect();
     }
+    /// A window that nobody sees draws its next frame only after this.
+    pub fn draw_hidden(ctx: &Context) {
+        ctx.send_viewport_cmd(ViewportCommand::RequestPaintWhileHidden);
+    }
     /// Call this at the end of each frame.
     pub fn step(&mut self, ctx: &Context) {
         self.frames += 1;

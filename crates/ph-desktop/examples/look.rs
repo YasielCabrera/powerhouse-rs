@@ -89,6 +89,7 @@ fn main() -> Result<()> {
     }
     let desktop = Desktop::new(config)
         .window_size(options.size[0], options.size[1])
+        .hidden()
         .open(options.open);
     if options.screen == "window" {
         return desktop
@@ -182,6 +183,9 @@ impl eframe::App for Screen {
         let frame = Frame::new().fill(fill);
         CentralPanel::default().frame(frame).show(ui, self.draw);
         self.still.step(ui.ctx());
+    }
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        Still::draw_hidden(ctx);
     }
     fn raw_input_hook(&mut self, _: &Context, raw: &mut RawInput) {
         self.still.inject(raw);

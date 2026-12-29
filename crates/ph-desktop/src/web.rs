@@ -57,6 +57,16 @@ pub(crate) fn linux_options(
     Ok(native)
 }
 
+/// Do not take the keyboard from the app that the person uses.
+#[cfg(all(feature = "webview", target_os = "macos"))]
+pub(crate) fn in_background() -> eframe::EventLoopBuilderHook {
+    use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS as _};
+    Box::new(|builder| {
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false);
+    })
+}
 #[cfg(all(feature = "webview", target_os = "linux"))]
 fn x11() -> bool {
     std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())

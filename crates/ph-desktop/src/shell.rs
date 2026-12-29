@@ -758,6 +758,11 @@ impl eframe::App for Shell {
             still.step(&ctx);
         }
     }
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.still.is_some() {
+            Still::draw_hidden(ctx);
+        }
+    }
     fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut RawInput) {
         if let Some(test) = &mut self.smoke {
             test.inject(raw);
