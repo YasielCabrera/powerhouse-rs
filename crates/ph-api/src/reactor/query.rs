@@ -61,7 +61,10 @@ pub(crate) async fn resolve(
                 .map(|edge| edge.target_id)
                 .filter(|id| seen.insert(id.clone()))
                 .collect();
-            Ok(json!({"document":gql_document(&doc),"childIds":child_ids}))
+            Ok(object([
+                ("document", gql_document(doc)),
+                ("childIds", child_ids.into()),
+            ]))
         }
         "findDocuments" => {
             let mut filter = search(args)?;
@@ -85,14 +88,13 @@ pub(crate) async fn resolve(
                         (true, Paging::of(&size)?.range.len())
                     }
                 };
-                let page = ctx.find_in_objects(&filter, cursor, limit).await?;
-                let items: Vec<_> = page.0.iter().map(gql_document).collect();
-                return Ok(json!({"items":items,"hasNextPage":page.1.is_some(),
-                    "hasPreviousPage":previous,"cursor":page.1}));
+                let (docs, next) = ctx.find_in_objects(&filter, cursor, limit).await?;
+                let items = docs.into_iter().map(gql_document).collect();
+                return Ok(page(items, previous, next));
             }
             let paging = Paging::of(paging)?;
             let (docs, next) = ctx.find_page(&filter, paging.range.clone()).await?;
-            Ok(paging.answer(docs.iter().map(gql_document).collect(), next))
+            Ok(paging.answer(docs.into_iter().map(gql_document).collect(), next))
         }
         "documentOutgoingRelationships"
         | "documentIncomingRelationships"
@@ -117,7 +119,7 @@ pub(crate) async fn resolve(
             }
             let page = ctx.related_page(&key, incoming, kind, scopes.as_deref(), range);
             let (docs, next) = page.await?;
-            Ok(paging.answer(docs.iter().map(gql_document).collect(), next))
+            Ok(paging.answer(docs.into_iter().map(gql_document).collect(), next))
         }
         "jobStatus" => {
             let id = id(args, &["jobId"])?;

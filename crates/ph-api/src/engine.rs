@@ -1382,7 +1382,8 @@ fn field(
             let graph = &owner.graph;
             let answer = ctx.data_opt::<Answer>();
             let item = if owner.custom {
-                let result = async {
+                // An answer has many fields without this part, and it is large.
+                let result = Box::pin(async {
                     let Resolved { parent, name, .. } = &*resolved;
                     let (session, request) = context(&ctx, &resolved, &catalog, owner)?;
                     let mutation = request.operation == OperationKind::Mutation;
@@ -1436,7 +1437,7 @@ fn field(
                         source,
                         path: vec![],
                     })
-                }
+                })
                 .await;
                 match result {
                     Ok(item) => item,

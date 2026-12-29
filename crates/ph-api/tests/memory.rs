@@ -97,5 +97,20 @@ async fn a_small_edit_of_a_large_document_makes_few_copies() -> Result<()> {
     }
     let peak = MOST.load(Relaxed) / SIZE;
     assert!(peak <= 24, "the peak of a batch is {peak} times the size");
+
+    // A list moves its documents into the answer. The name of the large one is
+    // small, and the server reads all of it: its text and its values.
+    let list = "{findDocuments(search:{type:\"lab/sprint\"}){items{id name}}}";
+    let read = async || {
+        let answer = api.execute("", Identity::default(), Request::new(list));
+        let answer = answer.await?;
+        ensure!(answer.errors.is_empty(), "{:?}", answer.errors);
+        Ok(())
+    };
+    read().await?;
+    let before = ALL.load(Relaxed);
+    read().await?;
+    let copies = (ALL.load(Relaxed) - before) * 10 / SIZE;
+    assert!(copies <= 30, "a list reserves {copies} tenths of the size");
     Ok(())
 }

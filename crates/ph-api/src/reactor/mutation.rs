@@ -110,7 +110,7 @@ pub(super) async fn resolve(
                 }
             })?;
             let written = ctx.require_bare(&handle.key).await;
-            Ok(gql_document(&written.map_err(lost)?))
+            Ok(gql_document(written.map_err(lost)?))
         }
         "executeBatch" => batch(ctx, args, selection).await,
         "renameDocument" | "setPreferredEditor" => {
@@ -123,7 +123,7 @@ pub(super) async fn resolve(
                     json!({"preferredEditor":args["preferredEditor"]}),
                 )
             };
-            Ok(gql_document(&ctx.execute_bare(&k, vec![action]).await?))
+            Ok(gql_document(ctx.execute_bare(&k, vec![action]).await?))
         }
         "addRelationship" | "removeRelationship" | "updateRelationship" | "moveRelationship" => {
             relationship(ctx, field, args).await
@@ -199,7 +199,7 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
         );
         store_draft(ctx, doc, parent.as_ref()).await?
     };
-    Ok(gql_document(&created))
+    Ok(gql_document(created))
 }
 
 // Model-specific and generic creation have the same placement rules.
@@ -275,7 +275,10 @@ async fn relationship(ctx: &RequestContext, field: &str, args: &Value) -> Result
             .await?;
         let source = ctx.require_bare(&removed.key).await?;
         let destination = ctx.require_bare(&added.key).await?;
-        return Ok(json!({"source":gql_document(&source),"target":gql_document(&destination)}));
+        return Ok(object([
+            ("source", gql_document(source)),
+            ("target", gql_document(destination)),
+        ]));
     }
     let source = key(args, &["sourceIdOrSlug", "sourceIdentifier"])?;
     let mutation = match field {
@@ -292,7 +295,7 @@ async fn relationship(ctx: &RequestContext, field: &str, args: &Value) -> Result
             args.get("metadata").cloned(),
         )
         .await?;
-    Ok(gql_document(&ctx.require_bare(&result.key).await?))
+    Ok(gql_document(ctx.require_bare(&result.key).await?))
 }
 
 impl RequestContext {
