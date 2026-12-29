@@ -225,7 +225,7 @@ impl Credentials {
             return Err(IdentityError::Proof);
         }
         let is_file = self.blocks();
-        self.edit(move |registry| {
+        self.try_edit(move |registry| {
             if let Some(r) = registry.directory.records.get(&id) {
                 return if r.credential == credential && !r.revoked {
                     Ok(r.document_id.clone())
@@ -245,7 +245,7 @@ impl Credentials {
             let records = &mut registry.directory.records;
             records.issue(id, record, space, now_seconds)?;
             Ok(document_id)
-        })?
+        })
     }
     /// An explicit account and app key are required. There is no public
     /// directory of every account ever used on a server.
@@ -287,7 +287,7 @@ impl Credentials {
     }
     pub fn revoke_issued(&self, id: &str, auth: RenownAuth<'_>, now_ms: i64) -> Result<bool> {
         let policy = self.policy()?;
-        self.edit(|registry| {
+        self.try_edit(|registry| {
             let r = registry
                 .directory
                 .records
@@ -301,7 +301,7 @@ impl Credentials {
             })?;
             registry.directory.records.revoke(|other, _| other == id);
             Ok(true)
-        })?
+        })
     }
     pub fn profiles(&self, accounts: &[String]) -> Result<Vec<UserProfile>> {
         let policy = self.policy()?;
@@ -344,7 +344,7 @@ impl Credentials {
             .ok_or(IdentityError::Time)?
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         let is_file = self.blocks();
-        self.edit(|registry| {
+        self.try_edit(|registry| {
             let at = auth.verify(registry, policy, &account, now_ms, |t| {
                 format!("Update Renown profile {account} {hash} at {t}")
             })?;
@@ -382,6 +382,6 @@ impl Credentials {
                 records.trim(None, 0, space, now_ms / 1000);
             }
             Ok(document_id)
-        })?
+        })
     }
 }

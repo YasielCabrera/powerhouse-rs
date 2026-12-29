@@ -111,7 +111,7 @@ The rules are the same code for both. [Generated trees and changes](../crates/ph
 
 **A sign-in is checked for each request and for each event of a subscription.** Two parts of this check do not repeat:
 
-- [The file of the credentials](../crates/ph-identity/src/credentials.rs) is read again only if it is another file or has another size or time. The check takes no lock, because a writer always replaces the complete file. For 2 to 3 seconds after a change, each check locks and reads the file, because two changes can share the same time. On Windows, each check takes the lock, because only an open file tells there whether it is another one, and an open file cannot always be replaced.
+- [The file of the credentials](../crates/ph-identity/src/credentials.rs) is read again only if it is another file or has another size or time. The check takes no lock, because a writer always replaces the complete file. A change works on a copy, so checks go on with the registry in memory until the file is replaced. For 2 to 3 seconds after a change, each check locks and reads the file, because two changes can share the same time. On Windows, each check takes the lock, because only an open file tells there whether it is another one, and an open file cannot always be replaced.
 - [The signature of a token](../crates/ph-identity/src/signed.rs) depends only on its text. The process remembers the SHA-256 of up to 10,000 tokens with a right signature. The end, the audience, the credential and the rights are checked each time.
 
 **The members of a group come from two places.** [Members](../crates/ph-reactor/src/members.rs) describes the records.
