@@ -478,6 +478,10 @@ pub(crate) struct Journal {
     /// What expressions can read. It follows from the step records.
     #[serde(skip)]
     pub scope: Value,
+    /// The size of what `scope` has of each step, by its key. For a loop that
+    /// still runs, the size of its items.
+    #[serde(skip)]
+    pub sizes: BTreeMap<String, usize>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Frame {

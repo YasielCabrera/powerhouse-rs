@@ -723,7 +723,7 @@ impl Engine {
         let receipt = self.store.commit(b).await?;
         self.states.tell(&run.id);
         let (before, known) = ((job.revision, job.progressed), job.waits);
-        job.stored(&changes, &receipt);
+        job.stored(&changes, &receipt)?;
         let waits = &job.entry.run.waitpoints[known..];
         self.resting.resumed(before, &job, waits);
         self.wake.notify_one();
@@ -845,7 +845,7 @@ impl Engine {
             match self.store.commit(b).await {
                 Ok(receipt) => {
                     self.states.tell(&next.entry.run.id);
-                    next.stored(&changes, &receipt);
+                    next.stored(&changes, &receipt)?;
                     *job = next;
                     return Ok(());
                 }
@@ -905,7 +905,7 @@ impl Engine {
                         // A place can be free now, and a wait has a time.
                         self.wake.notify_one();
                     }
-                    job.stored(&changes, &receipt);
+                    job.stored(&changes, &receipt)?;
                     return Ok(true);
                 }
                 Err(e) if e.is_conflict() && self.owns(job).await? => {

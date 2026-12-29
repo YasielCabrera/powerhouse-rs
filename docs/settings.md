@@ -717,6 +717,7 @@ Limits of workflow runs. See [workflow limits](operations.md#workflow-limits-and
 | `workflowLimits.inputBytes` | number | `1048576` | Works | The largest input of a run. The input of a step can have this size or that of `outputBytes`, if that is larger. |
 | `workflowLimits.outputBytes` | number | `1048576` | Works | The largest output of a step. A step with a larger one fails with `OutputLimit`. |
 | `workflowLimits.journalBytes` | number | `134217728` | Works | The size of the step records of one run at which its loops stop. The steps outside loops can use as much again. |
+| `workflowLimits.recordBytes` | number | `268435456` | Works | The size of the step records that all running runs have in memory together. A run waits before its next step while the others leave no room. If all of them wait, the one that began first goes on. |
 | `workflowLimits.fileBytes` | number | `8388608` | Works | The largest file of a piece. |
 | `workflowLimits.maxSteps` | number | `100000` | Works | The number of step records of one run at which its loops stop. |
 | `workflowLimits.stepTimeoutMs` | number | `30000` | Works | The time for a step that sets none. |

@@ -32,6 +32,7 @@ mod redact;
 mod references;
 mod replay;
 mod resting;
+mod room;
 #[cfg(test)]
 mod rules;
 mod sealed;

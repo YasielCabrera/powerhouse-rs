@@ -60,6 +60,11 @@ impl Resting {
             && now.saved.fits(run.steps.len(), run.waitpoints.len());
         same.then_some(job)
     }
+    /// The size of the history of this run, if it is here.
+    pub fn bytes(&self, run: &str) -> Option<usize> {
+        let known = self.lock();
+        known.find(run).map(|at| known.rests[at].bytes)
+    }
     pub fn forget(&self, run: &str) {
         let mut known = self.lock();
         known.remove(run);
@@ -135,17 +140,13 @@ impl Engine {
         if !looping || !job.real || !entry.sealed || entry.run.steps.len() < RECORDS {
             return Ok(());
         }
-        // The records of the loops that still run are not in the count.
-        let mut bytes = entry.kept.bytes;
+        let mut bytes = entry.held();
         // The steps read another copy of it, and the store has a redacted one.
         bytes += 3 * size(&entry.run.trigger)?;
         for wait in &entry.run.waitpoints {
             if let Some(response) = &wait.response {
                 bytes += size(response)?;
             }
-        }
-        for index in entry.open_loops().into_keys() {
-            bytes += size(&entry.run.steps[index].input)?;
         }
         let id = entry.run.id.clone();
         self.resting.keep(Rest { job, bytes });
@@ -184,6 +185,7 @@ impl Engine {
         run.trigger = rest.entry.run.trigger;
         job.entry.frames = rest.entry.frames;
         job.entry.scope = rest.entry.scope;
+        job.entry.sizes = rest.entry.sizes;
         job.complete = true;
         job.real = true;
         Ok(true)
@@ -265,6 +267,19 @@ mod tests {
         let (_, _, engine, run) = long(RECORDS, 1).await?;
         engine.clear_run(&run).await?;
         assert_eq!(kept(&engine), (0, 0));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn a_run_knows_the_size_of_what_it_has_in_memory() -> Result<()> {
+        let (_, _, engine, _) = long(RECORDS, 1).await?;
+        let known = engine.resting.lock();
+        let entry = &known.rests[0].job.entry;
+        assert!(entry.run.steps[1].output.is_null());
+        let real = size(&entry.scope["steps"])? + size(&entry.run.steps)?;
+        let held = entry.held();
+        // The loop and the step that waits did not end, so they count less.
+        assert!(real * 9 / 10 < held && held < real, "{held} of {real}");
+        assert!(held < entry.kept.bytes, "{held} of {}", entry.kept.bytes);
         Ok(())
     }
     #[tokio::test]

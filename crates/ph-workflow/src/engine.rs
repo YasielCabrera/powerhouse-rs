@@ -10,6 +10,7 @@ use crate::{
     observe::Leg,
     redact::Known,
     replay::{Before, Redacted},
+    room::Share,
     sealed::missing,
     template::step_input,
 };
@@ -64,6 +65,10 @@ pub struct Limits {
     /// The size of the step records of one run at which its loops stop. The
     /// steps outside loops can use as much again.
     pub journal_bytes: usize,
+    /// The size of the step records that all running runs have in memory
+    /// together. A run waits before its next step while the others leave no
+    /// room. If all of them wait, the one that began first goes on.
+    pub record_bytes: usize,
     /// The largest file of a piece.
     pub file_bytes: usize,
     /// The number of step records of one run at which its loops stop.
@@ -150,6 +155,7 @@ impl Default for Limits {
             input_bytes: 1024 * 1024,
             output_bytes: 1024 * 1024,
             journal_bytes: 128 * 1024 * 1024,
+            record_bytes: 256 * 1024 * 1024,
             file_bytes: 8 * 1024 * 1024,
             max_steps: 100_000,
             step_timeout: Duration::from_secs(30),
@@ -182,6 +188,7 @@ pub struct Engine {
     pub(crate) calls: Arc<tokio::sync::Mutex<()>>,
     /// See [`Engine::pool_turn`].
     pub(crate) turns: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) room: crate::room::Room,
     pub(crate) states: crate::watching::States,
     pub(crate) around: Option<Around>,
     /// The longest time for one attempt of a step.
@@ -224,6 +231,7 @@ impl Builder {
             sources_wake: Arc::new(Notify::new()),
             calls: Default::default(),
             turns: Default::default(),
+            room: Default::default(),
             states: Default::default(),
             around: None,
             step_limit: crate::pieces::MAX_TIMEOUT,
@@ -541,10 +549,18 @@ impl Engine {
         if job.entry.run.status.terminal() {
             return Ok(job.entry.run.status);
         }
-        let now = self.store.now_ms().await?;
+        let share = self.room.enter();
+        let before = match &job.entry.run.previous {
+            Some(run) => self.recorded_bytes(run).await?,
+            None => 0,
+        };
         if job.entry.run.status == Status::Running {
-            job = self.complete(job).await?;
+            job = match self.open(job, &share, before, lease, stop).await? {
+                Opened::Whole(job) | Opened::Cancelled(job) => *job,
+                Opened::Stopped(status) => return Ok(status),
+            };
         }
+        let now = self.store.now_ms().await?;
         if let Some(index) = job.entry.working.filter(|_| job.complete) {
             let step = job.entry.run.steps.change(index);
             if step.status == StepStatus::Running && step.effect == Effect::External {
@@ -619,7 +635,15 @@ impl Engine {
                 return self.stop_run(job, lease, PARKED_NAME, PARKED).await;
             }
         }
-        job = self.complete(job).await?;
+        job = match self.open(job, &share, before, lease, stop).await? {
+            Opened::Whole(job) => *job,
+            Opened::Cancelled(job) => {
+                return self
+                    .finish(*job, lease, Status::Cancelled, cancelled())
+                    .await;
+            }
+            Opened::Stopped(status) => return Ok(status),
+        };
         self.reveal(&mut job).await?;
         let variables = &flow.definition.variables;
         match self.open_variables(&flow.id, variables).await {
@@ -634,7 +658,10 @@ impl Engine {
                     .await;
             }
         }
-        job.entry.restore(&flow.definition);
+        job.entry.restore(&flow.definition)?;
+        if job.entry.run.test_step.is_none() {
+            job.entry.run.steps.release_all()?;
+        }
         if !job.entry.started
             && let Err(error) = job.entry.enter(&flow.definition)
         {
@@ -642,7 +669,7 @@ impl Engine {
                 .finish(job, lease, Status::Failed, Some(error.to_string()))
                 .await;
         }
-        let mut before = Before::new(&job.entry.run);
+        let mut before = Before::new(&job.entry.run, before);
         job.entry.run.status = Status::Running;
         self.phase("journal.start", self.save(&mut job, lease))
             .await?;
@@ -654,6 +681,11 @@ impl Engine {
             job.entry.started = true;
         }
         loop {
+            let bytes = job.entry.held() + before.bytes;
+            let wanted = (bytes, self.limits.output_bytes);
+            let deadline = job.entry.run.deadline;
+            self.make_room(id, &share, wanted, deadline, lease, stop)
+                .await?;
             if stop.is_cancelled() {
                 return Ok(job.entry.run.status);
             }
@@ -706,6 +738,31 @@ impl Engine {
             }
         }
     }
+    /// Read the records of a run that goes on, as soon as there is room.
+    /// `before` is the size of those of the run that it repeats.
+    async fn open(
+        &self,
+        job: Job,
+        share: &Share,
+        before: usize,
+        lease: &mut Lease,
+        stop: &CancellationToken,
+    ) -> Result<Opened> {
+        let id = job.entry.run.id.clone();
+        let own = self.resting.bytes(&id).unwrap_or(job.saved.bytes);
+        if !job.complete && own + before > 0 {
+            self.make_room(&id, share, (0, own + before), None, lease, stop)
+                .await?;
+            if stop.is_cancelled() {
+                return Ok(Opened::Stopped(job.entry.run.status));
+            }
+            if self.cancelled(&id).await? {
+                let job = self.complete_to_end(job).await?;
+                return Ok(Opened::Cancelled(job.into()));
+            }
+        }
+        Ok(Opened::Whole(self.complete(job).await?.into()))
+    }
     /// End a run because of its workflow's state or policy, not its work.
     fn stop_run<'a>(
         &'a self,
@@ -716,7 +773,7 @@ impl Engine {
     ) -> BoxFuture<'a, Result<Status>> {
         let reason = reason.into();
         Box::pin(async move {
-            let mut job = self.complete(job).await?;
+            let mut job = self.complete_to_end(job).await?;
             job.entry.run.error_name = Some(name.into());
             self.finish(job, lease, Status::Cancelled, Some(reason))
                 .await
@@ -763,7 +820,7 @@ impl Engine {
         status: Status,
         error: Option<String>,
     ) -> Result<Status> {
-        let mut job = self.complete(job).await?;
+        let mut job = self.complete_to_end(job).await?;
         let now = self.store.now_ms().await?;
         if status == Status::Succeeded {
             job.entry.stopped(now)?;
@@ -1147,6 +1204,14 @@ impl Engine {
 
 /// The error of a step whose action returned more than the history can keep.
 const OUTPUT_LIMIT: &str = "OutputLimit";
+/// What became of a run whose records were wanted.
+enum Opened {
+    Whole(Box<Job>),
+    /// Somebody cancelled it. The job has only what its end needs.
+    Cancelled(Box<Job>),
+    /// The server stops, and the next one goes on.
+    Stopped(Status),
+}
 /// What a run does after a transition.
 enum Next {
     Step,

@@ -9,6 +9,7 @@ use crate::{
     redact::{Known, is_marked},
     references,
     sealed::{Keeper, step_part},
+    services::find_documents,
 };
 use anyhow::{Context, bail, ensure};
 use ph_store::{Commit, Entry, Keys, Receipt, StoreError};
@@ -40,6 +41,15 @@ pub struct Steps {
     list: Vec<StepRecord>,
     /// Those that the store does not have yet.
     changed: BTreeSet<usize>,
+    /// The records without their values, see [`Steps::release`].
+    released: Released,
+}
+#[derive(Debug, Clone, Default)]
+struct Released {
+    /// The size of what is left of these records.
+    bytes: usize,
+    /// The documents that their outputs named, which the run may still read.
+    documents: Vec<String>,
 }
 impl Deref for Steps {
     type Target = [StepRecord];
@@ -63,7 +73,11 @@ impl<'de> Deserialize<'de> for Steps {
     fn deserialize<D: Deserializer<'de>>(from: D) -> std::result::Result<Self, D::Error> {
         let list = Vec::<StepRecord>::deserialize(from)?;
         let changed = (0..list.len()).collect();
-        Ok(Self { list, changed })
+        Ok(Self {
+            list,
+            changed,
+            released: Released::default(),
+        })
     }
 }
 impl Steps {
@@ -79,6 +93,38 @@ impl Steps {
     /// The store does not need this change.
     pub(crate) fn quietly(&mut self, index: usize) -> &mut StepRecord {
         &mut self.list[index]
+    }
+    /// The store has these records. Only the last output of each step can still
+    /// be read, and [`Journal::scope`] has that one. So the run keeps no values
+    /// of the steps that ended, or a loop would need more memory for each item.
+    pub(crate) fn release(&mut self, records: impl IntoIterator<Item = usize>) -> Result<()> {
+        for index in records {
+            let step = &mut self.list[index];
+            if step.ended_at.is_none() {
+                continue;
+            }
+            step.input = Value::Null;
+            let output = step.output.take();
+            find_documents(&output, &mut self.released.documents);
+            self.released.bytes += size(step)?;
+        }
+        self.released.documents.sort();
+        self.released.documents.dedup();
+        Ok(())
+    }
+    /// The same for a run that comes from the store. One that this server kept
+    /// has no such values any more.
+    pub(crate) fn release_all(&mut self) -> Result<()> {
+        match self.released.bytes {
+            0 => self.release(0..self.list.len()),
+            _ => Ok(()),
+        }
+    }
+    pub(crate) fn documents(&self) -> &[String] {
+        &self.released.documents
+    }
+    pub(crate) fn released_bytes(&self) -> usize {
+        self.released.bytes
     }
     pub(crate) fn all_quietly(&mut self) -> &mut [StepRecord] {
         &mut self.list
@@ -399,7 +445,7 @@ impl Job {
         Ok(rows)
     }
     /// The store has these changes now.
-    pub(crate) fn stored(&mut self, changes: &Commit, receipt: &Receipt) {
+    pub(crate) fn stored(&mut self, changes: &Commit, receipt: &Receipt) -> Result<()> {
         if changes
             .changes
             .first()
@@ -419,8 +465,14 @@ impl Job {
         self.learned = false;
         self.answered = false;
         self.saved = self.entry.kept.clone();
-        self.entry.run.steps.changed.clear();
         self.waits = self.entry.run.waitpoints.len();
+        let run = &mut self.entry.run;
+        let saved = std::mem::take(&mut run.steps.changed);
+        // The test of a step keeps its output as a sample when it ends.
+        if run.test_step.is_none() {
+            run.steps.release(saved)?;
+        }
+        Ok(())
     }
 }
 impl Run {
@@ -570,6 +622,10 @@ impl Engine {
     }
     /// A run with all of its steps and waits.
     pub(crate) async fn read(&self, id: &str) -> Result<Job> {
+        self.read_with(id, true).await
+    }
+    /// The same. Without `values`, only the steps that did not end have theirs.
+    async fn read_with(&self, id: &str, values: bool) -> Result<Job> {
         let ranges = [
             row(RUNS, id),
             row(PROGRESS, id),
@@ -584,7 +640,10 @@ impl Engine {
                 0 => run = Some((entry.value, entry.revision)),
                 1 => progress = Some(entry),
                 2 => {
-                    let step: StepRecord = serde_json::from_value(entry.value)?;
+                    let mut step: StepRecord = serde_json::from_value(entry.value)?;
+                    if !values && step.ended_at.is_some() {
+                        (step.input, step.output) = (Value::Null, Value::Null);
+                    }
                     steps.insert(index_of(&entry.key)?, step);
                 }
                 _ => waits.push(serde_json::from_value(entry.value)?),
@@ -607,16 +666,32 @@ impl Engine {
         Ok(job)
     }
     /// The same run with all of its steps and waits.
-    pub(crate) async fn complete(&self, mut job: Job) -> Result<Job> {
+    pub(crate) async fn complete(&self, job: Job) -> Result<Job> {
+        self.complete_with(job, true).await
+    }
+    /// The same run with all that its end needs. Its records can have more
+    /// values than the runs may have in memory, and only those of the steps
+    /// that did not end are written again.
+    pub(crate) async fn complete_to_end(&self, job: Job) -> Result<Job> {
+        let tests = job.entry.run.test_step.is_some();
+        self.complete_with(job, tests).await
+    }
+    async fn complete_with(&self, mut job: Job, values: bool) -> Result<Job> {
         if job.complete || self.rested(&mut job).await? {
             return Ok(job);
         }
         self.resting.forget(&job.entry.run.id);
-        let full = self.read(&job.entry.run.id).await?;
+        let full = self.read_with(&job.entry.run.id, values).await?;
         if (full.revision, full.progressed) != (job.revision, job.progressed) {
             return Err(StoreError::Conflict(job.entry.run.id).into());
         }
         Ok(full)
+    }
+    /// The size of the step records that the store has of a run.
+    pub(crate) async fn recorded_bytes(&self, id: &str) -> Result<usize> {
+        let row = self.store.get(PROGRESS, id).await?;
+        let bytes = row.value.and_then(|row| row["kept"]["bytes"].as_u64());
+        Ok(bytes.unwrap_or(0) as usize)
     }
     /// The step that a run waits for.
     pub(crate) async fn waiting_step(&self, job: &Job, wait: &Waitpoint) -> Result<StepRecord> {
@@ -872,7 +947,7 @@ mod tests {
         assert_eq!(first.changes, again.changes);
         assert!(again.changes.iter().any(|(name, ..)| name == RUNS));
         let receipt = store.commit(again.clone()).await?;
-        job.stored(&again, &receipt);
+        job.stored(&again, &receipt)?;
         assert_eq!(job.changes()?.changes.len(), 1);
         Ok(())
     }

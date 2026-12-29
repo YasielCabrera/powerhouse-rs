@@ -398,32 +398,34 @@ impl Services<'_> {
         })
     }
 }
-/// Documents named by the run's trigger and by the output of its steps.
-fn documents(run: &Run) -> Vec<String> {
-    fn visit(value: &Value, found: &mut Vec<String>) {
-        if found.len() >= 64 {
-            return;
-        }
-        match value {
-            Value::Object(map) => {
-                for (key, value) in map {
-                    match value.as_str() {
-                        Some(id) if key == "documentId" => found.push(id.into()),
-                        None if key == "header" => {
-                            found.extend(value["id"].as_str().map(str::to_owned))
-                        }
-                        _ => visit(value, found),
+/// Add the documents that a value names, up to a limit.
+pub(crate) fn find_documents(value: &Value, found: &mut Vec<String>) {
+    if found.len() >= 64 {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                match value.as_str() {
+                    Some(id) if key == "documentId" => found.push(id.into()),
+                    None if key == "header" => {
+                        found.extend(value["id"].as_str().map(str::to_owned))
                     }
+                    _ => find_documents(value, found),
                 }
             }
-            Value::Array(items) => items.iter().for_each(|item| visit(item, found)),
-            _ => {}
         }
+        Value::Array(items) => items.iter().for_each(|item| find_documents(item, found)),
+        _ => {}
     }
+}
+/// Documents named by the run's trigger and by the output of its steps.
+fn documents(run: &Run) -> Vec<String> {
     let mut found = vec![];
-    visit(&run.trigger, &mut found);
+    find_documents(&run.trigger, &mut found);
+    found.extend_from_slice(run.steps.documents());
     for step in &run.steps {
-        visit(&step.output, &mut found);
+        find_documents(&step.output, &mut found);
     }
     found.sort();
     found.dedup();
