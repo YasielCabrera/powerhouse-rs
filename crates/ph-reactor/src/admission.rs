@@ -81,7 +81,8 @@ pub(crate) struct Input {
     pub arrived: Option<Arrival>,
     /// The head and its revision from the admission, if it needed them. A job
     /// that runs at once does not read them again. The guard of the revision
-    /// refuses its commit if somebody else was faster, and a queue has no head.
+    /// refuses its commit if somebody else was faster. An error has no such
+    /// guard, see `has_old_head`. A queue has no head.
     #[serde(skip)]
     pub head: Option<(u64, Arc<Head>)>,
 }

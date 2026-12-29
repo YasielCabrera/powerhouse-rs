@@ -1159,6 +1159,7 @@ impl Reactor {
             Err(err) if is_outage(&err) => return Err(err),
             // Another process can have the model. The write waits for it.
             Err(err) if self.shares() && is_unavailable(&err) => return Ok(Turn::Idle),
+            Err(_) if self.has_old_head(input).await? => return Ok(Turn::Idle),
             Err(err) => {
                 // No partial operations, aliases or derived state survive an
                 // unsuccessful decision. Only the job and FIFO move forward.
@@ -1195,6 +1196,9 @@ impl Reactor {
         let (mut wake, ordinals) = match self.store_finished(&finished, &job, batch).await {
             // The result does not fit in the store. The failure always does.
             Err(err) if refusal::is_refused(&err) && job.status != JobStatus::Failed => {
+                if self.has_old_head(input).await? {
+                    return Ok(Turn::Idle);
+                }
                 self.fail_job(&mut job, err);
                 job.told.clear();
                 made.clear();
