@@ -37,15 +37,19 @@ const jobs = check(
     const accepted = [];
     /** Sends jobs, and ends the server while it works on them. */
     const load = async (round) => {
+      let answers = 0;
+      const enough = Promise.withResolvers();
       const sending = Array.from({ length: 60 }, async (_, n) => {
         const names = Array.from({ length: 5 }, (_, i) => `${round}-${n}-${i}`);
         const [id, actions] = [ids[n % ids.length], names.flatMap(rename)];
         await host.query(LATER, { id, actions });
         accepted.push(...names);
+        // The kill comes directly with an early answer. After more of them, or
+        // after a pause, a quick server has already done all the jobs.
+        if (++answers === 5) enough.resolve();
       });
       const sent = Promise.allSettled(sending);
-      const enough = accepted.length + 100;
-      await until("accepted jobs", () => accepted.length >= enough);
+      await Promise.race([enough.promise, sent]);
       await host.server.stop();
       await sent;
     };
