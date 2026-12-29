@@ -407,10 +407,16 @@ async fn stream(
     let lasts = subscribes(&mut request);
     let left = server.by_host && lasts;
     // The operation runs after the answer began, and needs its place until it
-    // has a result. A subscription keeps its variables until it ends. On a small
-    // host they have a limit of their own.
+    // has a result. A subscription keeps its variables until it ends, and they
+    // have a limit of their own. A small host counts them itself.
     let keeps = lasts && connection.host().room().is_some();
     let place = place.filter(|_| !lasts || keeps);
+    if keeps && let Some(place) = &place {
+        let caller = connection.client.caller(Some(&identity));
+        if let Err(full) = place.keep(&caller) {
+            return full.answer();
+        }
+    }
     let mut response = match left.then(|| serde_json::to_string(&request)) {
         Some(Ok(text)) => {
             let mut response = Sse::new(stream::empty::<Written>()).into_response();

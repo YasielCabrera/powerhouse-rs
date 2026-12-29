@@ -740,9 +740,7 @@ async fn arrive(
         let weight = crate::text::weight(&request.query);
         let more = room.add(&caller, &mut place, weight);
         more.map_err(room::Full::answer)?;
-        if !place.is_empty() {
-            ticket = Some(room::Ticket::holding(room.clone(), place));
-        }
+        ticket = Some(room::Ticket::holding(room.clone(), place));
     }
     Ok(Arrived {
         request,

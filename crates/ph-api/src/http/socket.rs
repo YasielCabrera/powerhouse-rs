@@ -320,6 +320,18 @@ impl Connection {
         let room = self.host().room();
         room.map_or(Ok(()), |room| room.add(&caller, place, weight))
     }
+    /// A subscription gives its place back, and its variables count for the
+    /// caller.
+    #[cfg(feature = "native")]
+    pub(super) fn keep(
+        &self,
+        identity: &Identity,
+        place: &mut super::room::Place,
+    ) -> Result<(), super::room::Full> {
+        let caller = self.client.caller(Some(identity));
+        let room = self.host().room();
+        room.map_or(Ok(()), |room| room.keep(&caller, place))
+    }
 
     /// Who the client is, for [`Output::Verify`].
     pub async fn verify(&self, params: Value) -> Result<Identity, Close> {
