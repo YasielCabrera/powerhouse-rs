@@ -549,10 +549,11 @@ impl Service {
         let object = self.blobs.open(&name, None).await?;
         let object = object.context("the attachment is not in the storage")?;
         ensure!(object.size == header.size_bytes, "attachment size changed");
-        // Nothing needs the exact time, and each one is a write.
-        let last = parse_millis(&header.last_accessed_at_utc)?;
-        let since = parse_millis(&timestamp())? - last;
-        let header = match (0..TOUCH).contains(&since) {
+        // Nothing needs the exact time, and each one is a write. An imported
+        // store can have a time that nobody can read, and this corrects it.
+        let now = parse_millis(&timestamp())?;
+        let last = parse_millis(&header.last_accessed_at_utc);
+        let header = match last.is_ok_and(|last| (0..TOUCH).contains(&(now - last))) {
             true => header,
             false => self.touch(header).await?,
         };

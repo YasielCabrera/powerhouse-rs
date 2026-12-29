@@ -446,14 +446,16 @@ async fn many_downloads_write_the_time_of_the_last_use_once() -> Result<()> {
     // The upload was a moment ago.
     assert_eq!(read().await?.revision, record.revision);
     let mut header = record.value.context("no file")?;
-    let old = json!("2026-01-01T00:00:00.000Z");
-    header["lastAccessedAtUtc"] = old.clone();
-    let mut batch = Commit::default();
-    batch.put(HEADER, &hash, header);
-    store.commit(batch).await?;
-    let before = store.get(HEADER, &hash).await?.revision;
-    let record = read().await?;
-    assert_eq!(record.revision, before + 1);
-    assert_ne!(record.value.context("no file")?["lastAccessedAtUtc"], old);
+    // An import copies the times as they are.
+    for old in ["2026-01-01T00:00:00.000Z", "yesterday"] {
+        header["lastAccessedAtUtc"] = json!(old);
+        let mut batch = Commit::default();
+        batch.put(HEADER, &hash, header.clone());
+        store.commit(batch).await?;
+        let before = store.get(HEADER, &hash).await?.revision;
+        let record = read().await?;
+        assert_eq!(record.revision, before + 1);
+        assert_ne!(record.value.context("no file")?["lastAccessedAtUtc"], old);
+    }
     Ok(())
 }
