@@ -554,8 +554,9 @@ impl<S: Sql> Store for EmbeddedStore<S> {
             }
             at_once(async {
                 let head = engine::locked_head(&mut session).await?;
-                let receipt = engine::decide(&mut session, &batch, batch.inputs()?, head).await?;
-                engine::write(&mut session, batch, &receipt, head).await?;
+                let (receipt, _) =
+                    engine::decide(&mut session, &batch, batch.inputs()?, head).await?;
+                engine::write(&mut session, &batch, &receipt, head).await?;
                 Ok(receipt)
             })
         });

@@ -192,6 +192,57 @@ async fn a_read_sends_no_message_of_its_own_to_check_the_connection() -> anyhow:
         returned().await;
     }
     assert_eq!(pooler.checks() - before, 2);
+
+    // An edit asks for the lock with its second request. The answers after
+    // that hold up every other server.
+    let lease = store.acquire_lease("writer", "me", 60_000).await?;
+    let mut edit = Commit::default();
+    edit.fence(&lease)
+        .put("view", "a", json!(1))
+        .put("head", "a", json!(1))
+        .forget("job", "a")
+        .append(common::append("a", "main", "global", 0));
+    let before = pooler.requests();
+    store.commit(edit).await?;
+    assert_eq!(pooler.requests() - before, 2 + 4);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_connection_knows_the_statement_for_any_number_of_rows() -> anyhow::Result<()> {
+    let cluster = Cluster::start();
+    let limits = ph_store_pg::PoolLimits {
+        max_connections: 1,
+        ..Default::default()
+    };
+    let source = ph_store_pg::Source::parse(&cluster.url())?;
+    let store = source.open(limits).await?;
+    let texts = [r#"{"a", \"b\\", NULL}"#, "", "NULL", r"\", "速度⚡\n'"];
+    let name = |n: usize, text: &str| format!("{text}{n}");
+    for rows in 1..=texts.len() {
+        let mut batch = Commit::default();
+        for (n, text) in texts.iter().take(rows).enumerate() {
+            batch.put("texts", name(n, text), json!({"text": text}));
+            batch.forget("other", name(n, text));
+            let document = format!("{rows}{}", name(n, text));
+            batch.append(common::append(&document, "main", "global", 0));
+        }
+        store.commit(batch).await?;
+    }
+    for (n, text) in texts.iter().enumerate() {
+        let found = store.get("texts", &name(n, text)).await?;
+        assert_eq!(found.value, Some(json!({"text": text})));
+    }
+    let events = store.feed(0, 100).await?;
+    assert_eq!(events.len(), 15);
+    for (event, (n, text)) in events[10..].iter().zip(texts.iter().enumerate()) {
+        assert_eq!(event.stream.document_id, format!("5{}", name(n, text)));
+        assert_eq!(event.payload["nul"], "\0");
+    }
+    let known = "SELECT COUNT(*) FROM pg_prepared_statements WHERE statement LIKE 'WITH part%'";
+    let known: i64 = sqlx::query_scalar(known).fetch_one(store.pool()).await?;
+    assert_eq!(known, 1);
     Ok(())
 }
 

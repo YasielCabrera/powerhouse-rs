@@ -21,6 +21,7 @@ pub struct Pooler {
     /// While this is false, nothing passes.
     open: Arc<watch::Sender<bool>>,
     checks: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
 }
 trait Link: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Link for T {}
@@ -37,13 +38,14 @@ impl Pooler {
         let open = Arc::new(watch::Sender::new(true));
         let (gate, port_there) = (open.clone(), cluster.port());
         let checks = Arc::new(AtomicUsize::new(0));
-        let counted = checks.clone();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = (checks.clone(), requests.clone());
         let folder = cluster.directory.path().to_owned();
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let _ = client.set_nodelay(true);
                 let (gate, folder, port) = (gate.subscribe(), folder.clone(), port_there.clone());
-                let checks = counted.clone();
+                let (checks, requests) = counted.clone();
                 tokio::spawn(async move {
                     let server: Box<dyn Link> = if cfg!(windows) {
                         let server = TcpStream::connect(format!("127.0.0.1:{port}")).await?;
@@ -57,6 +59,7 @@ impl Pooler {
                         BufStream::new(server),
                         gate,
                         &checks,
+                        &requests,
                     )
                     .await
                 });
@@ -68,12 +71,19 @@ impl Pooler {
             ),
             open,
             checks,
+            requests,
         }
     }
     /// How often a client only asked whether its connection works.
     #[allow(dead_code, reason = "each test file uses its own part")]
     pub fn checks(&self) -> usize {
         self.checks.load(SeqCst)
+    }
+    /// The statements that clients ran, and those that begin and end their
+    /// transactions. A client waits for the answer of each.
+    #[allow(dead_code, reason = "each test file uses its own part")]
+    pub fn requests(&self) -> usize {
+        self.requests.load(SeqCst)
     }
     pub fn url(&self) -> &str {
         &self.url
@@ -134,6 +144,7 @@ async fn pass(
     mut server: Server,
     mut open: watch::Receiver<bool>,
     checks: &AtomicUsize,
+    requests: &AtomicUsize,
 ) -> Result<()> {
     let start = body(&mut client, vec![]).await?;
     server.write_all(&start).await?;
@@ -159,6 +170,9 @@ async fn pass(
             let asked = message(&mut client).await?;
             if std::mem::take(&mut first) && asked[0] == b'S' {
                 checks.fetch_add(1, SeqCst);
+            }
+            if matches!(asked[0], b'Q' | b'B') {
+                requests.fetch_add(1, SeqCst);
             }
             let _ = open.wait_for(|open| *open).await;
             server.write_all(&asked).await?;
