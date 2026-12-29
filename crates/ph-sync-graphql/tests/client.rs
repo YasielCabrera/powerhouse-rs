@@ -399,6 +399,27 @@ async fn a_follower_misses_nothing_when_its_connections_end() -> Result<()> {
     server.stop().await
 }
 
+/// A server that ends each connection after a second.
+#[tokio::test]
+async fn a_follower_waits_after_a_short_connection() -> Result<()> {
+    let mut host = Host::open(Reactor::memory(models()?)?);
+    host.limits = Arc::new(ph_api::Limits {
+        connection_seconds: Some(1),
+        ..Default::default()
+    });
+    let server = ph_api::serve(ApiBuilder::new(host).build()?, "127.0.0.1:0".parse()?).await?;
+    let peer = Graphql::new(&format!("http://{}/graphql/r", server.address))?;
+    let mut followed = peer.follow(CHANGES, json!({}), "documentChanges");
+    let began = tokio::time::Instant::now();
+    for _ in 0..2 {
+        let next = followed.next().await.expect("the stream ended")?;
+        assert!(matches!(next, Followed::Listens));
+    }
+    // The connection was open for a second, and the pause is at least another.
+    assert!(began.elapsed() >= Duration::from_secs(2));
+    server.stop().await
+}
+
 /// What a subscriber gets from a server that sends this after the request.
 #[allow(clippy::result_large_err)]
 async fn subscribe(answer: Message) -> Result<anyhow::Error> {

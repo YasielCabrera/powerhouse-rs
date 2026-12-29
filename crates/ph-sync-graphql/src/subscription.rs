@@ -101,6 +101,37 @@ fn pause(failures: u32) -> Duration {
     let base = 1000 * 2_u64.pow(failures.saturating_sub(1));
     Duration::from_millis(base + uuid::Uuid::new_v4().as_u128() as u64 % base)
 }
+/// What happened since the last connection that was open for a long time or
+/// brought a change.
+#[derive(Default)]
+struct Failures {
+    /// The attempts in a row that failed.
+    failed: u32,
+    /// The connections that ended at the limit of the server.
+    short: u32,
+}
+impl Failures {
+    /// The pause before the next attempt, after a connection that ended. There
+    /// is none for a connection that was open for a long time, up to the limit
+    /// of the server. After too many failures there is no other attempt, but a
+    /// server with a low limit is no failure.
+    fn after(&mut self, open: Duration, limit: bool) -> Option<Duration> {
+        if open >= STEADY {
+            *self = Self::default();
+            if limit {
+                return Some(Duration::ZERO);
+            }
+        }
+        if limit {
+            self.failed = 0;
+            self.short += 1;
+        } else {
+            self.failed += 1;
+        }
+        let pauses = self.failed.saturating_add(self.short);
+        (self.failed <= ATTEMPTS).then(|| pause(pauses.min(ATTEMPTS)))
+    }
+}
 impl Graphql {
     /// Opens one authenticated graphql-transport-ws stream. A lost connection
     /// is reported to the caller so it can resnapshot before resubscribing.
@@ -211,9 +242,10 @@ impl Graphql {
         }))
     }
     /// The same stream, which subscribes again after a connection that ended.
-    /// It waits before that, but not if the connection was only open for as
-    /// long as the server allows. It ends with an error if the server refuses
-    /// the subscription, or after five attempts in a row that failed.
+    /// It waits before that, but not if the connection was open for as long as
+    /// the server allows, and for 30 seconds or more. It ends with an error if
+    /// the server refuses the subscription, or after five attempts in a row
+    /// that failed.
     pub fn follow(
         &self,
         query: impl Into<String>,
@@ -222,20 +254,20 @@ impl Graphql {
     ) -> Pin<Box<dyn Stream<Item = Result<Followed>> + Send>> {
         let (peer, query, field) = (self.clone(), query.into(), field.into());
         Box::pin(async_stream::try_stream! {
-            let mut failures = 0;
+            let mut failures = Failures::default();
             loop {
                 let opened = ph_rt::time::Instant::now();
-                let (error, again) = match peer.subscribe(&query, variables.clone(), &field).await {
+                let (error, again, listened) = match peer.subscribe(&query, variables.clone(), &field).await {
                     Err(error) => {
                         let again = can_open(&error);
-                        (error, again)
+                        (error, again, false)
                     }
                     Ok(mut changes) => {
                         yield Followed::Listens;
                         let error = loop {
                             match changes.next().await {
                                 Some(Ok(change)) => {
-                                    failures = 0;
+                                    failures = Failures::default();
                                     yield Followed::Change(change);
                                 }
                                 Some(Err(error)) => break error,
@@ -244,24 +276,49 @@ impl Graphql {
                             }
                         };
                         let again = can_return(&error);
-                        (error, again)
+                        (error, again, true)
                     }
                 };
-                if !again {
-                    Err(error)?;
-                } else if error.downcast_ref::<Refused>().is_some_and(|end| end.code.as_deref() == Some(LIMIT)) {
-                    continue;
-                } else {
-                    if opened.elapsed() >= STEADY {
-                        failures = 0;
-                    }
-                    failures += 1;
-                    if failures > ATTEMPTS {
-                        Err(error)?;
-                    }
-                    ph_rt::time::sleep(pause(failures)).await;
+                let refused = error.downcast_ref::<Refused>();
+                let limit = refused.is_some_and(|end| end.code.as_deref() == Some(LIMIT));
+                let limit = limit && listened;
+                match failures.after(opened.elapsed(), limit).filter(|_| again) {
+                    Some(pause) => ph_rt::time::sleep(pause).await,
+                    None => Err(error)?,
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_long_connection_ends_without_a_pause() {
+        let short = Duration::from_secs(29);
+        for limit in [false, true] {
+            let mut failures = Failures::default();
+            for seconds in [1, 2, 4, 8, 16].map(Duration::from_secs) {
+                let pause = failures.after(short, limit).unwrap();
+                assert!((seconds..seconds * 2).contains(&pause), "{pause:?}");
+            }
+            // A server with a low limit works as it should.
+            assert_eq!(failures.after(short, limit).is_some(), limit);
+        }
+        let mut failures = Failures {
+            failed: ATTEMPTS,
+            short: 100,
+        };
+        // It has all attempts again.
+        assert!(failures.after(short, true) < Some(Duration::from_secs(32)));
+        for _ in 0..ATTEMPTS {
+            assert!(failures.after(short, false).is_some());
+        }
+        assert_eq!(failures.after(short, false), None);
+        assert_eq!(failures.after(STEADY, true), Some(Duration::ZERO));
+        assert_eq!((failures.failed, failures.short), (0, 0));
+        assert!(failures.after(STEADY, false) >= Some(Duration::from_secs(1)));
     }
 }
