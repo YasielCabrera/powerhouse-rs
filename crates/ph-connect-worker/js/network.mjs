@@ -26,6 +26,7 @@ const shown = ({ state, ...entry }) =>
     state.receivingPages,
     state.failureCount,
     state.requiresAuth,
+    state.pushBlocked,
     !state.lastSuccessUtcMs,
     manifestOf(entry),
   ]);
@@ -540,7 +541,12 @@ export class Network {
           Object.assign(state, {
             state: "connected",
             lastSuccessUtcMs: Date.now(),
+            failureCount: 0,
+            requiresAuth: false,
             receivingPages: downloads,
+            // The server can send pages and take nothing.
+            pushBlocked: result.pushFailures > 0,
+            pushFailureCount: result.pushFailures ?? 0,
           });
           if (shown(entry) !== before) this.report(entry);
           before = shown(entry);
@@ -559,6 +565,8 @@ export class Network {
           lastSuccessUtcMs: Date.now(),
           failureCount: 0,
           requiresAuth: false,
+          pushBlocked: false,
+          pushFailureCount: 0,
         });
         receivingPages = first && downloads;
         plan.failures = 0;

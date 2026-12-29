@@ -97,6 +97,7 @@ impl Known {
         let moved = result
             .as_ref()
             .is_ok_and(|report| report.received > 0 || report.pushed > 0);
+        let paused = result.as_ref().is_ok_and(|report| report.paused);
         let shown = result.map(|report| {
             let files = &report.attachments;
             [
@@ -107,7 +108,11 @@ impl Known {
                 files.failed,
             ]
         });
-        let announced = self.announced.remove(server);
+        // The window still waits for the end of an exchange with more parts.
+        let announced = match paused {
+            true => self.announced.contains(server),
+            false => self.announced.remove(server),
+        };
         let old = self.servers.insert(server.into(), shown.clone());
         announced || moved || old != Some(shown)
     }
@@ -334,7 +339,11 @@ async fn exchange(
         let network = route();
         let result = session.sync_beside_files(EXCHANGE, FILES).await;
         failures = if result.is_ok() { 0 } else { failures + 1 };
+        let paused = result.as_ref().is_ok_and(|report| report.paused);
         results.send(result);
+        if paused {
+            continue;
+        }
         // Only the files of erased documents.
         if let Err(error) = files.remove_unused().await {
             tracing::warn!("the files of an erased document stay until later: {error:#}");
@@ -388,6 +397,13 @@ mod tests {
         known.announced.insert("a".into());
         assert!(!known.learn("b", Ok(&report(0, 1))));
         assert!(known.learn("a", failed()));
+        // The first part of a long exchange is not its end.
+        known.announced.insert("b".into());
+        let mut part = report(0, 1);
+        part.operations.paused = true;
+        assert!(known.learn("b", Ok(&part)));
+        assert!(known.learn("b", Ok(&report(0, 1))));
+        assert!(!known.learn("b", Ok(&report(0, 1))));
     }
 
     #[test]

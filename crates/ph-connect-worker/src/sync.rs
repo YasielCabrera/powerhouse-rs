@@ -221,6 +221,8 @@ impl Service {
                     let mut result = json!(report);
                     if report.paused {
                         result["paused"] = true.into();
+                        let health = self.sync.health(&target.id).unwrap_or_default();
+                        result["pushFailures"] = health.push_failures.into();
                     }
                     result
                 }
