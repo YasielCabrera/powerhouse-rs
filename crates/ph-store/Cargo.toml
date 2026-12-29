@@ -27,7 +27,7 @@ web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sqlx = { version = "0.9", default-features = false, optional = true, features = ["runtime-tokio"] }
-tokio = { version = "1", optional = true, features = ["sync", "time"] }
+tokio = { version = "1", optional = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 flate2 = "1.1"

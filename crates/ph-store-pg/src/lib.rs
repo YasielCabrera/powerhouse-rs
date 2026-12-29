@@ -50,6 +50,7 @@ impl PoolLimits {
 pub struct PgStore {
     monitor: std::sync::Arc<sql::PoolMonitor>,
     pool: PgPool,
+    writers: std::sync::Arc<sql::Writers>,
     pooled: bool,
 }
 
@@ -82,6 +83,7 @@ impl PgStore {
         let store = Self {
             pool,
             monitor: Default::default(),
+            writers: Default::default(),
             pooled,
         };
         sql::migrate(&store).await?;
@@ -123,6 +125,9 @@ impl Backend for PgStore {
     ];
     fn pool(&self) -> &PgPool {
         &self.pool
+    }
+    fn writers(&self) -> &sql::Writers {
+        &self.writers
     }
     fn monitor(&self) -> Option<&std::sync::Arc<sql::PoolMonitor>> {
         Some(&self.monitor)

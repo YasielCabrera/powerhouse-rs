@@ -3,6 +3,8 @@
 //! Only native stores enable this module. The concrete adapter supplies a typed
 //! connection pool and a dialect. There is no process-wide driver registry.
 
+mod group;
+
 pub use crate::engine::{
     Dialect, Migration, SEGMENTS, SQLITE_MIGRATIONS, lowest_reader, no_segments,
 };
@@ -14,6 +16,8 @@ use crate::{
     validation,
 };
 use async_trait::async_trait;
+pub use group::Writers;
+use group::{in_turn, write_waiting};
 use sqlx::{
     AssertSqlSafe, ColumnIndex, Connection, Database, Decode, Encode, Executor, IntoArguments,
     Pool, Row, SqlSafeStr, Transaction, Type, pool::PoolConnection, query, raw_sql,
@@ -90,7 +94,8 @@ impl Dialect {
             Self::Sqlite | Self::Embedded => "BEGIN IMMEDIATE",
             // A platform can freeze this process later, and it holds the lock
             // that every other server needs. The database then ends the
-            // transaction, before the leases of the others end.
+            // transaction, before the leases of the others end. A server that
+            // works leaves the lock much sooner, see `GROUP_TIME`.
             Self::Postgres => {
                 "BEGIN ISOLATION LEVEL READ COMMITTED;
                  SET LOCAL synchronous_commit=on;
@@ -115,18 +120,8 @@ pub struct Schema {
     pub pending: Vec<&'static str>,
 }
 
-/// The turn of a writer, its transaction and the present head.
-type Writer<'a, DB> = (
-    Option<tokio::sync::MutexGuard<'a, ()>>,
-    Transaction<'static, DB>,
-    engine::Head,
-);
-/// The same with a commit that only has to end.
-type Prepared<'a, DB> = (
-    Option<tokio::sync::MutexGuard<'a, ()>>,
-    Transaction<'static, DB>,
-    Receipt,
-);
+/// The transaction of a writer and the present head.
+type Writer<DB> = (Transaction<'static, DB>, engine::Head);
 
 pub trait Backend: Send + Sync {
     type Db: Database;
@@ -137,12 +132,7 @@ pub trait Backend: Send + Sync {
     fn monitor(&self) -> Option<&Arc<PoolMonitor>> {
         None
     }
-    /// The writers of this process wait here for each other, in their order.
-    /// SQLite has one writer at a time, and those that find it busy only ask
-    /// again after a pause, which gets longer.
-    fn turns(&self) -> Option<&tokio::sync::Mutex<()>> {
-        None
-    }
+    fn writers(&self) -> &Writers;
     /// Whether a connection keeps nothing between two transactions, because a
     /// pooler gives each one to another connection of the server. A statement
     /// is prepared before it runs, so then each read needs a transaction.
@@ -160,7 +150,8 @@ pub trait Backend: Send + Sync {
             ))
         }
     }
-    /// Tests can suspend a real SQL writer just before or after COMMIT.
+    /// Tests can suspend a real SQL writer just before or after COMMIT, and
+    /// count the flushes.
     #[cfg(feature = "test-hooks")]
     fn observe_commit(&self, _committed: bool) {}
 }
@@ -415,7 +406,8 @@ async fn begin_with<B: Backend>(
     }
 }
 
-async fn writer<B: Backend<Db = DB>, DB: Database>(adapter: &B) -> Result<Writer<'_, DB>>
+/// Begin a transaction that excludes every other writer. The caller has the turn.
+async fn writer<B: Backend<Db = DB>, DB: Database>(adapter: &B) -> Result<Writer<DB>>
 where
     DB::Arguments: IntoArguments<DB>,
     usize: ColumnIndex<DB::Row>,
@@ -425,38 +417,10 @@ where
     for<'a> &'a str: Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
-    // A writer that waits needs no connection, so readers can have it.
-    let turn = match adapter.turns() {
-        Some(turns) => Some(turns.lock().await),
-        None => None,
-    };
     let begin = B::DIALECT.write().into_sql_str();
     let mut tx = begin_with(adapter, begin).await?;
-    let mut session = Connected::<B>(&mut tx);
-    let head = engine::locked_head(&mut session).await?;
-    Ok((turn, tx, head))
-}
-/// Everything of a commit except its end. If this fails, the store has nothing
-/// of it.
-async fn prepare<B: Backend<Db = DB>, DB: Database>(
-    adapter: &B,
-    batch: Commit,
-) -> Result<Prepared<'_, DB>>
-where
-    DB::Arguments: IntoArguments<DB>,
-    usize: ColumnIndex<DB::Row>,
-    for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
-    for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
-{
-    let inputs = batch.inputs()?;
-    let (turn, mut tx, head) = writer(adapter).await?;
-    let mut session = Connected::<B>(&mut tx);
-    let (receipt, _) = engine::decide(&mut session, &batch, inputs, head).await?;
-    engine::write(&mut session, &batch, &receipt, head).await?;
-    Ok((turn, tx, receipt))
+    let head = engine::locked_head(&mut Connected::<B>(&mut tx)).await?;
+    Ok((tx, head))
 }
 /// Whether the database refused the end of a commit. It then has nothing of it.
 /// After a broken connection nobody knows that.
@@ -481,7 +445,7 @@ async fn snapshot<B: Backend>(adapter: &B) -> Result<Transaction<'static, B::Db>
 }
 
 #[async_trait]
-impl<B: Backend<Db = DB>, DB: Database> Store for B
+impl<B: Backend<Db = DB> + Clone + 'static, DB: Database> Store for B
 where
     DB::Arguments: IntoArguments<DB>,
     usize: ColumnIndex<DB::Row>,
@@ -581,28 +545,32 @@ where
     }
 
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
-        let prepared = prepare(self, batch).await;
-        let (_turn, tx, receipt) = prepared.map_err(StoreError::unwritten)?;
-        #[cfg(feature = "test-hooks")]
-        self.observe_commit(false);
-        tx.commit()
-            .await
-            .map_err(|error| match is_refused(&error) {
-                true => StoreError::from(error).unwritten(),
-                false => error.into(),
-            })?;
-        #[cfg(feature = "test-hooks")]
-        self.observe_commit(true);
-        Ok(receipt)
+        batch.inputs()?;
+        let answer = self.writers().queue(batch);
+        // A task of its own goes on when this caller goes away, because other
+        // commits can be in the same group. It finds nothing if another one
+        // took this commit.
+        let backend = self.clone();
+        tokio::spawn(async move { in_turn(&backend, write_waiting(&backend)).await });
+        answer.await.unwrap_or_else(|_| {
+            let text = "the program ended before the database answered a commit";
+            Err(StoreError::Backend(text.into()))
+        })
     }
 
     async fn purge_rest(&self) -> Result<bool> {
-        let (_turn, mut tx, _) = writer(self).await?;
-        let found = engine::purge_rest(&mut Connected::<B>(&mut tx), "")
-            .await?
-            .is_some();
-        tx.commit().await?;
-        Ok(found)
+        let backend = self.clone();
+        let page = tokio::spawn(async move {
+            let page = async {
+                let (mut tx, _) = writer(&backend).await?;
+                let found = engine::purge_rest(&mut Connected::<B>(&mut tx), "").await?;
+                tx.commit().await?;
+                Ok(found.is_some())
+            };
+            in_turn(&backend, page).await
+        });
+        page.await
+            .unwrap_or_else(|error| Err(StoreError::Backend(format!("a purge stopped: {error}"))))
     }
 
     async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
@@ -623,7 +591,9 @@ where
     }
 
     async fn begin_import(&self) -> Result<Box<dyn Import + '_>> {
-        let (turn, mut tx, head) = writer(self).await?;
+        // Nobody else writes to an empty store that waits for this.
+        let turn = self.writers().turn().await;
+        let (mut tx, head) = writer(self).await?;
         let mut session = Connected::<B>(&mut tx);
         if matches!(B::DIALECT, Dialect::Postgres) {
             // The next page can take longer to read than any commit. An empty
@@ -680,7 +650,7 @@ where
 /// Without its end, the transaction leaves an empty store.
 struct Importing<'a, B: Backend> {
     tx: Transaction<'static, B::Db>,
-    _turn: Option<tokio::sync::MutexGuard<'a, ()>>,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
     checks: Checks,
 }
 #[async_trait]

@@ -57,7 +57,17 @@ async fn main() -> Result<()> {
 
 A store may offer `Store::ahead`, a view that already holds commits that are not durable yet. The Reactor runs queued jobs on this view and then calls `settle`. `settle` returns after everything that was decided before is durable, and several callers share one write. All other readers use the store itself, which shows a commit only after its write. So no edit, event or job result is reported before it is durable. A failed write refuses the complete group, and the store must be opened again.
 
-`JournalStore` offers this view if `Journal::groups` returns `true`. The browser journal does, because each of its writes has a high fixed cost. The other adapters write each commit alone.
+`JournalStore` offers this view if `Journal::groups` returns `true`. The browser journal does, because each of its writes has a high fixed cost.
+
+SQLite in a file and PostgreSQL do not offer it. There the commits that wait at the same time share a transaction and its flush, in the order of their arrival ([group.rs](src/sql/group.rs)). At most 64 commits and about 4 MB go into one, and it takes no more of them after 250 ms, because every other server waits for its lock. `commit` returns after the flush, so its caller notices nothing of this:
+
+- Each commit has a savepoint and sees the records of those before it. If its guard fails or the database refuses it, only its own part goes back. An error that ends the whole transaction, such as a full disk or a lost connection, takes back all commits that the group has by then. Each of them then gets an attempt of its own before its caller hears anything.
+- The same happens if the database refuses the common end. If nobody knows what became of it, each caller gets `StoreError::Backend`. `StoreError::Unwritten` still says that the store has nothing of the commit.
+- A commit whose caller goes away is written completely or not at all.
+- The database checks the time of a lease for each commit. A lease that ends within a second does not wait for more commits of others.
+- A commit that is alone has no savepoint, and nobody waits to collect a group.
+
+A Durable Object writes each commit in a transaction of its own.
 
 ## Inside a Durable Object
 

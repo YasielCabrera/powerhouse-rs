@@ -6,6 +6,8 @@ mod analytics_common;
 #[path = "../../ph-store/tests/common/mod.rs"]
 mod common;
 mod crash;
+#[path = "../../ph-store/tests/common/groups.rs"]
+mod groups;
 #[path = "../../ph-store/tests/common/migration.rs"]
 mod migration;
 #[allow(dead_code, reason = "the other tests use the rest")]

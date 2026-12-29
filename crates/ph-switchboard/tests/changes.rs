@@ -9,7 +9,7 @@ use ph_rt::duty::{Budget, Next};
 use ph_runtime::{AppKey, Runtime};
 use ph_store::{
     Commit, Layout, Store, StoreError,
-    sql::{self, Backend, Dialect, Migration, SQLITE_MIGRATIONS},
+    sql::{self, Backend, Dialect, Migration, SQLITE_MIGRATIONS, Writers},
 };
 use ph_store_sqlite::SqliteStore;
 use ph_switchboard::{
@@ -29,7 +29,8 @@ const ITEMS: &str = "test.items";
 const COUNT: usize = 6;
 
 /// The program after the present one, with a quick and a slow change.
-struct Later(SqlitePool);
+#[derive(Clone)]
+struct Later(SqlitePool, Arc<Writers>);
 impl Backend for Later {
     type Db = Sqlite;
     const DIALECT: Dialect = SqliteStore::DIALECT;
@@ -46,6 +47,9 @@ impl Backend for Later {
     };
     fn pool(&self) -> &SqlitePool {
         &self.0
+    }
+    fn writers(&self) -> &Writers {
+        &self.1
     }
 }
 async fn pool(file: &Path) -> Result<SqlitePool> {
@@ -193,7 +197,7 @@ async fn a_store_changes_its_form_in_passes() -> Result<()> {
 
     // The new one answers while the change is in the middle, and then the
     // process ends.
-    let next = Arc::new(Later(pool(&file).await?));
+    let next = Arc::new(Later(pool(&file).await?, Arc::default()));
     sql::migrate(next.as_ref()).await?;
     let second = Program::start(next.clone(), Some("item 3")).await?;
     let texts: Vec<_> = (0..COUNT).map(|n| format!("text {n}")).collect();
@@ -227,7 +231,7 @@ async fn a_store_changes_its_form_in_passes() -> Result<()> {
     next.0.close().await;
 
     // The work goes on at its position. The last step did not finish.
-    let next = Arc::new(Later(pool(&file).await?));
+    let next = Arc::new(Later(pool(&file).await?, Arc::default()));
     sql::migrate(next.as_ref()).await?;
     let third = Program::start(next.clone(), None).await?;
     third.work().await?;

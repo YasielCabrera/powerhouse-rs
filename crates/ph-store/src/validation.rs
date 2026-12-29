@@ -186,6 +186,13 @@ impl Commit {
         !self.fences.is_empty() || self.changes.iter().any(|(ns, _, _)| ns == NAMESPACE)
     }
 
+    /// The milliseconds until the first lease of this commit ends.
+    #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+    pub(crate) fn held_for(&self, now: u64) -> Option<u64> {
+        let ends = self.fences.iter().map(|fence| fence.expires_at_ms);
+        ends.min().map(|end| end.saturating_sub(now))
+    }
+
     pub(crate) fn inputs(&self) -> Result<Inputs<'_>> {
         if self.marker_after.is_some() && (self.purges.len() != 1 || !self.appends.is_empty()) {
             return Err(invalid(

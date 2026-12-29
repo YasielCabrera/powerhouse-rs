@@ -1,19 +1,22 @@
 //! Exercise the real SQLite and Postgres transaction paths. The parent
 //! interrupts only a child executing this test binary on an isolated store.
 
+use crate::groups::{Flush, Watched};
 use crate::support;
 use anyhow::{Context, Result, bail, ensure};
+use futures::future::join_all;
 use ph_reactor::{
     Action, Admission, Config, Creation, DocumentKey, Job, JobStatus, Reactor, Store,
 };
 use ph_signing::Identity;
 use ph_store::{
     Commit,
-    sql::{Backend, Dialect},
+    sql::{Backend, Dialect, Writers},
 };
 use ph_store_pg::PgStore;
 use ph_store_sqlite::SqliteStore;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::Pool;
 use std::{
     env, fs,
@@ -38,9 +41,10 @@ struct Case {
     actions: Vec<Action>,
 }
 
+#[derive(Clone)]
 struct Observed<T> {
     inner: T,
-    at: AtomicUsize,
+    at: Arc<AtomicUsize>,
     case: Arc<Case>,
 }
 impl<T: Backend> Backend for Observed<T> {
@@ -49,6 +53,9 @@ impl<T: Backend> Backend for Observed<T> {
     const MIGRATIONS: &'static [ph_store::sql::Migration] = T::MIGRATIONS;
     fn pool(&self) -> &Pool<Self::Db> {
         self.inner.pool()
+    }
+    fn writers(&self) -> &Writers {
+        self.inner.writers()
     }
     fn observe_commit(&self, committed: bool) {
         let n = self.at.fetch_add(1, Ordering::SeqCst);
@@ -70,16 +77,26 @@ async fn crash_writer() -> Result<()> {
     let store: Arc<dyn Store> = if case.target.starts_with("postgres://") {
         Arc::new(Observed {
             inner: PgStore::connect(&case.target).await?,
-            at: 0.into(),
+            at: Arc::default(),
             case: case.clone(),
         })
     } else {
         Arc::new(Observed {
             inner: SqliteStore::open(&case.target).await?,
-            at: 0.into(),
+            at: Arc::default(),
             case: case.clone(),
         })
     };
+    if case.actions.is_empty() {
+        // All of them wait before the first one can begin.
+        let commits = (0..GROUP).map(|n| {
+            let mut batch = Commit::default();
+            batch.put("group", format!("{}-{n}", case.point), json!(n));
+            store.commit(batch)
+        });
+        join_all(commits).await;
+        bail!("missed the requested flush");
+    }
     let r = Reactor::builder(ph_examples::registry()?)
         .config(Config {
             projection_worker: case.apart,
@@ -95,14 +112,17 @@ async fn crash_writer() -> Result<()> {
     bail!("missed the requested crash point")
 }
 
-async fn open(target: &str) -> Result<Reactor> {
-    let store: Arc<dyn Store> = if target.starts_with("postgres://") {
+const GROUP: usize = 10;
+async fn store(target: &str) -> Result<Arc<dyn Store>> {
+    Ok(if target.starts_with("postgres://") {
         Arc::new(PgStore::connect(target).await?)
     } else {
         Arc::new(SqliteStore::open(target).await?)
-    };
+    })
+}
+async fn open(target: &str) -> Result<Reactor> {
     Reactor::builder(ph_examples::registry()?)
-        .store(store)
+        .store(store(target).await?)
         .build()
 }
 
@@ -145,6 +165,24 @@ async fn exercise(cluster: Option<&Cluster>) -> Result<()> {
     let target = cluster
         .map(Cluster::url)
         .unwrap_or_else(|| tmp.path().join("sprint.sqlite").display().to_string());
+    // A group has everything or nothing after a stop, before and after its flush.
+    for point in 0..2 {
+        let case = Case {
+            apart: false,
+            point,
+            key: DocumentKey::main("group"),
+            actions: vec![],
+            target: target.clone(),
+            signal: tmp.path().join(format!("stop-group-{point}")),
+        };
+        interrupt(&case).await?;
+        if let Some(cluster) = cluster {
+            cluster.crash_and_restart();
+        }
+        let found = store(&target).await?;
+        let found = found.scan("group", &format!("{point}-"), None, 100).await?;
+        assert_eq!(found.len(), point * GROUP);
+    }
     let mut head = 0;
     // Each commit has a point before it and one after it. A worker of its own
     // changes only what follows the operations. The last value is a store of an
@@ -247,4 +285,57 @@ async fn sqlite_kill_matrix() -> Result<()> {
 #[ignore = "needs PostgreSQL initdb and pg_ctl on PATH, only uses an isolated private cluster"]
 async fn postgres_kill_matrix() -> Result<()> {
     exercise(Some(&Cluster::start())).await
+}
+
+/// The documents have nothing in common, so nobody waits for another edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_of_many_documents_share_their_flushes() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let store = SqliteStore::open(folder.path().join("many.sqlite")).await?;
+    let store = Watched::new(store);
+    // An executor waits for the flush of its edit.
+    let r = Reactor::builder(ph_examples::registry()?)
+        .config(Config {
+            executors: 100,
+            ..Config::default()
+        })
+        .store(Arc::new(store.clone()))
+        .build()?;
+    let new = (0..100).map(|_| async {
+        let job = r.create(ph_examples::SPRINT, Creation::default()).await?;
+        anyhow::Ok(job.document().await?.key())
+    });
+    let keys = join_all(new)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let before = (store.flushes(), r.store().head().await?);
+    // Another commit stands at its flush until all edits wait. So the number
+    // depends on the store and not on this computer.
+    store.set(Flush::Hold);
+    let mut first = Commit::default();
+    first.put("other", "first", json!(1));
+    let first = store.commit(first);
+    let goal = || vec![Action::new("SET_GOAL", json!({"goal": "Share"}))];
+    let edits = async {
+        // It is there before them.
+        store.held().await;
+        join_all(keys.iter().map(|key| r.execute(key, goal()))).await
+    };
+    let all_wait = async {
+        store.waiting(100).await;
+        store.set(Flush::Go);
+    };
+    let (first, jobs, ()) = futures::join!(first, edits, all_wait);
+    first?;
+    for job in jobs {
+        job?.ensure_applied()?;
+    }
+    let flushes = store.flushes() - before.0;
+    assert!(flushes < 20, "{flushes}");
+    assert_eq!(r.store().head().await?, before.1 + 100);
+    for key in &keys {
+        assert_eq!(r.local().require(key).await?.revision("global"), 1);
+    }
+    Ok(())
 }

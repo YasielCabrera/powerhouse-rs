@@ -1,4 +1,4 @@
-use ph_store::sql::{Backend, Dialect, Migration};
+use ph_store::sql::{Backend, Dialect, Migration, Writers};
 
 /// Inject an invalid follow-up migration after valid DDL. Each adapter runs
 /// this against its own isolated database and checks for a complete rollback.
@@ -23,5 +23,8 @@ impl<B: Backend> Backend for BrokenUpgrade<'_, B> {
 
     fn pool(&self) -> &sqlx::Pool<Self::Db> {
         self.0.pool()
+    }
+    fn writers(&self) -> &Writers {
+        self.0.writers()
     }
 }
