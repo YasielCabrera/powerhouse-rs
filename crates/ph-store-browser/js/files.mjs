@@ -5,15 +5,27 @@
 import { IdbFs } from "@electric-sql/pglite";
 
 const MIB = 1024 * 1024;
-/** A smaller file stays one value. */
-export const splitAbove = 2 * MIB;
-export const partSize = MIB;
-// An earlier release opens version 21 of the IndexedDB database. It cannot read
-// parts, so the first file in parts gives the database the next version.
-const withParts = 22;
-const partKey = (path, index) => path + "\n" + String(index).padStart(6, "0");
+/** A smaller file stays one value. The write-ahead log is larger. */
+export const splitAbove = MIB / 4;
+/** Each commit writes at least the parts of the log that it changes. */
+export const partSize = MIB / 16;
+// Each version of the IndexedDB database keeps out the releases that cannot
+// read its files: 21 has every file in one value, and 22 has parts of 1 MiB.
+const smallParts = 23;
+// An earlier release stored each MiB of a file as one part, with the number of
+// this MiB as its key. A small part has its place in the MiB after that. So all
+// parts follow each other in their order, also while a file has both kinds.
+const perMib = MIB / partSize;
+const mibKey = (path, mib) => path + "\n" + String(mib).padStart(6, "0");
+const mibOf = (index) => Math.floor(index / perMib);
+const partKey = (path, index) =>
+  mibKey(path, mibOf(index)) + "." + String(index % perMib).padStart(2, "0");
+/** The keys of all parts, or of those from this one on. */
 const partsOf = (path, from = 0) =>
-  IDBKeyRange.bound(partKey(path, from), path + "\n~");
+  IDBKeyRange.bound(
+    from % perMib ? partKey(path, from) : mibKey(path, mibOf(from)),
+    path + "\n~",
+  );
 
 // Writes all changed files in one IndexedDB transaction, or none of them. With
 // `onFault`, a failed write is the last one, and the owner has to open the
@@ -21,10 +33,10 @@ const partsOf = (path, from = 0) =>
 export class ProfileFiles extends IdbFs {
   #open = false;
   // The files that the browser has in parts, by their path. Each one has its
-  // node in the memory, and the parts that changed since the last flush. After
-  // a flush that failed, nobody knows its parts, so it is not `known`.
+  // node in the memory, the parts that changed since the last flush, and each
+  // MiB that is still one part. After a flush that failed, nobody knows its
+  // parts, so it is not `known`.
   #split = new Map();
-  #hasLargeFile = false;
   // When a file changed last.
   #time = 0;
   // The files that were written since the last flush. Without this set, files can
@@ -68,17 +80,17 @@ export class ProfileFiles extends IdbFs {
       if (!isNew) throw error;
     });
     if (!db) return;
-    if (db.version > withParts) {
+    if (db.version > smallParts) {
       db.close();
       throw new Error("StorageSchemaMismatch: a later release wrote the files");
     }
     this.#connections[name] = db;
   }
-  async #allowParts() {
+  async #useSmallParts() {
     const name = "/pglite/" + this.dataDir;
-    if (this.#connections[name].version === withParts) return;
+    if (this.#connections[name].version === smallParts) return;
     this.#connections[name].close();
-    const request = indexedDB.open(name, withParts);
+    const request = indexedDB.open(name, smallParts);
     this.#connections[name] = await answer(request);
   }
   // PGlite writes, extends and truncates a file only through these functions.
@@ -115,7 +127,6 @@ export class ProfileFiles extends IdbFs {
     }
     const changed = (node, from, to) => {
       touch(node);
-      if (node.usedBytes > splitAbove) this.#hasLargeFile = true;
       for (const file of this.#split.values())
         if (file.node === node)
           for (let i = Math.floor(from / partSize); i * partSize < to; i++)
@@ -224,9 +235,27 @@ export class ProfileFiles extends IdbFs {
         return storeRemoteEntry(files, path, entry, written);
       }
       const count = Math.ceil(size / partSize);
-      const all = () => Array.from({ length: count }, (_, index) => index);
+      const whole = file?.whole ?? new Set();
       try {
-        for (const index of file?.known ? file.changed : all()) {
+        const changed = file?.known ? file.changed : new Set();
+        const add = (from, to) => {
+          for (let i = from; i < to; i++) changed.add(i);
+        };
+        if (!file?.known) {
+          files.delete(partsOf(path));
+          whole.clear();
+          add(0, count);
+        }
+        // A MiB that was one part gets small ones with its first change. Nobody
+        // notes a change if the file ends at a small part inside of it now.
+        const mibs = new Set([...changed].map(mibOf));
+        if (count % perMib) mibs.add(mibOf(count));
+        for (const mib of mibs)
+          if (whole.delete(mib)) {
+            files.delete(mibKey(path, mib));
+            add(mib * perMib, (mib + 1) * perMib);
+          }
+        for (const index of changed) {
           if (index >= count) continue;
           const from = index * partSize;
           const part = contents.slice(from, from + partSize);
@@ -241,7 +270,7 @@ export class ProfileFiles extends IdbFs {
       } catch (error) {
         return written(error);
       }
-      this.#remember(path, nodeOf(path));
+      this.#remember(path, nodeOf(path), whole);
       storeRemoteEntry(files, path, { ...rest, size }, written);
     };
     IDBFS.removeRemoteEntry = (files, path, done) => {
@@ -263,36 +292,43 @@ export class ProfileFiles extends IdbFs {
         const { size, ...rest } = entry;
         const failed = (cause) =>
           done(Error(`the database file ${path} is not complete`, { cause }));
-        const request = files.getAll(partsOf(path));
-        request.onerror = (event) => {
+        const keys = files.getAllKeys(partsOf(path));
+        const parts = files.getAll(partsOf(path));
+        parts.onerror = (event) => {
           event.preventDefault();
-          failed(request.error);
+          failed(parts.error);
         };
-        request.onsuccess = () => {
+        // The browser answers in the order of the requests.
+        parts.onsuccess = () => {
           try {
             const contents = new Uint8Array(size);
             let end = 0;
-            for (const part of request.result) {
+            for (const part of parts.result) {
               contents.set(part, end);
               end += part.byteLength;
             }
             if (end !== size) throw Error(`${end} of ${size} bytes`);
-            done(null, { ...rest, contents, inParts: true });
+            const whole = new Set();
+            for (const key of keys.result) {
+              const place = key.slice(path.length + 1);
+              if (!place.includes(".")) whole.add(Number(place));
+            }
+            done(null, { ...rest, contents, whole });
           } catch (error) {
             failed(error);
           }
         };
       });
-    IDBFS.storeLocalEntry = (path, { inParts, ...entry }, done) => {
+    IDBFS.storeLocalEntry = (path, { whole, ...entry }, done) => {
       this.#time = Math.max(this.#time, Number(entry.timestamp));
       storeLocalEntry(path, entry, (error) => {
-        if (inParts && !error) this.#remember(path, nodeOf(path));
+        if (whole && !error) this.#remember(path, nodeOf(path), whole);
         done(error);
       });
     };
   }
-  #remember(path, node) {
-    this.#split.set(path, { node, changed: new Set(), known: true });
+  #remember(path, node, whole) {
+    this.#split.set(path, { node, changed: new Set(), whole, known: true });
   }
   // PGlite also writes while it opens. A file that is too large must become
   // smaller first, so nothing is written until the caller is ready.
@@ -306,7 +342,7 @@ export class ProfileFiles extends IdbFs {
     if (this.fault) throw this.fault;
     if (this.#written?.size === 0) return;
     try {
-      if (this.#hasLargeFile) await this.#allowParts();
+      await this.#useSmallParts();
       await super.syncToFs();
     } catch (cause) {
       const reason = [cause?.name, cause?.message].filter(Boolean).join(": ");
