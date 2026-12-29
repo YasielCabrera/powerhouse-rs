@@ -5,7 +5,10 @@ use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, RequestContext, Subgraph, Value, async_trait,
     json,
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering::SeqCst},
+};
 
 /// A subgraph `<name>` of the package `@team/<name>`.
 struct Package {
@@ -347,14 +350,14 @@ async fn other_models_or_rules_are_checked_again() -> Result<()> {
 #[tokio::test]
 async fn a_schema_is_built_at_its_first_request() -> Result<()> {
     /// Counts the reads of its schema.
-    struct Counted(Package, Arc<std::sync::atomic::AtomicUsize>);
+    struct Counted(Package, Arc<AtomicUsize>);
     #[async_trait]
     impl Subgraph for Counted {
         fn name(&self) -> &str {
             self.0.name()
         }
         fn sdl(&self) -> &str {
-            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.1.fetch_add(1, SeqCst);
             self.0.sdl()
         }
         async fn resolve(&self, ctx: &RequestContext, field: FieldRequest) -> Result<Value> {
@@ -362,11 +365,11 @@ async fn a_schema_is_built_at_its_first_request() -> Result<()> {
         }
     }
     let reactor = common::memory(ph_examples::registry()?)?;
-    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reads = Arc::new(AtomicUsize::new(0));
     let sdl = format!("{MONEY} type Query {{ shopMoney: [Money!]! }}");
     let graph = Counted(package("shop", sdl), reads.clone());
     let packages: Vec<Arc<dyn Subgraph>> = vec![Arc::new(graph)];
-    let count = || reads.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let count = || reads.swap(0, SeqCst);
 
     start(&reactor, &packages).await?;
     ensure!(count() == 3, "the digest, its own route and the main one");
@@ -378,7 +381,65 @@ async fn a_schema_is_built_at_its_first_request() -> Result<()> {
         ask(&api, "shop", "{ shopMoney { amount } }").await?;
     }
     ensure!(count() == 1, "its route is built once");
+
+    // A change of the packages checks both routes again, and keeps the one that
+    // clients use.
+    api.replace(Arc::new(package("bank", "type Query { bankName: String }")))?;
+    ensure!(count() > 0, "the check reads it");
+    ask(&api, "shop", "{ shopMoney { amount } }").await?;
+    ensure!(count() == 0, "the next request finds its schema");
+    ask(&api, "", "{ __typename }").await?;
+    ensure!(count() == 1, "nobody used the main route before");
     let unknown = api.execute("nowhere", Identity::default(), "{ a }").await;
     ensure!(unknown.is_err(), "a route that nobody has");
+    Ok(())
+}
+
+/// This runtime has one thread, which must not wait for the schema.
+#[tokio::test]
+async fn others_go_on_while_a_schema_is_built() -> Result<()> {
+    use std::sync::{Mutex, mpsc};
+    /// Each read of its schema waits for the gate, if there is one.
+    struct Slow(Package, Mutex<Option<mpsc::Receiver<()>>>, AtomicUsize);
+    #[async_trait]
+    impl Subgraph for Slow {
+        fn name(&self) -> &str {
+            self.0.name()
+        }
+        fn sdl(&self) -> &str {
+            self.2.fetch_add(1, SeqCst);
+            if let Some(gate) = &*self.1.lock().unwrap() {
+                let opened = gate.recv_timeout(std::time::Duration::from_secs(20));
+                opened.expect("nobody opened the gate");
+            }
+            self.0.sdl()
+        }
+        async fn resolve(&self, ctx: &RequestContext, field: FieldRequest) -> Result<Value> {
+            self.0.resolve(ctx, field).await
+        }
+    }
+    let reactor = common::memory(ph_examples::registry()?)?;
+    let sdl = format!("{MONEY} type Query {{ shopMoney: [Money!]! }}");
+    let slow = Slow(package("shop", sdl), Mutex::default(), AtomicUsize::new(0));
+    let slow = Arc::new(slow);
+    // The first start checks the schema. The second one leaves it to a request.
+    let packages: [Arc<dyn Subgraph>; 1] = [slow.clone()];
+    start(&reactor, &packages).await?;
+    let (api, _) = start(&reactor, &packages).await?;
+    ask(&api, "system", "{ __typename }").await?;
+
+    let (open, gate) = mpsc::channel();
+    *slow.1.lock().unwrap() = Some(gate);
+    slow.2.store(0, SeqCst);
+    let first = ask(&api, "shop", "{ shopMoney { amount } }");
+    let second = ask(&api, "shop", "{ shopMoney { amount } }");
+    let other = async {
+        ask(&api, "r", "{ __typename }").await?;
+        open.send(())?;
+        Ok(())
+    };
+    tokio::try_join!(first, second, other)?;
+    let reads = slow.2.load(SeqCst);
+    ensure!(reads == 1, "one build for both requests, not {reads}");
     Ok(())
 }

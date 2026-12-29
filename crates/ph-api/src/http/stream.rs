@@ -108,7 +108,7 @@ impl Api {
             "expected a single GraphQL subscription"
         );
         Ok(run(
-            self.schema(route)?,
+            self.ready(route).await?,
             self,
             identity,
             request,
@@ -156,10 +156,14 @@ pub(super) fn operation(
         again,
     };
     let request = request.data(connection.headers.clone());
-    match api.schema(&connection.route) {
-        Ok(schema) => run(schema, api, identity, request, mode),
-        Err(_) => once(async { problem("SUBGRAPH_NOT_FOUND") }).boxed(),
-    }
+    let (api, route) = (api.clone(), connection.route.clone());
+    let events = async move {
+        match api.ready(&route).await {
+            Ok(schema) => run(schema, &api, identity, request, mode),
+            Err(_) => once(async { problem("SUBGRAPH_NOT_FOUND") }).boxed(),
+        }
+    };
+    once(events).flatten().boxed()
 }
 /// The same for a subscription that ran before the host slept. It listens when
 /// this returns. It asks nobody about the credential until its first event or
@@ -537,7 +541,7 @@ async fn query(
         if route.is_empty() {
             return render(&api.host.prefix, "");
         }
-        return match api.schema(route) {
+        return match api.ready(route).await {
             Ok(_) => render(&api.host.prefix, &format!("/{route}")),
             Err(_) => denial(StatusCode::NOT_FOUND, "SUBGRAPH_NOT_FOUND"),
         };
