@@ -101,7 +101,7 @@ impl Drop for Share {
     }
 }
 impl Engine {
-    /// Wait until the run can have `more`. Also returns when it must not go on:
+    /// Wait until the run can have `more`. False when it must not go on:
     /// the server stops, somebody cancelled the run, or its deadline passed. An
     /// error if the run was erased.
     pub(crate) async fn make_room(
@@ -112,21 +112,21 @@ impl Engine {
         deadline: Option<u64>,
         lease: &mut Lease,
         stop: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         loop {
             let mut freed = std::pin::pin!(share.freed());
             // It must hear of a run that ends after the look.
             freed.as_mut().enable();
-            if share.grow(bytes, more, self.limits.record_bytes)
-                || stop.is_cancelled()
-                || self.cancelled(run).await?
-            {
-                return Ok(());
+            if share.grow(bytes, more, self.limits.record_bytes) {
+                return Ok(true);
+            }
+            if stop.is_cancelled() || self.cancelled(run).await? {
+                return Ok(false);
             }
             self.state(run).await?;
             let now = self.store.now_ms().await?;
             if deadline.is_some_and(|deadline| now >= deadline) {
-                return Ok(());
+                return Ok(false);
             }
             self.renew(lease).await?;
             let look = LOOK.min(Duration::from_millis(self.limits.lease_ms / 3));
@@ -348,15 +348,7 @@ mod tests {
         let engine = bench.engine(usize::MAX, usize::MAX)?;
         let mut ids = vec![];
         for name in ["goes on", "is cancelled"] {
-            let (id, stop, task) = start(&engine, "hold", name, Value::Null).await?;
-            // Its first step ended, and the next one is at the gate.
-            while engine.recorded_bytes(&id).await? < OUTPUT {
-                tokio::task::yield_now().await;
-            }
-            stop.cancel();
-            bench.work.gate.add_permits(1);
-            assert_eq!(task.await??, Status::Running);
-            ids.push(id);
+            ids.push(stopped(&bench, &engine, name).await?);
         }
         let before = engine.get(&ids[1]).await?;
 
@@ -382,6 +374,100 @@ mod tests {
         assert_eq!(first.await??, Status::Succeeded);
         assert_eq!(goes_on.await??, Status::Succeeded);
         assert_eq!(outputs(&engine.get(&ids[0]).await?), 3);
+        Ok(())
+    }
+    /// A run of `hold` whose server stopped at the gate.
+    async fn stopped(bench: &Bench, engine: &Engine, name: &str) -> Result<String> {
+        let (id, stop, task) = start(engine, "hold", name, Value::Null).await?;
+        while engine.recorded_bytes(&id).await? < OUTPUT {
+            tokio::task::yield_now().await;
+        }
+        stop.cancel();
+        bench.work.gate.add_permits(1);
+        assert_eq!(task.await??, Status::Running);
+        Ok(id)
+    }
+    /// An earlier version had a run and all of its steps in one row.
+    #[tokio::test]
+    async fn a_run_of_an_earlier_version_keeps_its_outputs() -> Result<()> {
+        let bench = Bench::new();
+        let engine = bench.engine(usize::MAX, usize::MAX)?;
+        let id = stopped(&bench, &engine, "old").await?;
+        let store = &bench.store;
+        let steps = store.scan("workflow.steps", "", None, 10).await?;
+        let steps: Vec<_> = steps.into_iter().map(|row| row.value).collect();
+        assert_eq!(steps.len(), 2);
+        let progress = store.get("workflow.progress", &id).await?;
+        let mut fields = progress.value.context("progress")?;
+        let fields = fields.as_object_mut().context("progress")?;
+        fields.remove("kept");
+        fields.remove("sealed");
+        let row = store.get(crate::journal::RUNS, &id).await?;
+        let mut row = row.value.context("run")?;
+        row["run"]["steps"] = json!(steps);
+        row["run"]["waitpoints"] = json!([]);
+        row.as_object_mut().context("run")?.append(fields);
+        let mut batch = ph_store::Commit::default();
+        batch.put(crate::journal::RUNS, &id, row);
+        for name in ["workflow.definitions", "workflow.scheduler"] {
+            for row in store.scan(name, "", None, 10).await? {
+                batch.put(name, row.key, row.value);
+            }
+        }
+        // That version had no other rows of a run.
+        let bench = Bench::new();
+        bench.store.commit(batch).await?;
+        bench.work.gate.add_permits(1);
+
+        let engine = bench.engine(usize::MAX, usize::MAX)?;
+        assert_eq!(engine.drive(&id).await?.status, Status::Succeeded);
+        assert_eq!(outputs(&engine.get(&id).await?), 3);
+        Ok(())
+    }
+    /// Also while the run waits to read its history.
+    #[tokio::test]
+    async fn the_deadline_of_a_run_ends_its_wait_for_room() -> Result<()> {
+        let bench = Bench::new();
+        let engine = bench.engine(usize::MAX, usize::MAX)?;
+        let id = stopped(&bench, &engine, "late").await?;
+        let row = bench.store.get(crate::journal::RUNS, &id).await?;
+        let mut row = row.value.context("run")?;
+        row["run"]["deadline"] = json!(1);
+        let mut batch = ph_store::Commit::default();
+        batch.put(crate::journal::RUNS, &id, row);
+        bench.store.commit(batch).await?;
+
+        let engine = bench.engine(2 * OUTPUT, usize::MAX)?;
+        let (_, _, first) = start(&engine, "hold", "first", Value::Null).await?;
+        let taken = async || {
+            while engine.room.taken() <= OUTPUT {
+                tokio::task::yield_now().await
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(12), taken()).await?;
+        let (_, late) = drive(&engine, &id);
+        let late = tokio::time::timeout(Duration::from_secs(12), late).await;
+        assert_eq!(late.context("it still waits")???, Status::Cancelled);
+        let run = engine.get(&id).await?;
+        assert_eq!(run.error_name.as_deref(), Some("RunDeadlineExceeded"));
+        assert_eq!(outputs(&run), 2);
+        bench.work.gate.add_permits(1);
+        assert_eq!(first.await??, Status::Succeeded);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn the_payload_of_a_run_needs_room_too() -> Result<()> {
+        let bench = Bench::new();
+        let engine = bench.engine(usize::MAX, usize::MAX)?;
+        let payload = json!("x".repeat(10 * OUTPUT));
+        let (id, _, task) = start(&engine, "hold", "large", payload).await?;
+        while engine.recorded_bytes(&id).await? < OUTPUT {
+            tokio::task::yield_now().await;
+        }
+        bench.work.gate.add_permits(1);
+        assert_eq!(task.await??, Status::Succeeded);
+        let most = bench.work.most.load(SeqCst);
+        assert!(most > 10 * OUTPUT, "{most}");
         Ok(())
     }
 }
