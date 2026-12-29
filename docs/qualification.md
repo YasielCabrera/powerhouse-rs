@@ -213,7 +213,7 @@ One document in one browser profile got edits of 2 MB until the browser refused 
 | Firefox 162 | 65 to 110 ms each | 0.72 s each | 0.90 s each | 9 to 14 s | 420 edits, 1.8 GiB, no failure |
 | WebKit 27.2 | 128 to 161 ms each | 0.51 s each | 0.59 s each | 6 to 10 s | 600 edits, 2.6 GiB, no failure |
 
-Before the files had parts, Chrome accepted no more edits when the history reached about 120 MiB, and an edit took longer as the file grew: from 124 ms at 26 MiB to 239 ms at 70 MiB. 4,000 small edits open in 0.7 to 1.3 seconds. [The test](../crates/ph-connect-worker/tests/history.mjs) covers the change of an existing profile and a page that closes in the middle of it.
+Before the files had parts, Chrome accepted no more edits when the history reached about 120 MiB, and an edit took longer as the file grew: from 124 ms at 26 MiB to 239 ms at 70 MiB. 4,000 small edits open in 0.7 to 1.3 seconds. [The test](../crates/ph-connect-worker/tests/history.mjs) covers the change of an existing profile and a page that closes in the middle of it, for both formats of the earlier releases.
 
 A profile with many small edits of one document, in Chrome 159 on a Windows computer with 8 threads and 16 GB of memory:
 
@@ -224,7 +224,9 @@ A profile with many small edits of one document, in Chrome 159 on a Windows comp
 
 The Reactor needed 537 MiB for 100,000 edits when it read the complete text before it decoded the first edit. An empty profile had 2 MiB in the Reactor and about 206 MiB in the database, most of it for PGlite itself. PGlite had a buffer of 128 MB at that time. Now it has 16 MB, because the worker has the files in its memory anyway. In Node, the memory of an empty database went from 174 MiB to 50 MiB with it. The table was not measured again. To repeat this, run the test with `--small`.
 
-One small edit writes at most 2.6 MiB on average and 4.2 MiB at once, with the largest table at 1, 4, 8, 15 and 32 MiB. Most of this is the write-ahead log. A file below 2 MiB is written whole when it gets longer, so the table of the records and an index of the events sometimes add 1 MiB each. PostgreSQL uses the space of replaced records again only in part, so that table grows with the edits until its next cleanup. The time of an edit does not grow with the table either. [This test](../crates/ph-connect-worker/tests/growth.mjs) counts the bytes.
+One small edit writes 175 to 221 KB on average and 459 KB at once, with the largest table at 1, 4, 8, 15 and 32 MiB. With parts of 1 MiB it was up to 2.6 MiB on average, and with parts of 128 KiB 323 to 368 KB. Most of this is the write-ahead log. A file below 256 KiB is written whole at each change. A profile with 10,000 documents opens in 3.4 seconds with the parts of an earlier release, and in 3.4 to 3.6 seconds with small ones. An edit in it takes 4 to 8 ms and not 10 to 15 ms. PostgreSQL uses the space of replaced records again only in part, so that table grows with the edits until its next cleanup. The time of an edit does not grow with the table either. [This test](../crates/ph-connect-worker/tests/growth.mjs) counts the bytes.
+
+A worker with 500 documents that wait for a missing model is ready after 0.33 seconds, and after 0.26 seconds without them. When their model is there, it applies them in 8 seconds beside the work of the pages. A read of the page then takes 10 to 25 ms, in rare cases 125 ms.
 
 408 MiB of attached files add 1 MiB to the memory of the database and nothing to that of the Reactor. The profile opens in 1.5 to 1.7 seconds with and without them. [The test of the files](../crates/ph-connect-worker/tests/stored-files.mjs) also covers a full browser, a page that closes between the two writes, and the files of an earlier release.
 
