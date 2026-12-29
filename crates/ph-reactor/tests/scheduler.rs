@@ -619,6 +619,34 @@ impl Gate {
     }
 }
 
+/// A job of two documents is the first one in both queues.
+#[tokio::test]
+async fn a_job_that_runs_keeps_only_one_executor() -> Result<()> {
+    let (gate, mut catalog) = Gate::new()?;
+    catalog.register(ph_examples::drive()?)?;
+    let r = Reactor::builder(catalog).config(config()).build()?;
+    let (key, parent, other) = (sprint(&r).await?, sprint(&r).await?, sprint(&r).await?);
+    let edge = Relationship::new(&parent, &key.document_id, "child");
+    let both = vec![change("wait"), edge.action("ADD_RELATIONSHIP")];
+    let long = r.submit(&key, both).await?;
+    let edits = async {
+        while gate.running() < 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let behind = r.submit(&parent, vec![change("behind")]).await?;
+        for n in 0..5 {
+            let edit = r.execute(&other, vec![change(&n.to_string())]).await?;
+            edit.ensure_applied()?;
+        }
+        Ok::<_, anyhow::Error>(behind)
+    };
+    let edits = tokio::time::timeout(Duration::from_secs(20), edits).await;
+    gate.open();
+    let behind = edits.expect("the job has two executors")?;
+    long.readable().await?.ensure_applied()?;
+    behind.readable().await?.ensure_applied()
+}
+
 /// An engine that runs one call at a time, as the one of a package does.
 #[tokio::test]
 async fn the_models_of_one_engine_leave_places_for_the_others() -> Result<()> {

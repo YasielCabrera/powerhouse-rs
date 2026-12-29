@@ -18,10 +18,14 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{AcquireError, Mutex as Gate, MutexGuard, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{
+    AcquireError, Mutex as Gate, MutexGuard, Notify, OwnedSemaphorePermit, Semaphore,
+};
 
 // No queues are stored in the lock table. The fixed number of stripes
-// bounds memory even for a long-running server with many deleted keys.
+// bounds memory even for a long-running server with many deleted keys. Two
+// queues can share one, because nobody holds it for longer than a few reads and
+// a commit.
 const STRIPES: usize = 256;
 /// The first pause of a worker after the store failed. Each one is twice as
 /// long as the one before.
@@ -75,7 +79,9 @@ pub(crate) struct Scheduler {
     /// The workers that wait for a store that failed.
     resting: AtomicUsize,
     queues: [Gate<()>; STRIPES],
-    jobs: [Gate<()>; STRIPES],
+    /// The jobs that somebody runs now, and who hears of their end. A job can
+    /// run for minutes, so none waits for another one by chance.
+    jobs: Mutex<BTreeMap<String, Arc<Notify>>>,
     merged: AtomicUsize,
     conflicts: AtomicUsize,
 }
@@ -143,6 +149,18 @@ fn large_places(limit: usize) -> usize {
     (limit / 2).max(1)
 }
 
+/// The right to run a job. See [`Scheduler::job`].
+pub(crate) struct HeldJob<'a> {
+    scheduler: &'a Scheduler,
+    id: String,
+}
+impl Drop for HeldJob<'_> {
+    fn drop(&mut self) {
+        let end = self.scheduler.held_jobs().remove(&self.id);
+        end.iter().for_each(|end| end.notify_waiters());
+    }
+}
+
 impl Scheduler {
     pub fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -160,7 +178,7 @@ impl Scheduler {
             resting: AtomicUsize::new(0),
             projection: Arc::new(Semaphore::new(1)),
             queues: std::array::from_fn(|_| Gate::new(())),
-            jobs: std::array::from_fn(|_| Gate::new(())),
+            jobs: Mutex::default(),
             merged: AtomicUsize::new(0),
             conflicts: AtomicUsize::new(0),
         })
@@ -272,8 +290,34 @@ impl Scheduler {
     pub fn conflict(&self) {
         self.conflicts.fetch_add(1, Relaxed);
     }
-    pub async fn job(&self, id: &str) -> MutexGuard<'_, ()> {
-        self.jobs[stripe(id)].lock().await
+    fn held_jobs(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Arc<Notify>>> {
+        self.jobs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The right to run this job, if nobody runs it now.
+    pub fn job(&self, id: &str) -> Option<HeldJob<'_>> {
+        let mut jobs = self.held_jobs();
+        if jobs.contains_key(id) {
+            return None;
+        }
+        jobs.insert(id.to_owned(), Arc::default());
+        let id = id.to_owned();
+        Some(HeldJob {
+            scheduler: self,
+            id,
+        })
+    }
+    /// Wait until the one that runs this job is done. That can take long, so
+    /// never do it with an executor. Another one can have the job after that.
+    pub async fn job_ended(&self, id: &str) {
+        let Some(end) = self.held_jobs().get(id).cloned() else {
+            return;
+        };
+        let ended = end.notified();
+        // It can have ended before this could hear of it.
+        let runs = |now: &Arc<Notify>| Arc::ptr_eq(now, &end);
+        if self.held_jobs().get(id).is_some_and(runs) {
+            ended.await;
+        }
     }
     /// Acquire all affected queues in a single global order. Never wait
     /// for another job or execute application code while holding these.
@@ -548,6 +592,29 @@ impl Reactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt;
+
+    #[tokio::test]
+    async fn a_job_waits_for_no_other_one() {
+        let scheduler = Scheduler::new(2);
+        let first = scheduler.job("0").unwrap();
+        assert!(scheduler.job("0").is_none());
+        for id in 1..=2 * STRIPES {
+            assert!(scheduler.job(&id.to_string()).is_some(), "{id}");
+        }
+        assert_eq!(scheduler.held_jobs().len(), 1);
+        // Several can wait, and none of them has the job after that.
+        let mut waits = [(); 2].map(|()| Box::pin(scheduler.job_ended("0")));
+        for wait in &mut waits {
+            assert!(wait.now_or_never().is_none());
+        }
+        drop(first);
+        for wait in waits {
+            assert!(wait.now_or_never().is_some());
+        }
+        assert!(scheduler.job_ended("0").now_or_never().is_some());
+        assert!(scheduler.job("0").is_some());
+    }
 
     #[test]
     fn an_engine_that_ended_has_no_part() {
