@@ -287,12 +287,17 @@ async fn a_running_processor_goes_on_when_the_lease_of_another_process_ends() ->
     let store = Watched::new(Arc::new(MemoryStore::default()));
     let client = client(store.clone())?;
     let file = new_file(&client).await?;
-    for shared in [false, true] {
+    for (shared, ahead) in [(false, 0), (true, 0), (false, 86_400_000)] {
         store.shares.store(shared, SeqCst);
         let goals = Goals::default();
         let runner = Runner::new(client.reactor().clone(), goals.clone())?;
         let other = store.acquire_lease("processor/goals", "other", 1000);
-        let end = other.await?.expires_at_ms;
+        let other = other.await?;
+        let end = other.expires_at_ms;
+        // The clock of the other process was a day ahead, and then right again.
+        let mut wrong = Commit::default();
+        wrong.renew(&other, end + ahead);
+        store.commit(wrong).await?;
         let running = run(&runner);
         client.apply(&file, goal("waits")).await?;
         while goals.keys.lock().unwrap().is_empty() {
@@ -300,7 +305,11 @@ async fn a_running_processor_goes_on_when_the_lease_of_another_process_ends() ->
             assert_eq!(runner.last_error(), None);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(store.now_ms().await? >= end);
+        let now = store.now_ms().await?;
+        assert!(
+            (end..end + 60_000).contains(&now),
+            "{now} is not after {end}"
+        );
         running.stop.cancel();
         running.task.await??;
     }

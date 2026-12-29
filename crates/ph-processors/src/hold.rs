@@ -157,8 +157,7 @@ impl Runner {
                 // The lease of another process has to end by itself, because a
                 // handler can still run there.
                 Some(old) => {
-                    let left = old.expires_at_ms.saturating_sub(store.now_ms().await?);
-                    other = Some(Duration::from_millis(left));
+                    other = Some(store.lease_left(&old).await?);
                 }
                 None => {}
             }
@@ -305,7 +304,9 @@ impl Runner {
             batch.release(lease);
         } else if old {
             let expires_at_ms = store.now_ms().await? + self.ttl();
-            batch.renew(lease, expires_at_ms);
+            batch
+                .renew(lease, expires_at_ms)
+                .lease_length(lease, self.ttl());
             renewed = Some(Lease {
                 fence: lease.fence + 1,
                 expires_at_ms,

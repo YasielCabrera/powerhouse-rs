@@ -1,10 +1,13 @@
 use ph_store::{
-    Append, Commit, Deleted, Keys, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Moved, Record, Result,
-    Snapshot, Store, StoreError, Stream,
+    Append, Commit, Deleted, Keys, Lease, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Moved, Record,
+    Result, Snapshot, Store, StoreError, Stream,
     transfer::{Line, Page, copy},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering::Relaxed},
+};
 use tokio::sync::Barrier;
 
 pub fn append(doc: &str, branch: &str, scope: &str, index: u64) -> Append {
@@ -123,6 +126,67 @@ async fn forgotten_records_leave_nothing(a: Arc<dyn Store>, b: Arc<dyn Store>) -
     Ok(())
 }
 
+/// The owner of a lease crashed while the clock was a day ahead. `length` is the
+/// time that it asked for, which an earlier version does not tell.
+pub async fn take_with_a_wrong_clock(
+    store: &dyn Store,
+    name: &str,
+    length: Option<u64>,
+) -> Result<Lease> {
+    // Each owner has a name of its own, also in tests at the same time.
+    static OWNERS: AtomicU64 = AtomicU64::new(0);
+    let owner = format!("gone {}", OWNERS.fetch_add(1, Relaxed));
+    let (revision, _) = ph_store::stored_lease(store, name).await?;
+    let lease = Lease {
+        name: name.into(),
+        owner,
+        fence: revision + 1,
+        expires_at_ms: store.now_ms().await? + 86_400_000,
+    };
+    let mut batch = Commit::default();
+    batch.acquire(&lease);
+    if let Some(length) = length {
+        batch.lease_length(&lease, length);
+    }
+    store.commit(batch).await?;
+    Ok(lease)
+}
+async fn a_wrong_clock_costs_one_lease(store: &dyn Store) -> Result<()> {
+    const LENGTH: u64 = 200;
+    let take = || store.acquire_lease("clock", "new", 60_000);
+    let refused = async || matches!(take().await, Err(StoreError::Conflict(_)));
+    let wait = async || ph_rt::time::sleep(std::time::Duration::from_millis(LENGTH)).await;
+    let late = take_with_a_wrong_clock(store, "clock", Some(LENGTH)).await?;
+    assert!(refused().await);
+    wait().await;
+    assert!(store.lease_left(&late).await?.is_zero());
+    // The owner lives after all.
+    let mut renewal = Commit::default();
+    renewal
+        .renew(&late, late.expires_at_ms)
+        .lease_length(&late, LENGTH);
+    store.commit(renewal).await?;
+    assert!(refused().await);
+    wait().await;
+    let taken = take().await?;
+    assert_eq!((&*taken.owner, taken.fence), ("new", late.fence + 3));
+    // Its right end counts, with the time that it asked for.
+    assert!(refused().await);
+    assert!(store.lease_left(&taken).await?.as_secs() > 50);
+    // An earlier version reads the record. It knows only these fields.
+    let record = store.get("$ph/lease", "clock").await?.value.unwrap();
+    let fields: Vec<_> = record.as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["expiresAtMs", "fence", "name", "owner"]);
+    store.release_lease(&taken).await?;
+    assert_eq!(store.get("$ph/lease-length", "clock").await?.revision, 0);
+
+    // And it writes one without the length.
+    let old = take_with_a_wrong_clock(store, "clock", None).await?;
+    assert!(refused().await);
+    wait().await;
+    assert!(refused().await);
+    store.release_lease(&old).await
+}
 pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     assert_eq!(a.get("jobs", "alpha").await?, Record::default());
     let mut batch = Commit::default();
@@ -420,6 +484,7 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     a.commit(valid).await?;
     b.release_lease(&next).await?;
     assert!(a.renew_lease(&next, 60_000).await.is_err());
+    a_wrong_clock_costs_one_lease(a.as_ref()).await?;
     let lease = b.acquire_lease("projector", "b", 200).await?;
     ph_rt::time::sleep(std::time::Duration::from_millis(220)).await;
     let mut stale = Commit::default();
@@ -537,6 +602,10 @@ async fn a_moved_store_only_reads(a: &dyn Store, b: &dyn Store) -> Result<()> {
     assert_eq!(b.head().await?, head);
     // The copy is not closed.
     assert_eq!(b.export().await?, before);
+    // And each server of it keeps its lease.
+    let lease = b.acquire_lease("moved", "server", 5000).await?;
+    let lease = b.renew_lease(&lease, 5000).await?;
+    b.release_lease(&lease).await?;
 
     let mut open = Commit::default();
     open.reopen();

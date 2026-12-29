@@ -90,7 +90,7 @@ A store belongs to one object. Objects of one class can share an isolate, so giv
 
 ## Ownership, purge and recovery
 
-Acquire a named lease with `acquire_lease(name, owner, ttl_ms)`. Include `batch.fence(&lease)` in each protected write. The store checks the token and expiration inside the write transaction. Renewal rotates the token. Use the returned lease for later commits and release it when the worker stops. The namespace `$ph/lease` belongs to the store.
+Acquire a named lease with `acquire_lease(name, owner, ttl_ms)`. Include `batch.fence(&lease)` in each protected write. The store checks the token and expiration inside the write transaction. Renewal rotates the token. Use the returned lease for later commits and release it when the worker stops. The namespaces `$ph/lease` and `$ph/lease-length` belong to the store. The second one has the time that each owner asked for. So a lease that ends much too late, because a clock was wrong, holds nobody up for longer than this time.
 
 `batch.purge(document_id)` removes history across branches and permanently rejects new events for that document. It leaves the ordinal unchanged, so readers can encounter gaps. Include the corresponding metadata deletions in the same batch. The host manages external attachment bytes, old backups and peer notification.
 
