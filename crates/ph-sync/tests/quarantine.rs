@@ -1,9 +1,12 @@
 //! One document that a peer cannot accept never stops the other documents.
 use crate::{closed::close, watched::Watched};
 use anyhow::Result;
-use ph_sdk::{Action, Client, Document, DocumentKey, GLOBAL, Reactor, Subject};
-use ph_sync::{Access, Envelope, LocalPeer, Remedy, Remote, Repair, Role, SyncManager, SyncStatus};
-use serde_json::json;
+use ph_sdk::{Action, Client, Document, DocumentKey, GLOBAL, Propagation, Reactor, Subject};
+use ph_sync::{
+    Access, Envelope, LocalPeer, Page, Poll, Remedy, Remote, Repair, Role, SyncManager, SyncStatus,
+    Touch, Touched, Transport,
+};
+use serde_json::{Value, json};
 use std::{
     sync::{
         Arc,
@@ -1535,5 +1538,153 @@ async fn an_outage_with_many_signers_has_pauses() -> Result<()> {
     })
     .await?;
     assert_eq!(outage.arrived().await?, vec![["one"]; 21]);
+    Ok(())
+}
+
+/// A server that also reports these dead letters.
+struct Reports(LocalPeer, Vec<Value>);
+#[async_trait::async_trait]
+impl Transport for Reports {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.0.touch(input).await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        let mut page = self.0.poll(input).await?;
+        page.dead_letters.extend(self.1.iter().cloned());
+        Ok(page)
+    }
+    async fn push(&self, page: &[Envelope], revision: Option<String>) -> Result<bool> {
+        self.0.push(page, revision).await
+    }
+}
+
+#[tokio::test]
+async fn no_refused_erasure_counts_as_confirmed() -> Result<()> {
+    let (host, server) = app()?;
+    let (client, sync) = app()?;
+    // Any key but the one of the client.
+    let server = server.with_purge_authorities([host.reactor().identity().did().into()])?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let mut files = vec![];
+    for n in 0..101 {
+        files.push(add(&host, &hub, ph_examples::SPRINT, &format!("File {n}")).await?);
+    }
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    for file in &files {
+        client.delete(file, Propagation::Orphan).await?;
+        client.reactor().purge(&file.document_id).await?;
+    }
+    let other = json!({"documentId":"other","branch":"main","scopes":[],"errorType":"UNCLASSIFIED",
+        "error":"","jobId":"","operationCount":1});
+    let peer = Reports(peer(&server), vec![other]);
+    for _ in 0..2 {
+        sync.sync(&remote, &peer, TIME).await?;
+        for file in &files {
+            let pending = sync.marker_pending(&file.document_id).await?;
+            assert!(pending.len() == 1 && pending[0].refused, "{file:?}");
+        }
+    }
+    assert!(host.read().get(&files[100]).await?.is_some());
+    let channel = sync.load(Role::Request, NAME).await?;
+    // They hide no other letter.
+    assert_eq!(channel.dead_letters.len(), 101);
+    assert!(
+        channel
+            .dead_letters
+            .iter()
+            .any(|d| d.document_id == "other")
+    );
+    Ok(())
+}
+
+/// The connection to a server ends after each push.
+struct EndsAfterPush(LocalPeer, AtomicBool);
+#[async_trait::async_trait]
+impl Transport for EndsAfterPush {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.0.touch(input).await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        anyhow::ensure!(!self.1.load(Ordering::SeqCst), "the connection ended");
+        self.0.poll(input).await
+    }
+    async fn push(&self, page: &[Envelope], revision: Option<String>) -> Result<bool> {
+        self.1.store(true, Ordering::SeqCst);
+        self.0.push(page, revision).await
+    }
+}
+
+#[tokio::test]
+async fn an_erasure_waits_until_the_client_can_hear_of_a_refusal() -> Result<()> {
+    // The server can stop to take erasures before the client hears of it.
+    for stops in [false, true] {
+        let (host, server) = app()?;
+        let (client, sync) = app()?;
+        let quiet = server.clone();
+        let server = server.with_purge_authorities([host.reactor().identity().did().into()])?;
+        let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+        let file = add(&host, &hub, ph_examples::SPRINT, "File").await?;
+        let remote = Remote::drive(NAME, &hub.document_id);
+        sync.sync(&remote, &peer(&server), TIME).await?;
+        client.delete(&file, Propagation::Orphan).await?;
+        client.reactor().purge(&file.document_id).await?;
+
+        let ends = EndsAfterPush(peer(&server), AtomicBool::new(false));
+        // The second exchange only gets the position of the server.
+        for _ in 0..2 {
+            assert!(sync.sync(&remote, &ends, TIME).await.is_err());
+            let pending = sync.marker_pending(&file.document_id).await?;
+            assert_eq!(pending.len(), 1);
+        }
+        let server = if stops { quiet } else { server };
+        for _ in 0..2 {
+            sync.sync(&remote, &peer(&server), TIME).await?;
+            let pending = sync.marker_pending(&file.document_id).await?;
+            assert_eq!(pending.len(), 1, "stops: {stops}");
+        }
+        assert!(host.read().get(&file).await?.is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_client_takes_few_letters_of_a_server_and_saves_them_once() -> Result<()> {
+    let (host, server) = app()?;
+    let hub = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+    let store = Watched::new(Arc::new(ph_reactor::MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let sync = SyncManager::new(reactor.build()?);
+    let remote = Remote::drive(NAME, &hub.document_id);
+    sync.sync(&remote, &peer(&server), TIME).await?;
+    let saves = async |letters: Vec<Value>| {
+        let before = store.commits.load(Ordering::SeqCst);
+        let peer = Reports(peer(&server), letters);
+        sync.sync(&remote, &peer, TIME).await?;
+        anyhow::Ok(before - store.commits.load(Ordering::SeqCst))
+    };
+    let letter = |id: &str, kind: &str| {
+        json!({"documentId":id,"branch":"main","scopes":["global"],"errorType":kind,
+            "error":format!("ChannelError[inbox]: {}", "é".repeat(5000)),
+            "jobId":format!("job of {id}"),"operationCount":1})
+    };
+
+    // Nobody sent the marker of this document.
+    saves(vec![letter("unknown", "MARKER_REFUSED")]).await?;
+    let channel = sync.load(Role::Request, NAME).await?;
+    assert_eq!(channel.dead_letters, []);
+    assert!(channel.marker_refusals.is_empty());
+
+    let quiet = saves(vec![]).await?;
+    let many = (0..10_000).map(|n| letter(&format!("document {n}"), "UNCLASSIFIED"));
+    let many = saves(many.collect()).await?;
+    assert!(many <= quiet + 1, "{many} and {quiet}");
+    let channel = sync.load(Role::Request, NAME).await?;
+    assert_eq!(channel.dead_letters.len(), 100);
+    assert_eq!(channel.dead_letters[99].document_id, "document 99");
+    let longest = channel.dead_letters.iter().map(|d| d.error.len()).max();
+    assert!(longest <= Some(4096), "{longest:?}");
+    let state = serde_json::to_string(&channel)?;
+    assert!(!state.contains("document 100"));
     Ok(())
 }

@@ -1,5 +1,7 @@
-use crate::quarantine::{Cause, UNSUPPORTED};
-use crate::{Channel, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, Touch, Touched};
+use crate::quarantine::{Cause, MARKER_REFUSED, UNSUPPORTED, received};
+use crate::{
+    Channel, DeadLetter, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, Touch, Touched,
+};
 use anyhow::{Context, Result, ensure};
 use ph_rt::async_trait;
 use ph_rt::duty::{Budget, CancellationToken};
@@ -343,7 +345,11 @@ impl SyncManager {
         ch.negotiate(reply.manifest)?;
         // A new start can confirm later rows, but it lost the ones before them.
         ch.meet(revision.as_ref());
-        ch.confirm(reply.ack_ordinal)?;
+        // Only the next poll tells which erasures the server refused, and it
+        // has this position too.
+        let markers = ch.outbox.iter().filter(|p| p.marker);
+        let first = markers.map(|p| p.ordinal - 1).min();
+        ch.confirm(reply.ack_ordinal.min(first.unwrap_or(u64::MAX)))?;
         self.save(ch, Commit::default()).await?;
         Ok(revision)
     }
@@ -581,10 +587,17 @@ impl SyncManager {
             let before = ch.progress.acknowledged;
             ch.confirm(page.ack_ordinal)?;
             let mut reported = vec![];
-            for dead in page.dead_letters {
-                let letter: crate::DeadLetter = serde_json::from_value(dead)?;
-                if letter.error_type == "MARKER_REFUSED" {
-                    ch.add_marker_refusal(letter.document_id.clone())?;
+            let letters = received(page.dead_letters)?;
+            let unknown = |ch: &Channel, l: &DeadLetter| {
+                l.error_type == MARKER_REFUSED && !ch.marker_refusals.contains(&l.document_id)
+            };
+            let markers = letters.iter().filter(|l| unknown(&ch, l));
+            let markers = markers.map(|l| l.document_id.clone()).collect();
+            self.note_refusals(&mut ch, markers).await?;
+            for letter in letters {
+                // This side never sent the marker.
+                if unknown(&ch, &letter) {
+                    continue;
                 }
                 if letter.error_type == UNSUPPORTED {
                     // As in TypeScript, this is no failure: the document waits
@@ -596,18 +609,24 @@ impl SyncManager {
                     }
                     continue;
                 }
-                reported.push(letter.clone());
                 let known = ch
                     .dead_letters
                     .iter_mut()
                     .find(|d| d.document_id == letter.document_id && d.job_id == letter.job_id);
-                match known {
-                    Some(known) => *known = letter,
-                    None => ch.add_letter(letter),
+                let has_room = match known {
+                    Some(known) => {
+                        known.clone_from(&letter);
+                        true
+                    }
+                    None => ch.add_letter(letter.clone()),
+                };
+                // The channel knows the refusal itself without the letter.
+                if has_room || letter.error_type != MARKER_REFUSED {
+                    reported.push(letter);
                 }
             }
             ch.note_reports(&reported);
-            self.reject_reported(&mut ch, &reported).await?;
+            ch.reject_reported(&reported)?;
             awaiting = ch.awaited(awaiting);
             if before != ch.progress.acknowledged {
                 progress = Instant::now();

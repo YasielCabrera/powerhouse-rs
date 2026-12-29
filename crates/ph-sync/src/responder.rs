@@ -1,5 +1,6 @@
 use crate::{
     Channel, Envelope, Page, Poll, Role, SyncManager, Touch, Touched, Transport, moves::door,
+    quarantine::MARKER_REFUSED,
 };
 use anyhow::{Result, ensure};
 use ph_reactor::Subject;
@@ -280,7 +281,7 @@ impl SyncManager {
             }
             // The client itself sent a document that does not exist here.
             let (id, branch) = (&letter.document_id, &letter.branch);
-            let visible = letter.error_type == "MARKER_REFUSED"
+            let visible = letter.error_type == MARKER_REFUSED
                 || store.document(id, branch, 0, 1).await?.is_empty()
                 || {
                     let key = ph_wire::DocumentKey::new(id, branch);

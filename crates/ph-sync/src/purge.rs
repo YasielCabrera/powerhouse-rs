@@ -1,5 +1,6 @@
 use crate::{
     Channel, DeadLetter, Role, SyncManager,
+    quarantine::MARKER_REFUSED,
     received::{pack, unpack},
 };
 use anyhow::{Result, ensure};
@@ -155,7 +156,7 @@ impl SyncManager {
             document_id: id.to_owned(),
             branch: "main".into(),
             job_id: op.into(),
-            error_type: "MARKER_REFUSED".into(),
+            error_type: MARKER_REFUSED.into(),
             error: "Marker refused by receiver".into(),
             operation_count: 1,
             scopes: vec![DOCUMENT.into()],
