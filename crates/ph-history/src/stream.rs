@@ -222,17 +222,19 @@ impl History {
         key.validate()?;
         let mut delta = Delta::default();
         let mut additions: BTreeMap<String, Vec<Operation>> = BTreeMap::new();
-        let mut seen: HashMap<String, Action> = HashMap::new();
+        // The place of each action in its scope.
+        let mut seen: HashMap<String, (String, usize)> = HashMap::new();
         for a in actions {
             a.validate()?;
             let id = a.operation_id(key);
-            if let Some(existing) = seen.get(&id) {
-                if !existing.same_signed_payload(&a) {
+            if let Some((scope, at)) = seen.get(&id) {
+                if !additions[scope][*at].action.same_signed_payload(&a) {
                     return Err(duplicate(key, &a).into());
                 }
                 continue;
             }
-            seen.insert(id, a.clone());
+            let at = additions.get(&a.scope).map_or(0, Vec::len);
+            seen.insert(id, (a.scope.clone(), at));
             ensure!(
                 !matches!(a.kind.as_str(), "UNDO" | "REDO"),
                 Fault::SUBMITTED_UNDO_REFUSED.because("submit a signed RETRACT for v3")

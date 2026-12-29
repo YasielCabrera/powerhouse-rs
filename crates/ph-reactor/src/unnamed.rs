@@ -10,10 +10,9 @@ use crate::{
     protocol::SETTINGS,
 };
 use anyhow::Result;
-use ph_history::Delta;
 use ph_identity::IdentityError;
 use ph_store::Commit;
-use ph_wire::{AUTH, Action, DOCUMENT};
+use ph_wire::{AUTH, Action, DOCUMENT, Operation};
 use serde_json::{Value, json};
 
 /// The protected documents with such a signer, by their storage key.
@@ -68,7 +67,7 @@ impl Reactor {
         input: &Input,
         previous: Option<&Head>,
         head: &Head,
-        delta: &Delta,
+        added: &mut (dyn Iterator<Item = &Operation> + Send),
         batch: &mut Commit,
     ) -> Result<()> {
         if !self.asks_again() || !is_protected(head) {
@@ -76,11 +75,8 @@ impl Reactor {
         }
         // Nobody asked for the signers while the document had no policy.
         let first = previous.is_some_and(|old| !is_protected(old));
-        let mut new = delta.rows.iter().filter(|op| {
-            delta.incoming.contains(&op.id)
-                && op.action.signer_key().is_some()
-                && !input.bindings.contains_key(&op.id)
-        });
+        let mut new = added
+            .filter(|op| op.action.signer_key().is_some() && !input.bindings.contains_key(&op.id));
         if !first && new.next().is_none() {
             return Ok(());
         }
