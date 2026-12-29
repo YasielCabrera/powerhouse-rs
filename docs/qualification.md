@@ -222,7 +222,7 @@ A profile with many small edits of one document, in Chrome 159 on a Windows comp
 | 100,000 | 107 MiB | 151 MiB | 357 MiB | 8 to 11 s |
 | 300,000 | 323 MiB | 441 MiB | 639 MiB | 25 to 32 s |
 
-The Reactor needed 537 MiB for 100,000 edits when it read the complete text before it decoded the first edit. An empty profile has 2 MiB in the Reactor and about 206 MiB in the database, most of it for PGlite itself. To repeat this, run the test with `--small`.
+The Reactor needed 537 MiB for 100,000 edits when it read the complete text before it decoded the first edit. An empty profile had 2 MiB in the Reactor and about 206 MiB in the database, most of it for PGlite itself. PGlite had a buffer of 128 MB at that time. Now it has 16 MB, because the worker has the files in its memory anyway. In Node, the memory of an empty database went from 174 MiB to 50 MiB with it. The table was not measured again. To repeat this, run the test with `--small`.
 
 One small edit writes at most 2.6 MiB on average and 4.2 MiB at once, with the largest table at 1, 4, 8, 15 and 32 MiB. Most of this is the write-ahead log. A file below 2 MiB is written whole when it gets longer, so the table of the records and an index of the events sometimes add 1 MiB each. PostgreSQL uses the space of replaced records again only in part, so that table grows with the edits until its next cleanup. The time of an edit does not grow with the table either. [This test](../crates/ph-connect-worker/tests/growth.mjs) counts the bytes.
 

@@ -225,11 +225,13 @@ async function measure() {
   const { memory } = await ready;
   const { rows } = await host.journal.db.query(
     `SELECT to_regclass('ph_binary') IS NOT NULL AS moving,
+     current_setting('shared_buffers') AS buffers,
      (SELECT coalesce(sum(octet_length(body)),0) FROM ph_events)::float8 AS events`,
   );
   const numbers = {
     ...rows[0],
     reactor: memory.buffer.byteLength,
+    pglite: HEAPU8.byteLength,
     database,
     written,
   };

@@ -110,6 +110,12 @@ try {
   );
   assert.equal(info.protocol, 4);
   console.log("worker ready", info.models);
+  // PostgreSQL has no second copy of the files, which are in memory already.
+  const { buffers, pglite } = await one.evaluate(() =>
+    ask("test-measure", "test-measured"),
+  );
+  assert.equal(buffers, "16MB");
+  assert(pglite < 80 * 1024 * 1024, `PGlite has ${pglite} bytes of memory`);
   assert.deepEqual(
     await one.evaluate(() =>
       client.read.getCreateProtocolVersions({ documentType: "lab/sprint" }),
