@@ -684,7 +684,8 @@ impl View {
         // Boxed, because callers with a deep stack read documents.
         Box::pin(self.bare_scopes(&key, None, deleted)).await
     }
-    pub(crate) async fn bare_scopes(
+    /// Like `bare`, with these scopes of the state.
+    pub async fn bare_scopes(
         &self,
         key: &DocumentKey,
         scopes: Option<&[String]>,
@@ -721,8 +722,17 @@ impl View {
     /// caller that needs the header, the permissions or whether the document
     /// is there. It does the same work for a small and a large drive.
     pub async fn outline(&self, key: &DocumentKey, deleted: bool) -> Result<Option<Document>> {
+        self.outline_scopes(key, None, deleted).await
+    }
+    /// Like `outline`, with these scopes of the state.
+    pub async fn outline_scopes(
+        &self,
+        key: &DocumentKey,
+        scopes: Option<&[String]>,
+        deleted: bool,
+    ) -> Result<Option<Document>> {
         let key = self.reactor.resolve(key).await?;
-        Ok(self.read(&key, None, deleted).await?.map(|(doc, _)| doc))
+        Ok(self.read(&key, scopes, deleted).await?.map(|(doc, _)| doc))
     }
     /// A document and the links that its caller has not read. Without a
     /// position these are all links. A caller that keeps what it learned from

@@ -27,6 +27,11 @@ pub struct ChangeSearch {
     pub branch: Option<String>,
     /// Only these scopes.
     pub scopes: Option<Vec<String>>,
+    /// Fill the `relationships` of each changed document with those that the
+    /// reader may see. That reads a record of each linked document, so a change
+    /// of a large drive costs much. A client cannot ask for it.
+    #[serde(skip)]
+    pub relationships: bool,
 }
 
 impl ChangeSearch {
@@ -83,7 +88,8 @@ pub struct ChangeContext {
 pub struct DocumentChange {
     /// What happened.
     pub kind: Change,
-    /// The documents after the change.
+    /// The documents after the change. They have their `relationships` only if
+    /// the search asks for them, and never their `folders`.
     pub documents: Vec<Document>,
     /// The relationship, if the change is about one.
     pub context: Option<ChangeContext>,
@@ -169,13 +175,9 @@ pub async fn project_change(
         return Ok(None);
     }
     // A closed group hides the documents that name it, and never ends the feed.
-    let get = async |key: &DocumentKey, scopes: Option<&[String]>| {
-        let doc = view.get_scopes(key, scopes, true).await;
+    let outline = async |key: &DocumentKey, scopes: Option<&[String]>, deleted: bool| {
+        let doc = view.outline_scopes(key, scopes, deleted).await;
         anyhow::Ok(unless_closed(doc)?.flatten())
-    };
-    let is_there = async |key: &DocumentKey| {
-        let doc = view.outline(key, false).await;
-        anyhow::Ok(unless_closed(doc)?.flatten().is_some())
     };
     if let Some(child_id) = related {
         // The Reactor emits both perspectives of an edge. The read client
@@ -186,12 +188,12 @@ pub async fn project_change(
                 .as_ref()
                 .is_some_and(|id| id != &key.document_id)
             || !search.matches_id(&child_id)
-            || get(&key, None).await?.is_none()
+            || outline(&key, None, true).await?.is_none()
         {
             return Ok(None);
         }
         let child = DocumentKey::new(&child_id, &key.branch);
-        let child = get(&child, None).await?;
+        let child = outline(&child, None, true).await?;
         if !child.is_some_and(|doc| search.matches(&doc)) {
             return Ok(None);
         }
@@ -208,7 +210,8 @@ pub async fn project_change(
     if !search.matches_id(&key.document_id) {
         return Ok(None);
     }
-    let Some(mut doc) = get(&key, search.scopes.as_deref()).await? else {
+    let scopes = search.scopes.as_deref();
+    let Some(mut doc) = outline(&key, scopes, true).await? else {
         return Ok(None);
     };
     if !search.matches(&doc) {
@@ -220,7 +223,9 @@ pub async fn project_change(
         let mut parents = sources
             .iter()
             .filter(|r| ph_reactor::is_child(&r.relationship_type));
-        if !parents.any(|r| r.source_id == parent.document_id) || !is_there(&parent).await? {
+        if !parents.any(|r| r.source_id == parent.document_id)
+            || outline(&parent, None, false).await?.is_none()
+        {
             return Ok(None);
         }
     }
@@ -230,11 +235,17 @@ pub async fn project_change(
     if doc.deleted() {
         return Ok(None);
     }
-    for edge in std::mem::take(&mut doc.relationships) {
-        let target = DocumentKey::new(&edge.target_id, &key.branch);
-        if is_there(&target).await? {
-            doc.relationships.push(edge);
-        }
+    if doc.is_apart() {
+        // The nodes of a document-drive are not in its outline.
+        let complete = view.bare_scopes(&key, scopes, false).await;
+        let Some(complete) = unless_closed(complete)?.flatten() else {
+            return Ok(None);
+        };
+        doc = complete;
+    }
+    if search.relationships {
+        let edges = view.edges(&key, false, None).await;
+        doc.relationships = unless_closed(edges)?.unwrap_or_default();
     }
     Ok(Some(DocumentChange {
         kind: change,
