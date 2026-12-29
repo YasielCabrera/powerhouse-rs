@@ -13,7 +13,7 @@ use ph_sdk::{
     system_models::GROUP,
 };
 use std::{
-    cmp::Ordering,
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -30,20 +30,25 @@ struct Entry {
     deleted: bool,
     /// The revision of the policy.
     policy: Option<u32>,
+    /// The revisions of a drive, which tell the place of its last write.
+    revisions: BTreeMap<String, u32>,
 }
 impl Entry {
     fn new(doc: &Document) -> Result<Self> {
         let mut item = Item::from(doc);
+        let mut revisions = BTreeMap::new();
         if is_drive(&item.model) {
             let icon = doc.state[GLOBAL]["icon"].as_str();
             let icon = icon.filter(|icon| !icon.is_empty() && icon.len() <= LARGEST_ICON);
             item.icon = icon.map(Into::into);
+            revisions.clone_from(&doc.revisions);
         }
         Ok(Self {
             item: Arc::new(item),
             child: doc.child()?,
             deleted: doc.deleted(),
             policy: doc.revisions.get(AUTH).copied(),
+            revisions,
         })
     }
     fn group(&self) -> bool {
@@ -67,6 +72,8 @@ pub(crate) struct Catalog {
     pub documents: Arc<Vec<Arc<Item>>>,
     /// The drives as Connect lists them.
     pub drives: Arc<Vec<Arc<Item>>>,
+    /// A drive came or went since the last sort.
+    unsorted: bool,
     place: Option<Place>,
     /// The place of the last question, if it is not the open one.
     asked: Option<Place>,
@@ -82,18 +89,6 @@ fn by_title(a: &Item, b: &Item) -> Ordering {
     let place = |item: &Item| (item.title.to_lowercase(), item.created.clone());
     let id = |item: &Item| item.key.document_id.clone();
     place(a).cmp(&place(b)).then_with(|| id(a).cmp(&id(b)))
-}
-/// Each type for itself, and the drive with the last change first.
-fn by_change(a: &Item, b: &Item) -> Ordering {
-    let kind = |item: &Item| match item.model.as_str() {
-        ph_sdk::system_models::document_drive::ID => 0,
-        ph_drive::DRIVE => 1,
-        _ => 2,
-    };
-    let last = b.modified.cmp(&a.modified);
-    let id = |item: &Item| item.key.document_id.clone();
-    let same = || id(a).cmp(&id(b));
-    kind(a).cmp(&kind(b)).then(last).then_with(same)
 }
 fn by_name(a: &Item, b: &Item) -> Ordering {
     let id = |item: &Item| item.key.document_id.clone();
@@ -128,25 +123,6 @@ fn patch<T>(
     }
 }
 
-/// The same for the drives. Connect lists them again only when one comes or
-/// goes, so a change in a drive does not move it.
-fn patch_drives(list: &mut Arc<Vec<Arc<Item>>>, old: Option<&Arc<Item>>, new: Option<Arc<Item>>) {
-    if old.is_none() && new.is_none() {
-        return;
-    }
-    let list = Arc::make_mut(list);
-    let at = old.and_then(|old| list.iter().position(|item| item.key == old.key));
-    if let (Some(at), Some(new)) = (at, &new) {
-        list[at] = new.clone();
-        return;
-    }
-    if let Some(at) = at {
-        list.remove(at);
-    }
-    list.extend(new);
-    list.sort_by(|a, b| by_change(a, b));
-}
-
 impl Catalog {
     pub async fn read(view: &View) -> Result<Self> {
         let mut all = Self::default();
@@ -165,15 +141,52 @@ impl Catalog {
         let live = all.entries.values().filter(|entry| !entry.deleted);
         let mut documents: Vec<_> = live.map(|entry| entry.item.clone()).collect();
         let drives = documents.iter().filter(|item| is_drive(&item.model));
-        let mut drives: Vec<_> = drives.cloned().collect();
+        let drives: Vec<_> = drives.cloned().collect();
         documents.sort_by_cached_key(|item| {
             let id = item.key.document_id.clone();
             (item.title.to_lowercase(), item.created.clone(), id)
         });
-        drives.sort_by(|a, b| by_change(a, b));
         all.documents = Arc::new(documents);
         all.drives = Arc::new(drives);
+        all.sort_drives(view).await?;
         Ok(all)
+    }
+    /// Each type for itself, and the drive with the last write first. As in
+    /// `document-view.ts` of Connect, the time of the write here decides, so a
+    /// drive that arrives from a server is the first one.
+    async fn sort_drives(&mut self, view: &View) -> Result<()> {
+        let mut drives = Vec::with_capacity(self.drives.len());
+        for item in self.drives.iter() {
+            let id = &item.key.document_id;
+            let kind = match item.model.as_str() {
+                ph_sdk::system_models::document_drive::ID => 0,
+                ph_drive::DRIVE => 1,
+                _ => 2,
+            };
+            let entry = self.entries.get(id).context("a drive without an entry")?;
+            let last = view.last_write(&item.key, &entry.revisions).await?;
+            drives.push(((kind, Reverse(last), id.clone()), item.clone()));
+        }
+        drives.sort_by(|a, b| a.0.cmp(&b.0));
+        self.drives = Arc::new(drives.into_iter().map(|(_, item)| item).collect());
+        self.unsorted = false;
+        Ok(())
+    }
+    /// Change a drive at its place. Connect lists the drives again only when
+    /// one comes or goes, so nothing else moves them.
+    fn patch_drives(&mut self, old: Option<&Arc<Item>>, new: Option<&Arc<Item>>) {
+        if old.is_none() && new.is_none() {
+            return;
+        }
+        let drives = Arc::make_mut(&mut self.drives);
+        let at = old.and_then(|old| drives.iter().position(|item| item.key == old.key));
+        match (at, new) {
+            (Some(at), Some(new)) => drives[at] = new.clone(),
+            (Some(at), None) => drop(drives.remove(at)),
+            (None, Some(new)) => drives.push(new.clone()),
+            (None, None) => return,
+        }
+        self.unsorted |= at.is_none() || new.is_none();
     }
     /// It returns the ID and the entry before.
     fn insert(&mut self, doc: Document) -> Result<(String, Option<Entry>)> {
@@ -196,11 +209,10 @@ impl Catalog {
                 .filter(|entry| !entry.deleted)
                 .map(|entry| &entry.item)
         }
-        let (old, new) = (item(before.as_ref()), item(self.entries.get(id)));
-        patch(&mut self.documents, old, new.cloned(), by_title);
+        let (old, new) = (item(before.as_ref()), item(self.entries.get(id)).cloned());
+        patch(&mut self.documents, old, new.clone(), by_title);
         let drive = |item: &&Arc<Item>| is_drive(&item.model);
-        let (old, new) = (old.filter(drive), new.filter(drive));
-        patch_drives(&mut self.drives, old, new.cloned());
+        self.patch_drives(old.filter(drive), new.as_ref().filter(drive));
         let new = self.entries.get(id).map(|entry| &entry.child);
         let other = before.as_ref().map(|entry| &entry.child) != new;
         for place in self.place.iter_mut().chain(&mut self.asked) {
@@ -273,7 +285,17 @@ impl Catalog {
             self.changed.remove(&id);
         }
         if self.stale {
-            *self = Self::read(view).await?;
+            let mut all = Self::read(view).await?;
+            // Nothing came or went, for example after a change of a policy.
+            let drives = &self.drives;
+            let place = |item: &Arc<Item>| drives.iter().position(|old| old.key == item.key);
+            let same = drives.len() == all.drives.len();
+            if !self.unsorted && same && all.drives.iter().all(|item| place(item).is_some()) {
+                Arc::make_mut(&mut all.drives).sort_by_cached_key(place);
+            }
+            *self = all;
+        } else if self.unsorted {
+            self.sort_drives(view).await?;
         }
         Ok(())
     }
@@ -678,8 +700,7 @@ mod tests {
             catalog.refresh(&view).await?;
             let full = Catalog::read(&view).await?;
             // The drives have no new order while nothing comes or goes.
-            let drives = Arc::make_mut(&mut catalog.drives);
-            drives.sort_by(|a, b| by_change(a, b));
+            catalog.sort_drives(&view).await?;
             assert_eq!(contents(&catalog), contents(&full), "{name}");
             let shown = ws.show(&mut catalog).await?;
             let full = ws.snapshot().await?;
@@ -695,13 +716,15 @@ mod tests {
         let mut catalog = ws.catalog().await?;
         let client = ws.runtime.client.clone();
         let mut names = async |ws: &Workspace| {
-            // Two changes must not have the same time.
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             catalog.receive(&mut events);
             catalog.refresh(&ws.runtime.client.read()).await?;
             let drives = catalog.drives.iter().map(|item| item.title.clone());
             anyhow::Ok(drives.collect::<Vec<_>>())
         };
+        let mut models = ph_sdk::Registry::new();
+        models.register(ph_sdk::system_models::drive()?)?;
+        let server = ph_sdk::Client::new(ph_sdk::Reactor::memory(models)?);
+        let old = server.create_named(ph_drive::DRIVE, "Of a server").await?;
         let mut keys = vec![];
         for name in ["First", "Second", "Third"] {
             keys.push(client.create_named(ph_drive::DRIVE, name).await?.key());
@@ -711,9 +734,23 @@ mod tests {
         ws.apply(Command::Rename(keys[0].clone(), "Oldest".into()))
             .await?;
         assert_eq!(names(&ws).await?, ["Third", "Second", "Oldest"]);
+        // A new policy makes the catalog read everything, and it moves none.
+        let plan = client.create_named(ph_examples::SPRINT, "Plan").await?;
+        ws.apply(Command::Share(plan.key(), Change::Protect))
+            .await?;
+        assert_eq!(names(&ws).await?, ["Third", "Second", "Oldest"]);
         // The next start, or a drive that comes or goes, sorts them again.
         client.delete(&keys[2], ph_sdk::Propagation::Orphan).await?;
         assert_eq!(names(&ws).await?, ["Oldest", "Second"]);
+        // The time of the arrival decides, and not the one of the operations.
+        let (peer, id) = ("server", old.header.id.clone());
+        let remote = ph_sync::Remote::drive(peer, "hub").only(vec![id.clone()]);
+        ws.sync.register(&remote, None).await?;
+        let (view, all) = (server.read(), Default::default());
+        let rows = view.operations(&old.key(), &all).await?;
+        let page = [ph_sync::Envelope::operations(peer, id, vec![], rows)];
+        ws.sync.receive(ph_sync::Role::Request, peer, &page).await?;
+        assert_eq!(names(&ws).await?, ["Of a server", "Oldest", "Second"]);
         ws.close().await
     }
 
