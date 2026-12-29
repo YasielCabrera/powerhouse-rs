@@ -549,7 +549,7 @@ fn compiler_shell_is_digest_pinned_and_cannot_be_served_as_an_app() -> Result<()
         fs::write(src.join(name), name)?;
     }
     let manifest = serde_json::json!({"format":"ph-connect-shell","license":"AGPL-3.0-only",
-        "schemaVersion":3,"rpc":4,"version":"1.0.0","revision":"a".repeat(40)});
+        "schemaVersion":4,"rpc":4,"version":"1.0.0","revision":"a".repeat(40)});
     fs::write(src.join("ph-shell.json"), manifest.to_string())?;
     let record = Shell::pack(&src, &target)?;
     let batch = Shell::open(&target, Some(&record.sha256))?;

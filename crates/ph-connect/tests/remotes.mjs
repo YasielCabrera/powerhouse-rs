@@ -589,6 +589,15 @@ try {
   assert.equal(await problem().getByRole("button").count(), 0);
   await close();
   const own = await create(host, "Team board");
+  await graphql(
+    host,
+    `mutation{createEmptyDocument(documentType:"lab/sprint",parentIdOrSlug:"${own}"){id}}`,
+  );
+  const added = new Date().toISOString();
+  await graphql(
+    host,
+    `mutation{mutateDocument(documentIdentifier:"${own}",actions:[{id:"folder",type:"ADD_FOLDER",scope:"document",timestampUtcMs:"${added}",input:{folderId:"empty",name:"Empty"}}]){id}}`,
+  );
   await host.stop();
   const team = { name: "team", url: "${origin}/d/" + own };
   host = await site({ instance: { remoteBackends: [team] } }, host.port);
@@ -599,6 +608,120 @@ try {
   await page.goto(host.url);
   await page.getByText("Team board").first().waitFor();
   assert.equal(await problem().count(), 0);
+  // The page draws only the rows that it shows. The server has one document in
+  // this drive, and the list of the drive gets many more here.
+  const many = 2000;
+  const tabs = page.context();
+  await tabs.route("**/graphql", async (route) => {
+    const response = await route.fetch();
+    const answer = await response.json();
+    const nodes = answer.data?.driveNodes?.results;
+    if (nodes)
+      answer.data.driveNodes.results = nodes.flatMap((node) =>
+        node.id === "empty"
+          ? node
+          : Array.from({ length: many }, (_, n) => ({
+              ...node,
+              id: node.id + n,
+              name: `Note ${1001 + n}`,
+            })),
+      );
+    await route.fulfill({ response, json: answer });
+  });
+  await page.getByText("Team board").first().click();
+  await page.getByText("Note 1001").waitFor();
+  const list = () =>
+    page.evaluate(() => {
+      const all = [...document.querySelectorAll("*")];
+      const boxes = all.filter((box) => {
+        const style = getComputedStyle(box);
+        const scrolls = /auto|scroll/.test(style.overflowY);
+        return scrolls && box.scrollHeight > box.clientHeight;
+      });
+      const notes = document.evaluate(
+        "//*[starts-with(text(), 'Note ')]",
+        document,
+        null,
+        XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,
+      );
+      const places = Array.from({ length: notes.snapshotLength }, (_, n) =>
+        notes.snapshotItem(n).getBoundingClientRect(),
+      );
+      const columns = new Set(places.map(({ left }) => Math.round(left))).size;
+      return { elements: all.length, bars: boxes.length, columns };
+    });
+  const shown = await list();
+  assert(shown.elements < 5000, `the page has ${shown.elements} elements`);
+  assert.deepEqual([shown.bars, shown.columns], [1, 3]);
+  const start = page.getByText("Note 1001");
+  const end = page.getByText("Note 3000");
+  await start.hover();
+  // A browser can limit how far one turn of the wheel goes.
+  const turn = (distance, target) =>
+    until(async () => {
+      await page.mouse.wheel(0, distance);
+      const box = await target.boundingBox({ timeout: 1000 });
+      const { height } = page.viewportSize();
+      assert(box.y > 0 && box.y + box.height < height, "it is not visible");
+    }, "the other end of the list");
+  await turn(1e6, end);
+  // Another width gives the list another number of columns.
+  await page.setViewportSize({ width: 960, height: 825 });
+  await until(async () => assert.equal((await list()).columns, 2), "2 columns");
+  await turn(1e6, end);
+  assert((await list()).elements < 5000);
+  await turn(-1e6, start);
+  // A new name that is not finished yet stays, also out of sight.
+  await start.hover();
+  await page
+    .getByRole("link", { name: /Note 1001/ })
+    .getByRole("button")
+    .click();
+  await page.getByText("Rename").click();
+  const name = page.locator('input[type="text"]:focus');
+  await name.fill("A new name");
+  await turn(1e6, end);
+  await turn(-1e6, page.getByText("Note 1004"));
+  assert.equal(await name.inputValue(), "A new name");
+  await page.keyboard.press("Escape");
+  // The end of a drag reaches its row. If not, a file from the computer would
+  // move this document.
+  const dragged = page.locator(".opacity-60", { hasText: "Note 1001" });
+  await start.hover();
+  await page.mouse.down();
+  await page.mouse.move(600, 400, { steps: 5 });
+  await dragged.waitFor();
+  const scroll = (top) =>
+    page.evaluate((top) => {
+      const all = [...document.querySelectorAll(".overflow-auto")];
+      const box = all.find((box) => box.scrollHeight > box.clientHeight);
+      box.scrollTop = top;
+    }, top);
+  await scroll(1e6);
+  await end.waitFor();
+  await page.mouse.up();
+  await dragged.waitFor({ state: "detached" });
+  await scroll(0);
+  // The place in one folder says nothing about the next one.
+  await page.getByText("Empty", { exact: true }).last().click();
+  await start.waitFor({ state: "detached" });
+  await page.goBack();
+  await start.waitFor();
+  await scroll(5000);
+  await start.waitFor({ state: "detached" });
+  await page.goForward();
+  await page.getByText("No documents or files").last().waitFor();
+  await end.waitFor({ state: "detached" });
+  await page.getByText("Team board").last().click();
+  await start.waitFor();
+  await until(async () => {
+    const { y } = await start.boundingBox({ timeout: 1000 });
+    assert(y > 0 && y < page.viewportSize().height, "the list starts below");
+  }, "the start of the list");
+  console.log(
+    `PASS a drive with ${many} documents has ${shown.elements} elements, one scroll bar, and its last document at the end`,
+  );
+  await tabs.unrouteAll({ behavior: "ignoreErrors" });
   await close();
   // An older browser cannot run the rest of the site either.
   page = await open(host.url, () => delete Promise.withResolvers);

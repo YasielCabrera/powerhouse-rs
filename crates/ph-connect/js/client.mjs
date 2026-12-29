@@ -25,14 +25,69 @@ export const HASHED = "powerhouse.hashed.json";
 // of packages replaces the screen that installs them. The workflow screens are
 // one of these packages, so the build and not the public settings turns them
 // on. The list of the documents in a drive has -1 columns in a window that is
-// narrower than 420 pixels, as on a phone, and then shows nothing. The Reactor
-// of TypeScript in the page is not part of a site. "mode.mjs" says why.
+// narrower than 420 pixels, as on a phone, and then shows nothing. It draws only
+// the rows that its box shows, but this box is as high as the whole list, and a
+// box around it scrolls. So the list has to look at that one, and has to know how
+// far below its top it starts. That box has more than the list, so the list must
+// never scroll it, and reads its place when it finds it. A row stays while the
+// person drags it or writes its new name, also outside of the window. The
+// Reactor of TypeScript in the page is not part of a site. "mode.mjs" says why.
 export const changes = {
   "../../../packages/powerhouse-vetra-packages/editors/generic-drive-explorer/components/file-content-view.tsx":
     [
       [
         "Math.floor(availableWidth / (ITEM_WIDTH + GAP)) || 1",
         "Math.max(1, Math.floor(availableWidth / (ITEM_WIDTH + GAP)))",
+      ],
+      [
+        "import React, { useRef }",
+        "import React, { useLayoutEffect, useRef, useState }",
+      ],
+      [
+        "import { useVirtualizer }",
+        "import { defaultRangeExtractor, observeElementOffset, useVirtualizer }",
+      ],
+      [
+        "const rowVirtualizer = useVirtualizer({\n    count: rowCount,\n    getScrollElement: () => parentRef.current,",
+        `const rowsInUse = useRef({});
+  const scrollBox = () =>
+    parentRef.current?.parentElement.closest(".overflow-auto") ?? null;
+  const [scrollMargin, setScrollMargin] = useState(0);
+  useLayoutEffect(() => {
+    const box = scrollBox();
+    if (!box) return;
+    const top = (element) => element.getBoundingClientRect().top;
+    setScrollMargin(
+      Math.round(top(parentRef.current) - top(box) + box.scrollTop),
+    );
+  });
+  const rowVirtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: scrollBox,
+    scrollMargin,
+    scrollToFn: () => {},
+    observeElementOffset: (list, report) => {
+      report(list.scrollElement.scrollTop, false);
+      return observeElementOffset(list, report);
+    },
+    rangeExtractor: (range) => {
+      const { focused, dragged } = rowsInUse.current;
+      const rows = new Set(defaultRangeExtractor(range));
+      for (const row of [focused, dragged]) if (row < range.count) rows.add(row);
+      return [...rows].sort((a, b) => a - b);
+    },`,
+      ],
+      [
+        "key={virtualColumn.key}",
+        `key={virtualColumn.key}
+                onFocus={() => { rowsInUse.current.focused = virtualRow.index; }}
+                onBlur={() => { rowsInUse.current.focused = undefined; }}
+                onDragStart={() => { rowsInUse.current.dragged = virtualRow.index; }}
+                onDragEnd={() => { rowsInUse.current.dragged = undefined; }}`,
+      ],
+      [
+        "translateY(${virtualRow.start}px)",
+        "translateY(${virtualRow.start - scrollMargin}px)",
       ],
     ],
   "utils/reactor.ts": [
