@@ -25,7 +25,7 @@ async fn open() -> Result<Server> {
     let api = Api::new(Host::open(common::memory(ph_examples::registry()?)?))?;
     ph_api::serve(api, "127.0.0.1:0".parse()?).await
 }
-async fn websocket(address: &str, query: &str) -> Result<Value> {
+pub async fn websocket(address: &str, query: &str) -> Result<Value> {
     over_socket(address, query, "graphql-transport-ws", "subscribe").await
 }
 async fn over_socket(address: &str, query: &str, protocol: &str, start: &str) -> Result<Value> {

@@ -325,6 +325,12 @@ fn described(registry: &Registry) -> usize {
     entries.sum::<usize>() * ENTRY
 }
 
+/// Refuse a document that selects or repeats too much. Its cost needs the
+/// schema, and [`QueryWeight`] checks it later.
+pub(crate) fn bound(doc: &ExecutableDocument, variables: &Variables) -> ServerResult<()> {
+    let unknown = Registry::default();
+    aside(|| check(doc, &unknown, variables, u64::MAX, &mut HashMap::new()))
+}
 fn check(
     doc: &ExecutableDocument,
     registry: &Registry,

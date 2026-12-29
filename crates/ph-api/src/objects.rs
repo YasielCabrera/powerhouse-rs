@@ -31,9 +31,11 @@ use std::{
 
 mod moves;
 mod names;
+mod values;
 pub(crate) use moves::MOVING;
 pub use moves::{Moving, Visit};
 pub(crate) use names::{Asked, asked};
+pub(crate) use values::{Argument, Known};
 
 /// The object with the accounts, groups and packages.
 pub const HOME: usize = 0;
@@ -50,7 +52,7 @@ const COMING: Duration = Duration::from_secs(60);
 const COMING_SLUG: Duration = Duration::from_secs(5);
 /// The bytes of the documents that one object gives for a page.
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
-/// The most names in one question.
+/// The most names in one question, and in one request.
 const MOST_NAMES: usize = 1000;
 
 /// The way to the other objects, by their numbers.
@@ -333,6 +335,11 @@ const SILENT: Lost = Lost {
     status: StatusCode::SERVICE_UNAVAILABLE,
     code: OBJECT_UNAVAILABLE,
     message: "An object of this server gives no answer, and it can have the document of this request. Try again later.",
+};
+const TOO_MANY: Lost = Lost {
+    status: StatusCode::BAD_REQUEST,
+    code: "TOO_MANY_NAMES",
+    message: "This server has several objects and looks for each document, job and channel that a request names. One request can name 1,000 of them. Send several requests.",
 };
 const UNNAMED: Lost = Lost {
     status: StatusCode::BAD_REQUEST,
@@ -701,7 +708,10 @@ impl Host {
             return Ok(Ok(None));
         };
         let visit = objects.running.enter();
-        let asked = &asked(request);
+        let asked = &match asked(request) {
+            Ok(asked) => asked,
+            Err(lost) => return Ok(Err(lost)),
+        };
         if (asked.partial || asked.lists) && !addressed {
             return Ok(Err(UNNAMED));
         }
@@ -743,7 +753,8 @@ impl Host {
     ) -> Option<BTreeSet<String>> {
         self.objects.as_ref()?;
         let mut ids = BTreeSet::new();
-        for name in asked(request).names.documents.into_iter().chain(drive) {
+        let asked = asked(request).unwrap_or_default();
+        for name in asked.names.documents.into_iter().chain(drive) {
             let key = DocumentKey::main(&name);
             let found = match ph_wire::validate_name(&name) {
                 Ok(()) => self.reactor.resolve(&key).await.unwrap_or(key),
@@ -1138,7 +1149,7 @@ pub(crate) async fn elsewhere(
         return Ok(None);
     };
     let visit = objects.running.enter();
-    let asked = asked(request);
+    let asked = asked(request).map_err(|lost| lost.answer())?;
     let addressed = addressed(headers);
     if asked.partial && !addressed {
         return Err(UNNAMED.answer());

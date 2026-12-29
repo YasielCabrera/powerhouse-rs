@@ -1,11 +1,14 @@
 //! What a request names, so that it finds the object that has it.
-use super::Names;
+use super::{
+    Lost, MOST_NAMES, Names, TOO_MANY,
+    values::{Argument, Known},
+};
 use async_graphql::Request;
 use async_graphql_parser::types::{
-    ExecutableDocument, Field, OperationDefinition, OperationType, Selection, SelectionSet,
+    ExecutableDocument, Field, OperationType, Selection, SelectionSet,
 };
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use async_graphql_value::Value as Input;
+use std::collections::{BTreeSet, HashSet};
 
 /// The arguments with IDs or slugs of documents, in all generated graphs.
 const DOCUMENTS: [&str; 26] = [
@@ -79,53 +82,52 @@ pub(crate) struct Asked {
     pub writes: bool,
 }
 
-/// Read the operation that the request selects. A request that is not valid
-/// asks for nothing, and its answer is the same in each object.
-pub(crate) fn asked(request: &mut Request) -> Asked {
-    let variables = serde_json::to_value(&request.variables).unwrap_or_default();
+/// Read the operation that the request selects. A request that is not valid or
+/// too large asks for nothing, and its answer is the same in each object.
+pub(crate) fn asked(request: &mut Request) -> Result<Asked, Lost> {
+    // The syntax tree borrows the request.
+    let variables = std::mem::take(&mut request.variables);
+    let asked = read(request, &variables);
+    request.variables = variables;
+    match asked.names.count() > MOST_NAMES {
+        true => Err(TOO_MANY),
+        false => Ok(asked),
+    }
+}
+fn read(request: &mut Request, variables: &async_graphql::Variables) -> Asked {
     let chosen = request.operation_name.clone();
     let Ok(document) = crate::text::parse(request) else {
         return Asked::default();
     };
-    let operation = document.operations.iter().find(|(name, _)| {
-        chosen
-            .as_deref()
-            .is_none_or(|chosen| name.is_some_and(|name| name.as_str() == chosen))
-    });
-    let Some((_, operation)) = operation else {
+    let Ok(operation) = crate::weight::operation(document, chosen.as_deref()) else {
         return Asked::default();
     };
+    if crate::weight::bound(document, variables).is_err() {
+        return Asked::default();
+    }
+    let known = &Known::new(variables, Some(operation));
     let mut reader = Reader {
         document,
-        variables: values(&operation.node, variables),
+        known,
         asked: Asked::default(),
         spreads: BTreeSet::new(),
+        seen: HashSet::new(),
     };
-    reader.set(&operation.node.selection_set.node, 0, "");
+    reader.set(&operation.selection_set.node, 0, "");
     let mut asked = reader.asked;
-    asked.writes = operation.node.ty == OperationType::Mutation;
-    asked.partial |= operation.node.ty == OperationType::Subscription && asked.names.is_empty();
+    asked.writes = operation.ty == OperationType::Mutation;
+    asked.partial |= operation.ty == OperationType::Subscription && asked.names.is_empty();
     asked
-}
-fn values(operation: &OperationDefinition, given: Value) -> BTreeMap<String, Value> {
-    let defaults = operation.variable_definitions.iter().filter_map(|v| {
-        let value = v.node.default_value.as_ref()?;
-        let value = serde_json::to_value(&value.node).ok()?;
-        Some((v.node.name.node.to_string(), value))
-    });
-    let mut values: BTreeMap<_, _> = defaults.collect();
-    if let Value::Object(given) = given {
-        values.extend(given);
-    }
-    values
 }
 
 struct Reader<'a> {
     document: &'a ExecutableDocument,
-    variables: BTreeMap<String, Value>,
+    known: &'a Known<'a>,
     asked: Asked,
-    /// The fragments that were read. One can name itself.
+    /// The fragments that were read.
     spreads: BTreeSet<&'a str>,
+    /// The arguments that were read, with the variable that each one is.
+    seen: HashSet<(&'a str, &'a str)>,
 }
 impl<'a> Reader<'a> {
     fn set(&mut self, set: &'a SelectionSet, depth: usize, parent: &str) {
@@ -149,18 +151,17 @@ impl<'a> Reader<'a> {
             }
         }
     }
-    fn field(&mut self, field: &Field, depth: usize, parent: &str) {
-        let mut arguments = serde_json::Map::new();
-        for (name, value) in &field.arguments {
-            let value = value.node.clone().into_const_with(|name| {
-                let value = self.variables.get(name.as_str()).cloned();
-                async_graphql::Value::from_json(value.unwrap_or_default())
-            });
-            let value = value
-                .ok()
-                .and_then(|value| serde_json::to_value(value).ok());
-            arguments.insert(name.node.to_string(), value.unwrap_or_default());
+    fn field(&mut self, field: &'a Field, depth: usize, parent: &str) {
+        // The request is refused.
+        if self.asked.names.count() > MOST_NAMES {
+            return;
         }
+        let known = self.known;
+        let argument = |name: &str| {
+            let mut given = field.arguments.iter().rev();
+            let (_, value) = given.find(|(given, _)| given.node == name)?;
+            Some(Argument::new(&value.node, known))
+        };
         let names = &mut self.asked.names;
         let name = field.name.node.as_str();
         // The graph of a model has its fields one level deeper.
@@ -173,39 +174,48 @@ impl<'a> Reader<'a> {
                     return;
                 }
                 "pushSyncEnvelopes" => {
-                    let envelopes = arguments.get("envelopes").and_then(Value::as_array);
-                    let ids = envelopes.into_iter().flatten();
-                    let ids = ids.filter_map(|envelope| envelope["channelMeta"]["id"].as_str());
-                    names.channels.extend(ids.map(str::to_owned));
+                    let envelopes = argument("envelopes").into_iter().flat_map(Argument::items);
+                    for envelope in envelopes {
+                        let id = envelope.get("channelMeta").get("id").text();
+                        names.add(Kind::Channel, id);
+                    }
                     return;
                 }
                 "findDocuments" | "documents" => {
-                    let parent = &arguments.get("search").unwrap_or(&Value::Null)["parentId"];
-                    self.asked.lists |= parent.as_str().unwrap_or_default().is_empty();
+                    let parent =
+                        argument("search").and_then(|search| search.get("parentId").text());
+                    self.asked.lists |= parent.unwrap_or_default().is_empty();
                 }
-                "createDocument" | "createEmptyDocument" => self.creation(&arguments, parent),
-                "executeBatch" => self.batch(&arguments),
+                "createDocument" | "createEmptyDocument" => self.creation(argument, parent),
+                "executeBatch" => self.batch(argument("jobs")),
                 "reactorDrive" => {
-                    let id = arguments.get("id").and_then(Value::as_str);
-                    names.documents.extend(id.map(str::to_owned));
+                    names.add(Kind::Document, argument("id").and_then(Argument::text))
                 }
                 _ => {}
             }
         }
-        for (name, value) in &arguments {
-            self.asked.names.read(name, value);
+        for (name, value) in &field.arguments {
+            let name = name.node.as_str();
+            let new = match &value.node {
+                Input::Variable(variable) => self.seen.insert((name, variable.as_str())),
+                _ => true,
+            };
+            if new {
+                let value = Argument::new(&value.node, known);
+                self.asked.names.read(name, value);
+            }
         }
     }
-    fn creation(&mut self, arguments: &serde_json::Map<String, Value>, graph: &str) {
-        let absent = |name: &&str| arguments.get(*name).is_none_or(Value::is_null);
-        let header = arguments.get("document").map(|draft| &draft["header"]);
-        let id = header.and_then(|header| header["id"].as_str());
-        let kind = header.map(|header| &header["documentType"]);
+    fn creation(&mut self, argument: impl Fn(&str) -> Option<Argument<'a>>, graph: &str) {
+        let absent = |name: &&str| argument(name).is_none_or(Argument::is_null);
+        let header = argument("document").map(|draft| draft.get("header"));
+        let id = header.and_then(|header| header.get("id").text());
+        let kind = header.map(|header| header.get("documentType"));
         let kind = kind
-            .or(arguments.get("documentType"))
-            .and_then(Value::as_str);
+            .or_else(|| argument("documentType"))
+            .and_then(Argument::text);
         // Nothing may be there twice.
-        self.asked.names.documents.extend(id.map(str::to_owned));
+        self.asked.names.add(Kind::Document, id);
         self.asked.of_home |= graph == GROUPS || kind == Some(ph_policy::GROUP_DOCUMENT_TYPE);
         let alone = ["parentIdOrSlug", "parentIdentifier"].iter().all(absent);
         if alone && (DRIVES.contains(&graph) || kind.is_some_and(crate::drives::is_drive)) {
@@ -213,19 +223,17 @@ impl<'a> Reader<'a> {
         }
     }
     /// A batch can create one document, which is the only job in it.
-    fn batch(&mut self, arguments: &serde_json::Map<String, Value>) {
-        let jobs = arguments.get("jobs").and_then(Value::as_array);
-        let actions = jobs.into_iter().flatten();
-        let actions = actions.flat_map(|job| job["actions"].as_array().into_iter().flatten());
+    fn batch(&mut self, jobs: Option<Argument>) {
+        let jobs = jobs.into_iter().flat_map(Argument::items);
         let (mut drive, mut linked) = (None, false);
-        for action in actions {
-            let input = &action["input"];
-            match action["type"].as_str() {
+        for action in jobs.flat_map(|job| job.get("actions").items()) {
+            let input = action.get("input");
+            match action.get("type").text() {
                 Some("CREATE_DOCUMENT") => {
-                    let model = input["model"].as_str().unwrap_or_default();
+                    let model = input.get("model").text().unwrap_or_default();
                     self.asked.of_home |= model == ph_policy::GROUP_DOCUMENT_TYPE;
                     if crate::drives::is_drive(model) {
-                        drive = input["documentId"].as_str().map(str::to_owned);
+                        drive = input.get("documentId").text().map(str::to_owned);
                     }
                 }
                 Some("ADD_RELATIONSHIP") => linked = true,
@@ -237,49 +245,68 @@ impl<'a> Reader<'a> {
         }
     }
 }
+#[derive(Clone, Copy)]
+enum Kind {
+    Document,
+    Job,
+    Channel,
+}
 impl Names {
-    fn read(&mut self, name: &str, value: &Value) {
-        let texts = |value: &Value| -> Vec<String> {
-            let one = value.as_str().into_iter();
-            let many = value
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str);
-            let texts = one.chain(many).filter(|text| !text.is_empty());
-            texts.map(str::to_owned).collect()
-        };
+    fn count(&self) -> usize {
+        self.sets().iter().map(|names| names.len()).sum()
+    }
+    /// Add these. A request with too many is refused, so the rest does not
+    /// matter.
+    fn add<'a>(&mut self, kind: Kind, names: impl IntoIterator<Item = &'a str>) {
+        for name in names {
+            if self.count() > MOST_NAMES {
+                return;
+            }
+            let set = match kind {
+                Kind::Document => &mut self.documents,
+                Kind::Job => &mut self.jobs,
+                Kind::Channel => &mut self.channels,
+            };
+            if !set.contains(name) {
+                set.insert(name.to_owned());
+            }
+        }
+    }
+    fn read(&mut self, name: &str, value: Argument) {
+        fn texts(value: Argument<'_>) -> impl Iterator<Item = &str> {
+            let many = value.items().filter_map(Argument::text);
+            let texts = value.text().into_iter().chain(many);
+            texts.filter(|text| !text.is_empty())
+        }
         match name {
-            "jobId" => self.jobs.extend(texts(value)),
-            "channelId" => self.channels.extend(texts(value)),
+            "jobId" => self.add(Kind::Job, texts(value)),
+            "channelId" => self.add(Kind::Channel, texts(value)),
             // `drive.<branch>.<id>`
             "collectionId" => {
-                let ids = texts(value);
-                let ids = ids.iter().filter_map(|id| id.splitn(3, '.').nth(2));
-                self.documents.extend(ids.map(str::to_owned));
+                let ids = texts(value).filter_map(|id| id.splitn(3, '.').nth(2));
+                self.add(Kind::Document, ids);
             }
-            _ if DOCUMENTS.contains(&name) => self.documents.extend(texts(value)),
+            _ if DOCUMENTS.contains(&name) => self.add(Kind::Document, texts(value)),
             // The document of an action, and those that it links.
             "actions" => {
-                let actions = value.as_array().into_iter().flatten();
-                for action in actions.filter(|action| action["scope"] == ph_wire::DOCUMENT) {
-                    let links = LINKS.iter().flat_map(|link| texts(&action["input"][link]));
-                    self.documents.extend(links);
+                for action in value.items() {
+                    if action.get("scope").text() == Some(ph_wire::DOCUMENT) {
+                        let input = action.get("input");
+                        let links = LINKS.iter().flat_map(|link| texts(input.get(link)));
+                        self.add(Kind::Document, links);
+                    }
                 }
             }
             _ if CONTENT.contains(&name) => {}
             _ => self.inside(value),
         }
     }
-    fn inside(&mut self, value: &Value) {
-        match value {
-            Value::Object(fields) => {
-                for (name, value) in fields {
-                    self.read(name, value);
-                }
-            }
-            Value::Array(items) => items.iter().for_each(|item| self.inside(item)),
-            _ => {}
+    fn inside(&mut self, value: Argument) {
+        for (name, value) in value.fields() {
+            self.read(name, value);
+        }
+        for item in value.items() {
+            self.inside(item);
         }
     }
 }
@@ -287,11 +314,11 @@ impl Names {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn read(query: &str, variables: Value) -> Asked {
         let variables = async_graphql::Variables::from_json(variables);
-        asked(&mut Request::new(query).variables(variables))
+        asked(&mut Request::new(query).variables(variables)).unwrap()
     }
     fn documents(asked: &Asked) -> Vec<&str> {
         asked.names.documents.iter().map(String::as_str).collect()
@@ -305,7 +332,6 @@ mod tests {
                  document(idOrSlug: $id) { document { id } }
                  documentOperations(filter: {documentId: "b"}) { items { id } }
                  again: document(idOrSlug: $other) { document { id } }
-                 ...all
                }"#,
             json!({"id": "a"}),
         );

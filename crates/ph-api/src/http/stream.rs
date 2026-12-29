@@ -222,24 +222,9 @@ fn run(
             (None,false)=>ctx.host.renew().await,
         };
         if let Err(error)=admitted{yield ended(&error);return;}
-        let mut visit=None;
-        // One that ran before the host slept had this check at its begin.
-        if let (Some(addressed),None)=(addressed,&again){
-            match ctx.host.stays(&mut request,addressed).await{
-                Ok(Ok(given))=>visit=given,
-                Ok(Err(lost))=>{yield lost.payload();return;}
-                Err(_)=>{yield problem(crate::objects::OBJECT_UNAVAILABLE);return;}
-            }
-        }
         // A subscription holds its connection's place. Only other operations
         // count as running queries.
         let once=!subscribes(&mut request);
-        let _visit=visit.filter(|_|once);
-        let watched=match once{
-            true=>None,
-            false=>ctx.host.watched(&mut request,drive).await,
-        };
-        let mut departure=std::pin::pin!(ctx.host.departure(watched.clone().unwrap_or_default()));
         let limit=ctx.host.request_timeout.filter(|_|once);
         let mut deadline=std::pin::pin!(ph_rt::time::sleep(limit.unwrap_or_default()));
         let _running=match &client{
@@ -249,6 +234,21 @@ fn run(
             },
             _=>None,
         };
+        let mut visit=None;
+        // One that ran before the host slept had this check at its begin.
+        if let (Some(addressed),None)=(addressed,&again){
+            match ctx.host.stays(&mut request,addressed).await{
+                Ok(Ok(given))=>visit=given,
+                Ok(Err(lost))=>{yield lost.payload();return;}
+                Err(_)=>{yield problem(crate::objects::OBJECT_UNAVAILABLE);return;}
+            }
+        }
+        let _visit=visit.filter(|_|once);
+        let watched=match once{
+            true=>None,
+            false=>ctx.host.watched(&mut request,drive).await,
+        };
+        let mut departure=std::pin::pin!(ctx.host.departure(watched.clone().unwrap_or_default()));
         let answer=ctx.host.answer(ctx.caller.as_deref().unwrap_or_default());
         let mut request=request.data(ctx.clone()).data(answer.clone());
         if let Some(listening)=again{

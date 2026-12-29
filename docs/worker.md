@@ -382,6 +382,7 @@ A request can also get one of these answers:
 | --- | --- | --- |
 | `DRIVES_APART` | 400 | It names documents of several objects. Send one request for each drive. There is no job and no relation between them |
 | `WRONG_OBJECT` | 421 | It names a drive, and a document that is not in the object of this drive. Groups, credentials and packages need a request without a drive |
+| `TOO_MANY_NAMES` | 400 | It names more than 1,000 documents, jobs and channels. The server would have to look for each of them, so it reads nothing and refuses the request. Send several requests |
 | `wrong-shard` | 421 | No object has the drive, as [on a server of several](operations.md) that lacks it |
 | `TRUST_UNAVAILABLE` | 503, or 200 with this code in `errors` | The object needs another one for this decision, and gets no answer. It can be a group, a stored credential, or whether a new ID is free. Try again, and keep the credential |
 | `DRIVE_MOVING` | 503 | The drive [moves to another object](#move-a-drive). The server did nothing for this request, so send it again. With `jobId` or `documentIds` in the error, the status is 200 and [a part is done](operations.md#an-outage-of-the-database) |
