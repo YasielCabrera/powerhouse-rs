@@ -683,3 +683,22 @@ async fn a_denied_write_fails_and_stores_nothing() -> Result<()> {
     assert_eq!(json!(reactor.local().require(&key).await?), before);
     Ok(())
 }
+
+/// One job takes no more actions than this either.
+#[tokio::test]
+async fn a_list_of_candidates_has_a_limit() -> Result<()> {
+    let api = api()?;
+    let create = r#"mutation{Sprint{createDocument(name:"Any",slug:"s1"){id}}}"#;
+    graphql(&api, create, json!({})).await?;
+    let ask = async |count: usize| {
+        let query = r#"query($c:[ActionCandidateInput!]!){
+            evaluateActions(documentIdOrSlug:"s1",candidates:$c){allAllowed}
+        }"#;
+        let candidate = json!({"scope":"global","type":"SET_GOAL"});
+        graphql(&api, query, json!({"c": vec![candidate; count]})).await
+    };
+    assert_eq!(ask(4096).await?["evaluateActions"]["allAllowed"], true);
+    let error = ask(4097).await.unwrap_err().to_string();
+    assert!(error.contains("node.limits.maxActions is 4096"), "{error}");
+    Ok(())
+}

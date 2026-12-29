@@ -1,7 +1,7 @@
 //! Subject-aware operations shared by the SDK, worker and server adapters.
 use crate::{ConsistencyToken, Document, DocumentKey, Job, Reactor, View};
 use anyhow::{Context, Result, ensure};
-use ph_policy::{Conditions, Decision, Request, evaluate};
+use ph_policy::{Conditions, Decision, Evaluator, Request};
 use ph_wire::Fault;
 use ph_wire::{AUTH, validate_name};
 use serde::{Deserialize, Serialize};
@@ -206,6 +206,16 @@ impl View {
     ) -> Result<Vec<Decision>> {
         let options = self.reactor.config().replay;
         ensure!(options.auth_enforcement, Fault::AUTH_EVALUATION_UNSUPPORTED);
+        // None of the others could be in one job.
+        let most = self.reactor.config().max_actions;
+        ensure!(
+            candidates.len() <= most,
+            Fault::BAD_USER_INPUT.because(crate::exceeded(
+                format!("too many candidates: the list has {}", candidates.len()),
+                "maxActions",
+                most
+            ))
+        );
         let key = self.reactor.resolve(key).await?;
         ensure!(self.permitted(&key.document_id), Fault::DOCUMENT_NOT_FOUND);
         let doc = self
@@ -216,25 +226,27 @@ impl View {
             .context(Fault::DOCUMENT_NOT_FOUND)?
             .document;
         ensure!(!doc.deleted() && doc.ready(), Fault::DOCUMENT_NOT_FOUND);
-        let state = &doc.state;
-        let groups = self.reactor.groups(state).await?;
-        candidates
-            .iter()
-            .map(|candidate| {
+        let groups = self.reactor.groups(&doc.state).await?;
+        let (subject, candidates) = (self.subject.clone(), candidates.to_vec());
+        let work = move || {
+            let state = &doc.state;
+            let groups = options.auth_groups.then_some(&groups);
+            let policy = Evaluator::new(&state[AUTH], &subject, groups);
+            let decide = |candidate: &ActionCandidate| {
                 validate_name(&candidate.scope)?;
                 validate_name(&candidate.kind)?;
-                Ok(evaluate(
-                    &state[AUTH],
-                    &self.subject,
+                Ok(policy.evaluate(
                     Request::execute(&candidate.scope, &candidate.kind),
-                    options.auth_groups.then_some(&groups),
                     options.auth_conditions.then_some(Conditions {
                         scope_state: &state[&candidate.scope],
                         action_input: candidate.input.as_ref(),
                     }),
                 ))
-            })
-            .collect()
+            };
+            candidates.iter().map(decide).collect()
+        };
+        // A policy with many conditions needs a while for a long list.
+        self.reactor.compute(work).await
     }
 
     pub async fn evaluate(
