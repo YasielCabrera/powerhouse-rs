@@ -510,13 +510,13 @@ impl View {
         let once = matches!(wanted, Wanted::Children(_));
         key.validate()?;
         let mut key = key.clone();
-        let mut read = self.read_now(&key, None, false).await?;
+        let mut read = self.read_now(&key).await?;
         if read.is_none() {
             // Most callers name the ID.
             let named = self.reactor.resolve(&key).await?;
             if named != key {
                 key = named;
-                read = self.read_now(&key, None, false).await?;
+                read = self.read_now(&key).await?;
             }
         }
         let Some(((document, links), current)) = read else {

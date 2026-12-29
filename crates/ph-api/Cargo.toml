@@ -65,6 +65,7 @@ reqwest = { workspace = true, features = ["json", "query", "rustls", "stream"] }
 tokio = { workspace = true, features = ["test-util", "time"] }
 ph-sync-graphql = {path="../ph-sync-graphql"}
 ph-examples = {path="../ph-examples"}
+ph-store-sqlite = { path = "../ph-store-sqlite" }
 ph-system-models = { path = "../ph-system-models" }
 tokio-tungstenite = "0.29"
 tempfile.workspace = true
@@ -81,3 +82,8 @@ path = "tests/all.rs"
 [[test]]
 name = "hosts"
 path = "tests/hosts.rs"
+
+# It counts the memory of the process, so it is a program of its own.
+[[test]]
+name = "memory"
+path = "tests/memory.rs"

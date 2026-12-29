@@ -127,6 +127,14 @@ A checkpoint remembers the revision of each group that it used. It is still good
 - One part of the work still grows with the drive: each operation writes the canonical JSON of the state into one SHA-1. [The benchmark](qualification.md#growth-with-the-size-of-a-server) shows how long that takes.
 - A package can bring its own model for this type. Its reducer needs the complete state, so the nodes of such a drive stay in the state.
 
+**The state of a document can have megabytes, so a request reads it as few times as it can.** A parsed state needs several times the memory of its text. A read of one document parses it once, and an edit at most four times. Three rules keep it that way:
+
+- [`View::access`](../crates/ph-reactor/src/view.rs) decides with the small record `reactor.access`, which has the type and the permissions. The commit that changes the permissions in the head also changes this record, so a reader who lost the access gets nothing from this commit on, also while the views are behind. Only a permission that depends on the content (`doc.` in a condition) needs the head.
+- Hash a state with [`state_hash_of`](../crates/ph-wire/src/lib.rs). It writes the canonical text directly into the hash, and it takes a value in pieces, so that nobody copies a state to put it into a larger value.
+- The [cache for records](operations.md#what-holds-memory) makes no text of a record that is too large for it.
+
+[A test](../crates/ph-api/tests/memory.rs) counts the memory of an edit of a document of 10 MB, and [another one](../crates/ph-api/tests/graph.rs) counts the reads.
+
 **A host with little memory limits its answers in three places.** Only the Worker does this:
 
 - `Config::page_weight` ends a page of documents, operations or a sync poll early. With it, [`Reactor::turn`](../crates/ph-reactor/src/loads.rs) also lets one caller at a time load a document or a page, because nobody knows the size before that. A sync channel first reads only the positions of its operations, with `Store::positions`, and then a few operations at once. Never wait for a package with this turn.

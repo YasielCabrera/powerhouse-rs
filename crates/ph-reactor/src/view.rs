@@ -140,11 +140,13 @@ impl Reactor {
                 !self.store().is_purged(&key.document_id).await?,
                 Fault::purged(&key.document_id)
             );
-            let (_, view) = self.published(&key.storage_key()).await?;
-            if view.is_none_or(|v| {
-                positions
-                    .iter()
-                    .any(|(scope, &index)| v.document.revision(scope) <= index)
+            self.verify_profile().await?;
+            // The positions are enough here, and the state can be large.
+            let view = self.latest(VIEW, &key.storage_key()).await?.value;
+            if view.is_none_or(|view| {
+                let revision = |scope| view["revisions"][scope].as_u64().unwrap_or(0);
+                let mut positions = positions.iter();
+                positions.any(|(scope, &index)| revision(*scope) <= u64::from(index))
             }) {
                 return Ok(false);
             }
@@ -403,10 +405,34 @@ impl View {
     }
     /// Determine readability from the latest committed state, even while
     /// projections are behind. This prevents a stale view undoing revocation.
+    ///
+    /// The commit that changes the permissions in the head also changes the
+    /// small record of them. So the complete state is read only for a rule that
+    /// looks at it, and for a document of an earlier version without a record.
     pub async fn access(&self, key: &DocumentKey) -> Result<BTreeSet<String>> {
-        Ok(self.access_now(key).await?.0)
+        if !self.permitted(&key.document_id) {
+            return Ok(Default::default());
+        }
+        self.reactor.verify_profile().await?;
+        let small = self.reactor.latest(ACCESS, &key.storage_key()).await?;
+        let small = small.value.and_then(|v| serde_json::from_value(v).ok());
+        match small.filter(|access: &Access| access.ready && !self.looks_at_state(access)) {
+            Some(access) => {
+                let state = access.state();
+                self.scopes(key, &access.document_type, &state).await
+            }
+            None => Ok(self.access_now(key).await?.0),
+        }
     }
-    /// Also the links of the document at this moment.
+    /// Whether the small record cannot decide who reads the document.
+    fn looks_at_state(&self, access: &Access) -> bool {
+        let replay = &self.reactor.config().replay;
+        !self.unrestricted
+            && replay.auth_enforcement
+            && replay.auth_conditions
+            && reads_on_state(&access.auth)
+    }
+    /// The same out of the head. Also the links of the document at this moment.
     async fn access_now(&self, key: &DocumentKey) -> Result<(BTreeSet<String>, Linked)> {
         if !self.permitted(&key.document_id) {
             return Ok(Default::default());
@@ -475,17 +501,15 @@ impl View {
         let names: Vec<_> = keys.keys().map(String::as_str).collect();
         self.reactor.verify_profile().await?;
         let mut found = self.reactor.found::<Access>(ACCESS, &names).await?;
-        let replay = &self.reactor.config().replay;
         let mut decided = BTreeMap::new();
         let mut result = vec![];
         for (name, key) in keys {
             let Some((_, access)) = found.remove(&name).filter(|(_, access)| access.ready) else {
                 continue;
             };
-            let conditions = replay.auth_conditions && reads_on_state(&access.auth);
-            let scopes = if !self.unrestricted && replay.auth_enforcement && conditions {
-                match unless_closed(self.access(key).await)? {
-                    Some(scopes) => Arc::new(scopes),
+            let scopes = if self.looks_at_state(&access) {
+                match unless_closed(self.access_now(key).await)? {
+                    Some((scopes, _)) => Arc::new(scopes),
                     None => continue,
                 }
             } else {
@@ -717,23 +741,26 @@ impl View {
         scopes: Option<&[String]>,
         deleted: bool,
     ) -> Result<Option<(Document, Linked)>> {
-        let read = self.read_now(key, scopes, deleted).await?;
-        Ok(read.map(|(found, _)| found))
+        let Some(view) = self.shown(key, deleted).await? else {
+            return Ok(None);
+        };
+        let allowed = self.access(key).await?;
+        Ok(Self::filtered(view, &allowed, scopes))
     }
-    /// Like `read`. True if no newer links are stored.
+    async fn shown(&self, key: &DocumentKey, deleted: bool) -> Result<Option<Published>> {
+        let (_, view) = self.reactor.published(&key.storage_key()).await?;
+        Ok(view.filter(|view| view.document.ready() && (deleted || !view.document.deleted())))
+    }
+    /// Like `read` for all scopes. True if no newer links are stored.
     pub(crate) async fn read_now(
         &self,
         key: &DocumentKey,
-        scopes: Option<&[String]>,
-        deleted: bool,
     ) -> Result<Option<((Document, Linked), bool)>> {
-        let (_, view) = self.reactor.published(&key.storage_key()).await?;
-        let Some(view) = view else { return Ok(None) };
-        if !view.document.ready() || (!deleted && view.document.deleted()) {
+        let Some(view) = self.shown(key, false).await? else {
             return Ok(None);
-        }
+        };
         let (allowed, newest) = self.access_now(key).await?;
-        let found = Self::filtered(view, &allowed, scopes);
+        let found = Self::filtered(view, &allowed, None);
         Ok(found.map(|found| {
             let current = found.1 == newest;
             (found, current)
