@@ -8,11 +8,15 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use ph_reactor::{Answers, UnknownSigner};
+use ph_rt::time::{Duration, Instant};
 use ph_store::{Commit, Entry, Space};
-use ph_wire::{Action, Fault, Refusal, parse_millis, timestamp};
+use ph_wire::{Action, Fault, Refusal, Weight, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 pub(crate) const QUARANTINE: &str = "sync.quarantine";
 /// The type of a dead letter for rows that the channel did not ask for.
@@ -34,7 +38,7 @@ pub(crate) const UNCLASSIFIED: &str = "UNCLASSIFIED";
 /// The most dead letters of a channel, as in TypeScript. More documents can
 /// wait. A reset of the channel reports the next ones. The letters about an
 /// outage of the sign-in service have the same limit for themselves, and so do
-/// the erasures that a server refused.
+/// the erasures that a server refused and the drives that differ at the peer.
 const MAX_LETTERS: usize = 100;
 /// The most bytes of the error in a letter of the peer, and of each of its names.
 const ERROR_BYTES: usize = 4096;
@@ -43,8 +47,91 @@ const NAME_BYTES: usize = 512;
 /// which holds the rows of the dead letter.
 const PART_ROWS: usize = 256;
 const PART_BYTES: usize = 256 * 1024;
-/// A start applies this many documents before others can use the channel.
+/// A start applies this many documents before others can use the channel, or
+/// more if very many wait.
 const GROUP: usize = 8;
+
+/// The most waiting documents of a channel that a client opened here. Its record
+/// names all of them. The channel applies nothing after a part that adds more,
+/// and refuses each push, until there is room.
+pub(crate) const MAX_WAITING: usize = 10_000;
+/// How long a channel without room waits before it tries again.
+const CROWDED: Duration = Duration::from_secs(60);
+/// The changes of waiting rows are saved when they have so many bytes or records.
+const SAVED: (usize, usize) = (1024 * 1024, 1024);
+
+/// Changes of waiting rows that the store does not have. The state of their
+/// channel tells of them, so one commit has both.
+#[derive(Default)]
+pub(crate) struct Unsaved {
+    /// The new rows of each part, or none for a part that is gone.
+    parts: BTreeMap<String, Option<Value>>,
+    bytes: usize,
+    changed: bool,
+}
+impl Unsaved {
+    fn put(&mut self, key: String, rows: Option<&[Row]>) -> Result<()> {
+        self.changed = true;
+        self.bytes += rows.map_or(Ok(0), |rows| {
+            Ok::<_, serde_json::Error>(Weight::measure(&rows)?.bytes())
+        })?;
+        self.parts.insert(key, rows.map(pack).transpose()?);
+        Ok(())
+    }
+    /// The state of the channel itself has a change.
+    pub fn note(&mut self) {
+        self.changed = true;
+    }
+    fn is_large(&self) -> bool {
+        self.bytes >= SAVED.0 || self.parts.len() >= SAVED.1
+    }
+    pub fn take(&mut self) -> Commit {
+        let mut batch = Commit::default();
+        for (key, rows) in std::mem::take(self).parts {
+            match rows {
+                Some(rows) => batch.put(QUARANTINE, key, rows),
+                None => batch.delete(QUARANTINE, key),
+            };
+        }
+        batch
+    }
+}
+
+/// The channels of this process whose next part has no room, and when each of
+/// them found that out.
+#[derive(Clone, Default)]
+pub(crate) struct Crowds(Arc<Mutex<BTreeMap<String, Instant>>>);
+impl Crowds {
+    fn channels(&self) -> MutexGuard<'_, BTreeMap<String, Instant>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    pub fn refuse(&self, ch: &Channel) -> anyhow::Error {
+        let waiting = ch.quarantined.len();
+        tracing::error!(
+            channel = ch.name,
+            id = ch.id,
+            waiting,
+            "too many received documents wait for a repair, so the channel takes no more operations"
+        );
+        self.channels().insert(ch.storage_key(), Instant::now());
+        Self::refusal()
+    }
+    pub fn refusal() -> anyhow::Error {
+        Fault::SERVER_BUSY
+            .because(
+                "Too many documents of this channel wait on the server for a repair. It takes more operations after that.",
+            )
+            .into()
+    }
+    pub fn has(&self, key: &str) -> bool {
+        let mut channels = self.channels();
+        channels.retain(|_, at| at.elapsed() < CROWDED);
+        channels.contains_key(key)
+    }
+    pub fn forget(&self, key: &str) {
+        self.channels().remove(key);
+    }
+}
 
 /// The waiting rows of one document are in numbered parts of the store.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -267,15 +354,18 @@ pub(crate) fn received(letters: Vec<serde_json::Value>) -> Result<Vec<DeadLetter
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Erasure,
+    /// Nothing waits for a repair, see `HASH_MISMATCH`.
+    Differs,
     Unchecked,
     Other,
 }
 impl Kind {
     fn of(letter: &DeadLetter) -> Self {
-        match letter.error_type == MARKER_REFUSED {
-            true => Self::Erasure,
-            false if is_unchecked(letter) => Self::Unchecked,
-            false => Self::Other,
+        match letter.error_type.as_str() {
+            MARKER_REFUSED => Self::Erasure,
+            HASH_MISMATCH => Self::Differs,
+            _ if is_unchecked(letter) => Self::Unchecked,
+            _ => Self::Other,
         }
     }
 }
@@ -305,16 +395,19 @@ impl Channel {
         format!("{}{part:020}", self.quarantine_prefix(Some(id)))
     }
     /// Remove the dead letters about received rows of a document. A drive that
-    /// differs and a document that the peer refuses are separate problems.
-    pub(crate) fn forget_letters(&mut self, id: &str) {
+    /// differs and a document that the peer refuses are separate problems. Returns
+    /// whether there was one.
+    pub(crate) fn forget_letters(&mut self, id: &str) -> bool {
         let rejected = self.rejected.get(id).map(|r| &r.job);
         let waiting = self.quarantined.get(id).map(|q| &q.job);
+        let before = self.dead_letters.len();
         self.dead_letters.retain(|d| {
             d.document_id != id
                 || matches!(d.error_type.as_str(), HASH_MISMATCH | UNREQUESTED)
                 || d.error_type == SIGNATURE && Some(&d.job_id) != waiting
                 || Some(&d.job_id) == rejected
         });
+        self.dead_letters.len() < before
     }
     /// No operation waits for a repair here. A TypeScript client would stop the
     /// document, so only the operator of this side sees the report.
@@ -331,8 +424,8 @@ impl Channel {
         self.add_letter(letter);
     }
     fn is_full(&self, kind: Kind) -> bool {
-        let bounded = |d: &&DeadLetter| d.error_type != HASH_MISMATCH && Kind::of(d) == kind;
-        self.dead_letters.iter().filter(bounded).count() >= MAX_LETTERS
+        let letters = self.dead_letters.iter();
+        letters.filter(|d| Kind::of(d) == kind).count() >= MAX_LETTERS
     }
     /// A report about a dropped row makes place for a newer one.
     fn oldest_dropped(&self) -> Option<usize> {
@@ -382,16 +475,63 @@ impl Channel {
 }
 
 impl SyncManager {
+    /// Whether the channel has no room for so many more waiting documents. The
+    /// owner of this host chose the servers that it follows, so only the
+    /// channels of clients have a limit.
+    pub(crate) fn is_crowded(&self, ch: &Channel, more: usize) -> bool {
+        more > 0 && ch.role == Role::Serve && ch.quarantined.len() + more > self.max_waiting
+    }
+    /// The next waiting parts of a document, as they are after the save of
+    /// `unsaved`. A changed one has no revision.
     async fn parts(
         &self,
         ch: &Channel,
-        id: Option<&str>,
+        id: &str,
         after: Option<&str>,
-    ) -> Result<Vec<Entry>> {
-        let prefix = ch.quarantine_prefix(id);
+        unsaved: &Unsaved,
+    ) -> Result<Vec<(String, Value)>> {
+        let prefix = ch.quarantine_prefix(Some(id));
         let store = self.reactor.store();
-        // A part is at most one internal page.
-        Ok(store.scan(QUARANTINE, &prefix, after, 8).await?)
+        let mut after = after.map(str::to_owned);
+        loop {
+            // A part is at most one internal page.
+            let found = store.scan(QUARANTINE, &prefix, after.as_deref(), 8).await?;
+            let Some(last) = found.last() else {
+                return Ok(vec![]);
+            };
+            after = Some(last.key.clone());
+            let now = |Entry { key, value, .. }| match unsaved.parts.get(&key) {
+                Some(changed) => changed.clone().map(|value| (key, value)),
+                None => Some((key, value)),
+            };
+            let found: Vec<_> = found.into_iter().filter_map(now).collect();
+            if !found.is_empty() {
+                return Ok(found);
+            }
+        }
+    }
+    /// Save the channel with the changes of its waiting rows, also after a
+    /// failure. Each of them is complete, and a crash before this repeats them.
+    pub(crate) async fn save_all<T>(
+        &self,
+        ch: &mut Channel,
+        mut unsaved: Unsaved,
+        done: Result<T>,
+    ) -> Result<T> {
+        let saved = match unsaved.changed {
+            true => self.save(ch, unsaved.take()).await,
+            false => Ok(()),
+        };
+        let done = done?;
+        saved?;
+        Ok(done)
+    }
+    /// Only one commit for many documents, because each has the whole channel.
+    async fn save_large(&self, ch: &mut Channel, unsaved: &mut Unsaved) -> Result<()> {
+        match unsaved.is_large() {
+            true => self.save(ch, unsaved.take()).await,
+            false => Ok(()),
+        }
     }
     /// The key and the rows of the next part of a waiting document.
     pub(crate) async fn next_part(
@@ -449,22 +589,23 @@ impl SyncManager {
         id: &str,
         mut rows: Vec<Row>,
         receipt: &mut ProgressReceipt,
+        unsaved: &mut Unsaved,
     ) -> Result<()> {
         // A peer sends rows again after a lost reply or a restart.
         let (mut after, mut first) = (None, None);
         let mut last: Option<(String, Vec<Row>)> = None;
         loop {
-            let parts = self.parts(ch, Some(id), after.as_deref()).await?;
+            let parts = self.parts(ch, id, after.as_deref(), unsaved).await?;
             if parts.is_empty() {
                 break;
             }
-            for part in parts {
-                let known: Vec<Row> = unpack(part.value)?;
+            for (key, part) in parts {
+                let known: Vec<Row> = unpack(part)?;
                 let ids: BTreeSet<_> = known.iter().map(|r| r.operation.id.as_str()).collect();
                 rows.retain(|r| !ids.contains(r.operation.id.as_str()));
-                first.get_or_insert_with(|| part.key.clone());
-                after = Some(part.key.clone());
-                last = Some((part.key, known));
+                first.get_or_insert_with(|| key.clone());
+                after = Some(key.clone());
+                last = Some((key, known));
             }
         }
         if rows.is_empty() {
@@ -475,7 +616,7 @@ impl SyncManager {
         if retry {
             match self.apply(ch, rows, false, None, receipt).await? {
                 None => {
-                    self.release(ch, id, None, receipt).await?;
+                    self.release(ch, id, None, receipt, unsaved).await?;
                     return Ok(());
                 }
                 Some(failure) => rows = failure.rows,
@@ -488,7 +629,7 @@ impl SyncManager {
             && known.len() + rows.len() <= PART_ROWS
         {
             known.extend(rows.iter().cloned());
-            if ph_wire::Weight::measure(&known)?.bytes() <= PART_BYTES {
+            if Weight::measure(&known)?.bytes() <= PART_BYTES {
                 (key, rows) = (Some(name), known);
             }
         }
@@ -496,19 +637,20 @@ impl SyncManager {
         let part = entry.next;
         entry.next += u64::from(key.is_none());
         let key = key.unwrap_or_else(|| ch.quarantine_key(id, part));
-        let mut batch = Commit::default();
-        batch.put(QUARANTINE, key, pack(&rows)?);
-        self.save(ch, batch).await
+        unsaved.put(key, Some(&rows))?;
+        self.save_large(ch, unsaved).await
     }
     /// Apply the waiting rows of a document in their order. Without a result
     /// some of them still wait, and the dead letter names the reason. With
-    /// `answers`, this asks nobody else about a signer.
+    /// `answers`, this asks nobody else about a signer. The caller saves the
+    /// channel.
     pub(crate) async fn release(
         &self,
         ch: &mut Channel,
         id: &str,
         answers: Option<&Answers>,
         receipt: &mut ProgressReceipt,
+        unsaved: &mut Unsaved,
     ) -> Result<bool> {
         let mut after = None;
         let mut failed: Option<DeadLetter> = None;
@@ -518,8 +660,8 @@ impl SyncManager {
         let last_try = ch.quarantined.get(id).and_then(|q| q.unchecked.clone());
         let mut progress = false;
         'parts: loop {
-            let parts = self.parts(ch, Some(id), after.as_deref()).await?;
-            let Some(last) = parts.last() else {
+            let parts = self.parts(ch, id, after.as_deref(), unsaved).await?;
+            let Some((last, _)) = parts.last() else {
                 // A later part can bring what an earlier one missed.
                 if failed.is_none() || !progress {
                     break;
@@ -528,21 +670,20 @@ impl SyncManager {
                 unchecked = None;
                 continue;
             };
-            after = Some(last.key.clone());
-            for part in parts {
-                let rows: Vec<Row> = unpack(part.value)?;
+            after = Some(last.clone());
+            for (key, part) in parts {
+                let rows: Vec<Row> = unpack(part)?;
                 let count = rows.len();
                 let failure = self.apply(ch, rows, false, answers, receipt).await?;
-                let mut batch = Commit::default();
                 let mut stop = false;
                 match failure {
                     None => {
-                        batch.delete(QUARANTINE, &part.key);
+                        unsaved.put(key, None)?;
                         progress = true;
                     }
                     Some(failure) => {
                         if failure.rows.len() < count {
-                            batch.put(QUARANTINE, &part.key, pack(&failure.rows)?);
+                            unsaved.put(key, Some(&failure.rows))?;
                         }
                         let letter = letter(&failure.rows, &failure.error)?;
                         stop = !repairable(&letter.error_type);
@@ -556,7 +697,7 @@ impl SyncManager {
                         }
                     }
                 }
-                self.save(ch, batch).await?;
+                self.save_large(ch, unsaved).await?;
                 if stop {
                     break 'parts;
                 }
@@ -566,44 +707,54 @@ impl SyncManager {
         match failed {
             Some(letter) => {
                 if !ch.dead_letters.contains(&letter) {
-                    ch.forget_letters(id);
-                    ch.add_letter(letter.clone());
+                    unsaved.changed |= ch.forget_letters(id);
+                    unsaved.changed |= ch.add_letter(letter.clone());
                 }
                 if let Some(entry) = ch.quarantined.get_mut(id) {
-                    entry.retry = retries(&letter);
-                    entry.full = full;
-                    entry.protocols = protocols;
-                    entry.unchecked = unchecked;
-                    entry.job = letter.job_id;
+                    let now = Quarantine {
+                        next: entry.next,
+                        retry: retries(&letter),
+                        full,
+                        protocols,
+                        unchecked,
+                        job: letter.job_id,
+                    };
+                    unsaved.changed |= *entry != now;
+                    *entry = now;
                 }
             }
             None => {
+                unsaved.changed = true;
                 ch.forget_letters(id);
                 ch.quarantined.remove(id);
                 ch.refusals
                     .retain(|r| r.document_id != id || r.kind.is_some());
             }
         }
-        self.save(ch, Commit::default()).await?;
         Ok(done)
     }
     /// Give each waiting document one more attempt, in both directions.
     pub(crate) async fn retry_documents(&self, ch: &mut Channel) -> Result<usize> {
         ch.forget_attempts();
         self.prepare_retry(ch)?;
-        let mut count = 0;
-        for id in ch.retried() {
-            let done = self.release(ch, &id, None, &mut Default::default()).await?;
-            count += usize::from(done);
-        }
-        self.save(ch, Commit::default()).await?;
-        Ok(count)
+        let mut unsaved = Unsaved::default();
+        let work = async {
+            let mut count = 0;
+            for id in ch.retried() {
+                let receipt = &mut Default::default();
+                let done = self.release(ch, &id, None, receipt, &mut unsaved).await?;
+                count += usize::from(done);
+            }
+            Ok(count)
+        };
+        let done = work.await;
+        unsaved.note();
+        self.save_all(ch, unsaved, done).await
     }
     /// The same at a start, for the next group of documents after `last`, or
     /// until it is `stopped`. Returns how many were applied, and whether there
     /// can be more. Many documents can wait for room or for a model. While that
-    /// is missing, each start would try all of them for nothing, and write the
-    /// channel for each one.
+    /// is missing, each start would try all of them for nothing.
     pub(crate) async fn retry_at_start(
         &self,
         ch: &mut Channel,
@@ -619,17 +770,32 @@ impl SyncManager {
         }
         let space = self.reactor.store().space();
         let full = space.is_some_and(|space| space.is_over(Space::FULL));
+        let mut unsaved = Unsaved::default();
+        let work = self.retry_group(ch, last, stopped, full, &mut unsaved);
+        let done = work.await;
+        self.save_all(ch, unsaved, done).await
+    }
+    async fn retry_group(
+        &self,
+        ch: &mut Channel,
+        last: &mut Option<String>,
+        stopped: &(dyn Fn() -> bool + Sync),
+        full: bool,
+        unsaved: &mut Unsaved,
+    ) -> Result<(usize, bool)> {
         let (mut count, mut tried) = (0, 0);
         let mut waiting = ch.retried();
         waiting.retain(|id| last.as_ref().is_none_or(|last| id > last));
+        let group = ch.group(GROUP);
         for id in waiting {
-            if tried == GROUP || stopped() {
+            if tried >= group || stopped() {
                 return Ok((count, !stopped()));
             }
             let entry = ch.quarantined.get(&id);
             let vain = full && entry.is_some_and(|entry| entry.full);
             if !vain && !self.is_vain(ch, &id).await? {
-                let done = self.release(ch, &id, None, &mut Default::default()).await?;
+                let receipt = &mut Default::default();
+                let done = self.release(ch, &id, None, receipt, unsaved).await?;
                 count += usize::from(done);
                 tried += 1;
             }
@@ -685,14 +851,28 @@ impl SyncManager {
     }
     /// Give up the rows of the dead letter and continue after them.
     pub(crate) async fn skip(&self, ch: &mut Channel, id: &str) -> Result<()> {
-        let mut batch = Commit::default();
-        if let Some(part) = self.parts(ch, Some(id), None).await?.first() {
-            batch.delete(QUARANTINE, &part.key);
+        let mut unsaved = Unsaved::default();
+        let mut parts = self.parts(ch, id, None, &unsaved).await?.into_iter();
+        if let Some((key, _)) = parts.next() {
+            unsaved.put(key, None)?;
         }
         ch.forget_letters(id);
-        self.save(ch, batch).await?;
-        self.release(ch, id, None, &mut Default::default()).await?;
+        self.save(ch, unsaved.take()).await?;
+        self.release_now(ch, id, None).await?;
         Ok(())
+    }
+    /// The same as [`Self::release`], with a save of the channel.
+    pub(crate) async fn release_now(
+        &self,
+        ch: &mut Channel,
+        id: &str,
+        answers: Option<&Answers>,
+    ) -> Result<bool> {
+        let (mut receipt, mut unsaved) = Default::default();
+        let done = self
+            .release(ch, id, answers, &mut receipt, &mut unsaved)
+            .await;
+        self.save_all(ch, unsaved, done).await
     }
     /// Delete the waiting rows of a purged document.
     pub(crate) async fn discard(&self, ch: &Channel, id: &str) -> Result<()> {
@@ -828,6 +1008,12 @@ impl Channel {
         self.rejected.insert(id, rejection);
         self.add_letter(letter);
         Ok(())
+    }
+    /// How many documents belong to one save of the channel, and at least so
+    /// many. The record of the channel grows with the waiting documents, so all
+    /// saves together have only some times its size.
+    pub(crate) fn group(&self, least: usize) -> usize {
+        least.max(self.quarantined.len() / 32)
     }
     /// The waiting documents without an open question about a signer.
     fn retried(&self) -> Vec<String> {

@@ -35,7 +35,10 @@ impl SyncManager {
         let _lock = self.lock(&key).await;
         let mut ch = self.load(role, id).await?;
         self.settle(&mut ch, false).await?;
-        self.settled(&ch)?;
+        // A repair makes room for a page that waits for it.
+        if !self.crowds.has(&key) {
+            self.settled(&ch)?;
+        }
         match action {
             Repair::Retry(job) | Repair::ClearDiagnostic(job) => {
                 let letter = ch.dead_letters.iter().find(|d| d.job_id == job);
@@ -50,10 +53,9 @@ impl SyncManager {
                     }
                     Remedy::Apply if !retry => self.skip(&mut ch, document).await?,
                     Remedy::Apply => {
-                        let mut read = Default::default();
                         let asked = self.ask(&ch, &[document.to_owned()]).await?;
                         let asked = ch.unknown_signer(document).map(|_| &asked);
-                        if !self.release(&mut ch, document, asked, &mut read).await? {
+                        if !self.release_now(&mut ch, document, asked).await? {
                             let letter =
                                 ch.dead_letters.iter().rfind(|d| d.document_id == document);
                             let reason = letter.map_or("unknown", |d| d.error.as_str());
@@ -82,6 +84,7 @@ impl SyncManager {
             }
         }
         self.save(&mut ch, Commit::default()).await?;
+        self.crowds.forget(&key);
         // This ends the pause of a follower.
         self.reactor.growth().tell();
         Ok(ch.info())

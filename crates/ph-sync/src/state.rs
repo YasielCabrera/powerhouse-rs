@@ -693,6 +693,7 @@ impl SyncManager {
         self.forget(&key);
         self.end_session(id);
         self.timers.forget(&key);
+        self.crowds.forget(&key);
         self.tally.removed(&key);
         match channel {
             Some(_) => self.finish_removal(&key).await,

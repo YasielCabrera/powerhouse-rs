@@ -551,7 +551,7 @@ async fn the_retry_of_an_app_goes_on_after_an_outage_of_the_store() -> Result<()
     };
     assert_eq!(waiting().await?, 12);
     // The disk fails after some documents, and for longer than one pause.
-    store.commits.store(20, Ordering::SeqCst);
+    store.commits.store(12, Ordering::SeqCst);
     let stop = Default::default();
     let outage = async {
         tokio::time::sleep(Duration::from_secs(20)).await;

@@ -1,11 +1,14 @@
 //! Documents whose signer nobody could check, because the service that knows
 //! the accounts did not answer. Only these documents wait, and the channel
 //! tries them again by itself: soon at first, and then less often.
-use crate::{Channel, Role, SyncManager, moves::door, quarantine::temporary};
+use crate::{
+    Channel, Role, SyncManager,
+    moves::door,
+    quarantine::{Unsaved, temporary},
+};
 use anyhow::Result;
 use ph_reactor::{Answers, Questions, UnknownSigner};
 use ph_rt::time::{Duration, SystemTime, UNIX_EPOCH};
-use ph_store::Commit;
 use ph_wire::{parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,7 +21,7 @@ use tokio::sync::Notify;
 const MOST_SECONDS: i64 = 300;
 /// The shortest one, in milliseconds.
 const SHORTEST: i64 = 1000;
-/// The most documents that one step tries.
+/// The most documents that one step tries, if few wait.
 const DOCUMENTS: usize = 32;
 
 /// The next question about the signer of a document that waits.
@@ -222,19 +225,26 @@ impl SyncManager {
         answers: &Answers,
     ) -> Result<()> {
         ch.note_answers(answers)?;
-        // Then nobody asked about some of the signers.
-        let away = answers.has_silence();
-        for id in ids {
-            let signer = ch.unknown_signer(id);
-            if signer.is_some_and(|signer| !answers.is_silent(signer).unwrap_or(away)) {
-                self.release(ch, id, Some(answers), &mut Default::default())
-                    .await?;
+        let mut unsaved = Unsaved::default();
+        let work = async {
+            // Then nobody asked about some of the signers.
+            let away = answers.has_silence();
+            for id in ids {
+                let signer = ch.unknown_signer(id);
+                if signer.is_some_and(|signer| !answers.is_silent(signer).unwrap_or(away)) {
+                    let receipt = &mut Default::default();
+                    self.release(ch, id, Some(answers), receipt, &mut unsaved)
+                        .await?;
+                }
             }
-        }
-        if away {
-            ch.pause(ids)?;
-        }
-        self.save(ch, Commit::default()).await
+            if away {
+                ch.pause(ids)?;
+            }
+            Ok(())
+        };
+        let done = work.await;
+        unsaved.note();
+        self.save_all(ch, unsaved, done).await
     }
     /// Ask again about the signers whose time has come, for a caller that has
     /// the channel for itself.
@@ -263,7 +273,7 @@ impl SyncManager {
                 self.timers.forget(&key);
                 return Ok::<_, anyhow::Error>(0);
             };
-            let ids = ch.due(DOCUMENTS)?;
+            let ids = ch.due(ch.group(DOCUMENTS))?;
             let answers = self.ask(&ch, &ids).await?;
             let _guard = self.lock(&key).await;
             let (_, Some(mut ch)) = self.maybe(role, &id).await? else {

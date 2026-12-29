@@ -1,9 +1,9 @@
 use crate::{
     Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, STATE, SyncManager,
-    quarantine::{Failure, PEER_UNSUPPORTED, UNCLASSIFIED, UNSUPPORTED, temporary},
+    quarantine::{Failure, PEER_UNSUPPORTED, UNCLASSIFIED, UNSUPPORTED, Unsaved, temporary},
     received::{pack, unpack},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use futures::stream::{self, StreamExt};
 use ph_reactor::{Answers, Arrival, Reactor};
 use ph_store::Commit;
@@ -23,6 +23,8 @@ const TOGETHER: usize = 16;
 const UNREADABLE: &str = "inbox";
 /// Say it to the peer, which has the operations. It must never read `true`.
 const LOST: &str = "The server does not have all of these operations any more. Send them again.";
+/// The replay of a document has the same words.
+const NO_BEGINNING: &str = "missing genesis upgrade";
 const OUTSIDE_FILTER: &str = "operation outside channel filter";
 
 /// Keys are scoped to a transport batch. TypeScript restarts numbering at 0
@@ -352,7 +354,7 @@ fn compare_states(state: &mut Channel, received: &[Row], stored: &[Operation]) {
             "the drive state differs from the peer"
         );
         state.dead_letters.retain(|letter| !reported(letter));
-        state.dead_letters.push(DeadLetter {
+        state.add_letter(DeadLetter {
             document_id: key.document_id.clone(),
             branch: key.branch.clone(),
             scopes: vec![scope.into()],
@@ -865,11 +867,49 @@ impl SyncManager {
         fresh: bool,
         receipt: &mut ProgressReceipt,
     ) -> Result<()> {
+        let (staged, processed) = (part.envelopes.len(), part.processed);
+        let mut unsaved = Unsaved::default();
+        let applied = self
+            .apply_part(state, part, fresh, receipt, &mut unsaved)
+            .await;
+        let failures = match applied {
+            Ok(failures) if !self.is_crowded(state, failures.len()) => failures,
+            // The part stays. The next attempt skips what this one did.
+            other => {
+                let failed = other.and_then(|_| Err(self.crowds.refuse(state)));
+                return self.save_all(state, unsaved, failed).await;
+            }
+        };
+        state.progress.processed = state.progress.processed.max(processed);
+        state.parts = state.parts.saturating_sub(1);
+        if state.parts == 0 {
+            (state.staged, state.inbox) = (0, None);
+        } else {
+            state.staged = state.staged.saturating_sub(staged);
+            if let Some(page) = &mut state.inbox {
+                page.next += 1;
+            }
+        }
+        let mut batch = unsaved.take();
+        for failure in failures {
+            self.quarantine(state, failure, &mut batch)?;
+        }
+        batch.delete(INBOX, stored);
+        self.save(state, batch).await
+    }
+    /// Apply the documents of a part. Returns the ones that have to wait now.
+    async fn apply_part(
+        &self,
+        state: &mut Channel,
+        part: Part,
+        fresh: bool,
+        receipt: &mut ProgressReceipt,
+        unsaved: &mut Unsaved,
+    ) -> Result<Vec<Failure>> {
         let mut failures = vec![];
         // The page of an earlier session is checked in its order.
         let mut ready = vec![];
         let order = ordered(&part.envelopes)?;
-        let staged = part.envelopes.len();
         let rows = part.envelopes.into_iter();
         let rows = rows.map(|envelope| envelope.operations.unwrap_or_default());
         for rows in group_page(&order, rows.collect()) {
@@ -894,7 +934,7 @@ impl SyncManager {
                 self.note_copy(state, &id).await?;
                 receipt.refused += rows.len();
             } else if state.quarantined.contains_key(&id) {
-                self.park(state, &id, rows, receipt).await?;
+                self.park(state, &id, rows, receipt, unsaved).await?;
             } else {
                 ready.push(rows);
                 if shared {
@@ -905,22 +945,7 @@ impl SyncManager {
         }
         self.apply_all(state, &mut ready, fresh, receipt, &mut failures)
             .await?;
-        state.progress.processed = state.progress.processed.max(part.processed);
-        state.parts = state.parts.saturating_sub(1);
-        if state.parts == 0 {
-            (state.staged, state.inbox) = (0, None);
-        } else {
-            state.staged = state.staged.saturating_sub(staged);
-            if let Some(page) = &mut state.inbox {
-                page.next += 1;
-            }
-        }
-        let mut batch = Commit::default();
-        for failure in failures {
-            self.quarantine(state, failure, &mut batch)?;
-        }
-        batch.delete(INBOX, stored);
-        self.save(state, batch).await
+        Ok(failures)
     }
     async fn finish_marker(
         &self,
@@ -1016,6 +1041,13 @@ impl SyncManager {
                 }
             }
         }
+        let unknown = self.without_beginning(&checked).await?;
+        let is_lost = |(rows, _): &mut (Vec<Row>, usize)| unknown.contains(&rows[0].context.key());
+        for (rows, _) in checked.extract_if(.., is_lost) {
+            receipt.rejected += rows.len();
+            let error = anyhow!(NO_BEGINNING);
+            failures.push(Failure { rows, error });
+        }
         let channel = state.storage_key();
         // A search has the documents in the order of the page, and not in the
         // one in which they end.
@@ -1046,10 +1078,28 @@ impl SyncManager {
                     receipt.rejected += failure.rows.len();
                     failures.push(failure);
                 }
-                None => state.forget_letters(&id),
+                None => {
+                    state.forget_letters(&id);
+                }
             }
         }
         Ok(())
+    }
+    /// The documents whose creation is neither here nor in their rows. A job for
+    /// them would only fail, and leave its record in the store.
+    async fn without_beginning(
+        &self,
+        documents: &[(Vec<Row>, usize)],
+    ) -> Result<BTreeSet<DocumentKey>> {
+        let begins = |row: &Row| row.operation.action.kind == "CREATE_DOCUMENT";
+        let documents = documents.iter();
+        let documents =
+            documents.filter(|(rows, readable)| *readable > 0 && !rows.iter().any(begins));
+        let keys: Vec<_> = documents.map(|(rows, _)| rows[0].context.key()).collect();
+        match keys.is_empty() {
+            true => Ok(BTreeSet::new()),
+            false => self.reactor.unknown(keys).await,
+        }
     }
     pub(crate) async fn apply(
         &self,
@@ -1063,6 +1113,13 @@ impl SyncManager {
             Ok(readable) => readable,
             Err(error) => return Ok(Some(Failure { rows, error })),
         };
+        let document = [(rows, readable)];
+        let lost = !self.without_beginning(&document).await?.is_empty();
+        let [(rows, _)] = document;
+        if lost {
+            let error = anyhow!(NO_BEGINNING);
+            return Ok(Some(Failure { rows, error }));
+        }
         let channel = state.storage_key();
         let run = run_rows(&self.reactor, &channel, &rows, readable, answers, None).await?;
         Ok(self.record(state, rows, run, receipt))
