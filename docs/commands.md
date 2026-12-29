@@ -85,7 +85,7 @@ An option that Rust does not have is an error. A test compares the options too, 
 | `outline` | Print the modules of a Rust project with their files, as JSON. See [the example](applications.md#list-the-modules-of-a-project) |
 | `cases` | Run portable model cases |
 | `bindings` | Write typed Rust access to a model |
-| `doctor` | Print the schema version of a store, and check its documents. It runs no migration. See [Check a store](operations.md#check-a-store) |
+| `doctor` | Print the schema version of a store, and check its documents. With `--attachments`, also check the stored files. It runs no migration. See [Check a store](operations.md#check-a-store) |
 | `rebuild` | Calculate the documents again from their operations |
 | `compact` | Make a store smaller |
 | `backup` | Save a store |

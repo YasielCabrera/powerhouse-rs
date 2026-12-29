@@ -208,22 +208,74 @@ async fn each_file(
     store: &dyn Store,
     mut work: impl AsyncFnMut(&Header) -> Result<()>,
 ) -> Result<u64> {
-    let (mut after, mut count) = (None, 0);
+    let mut count = 0;
+    each_record(store, async |key, value| {
+        if let Some(header) = header(key, value)? {
+            work(&header).await?;
+            count += 1;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(count)
+}
+/// The same with each record of an attachment, also an invalid one.
+async fn each_record(
+    store: &dyn Store,
+    mut work: impl AsyncFnMut(&str, Value) -> Result<()>,
+) -> Result<()> {
+    let mut after = None;
     loop {
         let page = store
             .scan(HEADERS, "", after.as_deref(), MAX_PAGE / 10)
             .await?;
         let Some(last) = page.last() else {
-            return Ok(count);
+            return Ok(());
         };
         after = Some(last.key.clone());
         for entry in page {
-            if let Some(header) = header(&entry.key, entry.value)? {
-                work(&header).await?;
-                count += 1;
-            }
+            work(&entry.key, entry.value).await?;
         }
     }
+}
+/// Read every file. Gives the number of those with the contents of their hash,
+/// and a line for each problem.
+pub async fn check_files(runtime: &Runtime, settings: &Attachments) -> (u64, Vec<String>) {
+    let (mut service, mut sound, mut problems) = (None, 0, vec![]);
+    let work = each_record(runtime.store().as_ref(), async |key, value| {
+        let header = match header(key, value) {
+            Ok(Some(header)) => header,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                let reason = ph_wire::reason(&error);
+                problems.push(format!("{key}: its record is not valid: {reason}"));
+                return Ok(());
+            }
+        };
+        if service.is_none() {
+            service = Some(settings.service(runtime)?);
+        }
+        let Some(service) = &service else {
+            return Ok(());
+        };
+        match service.verify_object(&header).await {
+            Ok(()) => sound += 1,
+            Err(error) => {
+                let reason = ph_wire::reason(&error);
+                problems.push(match is_unusable(&error) {
+                    true => format!("{key}: {reason}"),
+                    // The file itself can be sound.
+                    false => format!("{key}: could not be read: {reason}"),
+                });
+            }
+        }
+        Ok(())
+    });
+    if let Err(error) = work.await {
+        let reason = ph_wire::reason(&error);
+        problems.push(format!("the check of the attachments stopped: {reason}"));
+    }
+    (sound, problems)
 }
 fn blob(root: &Path, hash: &str) -> PathBuf {
     root.join(FILES).join("content").join(&hash[..2]).join(hash)
@@ -456,6 +508,46 @@ mod tests {
         let runtime = Runtime::open(config).await?;
         let (_, file) = settings.service(&runtime)?.get(&hash(b"note")).await?;
         assert_eq!(file.bytes().await?.as_ref(), b"note");
+        runtime.close().await
+    }
+
+    #[tokio::test]
+    async fn a_check_of_the_files_names_each_problem_and_goes_on() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Runtime::open(Config::at(root.path().join("data"))).await?;
+        let volume = |name: &str| Attachments {
+            directory: Some(root.path().join(name)),
+            ..Default::default()
+        };
+        let settings = volume("volume");
+        let files = settings.service(&runtime)?;
+        let user = runtime.reactor().subject();
+        for text in ["sound", "changed"] {
+            let options = Options::new("note.txt", "text/plain");
+            let id = files.reserve(&user, options).await?.reservation_id;
+            files.put(&user, &id, text.into()).await?;
+        }
+        let changed = hash(b"changed");
+        let header = files.stat(&changed).await?;
+        let path = files.path_of(&header).await?.context("no path")?;
+        fs::write(root.path().join("volume").join(path), "CHANGED")?;
+        let mut batch = ph_store::Commit::default();
+        batch.put(HEADERS, "0", serde_json::json!({"status":"available"}));
+        runtime.store().commit(batch).await?;
+
+        let (sound, problems) = check_files(&runtime, &settings).await;
+        assert_eq!((sound, problems.len()), (1, 2), "{problems:?}");
+        assert!(problems[0].starts_with("0: its record is not valid"));
+        assert_eq!(
+            problems[1],
+            format!("{changed}: attachment checksum mismatch")
+        );
+
+        // Without the storage, nobody knows whether a file is damaged.
+        fs::write(root.path().join("a file"), "")?;
+        let (sound, problems) = check_files(&runtime, &volume("a file")).await;
+        assert_eq!((sound, problems.len()), (0, 2), "{problems:?}");
+        assert!(problems[1].contains("the check of the attachments stopped"));
         runtime.close().await
     }
 

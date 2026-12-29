@@ -2040,6 +2040,8 @@ A transfer between two servers ends when nothing moves for 60 seconds. If it tak
 
 **With direct S3 uploads the byte limits are less exact.** The server counts the announced sizes of the open uploads of an account. It sees the bytes only after the upload, so an upload can succeed and the server can still remove the file, when other uploads used the last bytes meanwhile.
 
+**When the storage of the files fails,** the client gets status 500 and the text `Internal error`, and the log of the server has the cause with the name of the file. This can be a lost or cut file, or a folder without the right to write. A download that breaks off after its first bytes has status 200 already, and the log has its cause too. A full disk gives status 507 instead. The log takes 10 of these lines in a minute, and the first line of every other cause. `left_out` in a later line counts the rest. With S3, a failure of the bucket gives status 502, and the log has a warning with the kind of the failure for each request. It does not name the file.
+
 ### Who can download an attachment
 
 A caller can download a file if a stored operation of a document names it, and the caller can read the document in its `global` scope and in the scope of this operation. This is the rule of the TypeScript server:
@@ -2946,6 +2948,8 @@ The report has the version of the tables in `schemaVersion`. A store of an earli
 ```
 
 [Back up the database](#backup-and-recovery-drill) with its own tools, because `ph-rs backup` opens the store and migrates it. Then start the server, which runs the migrations, stop it and run `ph-rs doctor` again. A store in Hypercore or in memory has no such version, and its report has neither field.
+
+Add `--attachments` to read every attachment too, and to compare its contents with its hash. A server compares only the size when it sends a file, so only this option and `ph-rs backup` find a file whose bytes changed. The command prints the hash of each file that is lost or changed. In the default storage, the file is `content/ab/abcdef...` in the folder of the attachments, where `abcdef...` is its hash. This is the folder `attachments` in the data directory, or `attachments.directory`. Copy the file there from a backup. Or delete it and upload it again. If a changed file is still there, the server answers that it already has the file. A line with `could not be read` does not mean that the file is damaged. The storage gave an error, so repair that and check again. This option also reads the files of a bucket. It does not work with `--url`.
 
 If something is wrong, the command checks the rest of the store too, prints one line for each problem and exits with code 1. A line names the document and its branch. If one operation is the cause, the line also names the scope and the index of that operation:
 
