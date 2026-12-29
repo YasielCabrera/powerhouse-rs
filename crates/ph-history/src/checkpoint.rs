@@ -3,11 +3,14 @@
 //! belongs to the prefix, so an operation that sorts before it needs a replay.
 use crate::{
     Delta, Document, Evidence, GroupMark, History, Projection, Replay, ReplayOptions, Targets,
-    retraction::unmet, upgrades::is_migration,
+    links::{INITIAL_STATE, STATE},
+    retraction::unmet,
+    upgrades::is_migration,
 };
 use anyhow::{Context, Result};
 use ph_wire::{
-    Action, DOCUMENT, DocumentKey, GLOBAL, LOCAL, Operation, compare_ids, parse_millis, state_hash,
+    Action, Canonical, DOCUMENT, DocumentKey, GLOBAL, LOCAL, Operation, compare_ids, parse_millis,
+    state_hash_of,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -59,44 +62,32 @@ impl Checkpoint {
     }
     /// Cover everything except the links, which can be stored apart.
     fn seal(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> Result<String> {
-        if doc.has_links() {
-            self.sum(&doc.without_links(), targets)
-        } else {
-            self.sum(doc, targets)
-        }
+        self.sum(doc, targets, false)
     }
-    fn sum(&self, doc: &Document, targets: &BTreeMap<String, Targets>) -> Result<String> {
+    fn sum(
+        &self,
+        doc: &Document,
+        targets: &BTreeMap<String, Targets>,
+        links: bool,
+    ) -> Result<String> {
+        let mut parts = vec![];
         if !self.groups.is_empty() {
-            return state_hash(&json!([
-                3,
-                self.through,
-                self.through_action,
-                self.options,
-                self.forward,
-                self.groups,
-                doc,
-                targets
-            ]));
+            parts.extend([json!(3), json!(self.through), json!(self.through_action)]);
+            parts.extend([json!(self.options), json!(self.forward), json!(self.groups)]);
+        } else if let Some(last) = &self.through_action {
+            parts.extend([json!(2), json!(self.through), json!(last)]);
+            parts.extend([json!(self.options), json!(self.forward)]);
+        } else {
+            parts.extend([json!(1), json!(self.through)]);
+            parts.extend([json!(self.options), json!(self.forward)]);
         }
-        if let Some(last) = &self.through_action {
-            return state_hash(&json!([
-                2,
-                self.through,
-                last,
-                self.options,
-                self.forward,
-                doc,
-                targets
-            ]));
-        }
-        state_hash(&json!([
-            1,
-            self.through,
-            self.options,
-            self.forward,
-            doc,
-            targets
-        ]))
+        let (frame, targets) = (doc.frame(links)?, json!(targets));
+        let mut fields = Canonical::fields(&frame);
+        fields.push((STATE, (&doc.state).into()));
+        fields.push((INITIAL_STATE, (&doc.initial_state).into()));
+        let mut parts: Vec<Canonical> = parts.iter().map(Into::into).collect();
+        parts.extend([Canonical::Object(fields), (&targets).into()]);
+        state_hash_of(Canonical::List(parts))
     }
     fn cover(&mut self, action: &Action) -> Result<()> {
         let time = parse_millis(&action.timestamp_utc_ms)?;
@@ -188,7 +179,7 @@ impl Checkpoint {
         }
         let agrees = |sum: Result<String>| sum.is_ok_and(|v| v == self.checksum);
         // Earlier versions also covered the links that the document had then.
-        agrees(self.seal(doc, targets)) || (doc.has_links() && agrees(self.sum(doc, targets)))
+        agrees(self.seal(doc, targets)) || (doc.has_links() && agrees(self.sum(doc, targets, true)))
     }
     /// Keep a valid checkpoint valid when the links leave the document, or when
     /// `next` has its nodes apart.
@@ -277,7 +268,7 @@ impl Replay<'_> {
     pub fn append_new(
         &self,
         checkpoint: &Checkpoint,
-        doc: &Document,
+        doc: Document,
         targets: &BTreeMap<String, Targets>,
         actions: &[Action],
         evidence: &Evidence,
@@ -298,14 +289,14 @@ impl Replay<'_> {
     pub fn append_in_memory(
         &self,
         checkpoint: &Checkpoint,
-        doc: &Document,
+        doc: Document,
         targets: &BTreeMap<String, Targets>,
         actions: &[Action],
         evidence: &Evidence,
     ) -> Result<Option<Suffix>> {
         self.options.check()?;
         if !checkpoint.can_append(self.options, actions)
-            || !checkpoint.valid(doc, targets)
+            || !checkpoint.valid(&doc, targets)
             || !checkpoint.groups.keys().eq(evidence.groups.keys())
             || !doc.fits(self.registry)
         {
@@ -329,7 +320,7 @@ impl Replay<'_> {
             next.cover(&row.action)?;
         }
         let projection = self.reduce_ordered(
-            doc.clone(),
+            doc,
             delta.rows.iter().collect(),
             revisions,
             targets.clone(),

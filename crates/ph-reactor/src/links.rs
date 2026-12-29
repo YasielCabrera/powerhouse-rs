@@ -106,22 +106,8 @@ pub fn is_child(kind: &str) -> bool {
 
 /// Leave the links out of a stored document. An older version then fails to
 /// read it, instead of showing a drive without its files.
-fn bare(document: &Document) -> serde_json::Result<Value> {
-    let mut value = if document.has_links() {
-        serde_json::to_value(document.without_links())?
-    } else {
-        serde_json::to_value(document)?
-    };
-    if let Some(fields) = value.as_object_mut() {
-        fields.remove("relationships");
-        fields.remove("folders");
-    }
-    Ok(value)
-}
 pub(crate) fn serialize<S: Serializer>(document: &Document, to: S) -> Result<S::Ok, S::Error> {
-    bare(document)
-        .map_err(serde::ser::Error::custom)?
-        .serialize(to)
+    document.bare().serialize(to)
 }
 
 /// When a change arrived here, in milliseconds. This process gives no time twice,
@@ -201,7 +187,7 @@ impl Published {
     /// store, and the one of the author is beside the document. Servers of
     /// both versions can then use one store, and a store can go back.
     pub fn value(&self) -> Result<Value> {
-        let mut value = bare(&self.document)?;
+        let mut value = serde_json::to_value(self.document.bare())?;
         value["links"] = json!(self.links);
         if modified(&self.document) != self.changed {
             value[WRITTEN] = json!(self.document.header.last_modified_at_utc_iso);

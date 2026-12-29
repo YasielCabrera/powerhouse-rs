@@ -16,7 +16,7 @@ use ph_history::{
     positional, undoable, unmet,
 };
 use ph_store::{Commit, Entry, Stream};
-use ph_wire::{Fault, GLOBAL, LOCAL, parse_millis, state_hash};
+use ph_wire::{Canonical, Fault, GLOBAL, LOCAL, parse_millis, state_hash, state_hash_of};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::{
@@ -105,11 +105,16 @@ struct Meta {
     format: u8,
 }
 const FORMAT: u8 = 2;
+fn checksum(name: &str, anchor: &str, data: &serde_json::Value) -> Result<String> {
+    let (name, anchor) = (json!(name), json!(anchor));
+    let parts = [&name, &anchor, data].map(Into::into);
+    state_hash_of(Canonical::List(parts.into()))
+}
 impl Meta {
     fn seal(&mut self, name: &str, data: &serde_json::Value) -> Result<()> {
         self.format = FORMAT;
-        self.bytes = serde_json::to_vec(data)?.len() as u64;
-        self.checksum = state_hash(&json!([name, self.anchor_id, data]))?;
+        self.bytes = ph_wire::Weight::measure(data)?.bytes() as u64;
+        self.checksum = checksum(name, &self.anchor_id, data)?;
         Ok(())
     }
 }
@@ -314,17 +319,21 @@ impl Reactor {
             let (scope, anchor) = (&prefix.anchor.action.scope, &prefix.anchor);
             put_frame(saved, scope, anchor.index, anchor, batch)?;
         }
+        let mut projection = suffix.projection;
         let head = Head {
-            document: suffix.projection.document.without_links(),
-            targets: suffix.projection.targets.clone(),
-            checkpoint: Some(suffix.next),
-            newest: None,
+            document: projection.document.take_without_links(),
+            links: head.links,
             bindings: Default::default(),
-            ..head.clone()
+            targets: projection.targets.clone(),
+            groups: head.groups.clone(),
+            snapshot_scopes: head.snapshot_scopes.clone(),
+            last_auth: head.last_auth,
+            newest: None,
+            checkpoint: Some(suffix.next),
         };
         Ok(Some(Evaluated {
             delta: suffix.delta,
-            projection: suffix.projection,
+            projection,
             head,
             moved,
             appended: true,
@@ -809,7 +818,7 @@ impl Reactor {
         let Some(body) = self.store().get(DATA, &name).await?.value else {
             return Ok(None);
         };
-        if meta.checksum != state_hash(&json!([&name, &meta.anchor_id, &body]))? {
+        if meta.checksum != checksum(&name, &meta.anchor_id, &body)? {
             return Ok(None);
         }
         let Ok(saved) = serde_json::from_value::<Saved>(body) else {
@@ -995,9 +1004,13 @@ impl Reactor {
             bindings: accounts,
             groups,
         };
-        let Ok(Some(result)) =
-            replay.append_in_memory(cp, &from.document, &from.targets, &actions, &evidence)
-        else {
+        let Ok(Some(result)) = replay.append_in_memory(
+            cp,
+            from.document.clone(),
+            &from.targets,
+            &actions,
+            &evidence,
+        ) else {
             return Ok(None);
         };
         if result.projection.rows != suffix {
@@ -1069,7 +1082,7 @@ impl Reactor {
                 let Some(body) = self.store().get(DATA, name).await?.value else {
                     continue;
                 };
-                if state_hash(&json!([name, meta.anchor_id, body]))? != meta.checksum {
+                if checksum(name, &meta.anchor_id, &body)? != meta.checksum {
                     continue;
                 }
                 let Ok(saved) = serde_json::from_value::<Saved>(body) else {
@@ -1218,7 +1231,7 @@ impl Reactor {
                 }
                 continue;
             };
-            if state_hash(&json!([&row.key, &meta.anchor_id, &body]))? != meta.checksum {
+            if checksum(&row.key, &meta.anchor_id, &body)? != meta.checksum {
                 issues.push(problem("keyframe-checksum-mismatch"));
                 continue;
             }

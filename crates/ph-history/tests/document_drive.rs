@@ -237,7 +237,7 @@ fn nodes_apart_from_the_state_give_the_same_drive() -> Result<()> {
             if let Some(known) = known
                 && let Some(suffix) = apart.append_new(
                     &known,
-                    &before.document,
+                    before.document.clone(),
                     &before.targets,
                     &[action],
                     &evidence,
@@ -294,7 +294,13 @@ fn a_write_to_a_large_drive_hashes_its_nodes_once() -> Result<()> {
         let mut add = Action::new("ADD_FILE", file(files));
         add.timestamp_utc_ms = millis_iso(start + 1000)?;
         ph_wire::take_hashed();
-        let next = replay.append_new(&known, &drive.document, &drive.targets, &[add], &evidence)?;
+        let next = replay.append_new(
+            &known,
+            drive.document.clone(),
+            &drive.targets,
+            &[add],
+            &evidence,
+        )?;
         let hashed = ph_wire::take_hashed();
         let document = next.context("no append")?.projection.document.joined()?;
         let state = &document.state[GLOBAL];

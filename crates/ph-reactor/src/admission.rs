@@ -1,5 +1,6 @@
 use crate::{
-    Action, Arrival, Creation, DocumentKey, HEAD, Job, Reactor, Row, Subject, WriteHandle, exceeded,
+    Action, Arrival, Creation, DocumentKey, Job, Reactor, Row, Subject, WriteHandle, exceeded,
+    execution::Head,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::SubjectBindings;
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 /// Implementations look up independent evidence, not an address asserted by
@@ -78,6 +79,11 @@ pub(crate) struct Input {
     /// The receipt keeps this too.
     #[serde(skip)]
     pub arrived: Option<Arrival>,
+    /// The head and its revision from the admission, if it needed them. A job
+    /// that runs at once does not read them again. The guard of the revision
+    /// refuses its commit if somebody else was faster, and a queue has no head.
+    #[serde(skip)]
+    pub head: Option<(u64, Arc<Head>)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -767,16 +773,14 @@ impl Reactor {
             Admission::Peer { .. } => Subject::default(),
         };
         let stored = if local {
-            self.store()
-                .get(HEAD, &key.storage_key())
-                .await?
-                .value
-                .unwrap_or_default()
+            let (revision, head) = self.head(key).await?;
+            head.map(|head| (revision, Arc::new(head)))
         } else {
-            Value::Null
+            None
         };
         let named = local || self.needs_names(key, &actions).await?;
-        let mut auth_stamp = stored["lastAuth"].as_i64().unwrap_or_default();
+        let last_auth = stored.as_ref().and_then(|(_, head)| head.last_auth);
+        let mut auth_stamp = last_auth.unwrap_or_default();
         for action in &mut actions {
             action.validate()?;
             let target = action.write_key(key);
@@ -817,19 +821,14 @@ impl Reactor {
                 }
                 let foreign;
                 let current = if redirected {
-                    foreign = self
-                        .store()
-                        .get(HEAD, &key.storage_key())
-                        .await?
-                        .value
-                        .unwrap_or_default();
-                    &foreign
+                    foreign = self.head(key).await?.1;
+                    foreign.as_ref()
                 } else {
-                    &stored
+                    stored.as_ref().map(|(_, head)| head.as_ref())
                 };
-                let previous = current["document"]["hashes"][&action.scope]
-                    .as_str()
-                    .unwrap_or_default();
+                let previous = current
+                    .and_then(|head| head.document.hashes.get(&action.scope))
+                    .map_or("", String::as_str);
                 self.identity()
                     .sign_for(&key.document_id, &key.branch, action, previous)?;
             } else {
@@ -894,6 +893,7 @@ impl Reactor {
             creation: None,
             submitter,
             arrived: None,
+            head: stored,
         })
     }
 }

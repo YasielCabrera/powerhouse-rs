@@ -1,10 +1,12 @@
 //! The links of a document, one entry for each accepted operation that
 //! changed them. A store keeps the entries apart from the document, so that
 //! one more child does not rewrite the others.
-use crate::{Contents, Document, Edge};
+use crate::{Apart, Contents, Document, Edge, Header};
+use anyhow::{Result, bail};
 use ph_drive::{Row, Tree, document_drive::NodeChange};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,4 +124,82 @@ impl Document {
             apart: self.apart.place(),
         }
     }
+    /// Like `without_links`, and the states move out of this document.
+    pub fn take_without_links(&mut self) -> Self {
+        let state = std::mem::take(&mut self.state);
+        let initial_state = std::mem::take(&mut self.initial_state);
+        Self {
+            state,
+            initial_state,
+            ..self.without_links()
+        }
+    }
+    /// The JSON of `without_links`, without the empty fields of the links and
+    /// without a copy of the states.
+    pub fn bare(&self) -> impl Serialize + '_ {
+        let Self {
+            header,
+            state,
+            initial_state,
+            revisions,
+            hashes,
+            relationships: _,
+            folders: _,
+            renames,
+            keep_slug,
+            apart,
+        } = self;
+        Bare {
+            header,
+            state,
+            initial_state,
+            revisions,
+            hashes,
+            renames,
+            keep_slug: *keep_slug,
+            apart: apart.place(),
+        }
+    }
+    /// The parts of the JSON that are small. The states are not among them.
+    pub(crate) fn frame(&self, links: bool) -> Result<Map<String, Value>> {
+        let (relationships, folders) = match links {
+            true => (self.relationships.clone(), self.folders.clone()),
+            false => Default::default(),
+        };
+        let frame = serde_json::to_value(Self {
+            header: self.header.clone(),
+            state: Value::Null,
+            initial_state: Value::Null,
+            revisions: self.revisions.clone(),
+            hashes: self.hashes.clone(),
+            relationships,
+            folders,
+            renames: self.renames.clone(),
+            keep_slug: self.keep_slug,
+            apart: self.apart.place(),
+        })?;
+        let Value::Object(mut frame) = frame else {
+            bail!("a document must be an object");
+        };
+        frame.retain(|name, _| name != STATE && name != INITIAL_STATE);
+        Ok(frame)
+    }
+}
+pub(crate) const STATE: &str = "state";
+pub(crate) const INITIAL_STATE: &str = "initialState";
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Bare<'a> {
+    header: &'a Header,
+    state: &'a Value,
+    initial_state: &'a Value,
+    revisions: &'a BTreeMap<String, u32>,
+    hashes: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    renames: &'a [(i64, String)],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    keep_slug: bool,
+    #[serde(skip_serializing_if = "Apart::is_no")]
+    apart: Apart,
 }

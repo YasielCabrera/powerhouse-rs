@@ -460,7 +460,7 @@ fn generated_histories_append_as_they_replay() -> Result<()> {
             if let Some(known) = checkpoint
                 && let Some(suffix) = Replay::new(&lab.registry).append_new(
                     &known,
-                    &before.document,
+                    before.document.clone(),
                     &before.targets,
                     &[action],
                     &lab.evidence,
