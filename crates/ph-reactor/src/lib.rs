@@ -47,7 +47,7 @@ pub use structure::Looked;
 pub mod keyframes;
 mod links;
 mod loads;
-pub use links::{Followed, LinkPosition, VERSION as RECORDS_VERSION, is_child};
+pub use links::{Arrival, Followed, LinkPosition, VERSION as RECORDS_VERSION, is_child};
 mod maintenance;
 mod members;
 mod pages;
@@ -338,6 +338,7 @@ struct Inner {
     projections: AtomicBool,
     queue_paused: AtomicBool,
     scheduler: Arc<scheduler::Scheduler>,
+    clock: links::Clock,
     profile_checked: AtomicBool,
     records_checked: AtomicBool,
     upgrading: tokio::sync::Mutex<()>,
@@ -452,6 +453,7 @@ impl Builder {
                 queue_paused: AtomicBool::new(false),
                 scheduler: scheduler::Scheduler::new(self.config.executors),
                 config: self.config,
+                clock: links::Clock::default(),
                 profile_checked: AtomicBool::new(false),
                 records_checked: AtomicBool::new(false),
                 upgrading: Default::default(),

@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use futures::stream::{self, StreamExt};
-use ph_reactor::{Answers, Reactor};
+use ph_reactor::{Answers, Arrival, Reactor};
 use ph_store::Commit;
 use ph_wire::Fault;
 use ph_wire::{DocumentKey, GLOBAL, LOCAL, Operation, Weight, protocols, validate_name};
@@ -1017,11 +1017,21 @@ impl SyncManager {
             }
         }
         let channel = state.storage_key();
+        // A search has the documents in the order of the page, and not in the
+        // one in which they end.
+        let last = |rows: &[Row]| rows.last().map(|row| row.context.ordinal);
+        let mut order: Vec<_> = (0..checked.len()).collect();
+        order.sort_by_key(|n| last(&checked[*n].0));
+        let mut arrived = vec![None; checked.len()];
+        for n in order {
+            arrived[n] = Some(self.reactor.arrival());
+        }
         // All of them end, also after an error. A write that loses its caller
         // closes the store.
         let runs = checked
             .into_iter()
-            .map(|(rows, readable)| self.run_apart(&channel, rows, readable));
+            .zip(arrived)
+            .map(|((rows, readable), arrived)| self.run_apart(&channel, rows, readable, arrived));
         let runs: Vec<_> = runs.collect();
         let together = match self.reactor.store().ahead() {
             Some(_) => TOGETHER,
@@ -1054,7 +1064,7 @@ impl SyncManager {
             Err(error) => return Ok(Some(Failure { rows, error })),
         };
         let channel = state.storage_key();
-        let run = run_rows(&self.reactor, &channel, &rows, readable, answers).await?;
+        let run = run_rows(&self.reactor, &channel, &rows, readable, answers, None).await?;
         Ok(self.record(state, rows, run, receipt))
     }
     /// The rows of one document in a task of their own, because most of the
@@ -1064,10 +1074,11 @@ impl SyncManager {
         channel: &str,
         rows: Vec<Row>,
         readable: usize,
+        arrived: Option<Arrival>,
     ) -> Result<(Vec<Row>, Run)> {
         let (reactor, channel) = (self.reactor.clone(), channel.to_owned());
         let run = async move {
-            let run = run_rows(&reactor, &channel, &rows, readable, None).await?;
+            let run = run_rows(&reactor, &channel, &rows, readable, None, arrived).await?;
             anyhow::Ok((rows, run))
         };
         ph_rt::spawn(run).await?
@@ -1116,6 +1127,7 @@ async fn run_rows(
     rows: &[Row],
     readable: usize,
     answers: Option<&Answers>,
+    arrived: Option<Arrival>,
 ) -> Result<Run> {
     let mut run = Run::default();
     let config = reactor.config();
@@ -1124,7 +1136,7 @@ async fn run_rows(
         config.max_actions,
         config.max_state_bytes,
     )? {
-        let job = match reactor.ingest_with(channel, chunk, answers).await {
+        let job = match reactor.ingest_with(channel, chunk, answers, arrived).await {
             Ok(job) => job,
             Err(error) if temporary(&error) => return Err(error),
             Err(error) => {

@@ -370,7 +370,7 @@ The text of a syntax or validation error comes from the GraphQL library, so its 
 
 ### The order of a search
 
-A search for a type in GraphQL and in the browser client lists the document that changed last in this store first, as in TypeScript. The time when the change arrived here decides, not the time that its author wrote. If two changes arrive in the same millisecond, the ID of the document decides.
+A search for a type in GraphQL and in the browser client lists the document that changed last in this store first, as in TypeScript. The time when the change arrived here decides, not the time that its author wrote. Changes that arrive together, in one page of a sync or in one batch, keep the order that they have there, although this server runs several documents at the same time.
 
 For example, a server got the documents A, B and C at 10:00, 11:00 and 12:00. At 13:00, a laptop that was offline sends an edit of A from 10:30. The server now lists A, C, B, and `lastModifiedAtUtcIso` of A is 10:30.
 

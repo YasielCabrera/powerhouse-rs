@@ -441,7 +441,7 @@ impl Reactor {
                 .guard(VIEW, &slot, view)
                 .put(HEAD, &slot, json!(head));
             Self::index_access(None, &head, &mut batch);
-            let mut view = Published::after(None, head.document, head.links);
+            let mut view = Published::after(None, head.document, head.links, &self.0.clock, None);
             view.changed = end.changed.unwrap_or(view.changed);
             batch.put(VIEW, &slot, view.value()?);
             let mut index = Index::new(self);

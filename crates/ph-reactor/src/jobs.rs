@@ -4,6 +4,7 @@ use crate::{
     Operation, PROJECT, QUEUE, Reactor, State, Subject,
     admission::Input,
     conflict, is_outage,
+    links::Arrival,
     news::Told,
     over_limit,
     readonly::is_unavailable,
@@ -140,6 +141,9 @@ pub struct Job {
     /// The account that asked for this. It is in no answer to anybody else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) submitter: Option<String>,
+    /// When the change arrived, if it came together with others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) arrived: Option<Arrival>,
 }
 impl Job {
     pub fn key(&self) -> DocumentKey {
@@ -159,6 +163,7 @@ impl Job {
             job.meta.batch_job_ids = Arc::default();
         }
         job.submitter = input.submitter.clone();
+        job.arrived = input.arrived;
         job
     }
     fn pending(id: String, key: &DocumentKey, meta: BatchMeta) -> Self {
@@ -178,6 +183,7 @@ impl Job {
             retry_at: None,
             told: vec![],
             submitter: None,
+            arrived: None,
         }
     }
     pub fn missing(id: &str) -> Self {
@@ -661,6 +667,12 @@ impl Reactor {
             ids: meta.batch_job_ids.clone(),
             remaining: meta.batch_job_ids.len(),
         });
+        // The jobs of a batch can run at the same time.
+        if index.is_some() {
+            for input in &mut inputs {
+                input.arrived.get_or_insert_with(|| self.arrival());
+            }
+        }
         let jobs: Vec<_> = inputs
             .iter()
             .enumerate()
@@ -1109,7 +1121,7 @@ impl Reactor {
             Ok(()) => {
                 let began = Instant::now();
                 let views = match join {
-                    true => self.publication(&made).await,
+                    true => self.publication(&made, job.arrived).await,
                     false => Ok(None),
                 };
                 match views {

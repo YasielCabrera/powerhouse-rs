@@ -1,5 +1,5 @@
 use crate::{
-    Action, Creation, DocumentKey, HEAD, Job, Reactor, Row, Subject, WriteHandle, exceeded,
+    Action, Arrival, Creation, DocumentKey, HEAD, Job, Reactor, Row, Subject, WriteHandle, exceeded,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::SubjectBindings;
@@ -75,6 +75,9 @@ pub(crate) struct Input {
     /// The account that asked for the job. The receipt keeps it.
     #[serde(skip)]
     pub submitter: Option<String>,
+    /// The receipt keeps this too.
+    #[serde(skip)]
+    pub arrived: Option<Arrival>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -664,14 +667,16 @@ impl Reactor {
     /// fails at once with [`UnknownSigner`], because the peer or its channel tries
     /// again. For a while, no other call asks a question then.
     pub async fn ingest(&self, peer: &str, rows: &[Row]) -> Result<Job> {
-        self.ingest_with(peer, rows, None).await
+        self.ingest_with(peer, rows, None, None).await
     }
-    /// The same with the answers of [`Reactor::ask`]. This asks nobody then.
+    /// The same with the answers of [`Reactor::ask`], and then this asks nobody.
+    /// `arrived` is for a change that came together with others.
     pub async fn ingest_with(
         &self,
         peer: &str,
         rows: &[Row],
         answers: Option<&Answers>,
+        arrived: Option<Arrival>,
     ) -> Result<Job> {
         ph_wire::validate_name(peer)?;
         let first = rows.first().context("missing incoming operations")?;
@@ -697,7 +702,8 @@ impl Reactor {
             answers,
             ..Checks::default()
         };
-        let input = self.prepare_with(&key, actions, admission, checks).await?;
+        let mut input = self.prepare_with(&key, actions, admission, checks).await?;
+        input.arrived = arrived;
         let handle = self.admit_awaited(&key, input).await?;
         handle.written().await
     }
@@ -887,6 +893,7 @@ impl Reactor {
             model_version: None,
             creation: None,
             submitter,
+            arrived: None,
         })
     }
 }

@@ -2,7 +2,8 @@
 //! first, whatever time the author of the change wrote.
 use anyhow::{Context, Result};
 use ph_reactor::{
-    Action, Creation, DocumentKey, Filter, MemoryStore, OperationFilter, Reactor, Store,
+    Action, Admission, Creation, DocumentKey, Filter, MemoryStore, OperationFilter, Plan, Reactor,
+    Store,
 };
 use ph_store::Snapshot;
 use ph_wire::{millis_iso, parse_millis, timestamp};
@@ -19,7 +20,7 @@ fn open(store: Arc<dyn Store>) -> Result<Reactor> {
         .store(store)
         .build()
 }
-/// Two changes in one millisecond have the order of their IDs.
+/// A store that opens again has a new clock.
 async fn pause() {
     tokio::time::sleep(Duration::from_millis(3)).await;
 }
@@ -213,5 +214,29 @@ async fn an_earlier_version_finds_the_entry_of_each_document() -> Result<()> {
     edit(&r, &keys[0], -HOUR).await?;
     assert_eq!(order(&r).await?, pick(&keys, &[0, 2, 1]));
     assert_eq!(stored(&store.export().await?)?.1.len(), 3);
+    r.check().await?.passed()
+}
+
+/// The jobs run at the same time, and TypeScript runs one after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_keeps_the_order_of_its_jobs() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let mut keys = create(&r, 24).await?;
+    keys.rotate_left(7);
+    let edit = |key: &DocumentKey| Plan {
+        key: key.document_id.clone(),
+        document_id_or_slug: key.document_id.clone(),
+        scope: "global".into(),
+        branch: None,
+        actions: vec![Action::new("SET_GOAL", json!({"goal":"changed"}))],
+        depends_on: vec![],
+    };
+    let plans = keys.iter().map(edit).collect();
+    let batch = r.submit_batch(plans, Admission::Local).await?;
+    for (_, job) in batch.wait().await? {
+        job.ensure_applied()?;
+    }
+    keys.reverse();
+    assert_eq!(order(&r).await?, keys);
     r.check().await?.passed()
 }
