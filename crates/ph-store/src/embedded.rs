@@ -23,7 +23,7 @@ mod old;
 pub use crate::engine::Param;
 use crate::{
     AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Moved, Moves, Receipt, Record,
-    Result, Space, Store, StoreError, Stream, Visitor, at_once,
+    Result, Space, Store, StoreError, Stream, TextVisitor, Visitor, at_once,
     engine::{self, Dialect, Migration, Reading, Row, SQLITE_MIGRATIONS, Session, Statement},
     segments::{Files, Segments},
     transfer::{Checks, Line, Page},
@@ -439,6 +439,9 @@ impl<S: Sql> Store for EmbeddedStore<S> {
     }
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         engine::lookup(&mut self.session().await, ns, keys).await
+    }
+    async fn lookup_text(&self, ns: &str, keys: &[&str], each: TextVisitor<'_>) -> Result<()> {
+        engine::lookup_text(&mut self.session().await, ns, keys, each).await
     }
     async fn scan(
         &self,

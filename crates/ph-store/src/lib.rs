@@ -442,6 +442,8 @@ pub struct Deleted {
 }
 /// Receives the entries of [`Store::visit`].
 pub type Visitor<'a> = &'a mut (dyn FnMut(usize, Entry) + Send);
+/// Gets the key of a record, its revision and its value as JSON text.
+pub type TextVisitor<'a> = &'a mut (dyn FnMut(&str, u64, &str) + Send);
 
 /// The end of work that never waits.
 fn at_once<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
@@ -516,6 +518,19 @@ pub trait Store: Send + Sync {
             }
         }
         Ok(entries)
+    }
+    /// Like [`Store::lookup`], for a caller that needs a small part of large
+    /// records. `each` must not wait for this store.
+    async fn lookup_text(
+        &self,
+        namespace: &str,
+        keys: &[&str],
+        each: TextVisitor<'_>,
+    ) -> Result<()> {
+        for entry in self.lookup(namespace, keys).await? {
+            each(&entry.key, entry.revision, &entry.value.to_string());
+        }
+        Ok(())
     }
     /// Live entries only, in UTF-8 byte order. Prefix is literal and after is exclusive.
     async fn scan(

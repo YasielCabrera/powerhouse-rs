@@ -9,12 +9,12 @@
 //! all documents would otherwise fill the memory with records that nobody needs
 //! again. A record that changed gets in at once, because its writer reads it
 //! next, for example the job of an edit.
-use ph_store::{Commit, Entry, Receipt, Record};
+use ph_store::{Commit, Entry, Receipt, Record, Store, TextVisitor};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::RandomState},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -37,13 +37,16 @@ const OVERHEAD: usize = 280;
 fn most(limit: usize) -> usize {
     limit / 4
 }
+/// The largest text that a reader of a part of it leaves here. The copy of a
+/// larger one would cost more than such a read.
+const COPIED: usize = 16 * 1024;
 
 /// The JSON text needs a third of the memory of a parsed value or less, and its
 /// size is known.
 #[derive(Clone)]
 struct Packed {
     revision: u64,
-    json: Option<Arc<Box<[u8]>>>,
+    json: Option<Arc<Box<str>>>,
 }
 impl Packed {
     /// `None` keeps the record out. A text above `most` bytes is not made.
@@ -52,7 +55,8 @@ impl Packed {
             let least = least(value);
             let mut text = Vec::with_capacity(if least > most { return None } else { least });
             serde_json::to_writer(&mut text, value).ok()?;
-            (text.len() <= most).then(|| Arc::new(text.into_boxed_slice()))
+            let text = String::from_utf8(text).ok()?;
+            (text.len() <= most).then(|| Arc::new(text.into_boxed_str()))
         };
         let json = match value {
             Some(value) => Some(pack(value)?),
@@ -62,7 +66,7 @@ impl Packed {
     }
     fn value(&self) -> Result<Option<Value>, serde_json::Error> {
         let json = self.json.as_deref();
-        json.map(|json| serde_json::from_slice(json)).transpose()
+        json.map(|json| serde_json::from_str(json)).transpose()
     }
 }
 /// The JSON text of a value has this size or a little more. Only the escaped
@@ -266,7 +270,7 @@ impl Records {
         if namespace.starts_with(INTERNAL) || keys.is_empty() {
             return read(all()).await;
         }
-        let keys: std::collections::BTreeSet<&str> = keys.iter().copied().collect();
+        let keys: BTreeSet<&str> = keys.iter().copied().collect();
         let names = keys.iter().map(|key| name(namespace, key));
         let (found, reading) = self.ask(namespace, names.collect());
         let mut missing = vec![];
@@ -302,6 +306,56 @@ impl Records {
         reading.keep(new.map(|row| (&*row.key, row.revision, Some(&row.value))));
         entries.extend(rows.into_iter().map(|row| (row.key.clone(), row)));
         Ok(entries.into_values().collect())
+    }
+    /// Like `lookup`, with the texts instead of the values.
+    pub async fn lookup_text(
+        &self,
+        store: &dyn Store,
+        namespace: &str,
+        keys: &[&str],
+        each: TextVisitor<'_>,
+    ) -> ph_store::Result<()> {
+        if namespace.starts_with(INTERNAL) || keys.is_empty() {
+            return store.lookup_text(namespace, keys, each).await;
+        }
+        let sorted: BTreeSet<&str> = keys.iter().copied().collect();
+        let names = sorted.iter().map(|key| name(namespace, key));
+        let (found, reading) = self.ask(namespace, names.collect());
+        let mut missing = vec![];
+        let mut here = VecDeque::new();
+        for (key, record) in sorted.iter().zip(found) {
+            match record {
+                Some(Packed { revision, json }) => {
+                    here.extend(json.map(|json| (*key, revision, json)));
+                }
+                None => missing.push(*key),
+            }
+        }
+        if !missing.is_empty() {
+            let some = missing.len() < sorted.len();
+            // The store has read its rows when it gives the first one. A commit
+            // before that can have changed the ones from here.
+            let old = OnceLock::new();
+            let is_old = || *old.get_or_init(|| some && reading.changed());
+            let mut merge = |key: &str, revision: u64, text: &str| {
+                if is_old() {
+                    return;
+                }
+                while let Some((key, revision, text)) = here.pop_front_if(|row| row.0 < key) {
+                    each(key, revision, &text);
+                }
+                reading.copy(key, revision, text);
+                each(key, revision, text);
+            };
+            store.lookup_text(namespace, &missing, &mut merge).await?;
+            if is_old() {
+                return store.lookup_text(namespace, keys, each).await;
+            }
+        }
+        for (key, revision, text) in here {
+            each(key, revision, &text);
+        }
+        Ok(())
     }
     /// Call this before the commit goes to the store.
     pub fn write(&self, batch: &Commit) -> Writing<'_> {
@@ -375,15 +429,33 @@ impl Reading<'_> {
         let changed = |name| shelf.reading.get(name).is_none_or(|asked| asked.changed);
         self.names.iter().any(changed)
     }
+    fn name(&self, key: &str) -> Option<&Name> {
+        let order = |name: &Name| name[self.prefix..].cmp(key);
+        let at = self.names.binary_search_by(order).ok()?;
+        Some(&self.names[at])
+    }
+    /// The same as `keep` for the text of one record.
+    fn copy(&self, key: &str, revision: u64, text: &str) {
+        if text.len() > COPIED {
+            return;
+        }
+        let Some(name) = self.name(key) else {
+            return;
+        };
+        let mut shelf = self.records.shelf();
+        let unchanged = shelf.reading.get(name).is_some_and(|asked| !asked.changed);
+        if unchanged && shelf.seen.again(self.records.names(), name) {
+            let json = Some(Arc::new(text.into()));
+            let record = Packed { revision, json };
+            shelf.put(self.records.limit, name.clone(), record);
+        }
+    }
     fn keep<'b>(&self, records: impl Iterator<Item = (&'b str, u64, Option<&'b Value>)>) {
         let (limit, largest) = (self.records.names(), most(self.records.limit));
         let mut wanted = vec![];
         let mut shelf = self.records.shelf();
         for (key, revision, value) in records {
-            let at = self
-                .names
-                .binary_search_by(|name| name[self.prefix..].cmp(key));
-            let Some(name) = at.ok().map(|at| &self.names[at]) else {
+            let Some(name) = self.name(key) else {
                 continue;
             };
             let unchanged = shelf.reading.get(name).is_some_and(|asked| !asked.changed);
@@ -474,7 +546,7 @@ impl Drop for Writing<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ph_store::{MemoryStore, Store, StoreError};
+    use ph_store::{Event, Keys, MemoryStore, Result, StoreError, Stream, Visitor};
     use serde_json::json;
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     use tokio::task::{JoinSet, yield_now};
@@ -495,26 +567,62 @@ mod tests {
     }
     /// A store whose requests and answers take a while.
     #[derive(Default)]
-    struct Slow(MemoryStore);
-    impl Slow {
-        async fn get(&self, key: &str) -> ph_store::Result<Record> {
+    struct Slow {
+        inner: MemoryStore,
+        /// The records that it gave as text.
+        texts: AtomicU64,
+    }
+    #[async_trait::async_trait]
+    impl Store for Slow {
+        async fn get(&self, namespace: &str, key: &str) -> Result<Record> {
             wait().await;
-            let record = self.0.get("test", key).await;
+            let record = self.inner.get(namespace, key).await;
             wait().await;
             record
         }
-        async fn lookup(&self, keys: Vec<String>) -> ph_store::Result<Vec<Entry>> {
-            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+        async fn lookup(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>> {
             wait().await;
-            let entries = self.0.lookup("test", &keys).await;
+            let entries = self.inner.lookup(namespace, keys).await;
             wait().await;
             entries
         }
-        async fn commit(&self, batch: Commit) -> ph_store::Result<Receipt> {
+        async fn lookup_text(&self, ns: &str, keys: &[&str], each: TextVisitor<'_>) -> Result<()> {
+            for entry in self.lookup(ns, keys).await? {
+                self.texts.fetch_add(1, SeqCst);
+                each(&entry.key, entry.revision, &entry.value.to_string());
+            }
             wait().await;
-            let receipt = self.0.commit(batch).await;
+            Ok(())
+        }
+        async fn commit(&self, batch: Commit) -> Result<Receipt> {
+            wait().await;
+            let receipt = self.inner.commit(batch).await;
             wait().await;
             receipt
+        }
+        async fn scan(&self, _: &str, _: &str, _: Option<&str>, _: u32) -> Result<Vec<Entry>> {
+            unreachable!()
+        }
+        async fn visit(&self, _: &[Keys<'_>], _: Visitor<'_>) -> Result<()> {
+            unreachable!()
+        }
+        async fn stream(&self, _: &Stream, _: u64, _: u32) -> Result<Vec<Event>> {
+            unreachable!()
+        }
+        async fn document(&self, _: &str, _: &str, _: u64, _: u32) -> Result<Vec<Event>> {
+            unreachable!()
+        }
+        async fn feed(&self, _: u64, _: u32) -> Result<Vec<Event>> {
+            unreachable!()
+        }
+        async fn head(&self) -> Result<u64> {
+            unreachable!()
+        }
+        async fn is_purged(&self, _: &str) -> Result<bool> {
+            unreachable!()
+        }
+        async fn now_ms(&self) -> Result<u64> {
+            unreachable!()
         }
     }
 
@@ -532,7 +640,7 @@ mod tests {
                 let (store, records, floor) = (store.clone(), records.clone(), floor.clone());
                 tasks.spawn(async move {
                     for _ in 0..400 {
-                        let read = store.get(KEYS[0]);
+                        let read = store.get("test", KEYS[0]);
                         let old = records.get("test", KEYS[0], read).await.unwrap();
                         let value = old.value.and_then(|value| value.as_u64()).unwrap_or(0) + 1;
                         let mut batch = Commit::default();
@@ -565,15 +673,37 @@ mod tests {
                     let mut last = 0;
                     for _ in 0..1500 {
                         let known = floor.load(SeqCst);
-                        let entries = records.lookup("test", &KEYS, |keys| store.lookup(keys));
+                        let entries = records.lookup("test", &KEYS, |keys| {
+                            let store = store.clone();
+                            async move {
+                                let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+                                store.lookup("test", &keys).await
+                            }
+                        });
                         let entries = entries.await.unwrap();
                         let values: Vec<_> = entries.iter().map(|e| e.value.as_u64()).collect();
                         assert!(values.windows(2).all(|pair| pair[0] == pair[1]));
                         let value = values.first().copied().flatten().unwrap_or(0);
                         assert!(value >= known.max(last), "{value} after {known} and {last}");
                         last = value;
+
+                        let known = floor.load(SeqCst);
+                        let mut texts = vec![];
+                        let mut each = |key: &str, _: u64, text: &str| {
+                            texts.push((key.to_owned(), text.parse::<u64>().unwrap()));
+                        };
+                        let read = records.lookup_text(&*store, "test", &KEYS, &mut each);
+                        read.await.unwrap();
+                        let (keys, values): (Vec<_>, Vec<_>) = texts.into_iter().unzip();
+                        assert!(keys.is_empty() || keys == KEYS, "{keys:?}");
+                        assert!(values.windows(2).all(|pair| pair[0] == pair[1]));
+                        let value = values.first().copied().unwrap_or(0);
+                        assert!(value >= known.max(last), "{value} after {known} and {last}");
+                        last = value;
+
                         let key = KEYS[roll(3) as usize];
-                        let one = records.get("test", key, store.get(key)).await.unwrap();
+                        let one = records.get("test", key, store.get("test", key));
+                        let one = one.await.unwrap();
                         let one = one.value.and_then(|value| value.as_u64()).unwrap_or(0);
                         assert!(one >= last, "{one} after {last}");
                         last = one;
@@ -586,6 +716,53 @@ mod tests {
             let shelf = records.shelf();
             assert!(shelf.bytes <= limit && shelf.reading.is_empty());
         }
+    }
+
+    /// Like the walks of many peers over the same documents.
+    #[tokio::test]
+    async fn a_text_is_read_from_the_store_until_it_is_here() {
+        let store = Slow::default();
+        let records = Records::new(1 << 20).unwrap();
+        let mut batch = Commit::default();
+        for key in KEYS {
+            batch.put("test", key, json!({ "name": key }));
+        }
+        batch.put("test", "large", json!("x".repeat(COPIED)));
+        store.commit(batch).await.unwrap();
+        let read = async || {
+            let mut texts = vec![];
+            let mut each = |key: &str, revision: u64, text: &str| {
+                texts.push((key.to_owned(), revision, text.to_owned()));
+            };
+            let keys = ["none", "c", "large", "b", "a", "b"];
+            let read = records.lookup_text(&store, "test", &keys, &mut each);
+            read.await.unwrap();
+            (texts, store.texts.swap(0, SeqCst))
+        };
+        let (first, count) = read().await;
+        let names: Vec<_> = first.iter().map(|row| &*row.0).collect();
+        assert_eq!((names, count), (vec!["a", "b", "c", "large"], 4));
+        // The second read keeps the small ones.
+        for count in [4, 1, 1] {
+            assert_eq!(read().await, (first.clone(), count));
+        }
+        // One that changed comes from here with its new text.
+        let mut batch = Commit::default();
+        batch.put("test", "b", json!("new")).delete("test", "c");
+        let writing = records.write(&batch);
+        writing.done(&store.commit(batch).await.unwrap());
+        let (texts, count) = read().await;
+        assert_eq!(count, 1);
+        assert_eq!(texts[0], first[0]);
+        assert_eq!(texts[1], ("b".to_owned(), 2, "\"new\"".to_owned()));
+        assert_eq!(texts[2], first[3]);
+        // `get` finds the revision of a text that a walk left here.
+        let never = async { Err::<Record, _>("it is not in memory") };
+        let record = records.get("test", "a", never).await.unwrap();
+        assert_eq!(
+            (record.revision, record.value),
+            (1, Some(json!({"name":"a"})))
+        );
     }
 
     async fn ask(records: &Records, key: &str, value: &Value) {

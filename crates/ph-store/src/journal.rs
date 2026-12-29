@@ -7,7 +7,7 @@
 //! write. Only `Store::ahead` shows the state with the waiting commits.
 use crate::{
     Commit, Deleted, Entry, Event, Export, Import, Keys, MemoryStore, Receipt, Record, Result,
-    Snapshot, Store, StoreError, StoredRecord, Stream, Visitor,
+    Snapshot, Store, StoreError, StoredRecord, Stream, TextVisitor, Visitor,
     memory::{self, Change},
     transfer::Line,
 };
@@ -356,6 +356,9 @@ impl Store for JournalStore {
     }
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         self.state()?.lookup(ns, keys).await
+    }
+    async fn lookup_text(&self, ns: &str, keys: &[&str], each: TextVisitor<'_>) -> Result<()> {
+        self.state()?.lookup_text(ns, keys, each).await
     }
     async fn scan(
         &self,

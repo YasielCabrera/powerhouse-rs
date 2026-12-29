@@ -6,7 +6,7 @@
 
 use crate::{
     Commit, Deleted, Entry, Event, Keys, Layout, Moves, Receipt, Record, Result, StoreError,
-    StoredRecord, Stream, Visitor, layout, moved,
+    StoredRecord, Stream, TextVisitor, Visitor, layout, moved,
     transfer::{Checks, IMPORT, Line, PAGE, Page, ROW, Room, Text},
     validation,
 };
@@ -325,6 +325,11 @@ pub(crate) trait Row {
     fn name(&mut self, column: usize) -> Result<String> {
         self.text(column)?
             .ok_or_else(|| StoreError::Backend("missing stored text".into()))
+    }
+    /// A text that a caller only reads. A row can have it without a copy.
+    fn with_text(&mut self, column: usize, read: impl FnOnce(&str)) -> Result<()> {
+        read(&self.name(column)?);
+        Ok(())
     }
     fn json(&mut self, column: usize) -> Result<Option<Value>> {
         let text = self.text(column)?;
@@ -674,20 +679,46 @@ pub(crate) async fn get<S: Session>(s: &mut S, ns: &str, key: &str) -> Result<Re
 }
 
 pub(crate) async fn lookup<S: Session>(s: &mut S, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
+    let mut found = Vec::with_capacity(keys.len());
+    let each = |row| {
+        found.push(entry(row)?);
+        Ok(())
+    };
+    each_of(s, ns, keys, each).await?;
+    Ok(found)
+}
+pub(crate) async fn lookup_text<S: Session>(
+    s: &mut S,
+    ns: &str,
+    keys: &[&str],
+    each: TextVisitor<'_>,
+) -> Result<()> {
+    let each = |mut row: S::Row| {
+        let (key, revision) = (row.name(0)?, row.counter(1)?);
+        row.with_text(2, |text| each(&key, revision, text))
+    };
+    each_of(s, ns, keys, each).await
+}
+/// The rows of the live records with these keys, in the order of the keys.
+async fn each_of<S: Session>(
+    s: &mut S,
+    ns: &str,
+    keys: &[&str],
+    mut each: impl FnMut(S::Row) -> Result<()>,
+) -> Result<()> {
     let keys = validation::live_keys(ns, keys)?
         .into_iter()
         .collect::<Vec<_>>();
-    let mut found = Vec::with_capacity(keys.len());
     for list in S::DIALECT.lists(&keys, |key| key.len()) {
         let mut statement = entries(ns, "");
         statement
             .within(S::DIALECT, list)?
             .push(" ORDER BY entry_key");
         for row in s.rows(statement).await? {
-            found.push(entry(row)?);
+            each(row)?;
         }
     }
-    Ok(found)
+    Ok(())
 }
 
 pub(crate) async fn scan<S: Session>(

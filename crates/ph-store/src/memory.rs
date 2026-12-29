@@ -140,6 +140,14 @@ impl MemoryStore {
             .read()
             .map_err(|_| StoreError::Backend("memory store lock poisoned".into()))
     }
+    fn cells(&self, ns: &str, keys: &[&str]) -> Result<Vec<(String, Arc<Cell>)>> {
+        let selected = validation::live_keys(ns, keys)?;
+        let data = self.read()?;
+        let cells = selected
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), data.record(ns, key)?.clone())));
+        Ok(cells.collect())
+    }
     fn write(&self) -> Result<RwLockWriteGuard<'_, Data>> {
         self.0
             .write()
@@ -201,14 +209,15 @@ impl Store for MemoryStore {
     }
 
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
-        let selected = validation::live_keys(ns, keys)?;
-        let data = self.read()?;
-        let found = selected
-            .into_iter()
-            .filter_map(|key| Some((key.to_owned(), data.record(ns, key)?.clone())))
-            .collect();
-        drop(data);
-        entries(found)
+        entries(self.cells(ns, keys)?)
+    }
+    async fn lookup_text(&self, ns: &str, keys: &[&str], each: TextVisitor<'_>) -> Result<()> {
+        for (key, cell) in self.cells(ns, keys)? {
+            if let Some(value) = &cell.value {
+                each(&key, cell.revision, value.get());
+            }
+        }
+        Ok(())
     }
     async fn scan(
         &self,

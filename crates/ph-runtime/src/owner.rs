@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use ph_sdk::CancellationToken;
 use ph_store::{
     AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Lease, Moved, Receipt, Record,
-    Result, Store, StoreError, Stream, Visitor,
+    Result, Store, StoreError, Stream, TextVisitor, Visitor,
 };
 use std::{
     io::ErrorKind,
@@ -821,6 +821,13 @@ impl Store for GuardedStore {
             self.backend.lookup(ns, &keys).await
         };
         records.lookup(ns, keys, read).await
+    }
+    async fn lookup_text(&self, ns: &str, keys: &[&str], each: TextVisitor<'_>) -> Result<()> {
+        let backend = self.backend.as_ref();
+        match self.term().as_deref().and_then(Term::records) {
+            Some(records) => records.lookup_text(backend, ns, keys, each).await,
+            None => backend.lookup_text(ns, keys, each).await,
+        }
     }
     async fn scan(
         &self,

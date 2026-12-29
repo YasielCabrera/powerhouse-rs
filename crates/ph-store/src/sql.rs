@@ -10,7 +10,7 @@ pub use crate::engine::{
 };
 use crate::{
     Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
-    StoreError, Stream, Visitor,
+    StoreError, Stream, TextVisitor, Visitor,
     engine::{self, Param, Reading, Session, Statement},
     transfer::{Checks, Line, Page},
     validation,
@@ -189,12 +189,17 @@ where
     usize: ColumnIndex<R>,
     for<'a> i64: Decode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Type<DB>,
 {
     fn int(&mut self, column: usize) -> Result<i64> {
         Ok(self.0.try_get(column)?)
     }
     fn text(&mut self, column: usize) -> Result<Option<String>> {
         Ok(self.0.try_get(column)?)
+    }
+    fn with_text(&mut self, column: usize, read: impl FnOnce(&str)) -> Result<()> {
+        read(self.0.try_get(column)?);
+        Ok(())
     }
 }
 
@@ -208,7 +213,7 @@ where
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     type Row = SqlRow<DB::Row>;
@@ -232,7 +237,7 @@ where
     DB::Arguments: IntoArguments<DB>,
     for<'a> i64: Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     async fn fetch(&mut self, s: &Statement<'_>) -> sqlx::Result<Vec<SqlRow<DB::Row>>> {
@@ -311,7 +316,7 @@ where
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     type Row = SqlRow<DB::Row>;
@@ -343,7 +348,7 @@ where
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     let mut tx = adapter.pool().begin_with(B::DIALECT.write()).await?;
@@ -414,7 +419,7 @@ where
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     let begin = B::DIALECT.write().into_sql_str();
@@ -452,7 +457,7 @@ where
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     fn takes_many(&self) -> bool {
@@ -483,6 +488,9 @@ where
     }
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         engine::lookup(&mut Pooled::new(self), ns, keys).await
+    }
+    async fn lookup_text(&self, ns: &str, keys: &[&str], each: TextVisitor<'_>) -> Result<()> {
+        engine::lookup_text(&mut Pooled::new(self), ns, keys, each).await
     }
     async fn scan(
         &self,
@@ -625,7 +633,7 @@ where
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     async fn next(&mut self) -> Result<Page> {
@@ -661,7 +669,7 @@ where
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     async fn add(&mut self, lines: Vec<Line>) -> Result<()> {

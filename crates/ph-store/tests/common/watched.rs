@@ -250,6 +250,22 @@ impl Store for Watched {
         self.ask();
         Ok(self.entries(namespace, self.inner().lookup(namespace, keys).await?))
     }
+    async fn lookup_text(
+        &self,
+        namespace: &str,
+        keys: &[&str],
+        each: ph_store::TextVisitor<'_>,
+    ) -> Result<()> {
+        self.ask();
+        let mut counted = |key: &str, revision: u64, text: &str| {
+            self.read.fetch_add(1, SeqCst);
+            self.note(namespace, key);
+            each(key, revision, text);
+        };
+        self.inner()
+            .lookup_text(namespace, keys, &mut counted)
+            .await
+    }
     async fn scan(
         &self,
         namespace: &str,
