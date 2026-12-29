@@ -93,6 +93,11 @@ async fn observe(r: &Reactor, keys: &BTreeMap<String, DocumentKey>) -> Result<Va
             }
         }
         let layout = DriveLayout::read(&doc)?;
+        let taken = DriveLayout::take(&mut doc.clone())?;
+        assert_eq!(taken.files(), layout.files());
+        let nodes =
+            |layout: &DriveLayout| anyhow::Ok(format!("{:?}", layout.nodes(BTreeMap::new())?));
+        assert_eq!(nodes(&taken)?, nodes(&layout)?);
         let mut files = BTreeMap::new();
         for id in layout.files() {
             let file = DocumentKey::new(id, &key.branch);

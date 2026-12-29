@@ -51,7 +51,7 @@ pub use links::{Arrival, Followed, LinkPosition, VERSION as RECORDS_VERSION, is_
 mod maintenance;
 mod members;
 mod pages;
-pub use pages::Window;
+pub use pages::{Listed, Shown, Window};
 mod changed;
 pub use changed::Changed;
 mod last_used;

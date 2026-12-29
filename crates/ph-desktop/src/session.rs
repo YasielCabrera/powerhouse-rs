@@ -280,19 +280,35 @@ pub(crate) struct Start {
     /// Received since before the read of the catalog.
     events: broadcast::Receiver<Event>,
     catalog: Catalog,
-    initial: Snapshot,
+    pub initial: Snapshot,
 }
 impl Start {
     pub fn look(&self) -> crate::theme::Look {
         self.initial.prefs.look
     }
     pub async fn read(ws: &Workspace) -> Result<Self> {
+        Listed::read(ws).await?.start(ws).await
+    }
+}
+/// The long part of a start. It does not know yet what the window shows.
+pub(crate) struct Listed {
+    events: broadcast::Receiver<Event>,
+    catalog: Catalog,
+}
+impl Listed {
+    pub async fn read(ws: &Workspace) -> Result<Self> {
         let events = ws.runtime.reactor().subscribe();
-        let mut catalog = ws.catalog().await?;
-        let initial = ws.show(&mut catalog).await?;
-        Ok(Self {
-            events,
-            catalog,
+        let catalog = ws.catalog().await?;
+        Ok(Self { events, catalog })
+    }
+    /// Also with what the workspace got since the read.
+    pub async fn start(mut self, ws: &Workspace) -> Result<Start> {
+        self.catalog.receive(&mut self.events);
+        self.catalog.refresh(&ws.runtime.client.read()).await?;
+        let initial = ws.show(&mut self.catalog).await?;
+        Ok(Start {
+            events: self.events,
+            catalog: self.catalog,
             initial,
         })
     }

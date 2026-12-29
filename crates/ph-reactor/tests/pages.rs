@@ -3,9 +3,10 @@
 use crate::watched;
 use anyhow::{Context, Result, ensure};
 use ph_drive::{Kind, Listing, Node};
+use ph_policy::referenced_group_ids;
 use ph_reactor::{
-    Action, Config, Creation, DocumentKey, DriveLayout, DrivePages, Filter, MemoryStore, Page,
-    Place, Reactor, Store, Subject, View, Window,
+    Action, Config, Creation, DocumentKey, DriveLayout, DrivePages, Filter, Listed, MemoryStore,
+    Page, Place, Reactor, Shown, Store, Subject, View, Window,
 };
 use ph_wire::{AUTH, DOCUMENT, Fault, GLOBAL, Relationship, millis_iso, parse_millis, timestamp};
 use serde_json::{Value, json};
@@ -905,6 +906,36 @@ async fn compare_summaries(view: &View) -> Result<usize> {
     Ok(expected.len())
 }
 
+/// A list says of each document what the document itself says, also of the
+/// deleted ones.
+async fn compare_listed(view: &View) -> Result<usize> {
+    let all = Filter {
+        include_deleted: true,
+        ..Default::default()
+    };
+    let mut expected = BTreeMap::new();
+    for document in view.find(&all).await? {
+        let header = &document.header;
+        let shown = (!document.deleted()).then(|| Shown {
+            created_at_utc_iso: header.created_at_utc_iso.clone(),
+            last_modified_at_utc_iso: header.last_modified_at_utc_iso.clone(),
+            policy: document.revisions.get(AUTH).copied(),
+        });
+        let listed = Listed {
+            id: header.id.clone(),
+            child: document.child()?,
+            shown,
+            groups: document.state.get(AUTH).map(referenced_group_ids),
+        };
+        expected.insert(header.id.clone(), listed);
+    }
+    let mut listed = BTreeMap::new();
+    let each = |one: Listed| assert!(listed.insert(one.id.clone(), one).is_none());
+    view.list_all("main", each).await?;
+    assert_eq!(listed, expected);
+    Ok(expected.len())
+}
+
 #[tokio::test]
 async fn a_summary_tells_only_what_its_reader_may_see() -> Result<()> {
     let r = open(Arc::new(MemoryStore::default()))?;
@@ -940,6 +971,8 @@ async fn a_summary_tells_only_what_its_reader_may_see() -> Result<()> {
     send(&r, &files[3], vec![delete]).await?;
     assert_eq!(compare_summaries(&r.local()).await?, 3);
     assert_eq!(compare_summaries(&r.view(Subject::default())).await?, 2);
+    assert_eq!(compare_listed(&r.local()).await?, 4);
+    assert_eq!(compare_listed(&r.view(Subject::default())).await?, 3);
     Ok(())
 }
 
@@ -976,6 +1009,7 @@ async fn a_store_without_summaries_gets_them_once() -> Result<()> {
     // An earlier version that still runs can write such a row later.
     let mixed = open(Arc::new(MemoryStore::resume(image)?))?;
     assert_eq!(summaries(&mixed.local()).await?, expected);
+    assert_eq!(compare_listed(&mixed.local()).await?, 5);
     Ok(())
 }
 
