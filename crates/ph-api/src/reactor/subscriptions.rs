@@ -118,8 +118,11 @@ pub(super) async fn subscribe(ctx: RequestContext, req: FieldRequest) -> Result<
             if filter.parent_id.is_some() && event.context.as_ref().and_then(|c| c.parent_id.as_ref()) != filter.parent_id.as_ref() {
                 continue;
             }
-            let documents = event.documents.iter().map(gql_document).collect::<Vec<_>>();
-            yield json!({"type":event.kind,"documents":documents,"context":event.context});
+            yield object([
+                ("type", json!(event.kind)),
+                ("documents", event.documents.into_iter().map(gql_document).collect()),
+                ("context", json!(event.context)),
+            ]);
         }
     }))
 }

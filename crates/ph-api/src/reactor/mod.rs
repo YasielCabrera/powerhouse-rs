@@ -100,24 +100,36 @@ impl Paging {
         more.then_some(self.range.end)
     }
     fn answer(&self, items: Vec<Value>, next: Option<usize>) -> Value {
-        json!({"items":items,"hasNextPage":next.is_some(),"hasPreviousPage":self.previous,
-            "cursor":next.map(|next| next.to_string())})
+        let cursor = next.map(|next| next.to_string());
+        page(items, self.previous, cursor)
     }
 }
+fn page(items: Vec<Value>, previous: bool, cursor: Option<String>) -> Value {
+    object([
+        ("items", items.into()),
+        ("hasNextPage", cursor.is_some().into()),
+        ("hasPreviousPage", previous.into()),
+        ("cursor", cursor.into()),
+    ])
+}
+/// `json!` makes a copy of each value that it gets. These move into the object,
+/// because a document can be large.
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    let fields = fields.into_iter();
+    Value::Object(fields.map(|(name, value)| (name.into(), value)).collect())
+}
 
-pub(crate) fn gql_document(doc: &Document) -> Value {
-    let h = &doc.header;
-    let mut value = json!(h);
-    value["state"] = doc.state.clone();
-    value["preferredEditor"] = h.meta["preferredEditor"].clone();
+pub(crate) fn gql_document(doc: Document) -> Value {
     let mut revisions = doc.scope_revisions().into_iter().collect::<Vec<_>>();
     // The fixed model scopes come first, followed by additional streams.
     revisions.sort_by_key(|(scope, _)| scope == "auth" || doc.state.get(scope).is_none());
     let revisions = revisions
         .into_iter()
-        .map(|(scope, revision)| json!({"scope":scope,"revision":revision}))
-        .collect::<Vec<_>>();
-    value["revisionsList"] = json!(revisions);
+        .map(|(scope, revision)| json!({"scope":scope,"revision":revision}));
+    let mut value = json!(doc.header);
+    value["preferredEditor"] = doc.header.meta["preferredEditor"].clone();
+    value["revisionsList"] = revisions.collect();
+    value["state"] = doc.state;
     value
 }
 pub(crate) fn id<'a>(args: &'a Value, aliases: &[&str]) -> Result<&'a str> {
