@@ -73,6 +73,7 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.group-change` | One record for each change of the members: its time and who came or left | Yes, by `rebuild` |
 | `reactor.auth-references`, `reactor.auth-references-apart` | Indexes: the documents that name a group. The second one has the documents on other branches, and groups | Yes, by `rebuild` |
 | `reactor.group-dirty` | A group whose other documents still wait for a check, and the time of its earliest new change | No. The check deletes it |
+| `reactor.group-place` | How far the copy of a group is in the log of its home, on [a server with several objects](worker.md#several-objects) | Yes. The copy then takes all operations again |
 | `reactor.keyframe` | State without the same parts, undo targets and checkpoint at one position. A read ignores a damaged one | Yes. The next writes add new ones |
 | `reactor.job`, `reactor.batch` | Receipts. Nothing reads them to decide a write, except that a waiting job reads the ones it depends on | No. [Deleted after a time](operations.md#storage-growth-and-cleanup) |
 

@@ -2,20 +2,25 @@
 //! documents name, because each decision about a document needs their members
 //! and their history. Only [`GroupHome`] changes the copies.
 use crate::{
-    DocumentKey, HEAD, Reactor, SubjectBindings, admission::Input, execution::Head, loads::Held,
+    DocumentKey, HEAD, Reactor, SubjectBindings,
+    admission::Input,
+    damage::damage,
+    execution::{Head, account, event_row, is_replay},
+    loads::Held,
     over_limit, refusal,
 };
 use anyhow::{Result, ensure};
 use ph_policy::GROUP_DOCUMENT_TYPE;
-use ph_wire::{Action, Coordinates, Fault, Row, Weight};
+use ph_store::Commit;
+use ph_wire::{Action, Fault, Row, Weight};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use serde_json::json;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// The peer that the copies come from, in the log.
 const HOME: &str = "home";
+/// The place of each copy in the log of the home, by the ID of the group.
+pub(crate) const PLACES: &str = "reactor.group-place";
 /// The operations of one answer of the home.
 const PAGE: usize = 256;
 /// The bytes of one answer, if it has more than one operation.
@@ -37,12 +42,17 @@ pub trait GroupHome: Send + Sync {
 }
 
 /// What a server knows about a group of the home.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct GroupPlace {
-    /// Of the present state, or 0 if more operations wait.
+    /// Of the present state, or 0 if more operations can wait.
+    #[serde(default)]
     pub revision: u64,
     /// The last place in the log of the home.
     pub through: u64,
+    /// The operation there. A home with an earlier store can have another one,
+    /// and then the copy needs everything again. An earlier version has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
 }
 /// Operations of a group, in the order of the log of the home.
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,64 +126,93 @@ impl Reactor {
         let Some(head) = head.filter(is_group) else {
             return Ok(None);
         };
-        let mut place = GroupPlace { revision, ..known };
-        if known.revision == revision {
-            return Ok(Some(GroupPage {
-                place,
-                rows: vec![],
-                accounts: Default::default(),
-            }));
+        let (same, through) = (known.revision == revision, known.through);
+        let mut page = GroupPage {
+            place: GroupPlace { revision, ..known },
+            rows: vec![],
+            accounts: Default::default(),
+        };
+        if same {
+            return Ok(Some(page));
         }
-        let mut log = self.log(&key, Some(&head)).await?;
-        // A late operation moves others behind it, and only their last place
-        // counts.
-        let mut places = BTreeMap::new();
-        for (scope, ordinals) in &log.ordinals {
-            for (operation, ordinal) in log.history.stream(scope).iter().zip(ordinals) {
-                places.insert(&operation.id, (*ordinal, scope, operation));
-            }
-        }
-        let mut new: Vec<_> = places
-            .into_values()
-            .filter(|(ordinal, ..)| *ordinal > known.through)
-            .collect();
-        new.sort_by_key(|(ordinal, ..)| *ordinal);
-        let all = new.len();
-        let mut rows = vec![];
+        // The page begins with the operation that the copy has already.
+        let mut last = page.place.operation.clone();
+        let mut after = through - u64::from(last.is_some() && through > 0);
         let mut bytes = 0;
-        for (ordinal, scope, operation) in new {
-            let row = Row {
-                context: Coordinates {
-                    document_id: id.to_owned(),
-                    branch: key.branch.clone(),
-                    scope: scope.clone(),
-                    ordinal,
-                    document_type: GROUP_DOCUMENT_TYPE.to_owned(),
-                },
-                operation: operation.clone(),
-            };
-            bytes += Weight::measure(&row)?.bytes();
-            if rows.len() == PAGE || (!rows.is_empty() && bytes > PAGE_BYTES) {
+        'log: loop {
+            let store = self.store();
+            let events = store.document(id, &key.branch, after, PAGE as u32 + 1);
+            let events = events.await?;
+            let done = events.len() <= PAGE;
+            if let Some(last) = last.take() {
+                let mut known = events.iter().take(1);
+                if !known.any(|event| event.ordinal == through && event.operation_id == last) {
+                    after = 0;
+                    page.place = GroupPlace {
+                        revision,
+                        ..Default::default()
+                    };
+                    continue;
+                }
+            }
+            for event in events {
+                after = event.ordinal;
+                if after == page.place.through {
+                    continue;
+                }
+                // The copy finds the new places of old operations itself.
+                if !is_replay(&event) {
+                    let row = event_row(&event)?;
+                    bytes += Weight::measure(&row)?.bytes();
+                    let full = page.rows.len() == PAGE || bytes > PAGE_BYTES;
+                    if full && !page.rows.is_empty() {
+                        page.place.revision = 0;
+                        break 'log;
+                    }
+                    if let Some(account) = account(&event) {
+                        let id = event.operation_id.clone();
+                        page.accounts.insert(id, account.to_owned());
+                    }
+                    page.rows.push(row);
+                }
+                page.place.through = after;
+                page.place.operation = Some(event.operation_id);
+            }
+            if done {
                 break;
             }
-            place.through = ordinal;
-            rows.push(row);
         }
-        if rows.len() < all {
-            place.revision = 0;
-        }
-        let ids: BTreeSet<_> = rows.iter().map(|row| &row.operation.id).collect();
-        log.accounts.retain(|id, _| ids.contains(id));
-        Ok(Some(GroupPage {
-            place,
-            rows,
-            accounts: log.accounts,
-        }))
+        let ids: BTreeSet<_> = page.rows.iter().map(|row| &row.operation.id).collect();
+        let mut accounts = self.earlier_accounts(&key, Some(&head)).await?;
+        accounts.retain(|id, _| ids.contains(id));
+        page.accounts.extend(accounts);
+        Ok(Some(page))
+    }
+    /// The place that the copy of this group has reached, for the first
+    /// question after a start. The home can have changed since then. Without a
+    /// place that this server can read, the copy takes everything again.
+    pub async fn group_place(&self, id: &str) -> Result<GroupPlace> {
+        let place = self.record::<GroupPlace>(PLACES, id).await;
+        let place = place.map_or_else(
+            |error| match damage(&error) {
+                Some(damage) => {
+                    self.leave_out(damage);
+                    Ok(None)
+                }
+                None => Err(error),
+            },
+            |(_, place)| Ok(place),
+        )?;
+        Ok(GroupPlace {
+            revision: 0,
+            ..place.unwrap_or_default()
+        })
     }
 
     /// Add a page of [`Reactor::group_page`] to the copy. The home checked who
     /// signed it, also with credentials that ended since then, so nobody is
-    /// asked again.
+    /// asked again. The place comes after the operations, because the copy can
+    /// get the same ones twice.
     pub async fn copy_group(&self, id: &str, page: GroupPage) -> Result<()> {
         if page.rows.is_empty() {
             return Ok(());
@@ -205,7 +244,13 @@ impl Reactor {
         let handle = self.enqueue(vec![input], None).await?.pop();
         self.start(key);
         let handle = handle.ok_or_else(over_limit)?;
-        handle.written().await?.ensure_success()
+        handle.written().await?.ensure_success()?;
+        if page.place.operation.is_some() {
+            let mut batch = Commit::default();
+            batch.put(PLACES, id, json!(page.place));
+            self.store().commit(batch).await?;
+        }
+        Ok(())
     }
     /// Whether this server has this document as the copy of a group.
     pub async fn is_group_copy(&self, id: &str) -> Result<bool> {

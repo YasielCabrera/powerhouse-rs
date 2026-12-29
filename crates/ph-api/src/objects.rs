@@ -14,8 +14,8 @@ use axum::{
 };
 use futures::future::join_all;
 use ph_reactor::{
-    Document, DocumentKey, Filter, GroupHome, GroupPage, GroupPlace, NewNames, Reserve, Subject,
-    WeakReactor, unless_closed,
+    Document, DocumentKey, Filter, GroupHome, GroupPage, GroupPlace, NewNames, Reactor, Reserve,
+    Subject, WeakReactor, unless_closed,
 };
 use ph_rt::time::Instant;
 use ph_sync::Access as _;
@@ -50,7 +50,8 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const COMING: Duration = Duration::from_secs(60);
 /// The same for a slug, which can also be free again soon.
 const COMING_SLUG: Duration = Duration::from_secs(5);
-/// The bytes of the documents that one object gives for a page.
+/// The bytes of the documents that one object gives for a page. An answer with
+/// groups ends after the group that reaches this.
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The most names in one question, and in one request.
 const MOST_NAMES: usize = 1000;
@@ -171,7 +172,8 @@ struct Named {
 }
 #[derive(Serialize, Deserialize)]
 struct Shared {
-    /// Nothing for a group that the home does not have.
+    /// Nothing for a group that the home does not have. A group that is not
+    /// here did not fit, and needs another question.
     groups: BTreeMap<String, Option<Group>>,
     credentials: Option<(u64, Value)>,
 }
@@ -185,6 +187,8 @@ enum Group {
     },
     /// The mark of its erasure.
     Erased(Box<Operation>),
+    /// The home could not read it.
+    Failed,
 }
 
 /// The copies of groups in this object, and whether everybody may read them.
@@ -539,21 +543,17 @@ impl Host {
         groups: BTreeMap<String, GroupPlace>,
         credentials: Option<u64>,
     ) -> Result<Shared> {
-        let mut shared = BTreeMap::new();
+        let (mut shared, mut bytes) = (BTreeMap::new(), 0);
         for (id, known) in groups {
-            let group = match self.reactor.group_page(&id, known).await? {
-                Some(page) => Some(Group::Present {
-                    page,
-                    public: crate::access::allows(
-                        &id,
-                        self.permissions.read(&Subject::default(), &id),
-                    ),
-                }),
-                None => {
-                    let mark = self.reactor.marker(&id).await?;
-                    mark.map(|mark| Group::Erased(Box::new(mark.marker)))
-                }
-            };
+            if bytes >= PAGE_BYTES {
+                break;
+            }
+            let group = self.shared_group(&id, known).await;
+            let group = group.unwrap_or_else(|error| {
+                tracing::warn!("group {id} cannot go to another object: {error:#}");
+                Some(Group::Failed)
+            });
+            bytes += Weight::measure(&group)?.bytes();
             shared.insert(id, group);
         }
         let credentials = match credentials {
@@ -570,6 +570,18 @@ impl Host {
         Ok(Shared {
             groups: shared,
             credentials,
+        })
+    }
+    async fn shared_group(&self, id: &str, known: GroupPlace) -> Result<Option<Group>> {
+        Ok(match self.reactor.group_page(id, known).await? {
+            Some(page) => Some(Group::Present {
+                page,
+                public: self.permissions.read(&Subject::default(), id)?,
+            }),
+            None => {
+                let mark = self.reactor.marker(id).await?;
+                mark.map(|mark| Group::Erased(Box::new(mark.marker)))
+            }
         })
     }
     /// The names that this object has.
@@ -1122,70 +1134,113 @@ impl Home {
     fn copies(&self) -> BTreeSet<String> {
         self.permissions.5.ids()
     }
+    /// The place of a copy. After a start, it is in the store.
+    async fn place(&self, reactor: &Reactor, id: &str) -> Result<GroupPlace> {
+        let known = self.objects.confirmed().groups.get(id).cloned();
+        match known {
+            Some((place, _)) => Ok(place),
+            None => reactor.group_place(id).await,
+        }
+    }
     /// Take what the home has about these groups, and about those that their
-    /// own permissions name.
+    /// own permissions name. A group that fails does not stop the others.
     async fn follow(&self, groups: Vec<String>) -> Result<()> {
         let reactor = self.reactor.upgrade().context("the server ended")?;
         let began = Instant::now();
         let mut wanted: BTreeSet<_> = groups.into_iter().collect();
-        let mut done = BTreeSet::new();
+        // The groups that have everything, with those that they name.
+        let mut done = BTreeMap::<String, BTreeSet<String>>::new();
+        let (mut failed, mut problem) = (BTreeSet::new(), None);
         while !wanted.is_empty() {
-            let known = {
-                let confirmed = self.objects.confirmed();
-                let place = |id: &String| {
-                    confirmed
-                        .groups
-                        .get(id)
-                        .map_or_else(Default::default, |v| v.0)
-                };
-                wanted.iter().map(|id| (id.clone(), place(id))).collect()
-            };
+            let mut known = BTreeMap::new();
+            for id in &wanted {
+                known.insert(id.clone(), self.place(&reactor, id).await?);
+            }
             let question = Question::Shared {
                 groups: known,
                 credentials: None,
             };
             let mut shared: Shared = self.objects.ask(HOME, &question).await?;
-            for id in std::mem::take(&mut wanted) {
-                let group = shared.groups.remove(&id).with_context(unavailable)?;
-                let mut place = GroupPlace::default();
-                let copied = reactor.is_group_copy(&id).await?;
-                if let Some(Group::Present { page, public }) = group {
-                    place = page.place;
-                    // Hidden before it is there.
-                    if self.permissions.5.set(&id, public) {
-                        self.permissions.moved();
+            let answered = wanted.iter().filter(|id| shared.groups.contains_key(*id));
+            let answered: Vec<_> = answered.cloned().collect();
+            ensure!(!answered.is_empty(), unavailable());
+            for id in answered {
+                let group = shared.groups.remove(&id).flatten();
+                match self.take(&reactor, &id, group).await {
+                    Ok(None) => {}
+                    Ok(Some(named)) => {
+                        wanted.remove(&id);
+                        let new = named.iter().filter(|id| !done.contains_key(*id));
+                        let new = new.filter(|id| !failed.contains(*id));
+                        wanted.extend(self.stale(&new.cloned().collect()));
+                        done.insert(id, named);
                     }
-                    reactor.copy_group(&id, page).await?;
-                    let named = reactor.named_groups(&id).await?;
-                    let new = named.into_iter().filter(|id| !done.contains(id));
-                    wanted.extend(self.stale(&new.collect()));
-                    if place.revision == 0 {
-                        wanted.insert(id.clone());
+                    Err(error) => {
+                        tracing::warn!("the copy of group {id} is not confirmed: {error:#}");
+                        wanted.remove(&id);
+                        failed.insert(id);
+                        problem.get_or_insert(error);
                     }
-                } else if let (Some(Group::Erased(mark)), true) = (&group, copied) {
-                    let marked = reactor.import_marker(&id, mark, BTreeSet::new(), false);
-                    marked.await?;
-                } else {
-                    // The home can have an older store than this object.
-                    ensure!(!copied, unavailable());
                 }
-                let at = (!wanted.contains(&id)).then_some(began);
-                if at.is_some() {
-                    done.insert(id.clone());
-                    wanted.remove(&id);
-                }
-                let mut confirmed = self.objects.confirmed();
-                confirmed.groups.insert(id, (place, at));
             }
+        }
+        // The history of a group depends on those that it names.
+        loop {
+            let depends = |named: &BTreeSet<String>| !named.is_disjoint(&failed);
+            let depends: Vec<_> = done.extract_if(.., |_, named| depends(named)).collect();
+            if depends.is_empty() {
+                break;
+            }
+            failed.extend(depends.into_iter().map(|(id, _)| id));
         }
         // Anybody can name a group that does not exist.
         let copies = self.copies();
         let mut confirmed = self.objects.confirmed();
+        for (id, (_, at)) in &mut confirmed.groups {
+            if done.contains_key(id) {
+                *at = Some(began);
+            }
+        }
         let keep = |id: &String, (_, at): &mut (_, Option<Instant>)| {
             copies.contains(id) || at.is_some_and(fresh)
         };
         confirmed.groups.retain(keep);
-        Ok(())
+        problem.map_or(Ok(()), Err)
+    }
+    /// Bring the copy of one group to this answer. Returns the groups that its
+    /// permissions name, or `None` if the home has more.
+    async fn take(
+        &self,
+        reactor: &Reactor,
+        id: &str,
+        group: Option<Group>,
+    ) -> Result<Option<BTreeSet<String>>> {
+        let copied = reactor.is_group_copy(id).await?;
+        let (mut place, mut named) = (GroupPlace::default(), Some(BTreeSet::new()));
+        match group {
+            Some(Group::Present { page, public }) => {
+                place = page.place.clone();
+                // Hidden before it is there.
+                if self.permissions.5.set(id, public) {
+                    self.permissions.moved();
+                }
+                reactor.copy_group(id, page).await?;
+                named = match place.revision {
+                    0 => None,
+                    _ => Some(reactor.named_groups(id).await?),
+                };
+            }
+            Some(Group::Erased(mark)) if copied => {
+                let marked = reactor.import_marker(id, &mark, BTreeSet::new(), false);
+                marked.await?;
+            }
+            Some(Group::Failed) => return Err(unavailable()),
+            // The home can have an older store than this object.
+            _ => ensure!(!copied, unavailable()),
+        }
+        let mut confirmed = self.objects.confirmed();
+        confirmed.groups.insert(id.to_owned(), (place, None));
+        Ok(named)
     }
 }
 #[async_trait]

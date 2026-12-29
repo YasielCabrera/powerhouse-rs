@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_policy::GROUP_DOCUMENT_TYPE;
 use ph_reactor::{
-    Action, Admission, Builder, Config, Creation, DocumentKey, Ending, Event, Job, JobStatus,
-    MemoryStore, RECORDS_VERSION, Reactor, Restarts, Store, Subject,
+    Action, Admission, Builder, Config, Creation, DocumentKey, Ending, Event, GroupHome,
+    GroupPlace, Job, JobStatus, MemoryStore, RECORDS_VERSION, Reactor, Restarts, Store, Subject,
 };
 use ph_signing::{Identity, User};
 use ph_store::{
@@ -971,5 +971,97 @@ async fn an_earlier_store_is_converted_once() -> Result<()> {
     assert!(stops >= 4, "the conversion had only {stops} commits");
     let names: BTreeSet<_> = image.records.iter().map(|row| &row.namespace).collect();
     assert!(names.iter().any(|name| *name == "reactor.group"));
+    Ok(())
+}
+
+/// The home of the copies in the next test, which takes the pages itself.
+struct Confirms;
+#[async_trait]
+impl GroupHome for Confirms {
+    async fn confirm(&self, _: BTreeSet<String>) -> Result<()> {
+        Ok(())
+    }
+    async fn renew(&self) {}
+    fn is_fresh(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_copy_of_a_group_takes_each_operation_once() -> Result<()> {
+    let mut home = Lab::new()?;
+    let group = home.create(GROUP_DOCUMENT_TYPE, "main").await?;
+    let id = &group.document_id;
+    let late = home.member("ADD_MEMBER", "0xlate")?;
+    for part in 0..6 {
+        let names = (0..100).map(|n| json!({"name":format!("Name {part} {n}")}));
+        let names = names.map(|name| home.stamp(Action::new("SET_GROUP_NAME", name)));
+        let names = names.collect::<Result<_>>()?;
+        home.send(&group, names).await?;
+    }
+    let read = || -> usize {
+        let calls = home.store.take();
+        let log = calls.iter().filter(|call| call.kind == "document");
+        log.map(|call| call.bytes).sum()
+    };
+    home.store.document(id, "main", 0, 10_000).await?;
+    read();
+    home.store.document(id, "main", 0, 10_000).await?;
+    let whole = read();
+
+    let store = MemoryStore::default();
+    let open_copy = || -> Result<Reactor> {
+        let copy = open(Arc::new(store.clone()), &home.owner, &home.calls)?;
+        copy.take_groups_from(Arc::new(Confirms))?;
+        Ok(copy)
+    };
+    // The number of operations that the copy takes until it has everything.
+    let follow = async |copy: &Reactor, mut place: GroupPlace| -> Result<usize> {
+        let mut taken = 0;
+        loop {
+            let page = home.r.group_page(id, place).await?.context("no group")?;
+            place = page.place.clone();
+            taken += page.rows.len();
+            copy.copy_group(id, page).await?;
+            if place.revision != 0 {
+                break;
+            }
+        }
+        let view = |r: &Reactor| r.view(Subject::default()).unrestricted();
+        let (there, here) = (view(&home.r), view(copy));
+        let (there, here) = (there.require(&group).await?, here.require(&group).await?);
+        assert_eq!(there.state, here.state);
+        Ok(taken)
+    };
+    let copy = open_copy()?;
+    read();
+    let all = follow(&copy, GroupPlace::default()).await?;
+    assert!(all > 600);
+    // Three pages, and each one begins where the last one ended.
+    let bytes = read();
+    assert!(bytes < whole * 3 / 2, "{bytes} of {whole}");
+    drop(copy);
+
+    // The next process of the copy asks only for what is new.
+    let copy = open_copy()?;
+    let place = copy.group_place(id).await?;
+    assert_eq!(follow(&copy, place).await?, 0);
+    let bytes = read();
+    assert!(bytes < whole / 100, "{bytes} of {whole}");
+    // It moves 600 others behind it, which the copy has already.
+    home.send(&group, vec![late]).await?;
+    let place = copy.group_place(id).await?;
+    assert_eq!(follow(&copy, place).await?, 1);
+
+    // A home from an earlier backup can have another operation at the place.
+    let mut place = copy.group_place(id).await?;
+    place.operation = Some("another".into());
+    assert_eq!(follow(&copy, place).await?, all + 1);
+    // The place only saves work, so nothing waits for its repair.
+    let mut damaged = Commit::default();
+    damaged.put("reactor.group-place", id, json!("no place"));
+    store.commit(damaged).await?;
+    let place = copy.group_place(id).await?;
+    assert_eq!(follow(&copy, place).await?, all + 1);
     Ok(())
 }
