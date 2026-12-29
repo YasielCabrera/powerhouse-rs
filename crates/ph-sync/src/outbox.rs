@@ -322,15 +322,20 @@ impl SyncManager {
         }
         let visible = ch.visible.clone();
         let since = ch.progress.scanned;
-        if since < head
-            && !self
-                .reactor
-                .edited(looked, since, |id| visible.contains_key(id))
-        {
-            ch.progress.scanned = head;
+        if since >= head {
             return Ok(head);
         }
-        let ids = visible.keys().map(String::as_str).collect::<Vec<_>>();
+        // The look came after the head, so it knows every event up to there.
+        let has = |id: &str| visible.contains_key(id);
+        let edited = self.reactor.edited(looked, since, has);
+        let ids: Vec<&str> = match &edited {
+            Some(ids) if ids.is_empty() => {
+                ch.progress.scanned = head;
+                return Ok(head);
+            }
+            Some(ids) => ids.iter().map(String::as_str).collect(),
+            None => visible.keys().map(String::as_str).collect(),
+        };
         while ch.progress.scanned < head && ch.outbox.len() < self.max_buffered {
             let limit = (self.max_buffered - ch.outbox.len()).min(512);
             let few = self.reactor.filling().step(limit);

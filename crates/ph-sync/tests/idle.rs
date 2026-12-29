@@ -89,6 +89,32 @@ async fn work_in_another_drive_costs_a_poll_no_search() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn an_edit_costs_a_poll_a_look_at_one_document() -> Result<()> {
+    for files in [2, 30] {
+        let store = watched();
+        let (host, server) = node(store.clone())?;
+        let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+        let mut file = drive.clone();
+        for n in 0..files {
+            file = add(&host, &drive, &format!("File {n}")).await?;
+        }
+        let (client, sync) = node(Arc::new(MemoryStore::default()))?;
+        let remote = Remote::drive("laptop", &drive.document_id);
+        let peer = server.peer(Subject::default());
+        sync.sync(&remote, &peer, TIME).await?;
+        for edit in ["one", "two"] {
+            host.apply(&file, goal(edit)).await?;
+            store.take_selected();
+            sync.sync(&remote, &peer, TIME).await?;
+            assert_eq!(store.take_selected(), 1);
+            let copy = client.read().require(&file).await?;
+            assert_eq!(copy.state[GLOBAL]["goal"], edit);
+        }
+    }
+    Ok(())
+}
+
 /// The first process of a server, or one of several, saw other events.
 #[tokio::test]
 async fn a_new_process_finds_what_happened_before_it() -> Result<()> {
