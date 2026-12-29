@@ -8,7 +8,7 @@ use crate::{
 use ph_rt::time::{Duration, Instant};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -29,8 +29,11 @@ struct Inner {
 
 #[derive(Default)]
 struct Cache {
-    entries: BTreeMap<Binding, Arc<Slot>>,
-    oldest: VecDeque<Binding>,
+    /// Each one with the number of its last use.
+    entries: BTreeMap<Binding, (Arc<Slot>, u64)>,
+    /// The bindings by these numbers, so that the first one waits longest.
+    used: BTreeMap<u64, Binding>,
+    uses: u64,
 }
 #[derive(Default)]
 struct Slot {
@@ -235,14 +238,20 @@ impl Authority {
             .entries
             .lock()
             .map_err(|_| IdentityError::Unavailable)?;
-        if let Some(found) = index.entries.get(key) {
-            return Ok(found.clone());
+        let index = &mut *index;
+        index.uses += 1;
+        if let Some((slot, last)) = index.entries.get_mut(key) {
+            if let Some(binding) = index.used.remove(last) {
+                index.used.insert(index.uses, binding);
+            }
+            *last = index.uses;
+            return Ok(slot.clone());
         }
         if index.entries.len() >= self.0.limit {
-            let pos = index
-                .oldest
-                .iter()
-                .position(|k| Arc::strong_count(&index.entries[k]) == 1)
+            let mut used = index.used.iter();
+            let free = used
+                .find(|(_, binding)| Arc::strong_count(&index.entries[*binding].0) == 1)
+                .map(|(last, _)| *last)
                 .ok_or_else(|| {
                     tracing::warn!(
                         limit = self.0.limit,
@@ -250,12 +259,14 @@ impl Authority {
                     );
                     IdentityError::Unavailable
                 })?;
-            let id = index.oldest.remove(pos).ok_or(IdentityError::Unavailable)?;
+            let id = index.used.remove(&free);
+            let id = id.ok_or(IdentityError::Unavailable)?;
             index.entries.remove(&id);
         }
         let slot = Arc::new(Slot::default());
-        index.oldest.push_back(key.clone());
-        index.entries.insert(key.clone(), slot.clone());
+        index.used.insert(index.uses, key.clone());
+        let entry = (slot.clone(), index.uses);
+        index.entries.insert(key.clone(), entry);
         Ok(slot)
     }
     pub async fn authenticate(
@@ -358,7 +369,7 @@ impl Authority {
         let keep = self.0.keep.get();
         self.0.invalidations.fetch_add(1, Ordering::Relaxed);
         let mut affected = 0;
-        for (binding, slot) in &index.entries {
+        for (binding, (slot, _)) in &index.entries {
             if binding.address.eq_ignore_ascii_case(address)
                 && chain_id.is_none_or(|id| id == binding.chain_id)
                 && app.is_none_or(|did| did == binding.app_key)
@@ -417,6 +428,17 @@ mod tests {
         assert!(host.slot(&key("0x4")).is_err());
         drop((used, third));
         assert!(host.slot(&key("0x4")).is_ok());
+        // An answer that is used between many others stays.
+        let kept = host.slot(&key("0x4")).unwrap();
+        kept.version.fetch_add(1, Ordering::Relaxed);
+        drop(kept);
+        for number in 5..100 {
+            host.slot(&key(&format!("0x{number}"))).unwrap();
+            let kept = host.slot(&key("0x4")).unwrap();
+            assert_eq!(kept.version.load(Ordering::Relaxed), 1);
+        }
+        let cache = host.0.entries.lock().unwrap();
+        assert_eq!((cache.entries.len(), cache.used.len()), (2, 2));
     }
 
     #[tokio::test]
