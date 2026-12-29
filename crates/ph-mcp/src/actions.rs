@@ -254,7 +254,7 @@ pub(crate) async fn add(
     let mut actions = vec![];
     let mut results = vec![];
     let (own, given, allowed) = (model.clone(), inputs.clone(), options.clone());
-    let checked = ctx.compute(move || {
+    let checked = ctx.compute_for(ty, move || {
         let inputs = given.iter();
         let checked = inputs.map(|input| validate(&own, input, &allowed));
         Ok(checked.collect::<Vec<_>>())

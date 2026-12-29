@@ -344,8 +344,9 @@ impl Reactor {
         let registry = self.registry();
         let key = key.clone();
         let options = self.config().replay;
+        let document_type = history.document_type().map(str::to_owned);
         let projection = self
-            .compute(move || {
+            .compute_for(document_type.as_deref(), move || {
                 let replay = Replay {
                     registry: &registry,
                     options,
@@ -481,8 +482,9 @@ impl Reactor {
                     groups,
                 };
                 let (base, suffix) = (head.clone(), actions.to_vec());
+                let document_type = Some(head.document.header.document_type.as_str());
                 if let Some(suffix) = self
-                    .compute(move || {
+                    .compute_for(document_type, move || {
                         let replay = Replay {
                             registry: &registry,
                             options,

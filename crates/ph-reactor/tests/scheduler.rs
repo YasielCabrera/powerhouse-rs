@@ -1,11 +1,13 @@
 use crate::{idle, watched::Watched};
 use anyhow::Result;
-use ph_model::{Model, Registry};
+use ph_model::{Engine, Model, ModelBuilder, ModelType, Registry};
 use ph_reactor::{
     Action, Admission, Config, Creation, DocumentKey, Event, JobStatus, Observation, Observer,
     Plan, Reactor,
 };
 use ph_store::{Commit, MemoryStore};
+use ph_wire::Relationship;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     sync::{
@@ -14,6 +16,8 @@ use std::{
     },
     time::Duration,
 };
+
+const OTHER: &str = "lab/other";
 
 fn config() -> Config {
     Config {
@@ -576,16 +580,34 @@ impl Gate {
             model.definition().clone(),
             model.version(),
             move |state, action, ctx| {
-                if action["input"]["goal"] == "wait" {
-                    closed.running.fetch_add(1, SeqCst);
-                    let (open, news) = &*closed.open;
-                    let limit = Duration::from_secs(60);
-                    drop(news.wait_timeout_while(open.lock().unwrap(), limit, |open| !*open));
-                }
+                closed.pass(action["input"]["goal"].as_str().unwrap_or_default());
                 model.reduce(state, action, ctx)
             },
         )?)?;
         Ok((gate, catalog))
+    }
+    fn pass(&self, goal: &str) {
+        if goal == "wait" {
+            self.running.fetch_add(1, SeqCst);
+            let (open, news) = &*self.open;
+            let limit = Duration::from_secs(60);
+            drop(news.wait_timeout_while(open.lock().unwrap(), limit, |open| !*open));
+        }
+    }
+    /// A model of another type whose edits also wait here.
+    fn other_model(&self) -> Result<Model> {
+        #[derive(Default, Serialize, Deserialize, ModelType)]
+        struct Goal {
+            goal: String,
+        }
+        let gate = self.clone();
+        let model = ModelBuilder::new(OTHER, "Other", 1, Goal::default());
+        let model = model.global::<Goal>("goals", "setGoal", move |state, input, _| {
+            gate.pass(&input.goal);
+            *state = input;
+            Ok(())
+        });
+        Ok(model.build()?)
     }
     /// How many of these edits came until now.
     fn running(&self) -> usize {
@@ -595,6 +617,298 @@ impl Gate {
         *self.open.0.lock().unwrap() = true;
         self.open.1.notify_all();
     }
+}
+
+/// An engine that runs one call at a time, as the one of a package does.
+#[tokio::test]
+async fn the_models_of_one_engine_leave_places_for_the_others() -> Result<()> {
+    for queued in [true, false] {
+        let (gate, catalog) = Gate::new()?;
+        let mut catalog = in_one_engine(&catalog)?;
+        catalog.register(ph_examples::drive()?)?;
+        let r = Reactor::builder(catalog).config(config()).build()?;
+        let drive = r.create(ph_examples::DRIVE, Creation::default()).await?;
+        let drive = drive.document().await?.key();
+        let mut keys = vec![];
+        for _ in 0..4 {
+            keys.push(sprint(&r).await?);
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        for key in keys.clone() {
+            let r = r.clone();
+            jobs.spawn(async move {
+                let edits = ["wait", "next"].map(change).to_vec();
+                match queued {
+                    true => r.submit(&key, edits).await?.readable().await?,
+                    false => r.execute(&key, edits).await?,
+                }
+                .ensure_applied()
+            });
+        }
+        // A reader needs the engine too.
+        let (reader, key) = (r.clone(), keys[0].clone());
+        let edits = async {
+            while gate.running() < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let read = tokio::spawn(async move { reader.replay(&key).await.map(drop) });
+            for n in 0..5 {
+                let rename = Action::new("RENAME_DRIVE", json!({"name":n.to_string()}));
+                r.execute(&drive, vec![rename]).await?.ensure_applied()?;
+            }
+            Ok::<_, anyhow::Error>(read)
+        };
+        let edits = tokio::time::timeout(Duration::from_secs(30), edits).await;
+        let at_once = gate.running();
+        gate.open();
+        edits
+            .expect("edits wait for the engine of another package")?
+            .await??;
+        assert_eq!(at_once, 1);
+        while let Some(done) = jobs.join_next().await {
+            done??;
+        }
+        for key in keys {
+            let document = r.local().require(&key).await?;
+            assert_eq!(document.state["global"]["goal"], "next");
+        }
+    }
+    Ok(())
+}
+
+/// The sprint model of this catalog in an engine with one call at a time.
+fn in_one_engine(catalog: &Registry) -> Result<Registry> {
+    let own = catalog.latest(ph_examples::SPRINT).unwrap().clone();
+    let engine = Mutex::new(());
+    let model = Model::new(
+        own.definition().clone(),
+        own.version(),
+        move |state, action, ctx| {
+            let _turn = engine.lock().unwrap();
+            // Long enough that the jobs meet.
+            std::thread::sleep(Duration::from_millis(5));
+            own.reduce(state, action, ctx)
+        },
+    )?;
+    let mut catalog = Registry::new();
+    catalog.register(model.with_engine(Engine::new()))?;
+    Ok(catalog)
+}
+
+/// A late edit reduces before and behind its place, and an edit of two
+/// documents reduces both.
+#[tokio::test]
+async fn jobs_that_reduce_twice_get_places_for_all_of_it() -> Result<()> {
+    for executors in [1, 2, 3] {
+        let mut config = Config {
+            executors,
+            ..config()
+        };
+        config.keyframes.default.interval = Some(8);
+        let mut sprints = Registry::new();
+        sprints.register(ph_examples::sprint()?)?;
+        let catalog = in_one_engine(&sprints)?;
+        let r = Reactor::builder(catalog).config(config).build()?;
+        let now = ph_wire::parse_millis(&ph_wire::timestamp())?;
+        let at = |goal: &str, later: i64| {
+            let mut action = change(goal);
+            action.timestamp_utc_ms = ph_wire::millis_iso(now + later)?;
+            Ok::<_, anyhow::Error>(action)
+        };
+        let mut keys = vec![];
+        for _ in 0..4 {
+            let key = sprint(&r).await?;
+            for n in 0..7 {
+                r.execute(&key, vec![at(&n.to_string(), 1000 + n)?]).await?;
+            }
+            r.execute(&key, vec![at("last", 3_600_000)?]).await?;
+            keys.push(key);
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        for (n, key) in keys.iter().enumerate() {
+            let other = &keys[(n + 1) % keys.len()];
+            let edge = Relationship::new(other, &key.document_id, "child");
+            let both = vec![at("both", 3000)?, edge.action("ADD_RELATIONSHIP")];
+            for edits in [vec![at("late", 2000)?], both] {
+                let (r, key) = (r.clone(), key.clone());
+                jobs.spawn(async move { r.execute(&key, edits).await?.ensure_applied() });
+            }
+        }
+        let ended = async {
+            while let Some(done) = jobs.join_next().await {
+                done??;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+        ended.unwrap_or_else(|_| panic!("the jobs do not end with {executors} executors"))?;
+        for key in keys {
+            let document = r.local().require(&key).await?;
+            assert_eq!(document.state["global"]["goal"], "last");
+            assert_eq!(document.relationships.len(), 1);
+            let replayed = r.replay(&key).await?;
+            assert_eq!(replayed.document.state, document.state);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn large_jobs_of_one_engine_leave_a_place_for_a_large_one() -> Result<()> {
+    let (gate, catalog) = Gate::new()?;
+    let mut catalog = in_one_engine(&catalog)?;
+    catalog.register(ph_examples::drive()?)?;
+    let config = Config {
+        executors: 4,
+        ..config()
+    };
+    let r = Reactor::builder(catalog).config(config).build()?;
+    let drive = r.create(ph_examples::DRIVE, Creation::default()).await?;
+    let drive = drive.document().await?.key();
+    let mut jobs = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let (r, key) = (r.clone(), sprint(&r).await?);
+        jobs.spawn(async move { r.execute(&key, many("wait")).await?.ensure_applied() });
+    }
+    while gate.running() < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The others take all places that they can get.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let names = (0..101).map(|n| Action::new("RENAME_DRIVE", json!({"name":n.to_string()})));
+    let renames = r.execute(&drive, names.collect());
+    let renamed = tokio::time::timeout(Duration::from_secs(20), renames).await;
+    gate.open();
+    renamed
+        .expect("a large job waits for the engine of another package")?
+        .ensure_applied()?;
+    while let Some(done) = jobs.join_next().await {
+        done??;
+    }
+    Ok(())
+}
+
+/// The models of two packages are slow at the same time.
+#[tokio::test]
+async fn all_engines_together_leave_a_place_for_the_other_models() -> Result<()> {
+    let (gate, sprints) = Gate::new()?;
+    let mut catalog = in_one_engine(&sprints)?;
+    catalog.register(gate.other_model()?.with_engine(Engine::new()))?;
+    catalog.register(ph_examples::drive()?)?;
+    let r = Reactor::builder(catalog).config(config()).build()?;
+    let drive = r.create(ph_examples::DRIVE, Creation::default()).await?;
+    let drive = drive.document().await?.key();
+    let mut jobs = tokio::task::JoinSet::new();
+    for kind in [ph_examples::SPRINT, OTHER] {
+        let document = r.create(kind, Creation::default()).await?;
+        let (r, key) = (r.clone(), document.document().await?.key());
+        jobs.spawn(async move {
+            let job = r.execute(&key, vec![change("wait")]).await?;
+            job.ensure_applied()
+        });
+    }
+    while gate.running() < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let rename = Action::new("RENAME_DRIVE", json!({"name":"free"}));
+    let renamed = r.execute(&drive, vec![rename]);
+    let renamed = tokio::time::timeout(Duration::from_secs(20), renamed).await;
+    let at_once = gate.running();
+    gate.open();
+    renamed
+        .expect("an edit waits for the engines of other packages")?
+        .ensure_applied()?;
+    // The only place of the engines.
+    assert_eq!(at_once, 1);
+    while let Some(done) = jobs.join_next().await {
+        done??;
+    }
+    Ok(())
+}
+
+/// A large job of the engine waits for the end of the one of a drive. The small
+/// jobs of the engine go on.
+#[tokio::test]
+async fn a_job_waits_for_the_large_ones_without_a_place_of_its_engine() -> Result<()> {
+    let (engine_gate, sprints) = Gate::new()?;
+    let other_gate = Gate::default();
+    let mut catalog = in_one_engine(&sprints)?;
+    catalog.register(other_gate.other_model()?)?;
+    let r = Reactor::builder(catalog).config(config()).build()?;
+    let other_key = r.create(OTHER, Creation::default()).await?;
+    let other_key = other_key.document().await?.key();
+    let (first, second, third) = (sprint(&r).await?, sprint(&r).await?, sprint(&r).await?);
+    let start = |key: &DocumentKey, actions: Vec<Action>| {
+        let (r, key) = (r.clone(), key.clone());
+        tokio::spawn(async move {
+            // With a queue, a job does not give up its place after some seconds.
+            let job = r.submit(&key, actions).await?.readable().await?;
+            job.ensure_applied()
+        })
+    };
+    let pause = || tokio::time::sleep(Duration::from_millis(200));
+    // A small job has the only place of the engine. A large one waits for it,
+    // and then the large job of the other model begins.
+    let small = start(&first, vec![change("wait")]);
+    while engine_gate.running() < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let large = start(&second, many("large"));
+    pause().await;
+    let other = start(&other_key, many("wait"));
+    pause().await;
+    engine_gate.open();
+    small.await??;
+    pause().await;
+    let edit = start(&third, vec![change("edit")]);
+    let edit = tokio::time::timeout(Duration::from_secs(20), edit).await;
+    other_gate.open();
+    edit.expect("an edit waits for the large job of another model")??;
+    other.await??;
+    large.await??;
+    Ok(())
+}
+
+/// The only place is for everybody, and nobody keeps it while it waits.
+#[tokio::test]
+async fn one_executor_runs_the_models_of_an_engine() -> Result<()> {
+    let model = ph_examples::sprint()?.with_engine(Engine::new());
+    let mut catalog = Registry::new();
+    catalog.register(model)?;
+    let config = Config {
+        executors: 1,
+        ..config()
+    };
+    let r = Reactor::builder(catalog).config(config).build()?;
+    let keys = [sprint(&r).await?, sprint(&r).await?, sprint(&r).await?];
+    let work = async {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (n, key) in keys.into_iter().enumerate() {
+            let (writer, reader, same) = (r.clone(), r.clone(), key.clone());
+            tasks.spawn(async move {
+                for round in 0..4 {
+                    let edits = match (n + round) % 2 {
+                        0 => many("many"),
+                        _ => vec![change("one")],
+                    };
+                    writer.execute(&key, edits).await?.ensure_applied()?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+            tasks.spawn(async move {
+                for _ in 0..8 {
+                    reader.replay(&same).await?;
+                }
+                Ok(())
+            });
+        }
+        while let Some(done) = tasks.join_next().await {
+            done??;
+        }
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), work).await?
 }
 
 /// The first action of a large job here waits until the test opens the gate.

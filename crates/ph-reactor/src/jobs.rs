@@ -329,6 +329,8 @@ pub(crate) enum Turn {
     Later(Duration),
     /// The first job needs answers of its model before it can go on.
     Asks,
+    /// The engine of the first job's model has no place for it now.
+    Crowded,
     /// The first job has many actions, and has to wait for one of the places
     /// for such jobs.
     Large,
@@ -1083,14 +1085,21 @@ impl Reactor {
             };
             match result {
                 Ok(Turn::Idle) => return Ok((count, None)),
-                Ok(Turn::Large | Turn::Asks) if !asks => {
+                Ok(Turn::Large | Turn::Asks | Turn::Crowded) if !asks => {
                     return Ok((count, Some(Duration::ZERO)));
                 }
                 // Other documents use the executor meanwhile.
                 Ok(Turn::Large) => {
                     // A large job can wait for this place.
                     place = None;
+                    answers.leave_engine();
                     large = Some(self.0.scheduler.large.acquire().await?);
+                }
+                Ok(Turn::Crowded) => {
+                    // Jobs that have a place of the engine can wait for these.
+                    place = None;
+                    drop(large.take());
+                    large = answers.wait_for_engine(&self.0.scheduler.large).await?;
                 }
                 Ok(Turn::Later(delay)) => return Ok((count, Some(delay))),
                 Ok(Turn::Done) => {
@@ -1100,6 +1109,7 @@ impl Reactor {
                     conflicts = 0;
                 }
                 Ok(Turn::Asks) => {
+                    answers.leave_engine();
                     if place.is_none() {
                         place = self.0.waiting.now();
                     }
@@ -1272,7 +1282,7 @@ impl Reactor {
         let mut made = Vec::new();
         let followed = self.0.states.followed();
         if let Some(answers) = &self.3 {
-            answers.begin();
+            answers.begin(input.is_large());
         }
         let decided = self.execute_input(input, &mut job, &mut batch, &mut made);
         let decided = match queued {
@@ -1285,6 +1295,9 @@ impl Reactor {
         // Whatever the job did without them does not count.
         if self.3.as_ref().is_some_and(|answers| answers.asks()) {
             return Ok(Turn::Asks);
+        }
+        if self.3.as_ref().is_some_and(|answers| answers.is_crowded()) {
+            return Ok(Turn::Crowded);
         }
         let mut published = None;
         match decided {
@@ -1342,6 +1355,9 @@ impl Reactor {
                 }
                 self.fail_job(&mut job, err);
             }
+        }
+        if let Some(answers) = &self.3 {
+            answers.leave_engine();
         }
         let finished = Finished {
             id: &id,

@@ -234,10 +234,12 @@ fn host_models<E: Engine + 'static>(host: Arc<Host<E>>) -> Result<Vec<Model>> {
         chain: E::CHAINS.then(|| Box::new(move |chain: &Chain| chains.chain(chain)) as _),
     };
     let models = bind_calls(host.models().clone(), Arc::new(calls))?;
+    let engine = ph_model::Engine::new();
     Ok(models
         .into_iter()
         .map(|model| {
             let host = host.clone();
+            let model = model.with_engine(engine.clone());
             model.with_health(move || host.unavailable())
         })
         .collect())

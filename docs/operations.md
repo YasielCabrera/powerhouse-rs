@@ -1939,11 +1939,13 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 
 **Jobs with more than 100 actions use at most half of the executors at once.** Such a job can run for many seconds, and the edits of other documents go on beside it. A server with one executor has no free one, so the edits wait there. The jobs of one document keep their order in all cases. Many small jobs give the other clients more turns than one job with thousands of actions.
 
+**Packages whose models run in Node or QuickJS leave at least one executor for the others.** The engine of such a package has one call at a time, and the other edits of its documents wait for that call. So slow packages do not hold up the documents of the built-in models. This needs at least two executors. With one, all documents wait for each call. With three or more, one slow package also leaves an executor for the other packages. For jobs with more than 100 actions, both need twice as many executors, because such jobs can use only half of them.
+
 `node.modelLimits` bounds the code of model packages. TypeScript runs this code inside the server and has no such limits:
 
 | `node.modelLimits` | Variable | Default | Range | Applies to |
 | --- | --- | --- | --- | --- |
-| `callSeconds` | `PH_MODEL_CALL_SECONDS` | 10 in Node, 2 in QuickJS, 1 in WebAssembly | 1 to 3,600 | One call of a reducer, a validator or an upgrade. WebAssembly counts instructions, and one second stands for 100 million of them |
+| `callSeconds` | `PH_MODEL_CALL_SECONDS` | 10 in Node, 2 in QuickJS, 1 in WebAssembly | 1 to 3,600 | One call of a reducer, a validator or an upgrade. WebAssembly counts instructions, and one second stands for 100 million of them. In QuickJS, [some functions can end later](packages.md#the-time-limit-in-quickjs) |
 | `workerMemoryMb` | `PH_MODEL_WORKER_MEMORY_MB` | 256 in Node, 64 in QuickJS and WebAssembly | 128 to 65,536 | The heap of the model |
 | `maxMessageBytes` | `PH_MODEL_MAX_MESSAGE_BYTES` | 16 MiB in Node, 8 MiB in QuickJS and WebAssembly | 1 MiB to 256 MiB | One message between the server and the model |
 
