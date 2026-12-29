@@ -6,13 +6,14 @@ use crate::{
     refusal::is_short,
     wait,
 };
+use ph_model::Engine;
 use ph_rt::time::Instant;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
@@ -54,6 +55,11 @@ pub(crate) struct Scheduler {
     /// can run for minutes, and the others stay free for the small ones.
     pub large: Semaphore,
     reductions: Arc<Semaphore>,
+    /// The places that the models of all engines can have together. An engine
+    /// has one call at a time, and the others wait.
+    engines: Part,
+    /// The part of one engine, by its number, and whether the engine still is.
+    parts: Mutex<BTreeMap<usize, (Weak<usize>, Part)>>,
     projection: Arc<Semaphore>,
     pending: Mutex<BTreeMap<DocumentKey, bool>>,
     /// The numbers of the executors that work now.
@@ -101,13 +107,51 @@ pub(crate) fn default_limit() -> usize {
     }
 }
 
+/// Some of the places for reductions.
+#[derive(Clone)]
+struct Part {
+    places: Arc<Semaphore>,
+    /// A large job needs one of these too.
+    large: Arc<Semaphore>,
+}
+impl Part {
+    /// All places except for these, but at least one.
+    fn of(limit: usize, others: usize) -> Self {
+        let part = |all: usize| Arc::new(Semaphore::new(all.saturating_sub(others).max(1)));
+        Self {
+            places: part(limit),
+            large: part(large_places(limit)),
+        }
+    }
+}
+/// What a reduction of an engine needs, in the order in which everybody waits
+/// for it. A large job waits for its place among the large ones of all models
+/// before `One`. So nobody waits for that with a place that small jobs need.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Step {
+    LargeOfOne(usize),
+    LargeOfAll,
+    One(usize),
+    All,
+}
+impl Step {
+    pub fn is_large(self) -> bool {
+        matches!(self, Self::LargeOfOne(_) | Self::LargeOfAll)
+    }
+}
+fn large_places(limit: usize) -> usize {
+    (limit / 2).max(1)
+}
+
 impl Scheduler {
     pub fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
             permits: Semaphore::new(limit),
-            large: Semaphore::new((limit / 2).max(1)),
+            large: Semaphore::new(large_places(limit)),
             reductions: Arc::new(Semaphore::new(limit)),
+            engines: Part::of(limit, 1),
+            parts: Mutex::default(),
             pending: Mutex::default(),
             busy: Mutex::default(),
             running: Mutex::default(),
@@ -131,6 +175,25 @@ impl Scheduler {
     /// A place among the reductions.
     pub async fn reduction(&self) -> Result<OwnedSemaphorePermit, AcquireError> {
         self.reductions.clone().acquire_owned().await
+    }
+    /// Where a reduction of this engine needs a place. One place stays free for
+    /// the models without an engine, and one more for the other engines, if
+    /// there are enough.
+    pub fn steps(&self, engine: &Engine, large: bool) -> BTreeMap<Step, Arc<Semaphore>> {
+        let number = engine.number();
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        if !parts.contains_key(&number) {
+            parts.retain(|_, (engine, _)| engine.strong_count() > 0);
+        }
+        let part = || (engine.life(), Part::of(self.limit, 2));
+        let own = parts.entry(number).or_insert_with(part).1.clone();
+        let all = self.engines.clone();
+        let mut steps = BTreeMap::from([(Step::One(number), own.places), (Step::All, all.places)]);
+        if large {
+            steps.insert(Step::LargeOfOne(number), own.large);
+            steps.insert(Step::LargeOfAll, all.large);
+        }
+        steps
     }
     /// The job runs until the result is dropped.
     pub fn run(&self, id: &str) -> Running<'_> {
@@ -479,5 +542,31 @@ impl Reactor {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_engine_that_ended_has_no_part() {
+        let scheduler = Scheduler::new(8);
+        let count = || scheduler.parts.lock().unwrap().len();
+        let first = Engine::new();
+        let steps = scheduler.steps(&first, true);
+        let free: Vec<_> = steps
+            .values()
+            .map(|part| part.available_permits())
+            .collect();
+        // First the large jobs, of this engine and of all, and then every job.
+        assert_eq!(free, [2, 3, 6, 7]);
+        let second = Engine::new();
+        scheduler.steps(&second, false);
+        scheduler.steps(&first.clone(), false);
+        assert_eq!(count(), 2);
+        drop((first, second));
+        scheduler.steps(&Engine::new(), false);
+        assert_eq!(count(), 1);
     }
 }

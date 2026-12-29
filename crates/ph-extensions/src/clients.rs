@@ -325,7 +325,7 @@ async fn perform(ctx: &RequestContext, op: &Value, args: &Value, write: bool) ->
             payload["index"] = json!(0);
             let payload = serde_json::to_vec(&payload)?;
             let model = model.clone();
-            ctx.compute(move || {
+            ctx.compute_for(id, move || {
                 Ok(serde_json::from_slice(&ph_sdk::model::wasm::exchange(
                     Ok(std::slice::from_ref(&model)),
                     &payload,

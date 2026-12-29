@@ -35,7 +35,10 @@ pub use types::fill_default;
 pub use types::{ModelType, Record, TypeSet, Usage, compact_type};
 
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicUsize, Ordering},
+};
 use thiserror::Error;
 
 /// An error that a reducer gives on purpose. The operation stays in the
@@ -151,6 +154,28 @@ pub struct Edit {
     pub dispatches: Vec<Value>,
 }
 
+/// The name of an engine with one call at a time. Its copies are the same one.
+#[derive(Clone, Debug)]
+pub struct Engine(Arc<usize>);
+impl Engine {
+    /// Another engine than all before.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        Self(Arc::new(NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    /// No other engine of this process had this number.
+    pub fn number(&self) -> usize {
+        *self.0
+    }
+
+    /// This has no owner any more when the host and all of its models ended.
+    pub fn life(&self) -> Weak<usize> {
+        Arc::downgrade(&self.0)
+    }
+}
+
 type InputValidator = dyn Fn(&Value, &Value) -> Result<()> + Send + Sync;
 type StateValidator = dyn Fn(&str, &Value) -> Result<()> + Send + Sync;
 type Reducer = dyn Fn(&Value, &Value, &Value) -> Result<Transition> + Send + Sync;
@@ -173,6 +198,7 @@ pub struct Model {
     state_validator: Option<Arc<StateValidator>>,
     checks_replay: bool,
     health: Option<Arc<Health>>,
+    engine: Option<Engine>,
     pub(crate) upgrade: Option<(u32, Arc<Migration>)>,
 }
 
@@ -206,6 +232,7 @@ impl Model {
             state_validator: None,
             checks_replay: true,
             health: None,
+            engine: None,
             upgrade: None,
         };
         for scope in ["global", "local"] {
@@ -297,6 +324,18 @@ impl Model {
         }
         self.check_result(scope, state)?;
         Ok(edit.dispatches)
+    }
+
+    /// Say that one engine runs this model, and has one call at a time. Models
+    /// with the same engine wait for each other.
+    pub fn with_engine(mut self, engine: Engine) -> Self {
+        self.engine = Some(engine);
+        self
+    }
+
+    /// The only engine that runs this model.
+    pub fn engine(&self) -> Option<&Engine> {
+        self.engine.as_ref()
     }
 
     /// Report why the model's host cannot run it now, or `None` when it can.

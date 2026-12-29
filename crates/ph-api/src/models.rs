@@ -221,7 +221,7 @@ impl ModelGraph {
             }
         }
         let model = self.model.clone();
-        ctx.compute(move || {
+        ctx.compute_for(self.model.id(), move || {
             for scope in ["global", "local"] {
                 model.validate(scope, &state[scope])?;
             }

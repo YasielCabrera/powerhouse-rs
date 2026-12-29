@@ -383,7 +383,8 @@ impl Reactor {
             auth_conditions: false,
             ..self.config().replay
         };
-        self.compute(move || {
+        let document_type = history.document_type().map(str::to_owned);
+        self.compute_for(document_type.as_deref(), move || {
             let replay = Replay {
                 registry: &registry,
                 options,
@@ -405,7 +406,9 @@ impl Reactor {
         let history = History::from_rows(rows);
         let (key, registry, options) = (key.clone(), self.registry(), self.config().replay);
         let earlier = self.with_earlier_groups().registry();
-        self.compute(move || {
+        let document_type = history.as_ref().ok().and_then(History::document_type);
+        let document_type = document_type.map(str::to_owned);
+        self.compute_for(document_type.as_deref(), move || {
             let replay = Replay {
                 registry: &registry,
                 options,

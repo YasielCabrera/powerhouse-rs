@@ -160,6 +160,11 @@ impl History {
             .unwrap_or_default()
     }
 
+    /// The type that the first action gives to the document.
+    pub fn document_type(&self) -> Option<&str> {
+        self.stream("document").first()?.action.input["model"].as_str()
+    }
+
     pub fn effective(&self) -> Vec<&Operation> {
         let mut rows: Vec<_> = self
             .streams

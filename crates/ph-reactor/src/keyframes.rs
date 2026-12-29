@@ -383,7 +383,8 @@ impl Reactor {
         let (registry, actions) = (self.registry(), actions.to_vec());
         let options = self.config().replay;
         let max_rewind = self.config().max_rewind;
-        let late = self.compute(move || {
+        let document_type = from.document.header.document_type.clone();
+        let late = self.compute_for(Some(&document_type), move || {
             let replay = Replay {
                 registry: &registry,
                 options,

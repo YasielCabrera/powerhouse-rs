@@ -159,6 +159,15 @@ impl RequestContext {
     ) -> Result<T> {
         self.host.reactor.compute(work).await
     }
+    /// The same with the model of this type of document.
+    pub async fn compute_for<T: Send + 'static>(
+        &self,
+        document_type: &str,
+        work: impl Fn() -> Result<T> + Send + Sync + 'static,
+    ) -> Result<T> {
+        let reactor = &self.host.reactor;
+        reactor.compute_for(Some(document_type), work).await
+    }
     async fn one(
         &self,
         key: &DocumentKey,
