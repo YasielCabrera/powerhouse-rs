@@ -113,6 +113,13 @@ pub trait Processor: Send + Sync + 'static {
     async fn prepare(&self) -> Result<()> {
         Ok(())
     }
+    /// Whether an earlier delivery did everything for this event, or a later
+    /// one certainly will. Then it needs no call and no commit of its own.
+    /// Without this, a document that changes all the time costs one commit for
+    /// each edit. A replay must still correct everything.
+    async fn has(&self, _delivery: &Delivery) -> Result<bool> {
+        Ok(false)
+    }
     /// Append derived rows to this batch to commit them atomically with the
     /// fenced cursor. Host code must not commit this batch directly.
     async fn process(
@@ -726,6 +733,9 @@ impl Runner {
                 event: Some(event),
                 correction,
             };
+            if self.processor.has(&d).await? {
+                continue;
+            }
             self.claim(lease, revision).await?;
             let batch = self.dispatch(&d, &mut cp, measurement).await?;
             self.persist(lease, &mut revision, &cp, batch).await?;

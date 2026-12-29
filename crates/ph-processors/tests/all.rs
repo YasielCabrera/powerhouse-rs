@@ -7,6 +7,7 @@ mod idle;
 mod independent;
 mod leases;
 mod moves;
+mod projection;
 mod revisions;
 mod upgrade;
 #[path = "../../ph-store/tests/common/watched.rs"]
