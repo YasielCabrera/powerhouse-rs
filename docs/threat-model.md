@@ -95,7 +95,7 @@ A peer is another server or client that sends operations.
 | Read a document that the filter leaves out | The server applies the permissions of the caller to each page |
 | Erase a document at your server | Only a purge from a key in `authorization.purgeAuthorities`. The list is empty |
 | Erase a document in the browser or the desktop app of a person | A server that the person connects to can do it for the documents that are or were in the drive that it shares. The app does not ask. `ph-rs sync` with the settings of a server takes only the keys in `authorization.purgeAuthorities` |
-| Send very much at once | `server.limits.maxPushOperations`, and `node.limits` for each job. At most 10,000 documents of a channel can [wait for a repair](operations.md#repair-one-document-of-a-channel) |
+| Send very much at once | `server.limits.maxPushOperations`, and `node.limits` for each job. With 10,000 documents that [wait for a repair](operations.md#repair-one-document-of-a-channel), a channel takes no more |
 | Make the server load code | No name or address in a document or an operation loads a package |
 
 Not protected:

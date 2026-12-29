@@ -51,12 +51,13 @@ const PART_BYTES: usize = 256 * 1024;
 /// more if very many wait.
 const GROUP: usize = 8;
 
-/// The most waiting documents of a channel that a client opened here. Its record
-/// names all of them. The channel applies nothing after a part that adds more,
-/// and refuses each push, until there is room.
+/// With so many waiting documents, a channel that a client opened here has no
+/// room for more. Its record names all of them. The channel then applies no part
+/// that adds one, and refuses each push.
 pub(crate) const MAX_WAITING: usize = 10_000;
-/// How long a channel without room waits before it tries again.
-const CROWDED: Duration = Duration::from_secs(60);
+/// How long a channel without room waits before it tries again. Each attempt
+/// begins the whole part again, so the pause doubles up to the second time.
+const CROWDED: (Duration, Duration) = (Duration::from_secs(60), Duration::from_secs(3600));
 /// The changes of waiting rows are saved when they have so many bytes or records.
 const SAVED: (usize, usize) = (1024 * 1024, 1024);
 
@@ -111,12 +112,18 @@ impl std::fmt::Display for NoRoom {
     }
 }
 
-/// The channels of this process whose next part had no room, and when each of
-/// them found that out.
+/// A channel whose next part had no room.
+struct Crowd {
+    since: Instant,
+    pause: Duration,
+    /// The number of its waiting documents at that time.
+    waiting: usize,
+}
+/// These channels of this process.
 #[derive(Clone, Default)]
-pub(crate) struct Crowds(Arc<Mutex<BTreeMap<String, Instant>>>);
+pub(crate) struct Crowds(Arc<Mutex<BTreeMap<String, Crowd>>>);
 impl Crowds {
-    fn channels(&self) -> MutexGuard<'_, BTreeMap<String, Instant>> {
+    fn channels(&self) -> MutexGuard<'_, BTreeMap<String, Crowd>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub fn refuse(&self, ch: &Channel) -> anyhow::Error {
@@ -127,8 +134,22 @@ impl Crowds {
             waiting,
             "too many received documents wait for a repair, so the channel takes no more operations"
         );
-        self.channels().insert(ch.storage_key(), Instant::now());
+        self.note(ch.storage_key(), waiting);
         Self::refusal().context(NoRoom)
+    }
+    fn note(&self, key: String, waiting: usize) {
+        let mut channels = self.channels();
+        let last = channels.get(&key).filter(|last| waiting >= last.waiting);
+        let pause = last.map_or(CROWDED.0, |last| (last.pause * 2).min(CROWDED.1));
+        let since = Instant::now();
+        channels.insert(
+            key,
+            Crowd {
+                since,
+                pause,
+                waiting,
+            },
+        );
     }
     pub fn refusal() -> anyhow::Error {
         Fault::SERVER_BUSY
@@ -142,10 +163,13 @@ impl Crowds {
     pub fn has(&self, key: &str) -> bool {
         self.channels().contains_key(key)
     }
-    /// Whether it is too early for the next attempt.
-    pub fn rests(&self, key: &str) -> bool {
+    /// Whether it is too early for the next attempt of a channel with so many
+    /// waiting documents.
+    pub fn rests(&self, key: &str, waiting: usize) -> bool {
         let channels = self.channels();
-        channels.get(key).is_some_and(|at| at.elapsed() < CROWDED)
+        channels
+            .get(key)
+            .is_some_and(|last| waiting >= last.waiting && last.since.elapsed() < last.pause)
     }
     pub fn forget(&self, key: &str) {
         self.channels().remove(key);
@@ -494,14 +518,16 @@ impl Channel {
 }
 
 impl SyncManager {
-    /// Whether the channel has no room for so many more waiting documents. The
+    /// Whether the channel has no room for these more waiting documents. The
+    /// last part before the limit can go over it, so any room is of use. The
     /// owner of this host chose the servers that it follows, so only the
     /// channels of clients have a limit.
     pub(crate) fn is_crowded(&self, ch: &Channel, more: usize) -> bool {
-        more > 0 && ch.role == Role::Serve && ch.quarantined.len() + more > self.max_waiting
+        more > 0 && ch.role == Role::Serve && ch.quarantined.len() >= self.max_waiting
     }
     /// The next waiting parts of a document, as they are after the save of
-    /// `unsaved`. A changed one has no revision.
+    /// `unsaved`. No caller adds a part and reads the same document again before
+    /// that save, and this would not find the new part.
     async fn parts(
         &self,
         ch: &Channel,
@@ -516,6 +542,10 @@ impl SyncManager {
             // A part is at most one internal page.
             let found = store.scan(QUARANTINE, &prefix, after.as_deref(), 8).await?;
             let Some(last) = found.last() else {
+                let mut changed = unsaved.parts.keys();
+                debug_assert!(!changed.any(|key| {
+                    key.starts_with(&prefix) && after.as_ref().is_none_or(|after| key > after)
+                }));
                 return Ok(vec![]);
             };
             after = Some(last.key.clone());
@@ -759,19 +789,22 @@ impl SyncManager {
     pub(crate) async fn retry_documents(&self, ch: &mut Channel) -> Result<usize> {
         ch.forget_attempts();
         self.prepare_retry(ch)?;
-        let mut unsaved = Unsaved::default();
-        let work = async {
-            let mut count = 0;
-            for id in ch.retried() {
-                let receipt = &mut Default::default();
-                let done = self.release(ch, &id, None, receipt, &mut unsaved).await?;
-                count += usize::from(done);
-            }
-            Ok(count)
-        };
-        let done = work.await;
-        unsaved.note();
-        self.save_all(ch, unsaved, done).await
+        self.save(ch, Commit::default()).await?;
+        let mut count = 0;
+        for ids in ch.retried().chunks(ch.group(GROUP)) {
+            let mut unsaved = Unsaved::default();
+            let work = async {
+                for id in ids {
+                    let receipt = &mut Default::default();
+                    let done = self.release(ch, id, None, receipt, &mut unsaved).await?;
+                    count += usize::from(done);
+                }
+                Ok(())
+            };
+            let done = work.await;
+            self.save_all(ch, unsaved, done).await?;
+        }
+        Ok(count)
     }
     /// The same at a start, for the next group of documents after `last`, or
     /// until it is `stopped`. Returns how many were applied, and whether there
@@ -1033,9 +1066,10 @@ impl Channel {
     }
     /// How many documents belong to one save of the channel, and at least so
     /// many. The record of the channel grows with the waiting documents, so all
-    /// saves together have only some times its size.
+    /// saves together have only some times its size. A failed save repeats its
+    /// group, so a group has an end too.
     pub(crate) fn group(&self, least: usize) -> usize {
-        least.max(self.quarantined.len() / 32)
+        least.max((self.quarantined.len() / 32).min(512))
     }
     /// The waiting documents without an open question about a signer.
     fn retried(&self) -> Vec<String> {
@@ -1240,5 +1274,28 @@ mod tests {
             assert!(!retries(&letter));
             assert!(cause(&letter) == Some(Cause::Refused));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channel_without_room_tries_less_and_less_often() {
+        let (crowds, key) = (super::Crowds::default(), "serve:a".to_owned());
+        let minute = std::time::Duration::from_secs(60);
+        let mut pauses = vec![];
+        for _ in 0..8 {
+            crowds.note(key.clone(), 5);
+            let mut pause = 0;
+            while crowds.rests(&key, 5) {
+                // One document less can make room.
+                assert!(!crowds.rests(&key, 4));
+                tokio::time::advance(minute).await;
+                pause += 1;
+            }
+            assert!(crowds.has(&key));
+            pauses.push(pause);
+        }
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 32, 60, 60]);
+        crowds.note(key.clone(), 4);
+        tokio::time::advance(minute).await;
+        assert!(!crowds.rests(&key, 4));
     }
 }

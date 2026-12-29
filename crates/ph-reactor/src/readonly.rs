@@ -136,7 +136,7 @@ impl Reactor {
     }
     /// The documents of these that this host knows nothing of. Only a creation
     /// can be the next write of such a document. One whose creation still runs is
-    /// known.
+    /// known, and one with a damaged record too, so that its job reports it.
     pub async fn unknown(&self, keys: Vec<DocumentKey>) -> Result<BTreeSet<DocumentKey>> {
         let slots: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();
         let slots: Vec<_> = slots.iter().map(String::as_str).collect();
@@ -160,7 +160,7 @@ impl Reactor {
         }
         let queue = self.store().get(QUEUE, &key.storage_key()).await?;
         Ok(queue.value.is_none()
-            && self.head(key).await?.1.is_none()
+            && self.latest(HEAD, &key.storage_key()).await?.value.is_none()
             && !self.store().is_purged(&key.document_id).await?)
     }
     /// The model that this host lacks for these actions on a document.

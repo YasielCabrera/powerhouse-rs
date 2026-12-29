@@ -503,14 +503,15 @@ impl SyncManager {
         all: &mut Recovered,
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> Result<()> {
-        let mut last = None;
+        let (mut last, mut tries) = (None, 0);
         while !stopped() {
-            let _guard = self.lock(key).await;
+            let guard = self.lock(key).await;
             // Somebody can have removed it since the list was read.
             let Some(mut state) = self.maybe(role, id).await?.1 else {
                 break;
             };
             self.timers.note(&state);
+            let before = last.clone();
             let group = async {
                 if last.is_none() {
                     all.count += usize::from(self.settle(&mut state, false).await?);
@@ -527,8 +528,15 @@ impl SyncManager {
             match group.await {
                 Ok(true) => {}
                 Ok(false) => break,
-                // Another server works at this channel.
-                Err(error) if self.lost_race(&error) => break,
+                // Another server works at this channel. The store has nothing of
+                // the last group.
+                Err(error) if self.lost_race(&error) => {
+                    drop(guard);
+                    if !self.raced(&error, &mut tries).await {
+                        break;
+                    }
+                    last = before;
+                }
                 Err(error) if ph_reactor::is_outage(&error) => return Err(error),
                 Err(error) => {
                     all.busy |= quarantine::temporary(&error);
