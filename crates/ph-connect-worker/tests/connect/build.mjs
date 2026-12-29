@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { legacyDatabase } from "../../js/package.mjs";
+import { copyPglite } from "../../js/pglite-buffers.mjs";
 const checkout = process.env.PH_TS_SOURCE;
 if (!checkout)
   throw Error(
@@ -27,8 +28,7 @@ for (const model of [
     join(out, model),
   );
 }
-for (const name of ["pglite.wasm", "pglite.data"])
-  copyFileSync(join(base, "@electric-sql/pglite/dist", name), join(out, name));
+copyPglite(out);
 // The worker still opens a store of PostgreSQL 16, which older releases wrote.
 for (const name of ["postgres.wasm", "postgres.data"])
   copyFileSync(join(base, "pglite-legacy-02/dist", name), join(out, name));

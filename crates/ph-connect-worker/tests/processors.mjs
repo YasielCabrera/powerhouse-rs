@@ -104,6 +104,11 @@ try {
     ),
     /ReservedMethod/,
   );
+  // The database of the processors is a second PGlite from the same file.
+  const settings = await page.evaluate(() =>
+    session.query("SELECT current_setting('shared_buffers') AS buffers"),
+  );
+  assert.deepEqual(settings, [{ buffers: "16MB" }]);
   const { id, drive } = await page.evaluate(async () => {
     const drive = (
       await (

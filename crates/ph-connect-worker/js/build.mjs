@@ -1,6 +1,7 @@
 import { build } from "esbuild";
 import { copyFileSync, mkdirSync } from "node:fs";
 import { bindings } from "./bindgen.mjs";
+import { copyPglite } from "./pglite-buffers.mjs";
 import { execFileSync } from "node:child_process";
 import { resolve, join } from "node:path";
 
@@ -53,12 +54,7 @@ if (!runtimeOnly)
     join(target, "wasm32-unknown-unknown/release/examples/board_model.wasm"),
     join(out, "board.wasm"),
   );
-for (const name of ["pglite.data", "pglite.wasm"]) {
-  copyFileSync(
-    "node_modules/@electric-sql/pglite/dist/" + name,
-    join(out, name),
-  );
-}
+copyPglite(out);
 if (!runtimeOnly)
   await build({
     entryPoints: [
