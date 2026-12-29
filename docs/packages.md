@@ -781,4 +781,12 @@ A model in QuickJS has what a reducer needs, and nothing of the server:
 
 Such a model can still run in the [Node host](../crates/ph-model-js/README.md) of a server.
 
+### The time limit in QuickJS
+
+A call that reaches [`callSeconds`](operations.md#job-and-model-limits) ends, and the job fails. The engine looks at the clock after 10,000 calls or loops, after about 0.5 MB of new memory, and in each function that reads a long text or list. In a list with more empty places than fit into the memory, each place counts as a call. `includes`, `indexOf`, `lastIndexOf`, `split`, `replace`, `replaceAll` and `normalize` need a time that grows with the length of the texts, and not with the length of the text times the one of the pattern. With a very long pattern, a search needs memory for copies of its size, and three times as much if the texts have characters outside of Latin-1.
+
+Check the length of an input before you give it to any other function, such as `JSON.parse`, `BigInt` or a regular expression. A reducer that does this gives the same result on each computer.
+
+In a Worker, the engine [counts its work](worker.md#limits-of-a-model) inside of all these functions.
+
 A bundle contains a part of this SDK, so build it again after an update. A process boundary, a content digest and a declaration each serve a different purpose. None makes unknown npm code safe to execute.
