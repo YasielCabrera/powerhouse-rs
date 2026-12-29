@@ -158,6 +158,8 @@ pub struct SyncManager {
     /// Present if somebody calls `apply_step`.
     waiting: Option<intake::Waiting>,
     timers: unchecked::Timers,
+    max_waiting: usize,
+    crowds: quarantine::Crowds,
 }
 /// A 50 MiB request, the default limit of a server, holds fewer operations.
 pub const MAX_PUSH_OPERATIONS: usize = 100_000;
@@ -209,11 +211,18 @@ impl SyncManager {
             max_request: None,
             waiting: None,
             timers: Default::default(),
+            max_waiting: quarantine::MAX_WAITING,
+            crowds: Default::default(),
         }
     }
     /// The most operations that one received page can hold.
     pub fn with_max_push(mut self, operations: usize) -> Self {
         self.max_push = operations;
+        self
+    }
+    /// How many documents of one client can wait here for a repair.
+    pub fn with_max_waiting(mut self, documents: usize) -> Self {
+        self.max_waiting = documents;
         self
     }
     /// The largest request that reaches this server. If an ordinary push would
@@ -506,15 +515,18 @@ impl SyncManager {
                 if last.is_none() {
                     all.count += usize::from(self.settle(&mut state, false).await?);
                 }
-                self.retry_at_start(&mut state, &mut last, stopped).await
+                let (applied, more) = self.retry_at_start(&mut state, &mut last, stopped).await?;
+                all.count += applied;
+                // The retry can have made room for a stored page.
+                if !more && self.crowds.has(key) && !stopped() {
+                    self.crowds.forget(key);
+                    all.count += usize::from(self.settle(&mut state, false).await?);
+                }
+                Ok(more)
             };
             match group.await {
-                Ok((applied, more)) => {
-                    all.count += applied;
-                    if !more {
-                        break;
-                    }
-                }
+                Ok(true) => {}
+                Ok(false) => break,
                 // Another server works at this channel.
                 Err(error) if self.lost_race(&error) => break,
                 Err(error) if ph_reactor::is_outage(&error) => return Err(error),

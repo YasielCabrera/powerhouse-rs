@@ -23,5 +23,6 @@ mod status;
 mod together;
 mod unconfirmed;
 mod upgrades;
+mod waiting;
 #[path = "../../ph-store/tests/common/watched.rs"]
 mod watched;

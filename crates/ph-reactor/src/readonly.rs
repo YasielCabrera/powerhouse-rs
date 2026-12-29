@@ -5,6 +5,7 @@ use crate::{
     HEAD, HELD, INPUT, MAX_TRIES, QUEUE, Reactor,
     admission::Input,
     execution::Head,
+    index::ACCESS,
     jobs::{Queue, is_own_time},
     over_limit,
     recovery::AT_START,
@@ -132,6 +133,35 @@ impl Reactor {
     /// Whether these actions on a document wait for a model that is missing.
     pub async fn needs_model(&self, key: &DocumentKey, actions: &[&Action]) -> Result<bool> {
         Ok(self.missing_model(key, actions).await?.is_some())
+    }
+    /// The documents of these that this host knows nothing of. Only a creation
+    /// can be the next write of such a document. One whose creation still runs is
+    /// known.
+    pub async fn unknown(&self, keys: Vec<DocumentKey>) -> Result<BTreeSet<DocumentKey>> {
+        let slots: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();
+        let slots: Vec<_> = slots.iter().map(String::as_str).collect();
+        let mut known = BTreeSet::new();
+        // These records are small. A head has the state of its document.
+        for slots in slots.chunks(512) {
+            let found = self.store().lookup(ACCESS, slots).await?;
+            known.extend(found.into_iter().map(|entry| entry.key));
+        }
+        let mut unknown = BTreeSet::new();
+        for key in keys {
+            if !known.contains(&key.storage_key()) && self.is_unknown(&key).await? {
+                unknown.insert(key);
+            }
+        }
+        Ok(unknown)
+    }
+    async fn is_unknown(&self, key: &DocumentKey) -> Result<bool> {
+        if self.0.scheduler.follows(key) {
+            return Ok(false);
+        }
+        let queue = self.store().get(QUEUE, &key.storage_key()).await?;
+        Ok(queue.value.is_none()
+            && self.head(key).await?.1.is_none()
+            && !self.store().is_purged(&key.document_id).await?)
     }
     /// The model that this host lacks for these actions on a document.
     async fn missing_model(

@@ -4,7 +4,7 @@
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Result, Value};
 
-pub(crate) fn pack(rows: &impl Serialize) -> Result<Value> {
+pub(crate) fn pack(rows: &(impl Serialize + ?Sized)) -> Result<Value> {
     let value = serde_json::to_value(rows)?;
     Ok(match ph_store::fits(&value, 0) {
         true => value,
