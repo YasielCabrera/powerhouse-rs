@@ -261,6 +261,8 @@ impl From<&Document> for Item {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub account: crate::account::Account,
+    /// Each account has its own documents on this computer.
+    pub separate: bool,
     pub sharing: Option<crate::sharing::Access>,
     pub prefs: Preferences,
     /// All documents by name. A snapshot shares its lists with the one
@@ -549,6 +551,7 @@ impl Workspace {
         let holds = self.sync.states().await?.iter().map(|c| c.held()).sum();
         Ok(Snapshot {
             account: Account::from_runtime(&self.runtime).with(prefs.person.as_ref()),
+            separate: self.accounts,
             sharing,
             prefs,
             selected,
@@ -705,6 +708,7 @@ impl Workspace {
                     // The other people of a drive on a server keep it.
                     self.delete_drive(&key).await?;
                     prefs = self.prefs.clone();
+                    self.leave_deleted(&mut prefs).await?;
                 } else {
                     c.delete(&key, Propagation::Orphan).await?;
                 }
@@ -790,6 +794,7 @@ impl Workspace {
                     prefs.folder = None;
                     prefs.selected = None;
                 }
+                self.leave_deleted(&mut prefs).await?;
             }
             Command::Disconnect(id) => {
                 self.sync.remove(ph_sync::Role::Request, &id).await?;
@@ -881,6 +886,16 @@ impl Workspace {
             };
             Ok(doc.key())
         })
+    }
+    /// Close the document that the person deleted together with its drive. They
+    /// need no message about it.
+    async fn leave_deleted(&self, prefs: &mut Preferences) -> Result<()> {
+        if let Some(key) = &prefs.selected
+            && self.is_gone(key).await?
+        {
+            prefs.selected = None;
+        }
+        Ok(())
     }
     fn delete_drive<'a>(&'a mut self, drive: &'a DocumentKey) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
@@ -1104,7 +1119,7 @@ impl Workspace {
         self.prefs.selected.clone_from(&snapshot.prefs.selected);
     }
     /// Why the snapshot has no page for what the person looked at, in the words
-    /// of `deleted-selection.ts` in Connect. None if everything is there.
+    /// of `deleted-selection.ts` in Connect. None if nobody deleted it.
     pub(crate) async fn gone(&self, snapshot: &Snapshot) -> Result<Option<String>> {
         let left = |own: &Option<DocumentKey>, next: &Option<DocumentKey>| {
             own.clone().filter(|_| next.is_none())
@@ -1113,12 +1128,15 @@ impl Workspace {
         let document = left(&self.prefs.selected, &snapshot.prefs.selected);
         let viewed = drive.map(|key| (key, "drive you were viewing"));
         let edited = document.map(|key| (key, "document you were editing"));
-        let Some((key, what)) = viewed.or(edited) else {
-            return Ok(None);
-        };
-        let erased = self.runtime.store().is_purged(&key.document_id).await?;
-        let how = if erased { "erased" } else { "deleted" };
-        Ok(Some(format!("The {what} has been {how}")))
+        for (key, what) in viewed.into_iter().chain(edited) {
+            // The owner can take away the access to a drive that is still there.
+            if self.is_gone(&key).await? {
+                let erased = self.runtime.store().is_purged(&key.document_id).await?;
+                let how = if erased { "erased" } else { "deleted" };
+                return Ok(Some(format!("The {what} has been {how}")));
+            }
+        }
+        Ok(None)
     }
     /// End within two seconds. A write that takes longer, for example of a large
     /// import, runs at the next start.

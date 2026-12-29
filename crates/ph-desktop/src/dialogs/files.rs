@@ -79,7 +79,7 @@ impl OpenFiles {
                 break;
             }
         }
-        let drives = &around.data.drives;
+        let drives = around.drives;
         let there = |key: &DocumentKey| drives.iter().any(|item| item.key == *key);
         if !self.drive.as_ref().is_some_and(there) {
             self.drive = drives.first().map(|item| item.key.clone());
@@ -242,7 +242,7 @@ impl Card for OpenFiles {
                 }
             });
             ui.add_space(16.);
-            if around.data.drives.is_empty() {
+            if around.drives.is_empty() {
                 ui.add_space(8. + 16.);
                 ui.vertical_centered(|ui| {
                     let words = "No drives available yet — remote drives may still be loading. Create a drive to import into, or try again in a moment.";
@@ -255,7 +255,7 @@ impl Card for OpenFiles {
             let line = Line::new(14., 400., t.muted_foreground);
             write(ui, "Choose the drive to import into:", line, 20.);
             ui.add_space(8.);
-            let drives = around.data.drives.iter().map(|item| Choice {
+            let drives = around.drives.iter().map(|item| Choice {
                 icon: Some((
                     crate::shell::drive_icon(around.data, &item.key),
                     32.,
@@ -275,7 +275,7 @@ impl Card for OpenFiles {
             modal_buttons(ui, "Cancel", import, ready && !checking)
         });
         match shown.inner {
-            Some(true) if around.data.drives.is_empty() => return Next::Open(Dialog::Drive),
+            Some(true) if around.drives.is_empty() => return Next::Open(Dialog::Drive),
             Some(true) => (),
             Some(false) => return Next::Taken,
             None if shown.should_close() => return Next::Taken,

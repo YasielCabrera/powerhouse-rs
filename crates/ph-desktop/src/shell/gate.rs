@@ -8,8 +8,8 @@ use crate::{account::Change, dialogs::no_access};
 pub(super) struct Gate {
     /// The connections whose last exchange was refused.
     refused: BTreeSet<String>,
-    /// The drives whose message the person closed. The strip and the start
-    /// screen leave them out until another account is here.
+    /// The drives whose message the person closed. The window leaves them out
+    /// until another account is here, but not in offline mode.
     hidden: BTreeSet<DocumentKey>,
 }
 impl Gate {
@@ -33,10 +33,10 @@ impl Shell {
         };
         !offline && !alone && drive.as_ref().is_some_and(refused)
     }
-    /// The drives of the strip and of the start screen.
+    /// The drives of the strip, of the start screen and of the dialogs.
     pub(super) fn drives(&self) -> Arc<Vec<Arc<Item>>> {
         let drives = &self.data.drives;
-        if self.gate.hidden.is_empty() {
+        if self.gate.hidden.is_empty() || self.data.prefs.offline {
             return drives.clone();
         }
         let shown = |item: &&Arc<Item>| !self.gate.hidden.contains(&item.key);
@@ -44,6 +44,12 @@ impl Shell {
     }
     pub(super) fn refusal(&mut self, ui: &mut Ui) {
         let signed = self.data.account.signed_in();
+        // Another account opens other documents.
+        let kept = self.data.separate.then_some(if signed {
+            "The copy on this computer and your edits stay with this account."
+        } else {
+            "The copy on this computer and your edits stay in the workspace without an account."
+        });
         let place = ui.max_rect();
         let area = Area::new(Id::unique("refused-drive"))
             .order(Order::Middle)
@@ -54,7 +60,7 @@ impl Shell {
             lifted: true,
             ..Sheet::new(448_f32.min(place.width() - 32.))
         };
-        let card = |ui: &mut Ui| sheet.body(ui, |ui| no_access(ui, signed));
+        let card = |ui: &mut Ui| sheet.body(ui, |ui| no_access(ui, signed, kept));
         let (closed, clicked) = area.show(ui.ctx(), card).inner;
         if clicked {
             let change = if signed {

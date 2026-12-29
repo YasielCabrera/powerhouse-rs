@@ -84,6 +84,14 @@ impl Window {
         self.unheard.get_or_insert(real);
         self.shell.data = Arc::new(data);
     }
+    /// Send this in place of the session, after [`Self::show`].
+    fn tell(&mut self, update: Update) -> Result<()> {
+        let (sender, updates) = std::sync::mpsc::channel();
+        sender.send(update)?;
+        self.shell.session.updates = updates;
+        self.frame(vec![]);
+        Ok(())
+    }
     /// Draw one frame. The answer has all controls in the order of the window.
     fn frame(&mut self, events: Vec<Event>) -> Vec<Widget> {
         let input = RawInput {
