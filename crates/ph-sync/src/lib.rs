@@ -370,6 +370,7 @@ impl SyncManager {
             "version": env!("CARGO_PKG_VERSION"),
             "replay": self.reactor.config().replay.fingerprint(),
             "maxRequestBytes": self.max_request,
+            "purgeAuthorities": &*self.purge_authorities,
             "models": models,
         }))
     }

@@ -153,7 +153,7 @@ impl SyncManager {
     }
     pub(crate) fn refuse_marker(&self, ch: &mut Channel, id: &str, op: &str) {
         ch.dead_letters.retain(|d| d.document_id != id);
-        ch.dead_letters.push(DeadLetter {
+        let letter = DeadLetter {
             document_id: id.to_owned(),
             branch: "main".into(),
             job_id: op.into(),
@@ -161,7 +161,13 @@ impl SyncManager {
             error: "Marker refused by receiver".into(),
             operation_count: 1,
             scopes: vec![DOCUMENT.into()],
-        });
+        };
+        if ch.role == Role::Serve {
+            // Only this tells the client that the document is still here.
+            ch.dead_letters.push(letter);
+        } else if !ch.add_letter(letter) {
+            ch.progress.unlisted_refusals += 1;
+        }
         if ch.peer.as_ref().is_some_and(|m| {
             m.features
                 .get("marker-refusal")
@@ -177,6 +183,10 @@ impl SyncManager {
 }
 
 impl Channel {
+    pub(crate) fn forget_refused_marker(&mut self, id: &str) {
+        let old = |d: &DeadLetter| d.error_type == MARKER_REFUSED && d.document_id == id;
+        self.dead_letters.retain(|d| !old(d));
+    }
     /// Tell the server at the next poll what this side does not take.
     pub(crate) fn refuse(&mut self, refusal: Refusal) {
         if self.role == Role::Request && !self.refusals.contains(&refusal) {

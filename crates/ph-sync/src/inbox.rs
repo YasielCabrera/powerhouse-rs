@@ -543,6 +543,8 @@ impl SyncManager {
                 seen.signatures += 1;
                 return Ok(false);
             }
+            // This side decides again, and that can take a while.
+            state.forget_refused_marker(&key.document_id);
             return Ok(true);
         }
         if !state.filter.matches(&key, &row.context.scope) {

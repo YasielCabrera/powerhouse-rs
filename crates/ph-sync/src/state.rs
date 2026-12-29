@@ -46,6 +46,10 @@ impl Role {
 pub struct Progress {
     /// Rejected attempts. No refused payload is retained or forwarded.
     pub signature_refusals: u64,
+    /// How often this side refused an erasure of the server when 100 others had
+    /// a dead letter already.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unlisted_refusals: u64,
     /// Highest inbound wire position durably received.
     pub seen: u64,
     /// Recoverable decision, advertised to the other peer on the next poll.
