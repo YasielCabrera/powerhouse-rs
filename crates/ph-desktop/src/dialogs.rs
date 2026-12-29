@@ -6,11 +6,11 @@ use crate::{
     session::Ticket,
     theme::*,
     uploads::NewerVersion,
-    workspace::{Command, Snapshot, is_drive, peer_id},
+    workspace::{Command, Item, Snapshot, is_drive, peer_id},
 };
 use ph_runtime::Peer;
 use ph_sdk::{Client, DocumentKey};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 mod confirm;
 mod drive;
@@ -56,6 +56,8 @@ pub(crate) enum Dialog {
 /// What the window has for a dialog.
 pub(crate) struct Around<'a> {
     pub data: &'a Snapshot,
+    /// The drives that the window shows.
+    pub drives: &'a [Arc<Item>],
     pub models: &'a BTreeMap<String, ModelInfo>,
     pub commands: &'a Commands,
     /// The end of the last exchange with each server.

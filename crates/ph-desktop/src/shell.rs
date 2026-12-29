@@ -394,6 +394,8 @@ impl Shell {
                     let peer = ph_runtime::Peer::new("team", url, &drive.document_id);
                     data.prefs.peers.push(peer);
                 }
+                // As in a profile that has a folder.
+                data.separate = true;
                 self.gate.change("team", true);
                 None
             }
@@ -699,12 +701,14 @@ impl Shell {
         self.upgrade_dialog(ctx);
         self.missing_dialog(ctx);
         self.take_offers();
+        let drives = self.drives();
         let Some(dialog) = &mut self.dialog else {
             return;
         };
         let session = &self.session;
         let mut around = Around {
             data: &self.data,
+            drives: &drives,
             models: &session.models,
             commands: &session.commands,
             sync: &self.sync,

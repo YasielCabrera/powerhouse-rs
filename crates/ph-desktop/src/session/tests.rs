@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, bail};
 use ph_api::{Api, Host, serve};
 use ph_runtime::{Peer, Runtime};
-use ph_sdk::{Action, Client, DocumentKey, Reactor};
+use ph_sdk::{Action, Client, DocumentKey, Grant, Principal, Reactor};
 use serde_json::json;
 use std::{
     net::TcpListener,
@@ -256,11 +256,113 @@ fn a_person_reads_why_an_open_page_closed() -> Result<()> {
     window.send(Command::Select(own.clone()));
     window.snapshot("the document", |data| data.selected.is_some())?;
     window.send(Command::Delete(own));
-    window.until("no document", |update| match update {
-        Update::Told(Notice::Plain, message) => panic!("{message}"),
-        Update::Snapshot(data) => data.selected.is_none().then_some(()),
-        _ => None,
+    let closed = |window: &Window| {
+        window.until("no document", |update| match update {
+            Update::Told(Notice::Plain, message) => panic!("{message}"),
+            Update::Snapshot(data) => data.selected.is_none().then_some(data),
+            _ => None,
+        })
+    };
+    closed(&window)?;
+    // The open document can be in a drive that is not the open one.
+    let (other, open) = (create(ph_drive::DRIVE)?, create(ph_drive::DRIVE)?);
+    let space = client.drive(&other);
+    let inside = space.create(ph_examples::SPRINT, "Inside", None);
+    let inside = window.runtime.block_on(inside)?.key();
+    window.send(Command::Location {
+        drive: Some(open.clone()),
+        folder: None,
+    });
+    window.send(Command::Select(inside));
+    window.snapshot("the document", |data| data.selected.is_some())?;
+    window.send(Command::DeleteDrive {
+        drive: other,
+        then: None,
+    });
+    assert_eq!(closed(&window)?.prefs.drive, Some(open));
+    window.close().map(drop)
+}
+
+/// The drive is still on its server, but its owner shares it no more.
+#[tokio::test]
+async fn a_drive_without_access_is_not_called_deleted() -> Result<()> {
+    let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+    let mut models = ph_sdk::Registry::new();
+    models.register(ph_sdk::system_models::drive()?)?;
+    let owner = Client::new(Reactor::memory(models)?);
+    let named = ph_sdk::Creation {
+        name: "Studio".into(),
+        ..Default::default()
+    };
+    let created = owner.create_protected(ph_drive::DRIVE, named).await?;
+    let key = created.document().await?.key();
+    let anyone = Principal::Anyone;
+    for scope in ["global", "document", "auth"] {
+        let grant = Grant::read(scope, anyone.clone(), scope);
+        owner.sharing(&key).set(grant).await?;
+    }
+    let id = key.document_id.clone();
+    let remote = ph_sync::Remote::drive("server", "hub").only(vec![id.clone()]);
+    ws.sync.register(&remote, None).await?;
+    let bring = async |ws: &Workspace| {
+        let rows = owner.read().operations(&key, &Default::default()).await?;
+        let page = [ph_sync::Envelope::operations(
+            "server",
+            id.clone(),
+            vec![],
+            rows,
+        )];
+        let role = ph_sync::Role::Request;
+        ws.sync.receive(role, "server", &page).await?;
+        anyhow::Ok(())
+    };
+    bring(&ws).await?;
+    ws.apply(Command::Location {
+        drive: Some(key.clone()),
+        folder: None,
+    })
+    .await?;
+    assert_eq!(ws.snapshot().await?.prefs.drive, Some(key.clone()));
+    for scope in ["global", "document", "auth"] {
+        owner.sharing(&key).remove(scope).await?;
+    }
+    bring(&ws).await?;
+    let snapshot = ws.snapshot().await?;
+    assert_eq!(snapshot.prefs.drive, None);
+    assert_eq!(ws.gone(&snapshot).await?, None);
+    ws.close().await
+}
+
+#[test]
+fn the_reason_does_not_come_again_after_another_account() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::at(dir.path().join("profile"));
+    let ada = dir.path().join("ada");
+    credential(&config, &ada)?;
+    let window = Window::open(config, async |ws| {
+        ws.accounts = true;
+        ws.apply(sprint("Plan")).await
     })?;
+    let plan = window.session.initial.prefs.selected.clone();
+    let plan = plan.context("no document")?;
+    let deleted = window
+        .session
+        .client
+        .delete(&plan, ph_sdk::Propagation::Orphan);
+    window.runtime.block_on(deleted)?;
+    let told = |update| matches!(update, Update::Told(Notice::Plain, _)).then_some(());
+    window.until("the reason", told)?;
+    for (change, signed) in [
+        (account::Change::Import(ada), true),
+        (account::Change::Logout, false),
+    ] {
+        window.send(Command::Account(change));
+        window.until("the account", |update| match update {
+            Update::Told(Notice::Plain, message) => panic!("{message}"),
+            Update::Snapshot(data) => (data.account.expires_at.is_some() == signed).then_some(()),
+            _ => None,
+        })?;
+    }
     window.close().map(drop)
 }
 

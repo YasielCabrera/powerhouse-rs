@@ -263,7 +263,7 @@ fn remains(ui: &mut Ui, around: &Around, drive: &DocumentKey) {
 const TYPE_NAME: &str = "Enter drive name...";
 /// Delete this drive and go to one that stays, if it is open.
 fn delete(around: &Around, drive: &DocumentKey) -> Ticket {
-    let others = around.data.drives.iter().filter(|_| !around.settings);
+    let others = around.drives.iter().filter(|_| !around.settings);
     let then = others.map(|item| &item.key).find(|key| *key != drive);
     around.commands.ask(Command::DeleteDrive {
         drive: drive.clone(),
@@ -534,8 +534,9 @@ impl Card for DeleteDrive {
 
 /// The message about a drive that the server does not permit to this account:
 /// `drive-auth-gate.tsx`. The answer tells if the person closed it, and if
-/// they want to change the account.
-pub(crate) fn no_access(ui: &mut Ui, signed: bool) -> (bool, bool) {
+/// they want to change the account. `kept` tells where the copy of a drive
+/// stays that is already here.
+pub(crate) fn no_access(ui: &mut Ui, signed: bool, kept: Option<&str>) -> (bool, bool) {
     let (title, words) = if signed {
         (
             "You don't have access to this drive",
@@ -560,6 +561,10 @@ pub(crate) fn no_access(ui: &mut Ui, signed: bool) -> (bool, bool) {
         write(ui, title, Line::new(20., 600., t.foreground), 28.);
         ui.add_space(16.);
         write(ui, words, Line::new(14., 400., t.muted_foreground), 20.);
+        if let Some(kept) = kept {
+            ui.add_space(8.);
+            write(ui, kept, Line::new(14., 400., t.muted_foreground), 20.);
+        }
         ui.add_space(16. + 8.);
         let button = if signed {
             outlined_action(ui, "Log out")
@@ -584,7 +589,7 @@ impl Card for NoAccess {
             ..Sheet::new(448.)
         };
         let id = Id::unique("workspace-dialog");
-        let shown = sheet.show(ctx, id, |ui| no_access(ui, signed));
+        let shown = sheet.show(ctx, id, |ui| no_access(ui, signed, None));
         let (close, clicked) = shown.inner;
         if clicked && signed {
             let logout = crate::account::Change::Logout;

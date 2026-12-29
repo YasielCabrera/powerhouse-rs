@@ -356,6 +356,8 @@ async fn actor(
     if servers.follow(&ws).await {
         ui.send(Update::Syncing);
     }
+    // The next snapshot is the first one of this account.
+    let mut arrived = false;
     loop {
         links.follow(&ws);
         if uploads.start(&ws.runtime.client, &ws.imports) {
@@ -510,6 +512,7 @@ async fn actor(
                     ui.send(Update::Told(Notice::Success, message));
                 }
                 if account {
+                    arrived = result.is_ok();
                     // The account can have a store of its own.
                     writer = ws.runtime.writer();
                     ui.changes.fetch_add(1, SeqCst);
@@ -606,10 +609,13 @@ async fn actor(
         };
         match snapshot.await {
             Ok(snapshot) => {
-                match ws.gone(&snapshot).await {
-                    Ok(Some(message)) => ui.send(Update::Told(Notice::Plain, message)),
-                    Ok(None) => (),
-                    Err(error) => ui.send(Update::Error(error.to_string())),
+                // As at a start: what closed while the account was away is old.
+                if !std::mem::take(&mut arrived) {
+                    match ws.gone(&snapshot).await {
+                        Ok(Some(message)) => ui.send(Update::Told(Notice::Plain, message)),
+                        Ok(None) => (),
+                        Err(error) => ui.send(Update::Error(error.to_string())),
+                    }
                 }
                 ws.stay(&snapshot);
                 ui.send(Update::Snapshot(Arc::new(snapshot)));
