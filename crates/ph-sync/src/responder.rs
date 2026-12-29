@@ -216,7 +216,8 @@ impl SyncManager {
             // announcement that was too old to replace the held one is current.
             return Ok(result);
         }
-        let before = channel.lasting();
+        let mut before = channel.lasting();
+        let mut later = false;
         if input.outbox_latest > channel.progress.emitted {
             tracing::warn!(
                 channel = channel.name,
@@ -225,6 +226,8 @@ impl SyncManager {
                 "the client knows later positions than this server, so it gets everything again"
             );
             channel.restart(input.outbox_latest);
+        } else {
+            later = channel.can_ack_later(input.outbox_ack);
         }
         channel.ack(input.outbox_ack)?;
         channel.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
@@ -253,6 +256,11 @@ impl SyncManager {
         // Only now, because a push can hold the channel for long.
         let work = async {
             let outgoing = self.outgoing(&mut channel).await?;
+            // Only now the channel knows which documents are deleted.
+            if later && !before.names_deleted(input.outbox_ack, &channel) {
+                // The confirmation alone is no reason for a commit.
+                before.ack(input.outbox_ack)?;
+            }
             self.save_request(&mut channel, Some(&before)).await?;
             Ok::<_, anyhow::Error>(outgoing)
         };

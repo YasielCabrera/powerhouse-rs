@@ -64,6 +64,7 @@ impl SyncManager {
         let mut previous = ch.visible.keys();
         let mut result = BTreeMap::new();
         let mut groups = false;
+        let mut deleted = BTreeSet::new();
         let mut retained = BTreeSet::new();
         // Expand the reachable graph first. Previously visible documents
         // outside that graph can send their final deletion, never a new
@@ -93,6 +94,10 @@ impl SyncManager {
             for (key, doc) in view.replication_bases(&keys).await? {
                 let id = key.document_id;
                 groups |= doc.closed || doc.group;
+                // Nobody can tell the state of a closed group.
+                if doc.deleted || doc.closed {
+                    deleted.insert(id.clone());
+                }
                 if doc.closed {
                     // Nothing of it is sent now. The peer can still wait for
                     // its deletion, and no other document leads there.
@@ -153,6 +158,7 @@ impl SyncManager {
         ch.holds.retain(|key, _| retained.contains(key));
         let others = visited.into_iter().filter(|id| !result.contains_key(id));
         let others = others.collect();
+        ch.memo.deleted = Arc::new(deleted);
         Ok((result, Walk { others, groups }))
     }
     fn queue_event(&self, ch: &mut Channel, event: ph_store::Event, late: bool) -> Result<()> {

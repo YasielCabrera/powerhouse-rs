@@ -1191,6 +1191,12 @@ The numbers for the memory of the server in this section are from versions with 
 
 The server writes the time of the last exchange of an idle client once per minute, and so does a server that follows another one. After a restart, the inspector and `disclose` can show a time that is up to one minute old.
 
+**A server also stores late that a client has an edit.** An edit costs one commit for each client that synchronizes: before the edit leaves. The confirmation comes with the next poll and is stored with the next commit of the channel, or after a minute. If the store lacks more than 8 of them, they are stored at once. The client repeats it with each poll, so nothing is sent twice after a restart or by another server with the same store. The confirmation of a deletion or of an erasure is stored before the answer, because other work waits for it.
+
+- The server that the client uses shows the right number of waiting operations at once, in `/metrics`, `/operations` and the inspector.
+- Another server with the same store, and the same one after a restart, can count up to 8 confirmed operations of each client as waiting for a minute more. For `/metrics` and `/operations` of another server, that is on top of the minute between two reads of the channels.
+- If the client leaves within that minute, up to 8 of its last operations count as waiting until it comes back or its channel is deleted. The server that it used begins with that when it [forgets the channel](#what-holds-memory).
+
 **What was not tested:** a run of 24 hours with this version, more than 100 clients at once, documents with a large state, packages with their own code, S3, a slow network, several servers behind a balancer, and other systems than Linux x64.
 
 ### What holds memory

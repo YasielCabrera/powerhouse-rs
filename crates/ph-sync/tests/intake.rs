@@ -257,11 +257,13 @@ async fn a_push_that_ends_in_the_middle_leaves_nothing() -> Result<()> {
     // A second push has to wait, and a poll does not apply the first one.
     let error = hand_over(&next, &held.0, 100, &held).await.unwrap_err();
     assert!(error.to_string().starts_with("SERVER_BUSY"), "{error}");
+    let known = next.load(Role::Serve, CHANNEL).await?.peer;
     let poll = Poll {
         channel_id: CHANNEL.into(),
-        outbox_ack: 0,
-        outbox_latest: 0,
-        manifest_revision: None,
+        // A client says each time what it has.
+        outbox_ack: 2,
+        outbox_latest: 2,
+        manifest_revision: known.map(|manifest| manifest.revision),
         refusals: None,
     };
     let peer = next.peer(Subject::default());
