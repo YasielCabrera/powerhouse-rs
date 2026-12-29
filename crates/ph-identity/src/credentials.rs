@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard},
+    sync::{Arc, Mutex, PoisonError, RwLock},
 };
 use zeroize::Zeroizing;
 
@@ -130,18 +130,66 @@ impl Snapshot {
     }
 }
 
-/// A parsed registry with the exact bytes that it was parsed from.
-#[derive(Default)]
+/// A parsed registry with the exact bytes that it was parsed from. It never
+/// changes, so many checks can use it at once.
+#[derive(Clone, Default)]
 struct Parsed {
     /// The file that had these bytes, if a look at it can tell a change.
     version: Option<Version>,
-    bytes: Zeroizing<Vec<u8>>,
-    registry: Registry,
+    bytes: Arc<Zeroizing<Vec<u8>>>,
+    registry: Arc<Registry>,
+}
+
+/// The last registry that was read from a file. Only the owner of the file lock
+/// replaces it. The checks go on with it until then.
+#[derive(Default)]
+struct Last {
+    parsed: RwLock<Option<Parsed>>,
+    /// How often somebody needed the lock of the file.
+    #[cfg(test)]
+    locks: std::sync::atomic::AtomicUsize,
+}
+
+impl Last {
+    fn get(&self) -> Option<Parsed> {
+        let last = self.parsed.read().unwrap_or_else(PoisonError::into_inner);
+        last.clone()
+    }
+    fn set(&self, parsed: Option<Parsed>) {
+        *self.parsed.write().unwrap_or_else(PoisonError::into_inner) = parsed;
+    }
+    /// The registry in the file whose lock this is.
+    fn load(&self, file: &LockedFile<'_>) -> Result<Option<Parsed>> {
+        #[cfg(test)]
+        self.locks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let Some(found) = file.find()? else {
+            return Ok(None);
+        };
+        let version = found.version;
+        let last = self.get();
+        if let Some(last) = &last
+            && version.is_some()
+            && version == last.version
+        {
+            return Ok(Some(last.clone()));
+        }
+        let bytes = found.read(MAX_REGISTRY_BYTES)?;
+        let now = match last {
+            Some(last) if *last.bytes == bytes => Parsed { version, ..last },
+            _ => Parsed {
+                version,
+                registry: Registry::parse(&bytes)?.into(),
+                bytes: bytes.into(),
+            },
+        };
+        self.set(Some(now.clone()));
+        Ok(Some(now))
+    }
 }
 
 enum Storage {
     Memory(Mutex<Registry>),
-    Disk(PathBuf, RwLock<Option<Parsed>>),
+    Disk(PathBuf, Last),
     Stored(Stored),
 }
 
@@ -150,23 +198,16 @@ enum Storage {
 /// new one. It does not open the file either, because many threads that open the
 /// same file wait for each other.
 #[cfg(unix)]
-fn unchanged<'a>(
-    path: &Path,
-    parsed: &'a RwLock<Option<Parsed>>,
-) -> Option<RwLockReadGuard<'a, Option<Parsed>>> {
+fn unchanged(path: &Path, last: &Last) -> Option<Arc<Registry>> {
     let version = crate::key::store::version_at(path)?;
-    let last = parsed.read().unwrap_or_else(PoisonError::into_inner);
-    let is_same = last.as_ref()?.version == Some(version);
-    is_same.then_some(last)
+    let last = last.get()?;
+    (last.version == Some(version)).then_some(last.registry)
 }
 /// Only an open file tells its version on Windows, and an open file cannot
 /// always be replaced there. A revocation must not fail because of a check, so
 /// each check takes the lock.
 #[cfg(not(unix))]
-fn unchanged<'a>(
-    _: &Path,
-    _: &'a RwLock<Option<Parsed>>,
-) -> Option<RwLockReadGuard<'a, Option<Parsed>>> {
+fn unchanged(_: &Path, _: &Last) -> Option<Arc<Registry>> {
     None
 }
 
@@ -200,10 +241,7 @@ impl Credentials {
     /// Create an empty registry if needed. An existing invalid registry is an error.
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
         let storage = Self(
-            Arc::new(Storage::Disk(
-                path.as_ref().to_path_buf(),
-                RwLock::default(),
-            )),
+            Arc::new(Storage::Disk(path.as_ref().to_path_buf(), Last::default())),
             None,
         );
         storage.edit(|_| ())?;
@@ -275,66 +313,53 @@ impl Credentials {
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Registry) -> T) -> Result<T> {
         match self.0.as_ref() {
             Storage::Stored(stored) => Ok(f(&stored.registry())),
-            Storage::Disk(path, parsed) => {
-                if let Some(Some(last)) = unchanged(path, parsed).as_deref() {
-                    return Ok(f(&last.registry));
+            Storage::Disk(path, last) => {
+                if let Some(registry) = unchanged(path, last) {
+                    return Ok(f(&registry));
                 }
-                self.access(false, |registry| f(registry))
+                let now = last.load(&LockedFile::acquire(path)?)?;
+                let now = now.ok_or(IdentityError::Unavailable)?;
+                Ok(f(&now.registry))
             }
-            Storage::Memory(_) => self.access(false, |registry| f(registry)),
+            Storage::Memory(registry) => {
+                let registry = registry.lock().map_err(|_| IdentityError::Unavailable)?;
+                Ok(f(&registry))
+            }
         }
     }
     pub(crate) fn edit<T>(&self, f: impl FnOnce(&mut Registry) -> T) -> Result<T> {
-        self.access(true, f)
+        self.try_edit(|registry| Ok(f(registry)))
     }
-    fn access<T>(&self, write: bool, f: impl FnOnce(&mut Registry) -> T) -> Result<T> {
+    /// Save what `f` changed. A file stays as it is after an error.
+    pub(crate) fn try_edit<T>(&self, f: impl FnOnce(&mut Registry) -> Result<T>) -> Result<T> {
         match self.0.as_ref() {
             Storage::Stored(_) => Err(IdentityError::Stored),
             Storage::Memory(registry) => {
                 let mut registry = registry.lock().map_err(|_| IdentityError::Unavailable)?;
-                Ok(f(&mut registry))
+                f(&mut registry)
             }
-            Storage::Disk(path, parsed) => {
+            Storage::Disk(path, last) => {
                 let file = LockedFile::acquire(path)?;
-                // Taken out, so that a failure below leaves nothing behind.
-                let last = parsed.write();
-                let last = last.unwrap_or_else(PoisonError::into_inner).take();
-                let mut current = match (file.find()?, last) {
-                    (Some(found), Some(last))
-                        if found.version.is_some() && found.version == last.version =>
-                    {
-                        last
-                    }
-                    (Some(found), last) => {
-                        let version = found.version;
-                        let bytes = found.read(MAX_REGISTRY_BYTES)?;
-                        match last {
-                            Some(last) if last.bytes == bytes => Parsed { version, ..last },
-                            _ => Parsed {
-                                version,
-                                registry: Registry::parse(&bytes)?,
-                                bytes,
-                            },
-                        }
-                    }
-                    (None, _) if write => Parsed::default(),
-                    (None, _) => return Err(IdentityError::Unavailable),
-                };
-                let result = f(&mut current.registry);
-                if write {
-                    let bytes = serde_json::to_vec(&Snapshot::from_registry(&current.registry))
-                        .map_err(|_| IdentityError::Unavailable)?;
-                    if bytes != *current.bytes {
-                        if bytes.len() as u64 > MAX_REGISTRY_BYTES {
-                            return Err(IdentityError::Unavailable);
-                        }
-                        file.write(&bytes)?;
-                        current.bytes = Zeroizing::new(bytes);
-                        current.version = None;
-                    }
+                let old = last.load(&file)?.unwrap_or_default();
+                let mut registry = Registry::clone(&old.registry);
+                let result = f(&mut registry)?;
+                let bytes = serde_json::to_vec(&Snapshot::from_registry(&registry))
+                    .map_err(|_| IdentityError::Unavailable)?;
+                if bytes == **old.bytes {
+                    let registry = registry.into();
+                    last.set(Some(Parsed { registry, ..old }));
+                    return Ok(result);
                 }
-                *parsed.write().unwrap_or_else(PoisonError::into_inner) = Some(current);
-                Ok(result)
+                if bytes.len() as u64 > MAX_REGISTRY_BYTES {
+                    return Err(IdentityError::Unavailable);
+                }
+                let written = file.write(&bytes);
+                last.set(written.is_ok().then(|| Parsed {
+                    version: None,
+                    bytes: Arc::new(bytes.into()),
+                    registry: registry.into(),
+                }));
+                written.map(|()| result)
             }
         }
     }
@@ -575,13 +600,13 @@ mod tests {
 
     /// The memory of these credentials as soon as it knows the version of the
     /// file. Right after a change each check reads the file.
-    fn known(server: &Credentials) -> &RwLock<Option<Parsed>> {
-        let Storage::Disk(_, parsed) = server.0.as_ref() else {
+    fn known(server: &Credentials) -> &Last {
+        let Storage::Disk(_, last) = server.0.as_ref() else {
             panic!("the registry must be in a file");
         };
         let knows_the_version = (0..600).any(|_| {
             server.read(|_| ()).unwrap();
-            let known = parsed.read().unwrap().as_ref().unwrap().version.is_some();
+            let known = last.get().unwrap().version.is_some();
             if !known {
                 sleep(Duration::from_millis(100));
             }
@@ -591,7 +616,7 @@ mod tests {
             knows_the_version,
             "the file system of the temporary folder does not tell when a file changed"
         );
-        parsed
+        last
     }
 
     #[test]
@@ -608,13 +633,13 @@ mod tests {
         });
         let is_admitted = |claims: &Claims| server.is_authorized(claims, NOW).unwrap();
         server.grant(&ada, None).unwrap();
-        let parsed = known(&server);
+        let last = known(&server);
         assert!(is_admitted(&ada));
         // This account is only in memory, so a read would forget it.
-        let mut memory = parsed.write().unwrap();
-        let grants = &mut memory.as_mut().unwrap().registry.grants;
+        let mut memory = last.get().unwrap();
+        let grants = &mut Arc::make_mut(&mut memory.registry).grants;
         grants.insert((&eve).into(), None);
-        drop(memory);
+        last.set(Some(memory));
         // They do not wait for the lock of the file either.
         let path = folder.path().join("a.json");
         let lock = cfg!(unix).then(|| LockedFile::acquire(&path).unwrap());
@@ -634,6 +659,63 @@ mod tests {
         assert!(is_admitted(&ada));
         assert!(other.revoke(&ada).unwrap());
         assert!(!is_admitted(&ada));
+    }
+
+    /// Only a file that changed just now needs its lock for a check.
+    #[test]
+    #[cfg(unix)]
+    fn a_change_and_a_long_edit_do_not_send_the_checks_to_the_lock() {
+        const READERS: usize = 8;
+        let folder = tempfile::tempdir().unwrap();
+        let [server, other] =
+            [(); 2].map(|()| Credentials::open_or_create(folder.path().join("a.json")).unwrap());
+        std::thread::scope(|scope| {
+            // They end with this value, also after a failure.
+            let goes_on = Arc::new(());
+            for _ in 0..READERS {
+                let goes_on = Arc::downgrade(&goes_on);
+                let server = &server;
+                scope.spawn(move || {
+                    while goes_on.strong_count() > 0 {
+                        server.read(|_| ()).unwrap();
+                        sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+            other
+                .edit(|registry| registry.directory.signed.insert("a".into(), 1))
+                .unwrap();
+            let last = known(&server);
+            // Each reader can be on its way to the lock now, but only once.
+            let locks = last.locks.load(SeqCst);
+            for _ in 0..1000 {
+                server.read(|_| ()).unwrap();
+            }
+            assert!(last.locks.load(SeqCst) <= locks + READERS);
+        });
+        let last = known(&server);
+        let locks = last.locks.load(SeqCst);
+        // This edit holds the lock and saves nothing.
+        let refused = server.try_edit(|registry| {
+            registry.directory.signed.clear();
+            let (done, checks) = std::sync::mpsc::channel();
+            let again = server.clone();
+            std::thread::spawn(move || {
+                let check = |_| again.read(|registry| registry.directory.signed.len());
+                done.send((0..1000).all(|n| check(n).unwrap() == 1))
+                    .unwrap();
+            });
+            assert!(checks.recv_timeout(Duration::from_secs(30)).unwrap());
+            Err::<(), _>(IdentityError::NotAdmitted)
+        });
+        assert!(matches!(refused, Err(IdentityError::NotAdmitted)));
+        assert_eq!(
+            server
+                .read(|registry| registry.directory.signed.len())
+                .unwrap(),
+            1
+        );
+        assert_eq!(last.locks.load(SeqCst), locks + 1);
     }
 
     /// Another process grants an account while others read without a lock. After
