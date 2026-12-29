@@ -166,6 +166,85 @@ fn depths(watch: Watch) -> impl for<'js> Fn(String<'js>, bool, u32) -> Result<bo
     }
 }
 
+/// Where a text of JSON without spaces gets its indent.
+#[derive(Clone, Copy, Default)]
+struct Indent {
+    depth: usize,
+    quoted: bool,
+    escaped: bool,
+    /// The last byte opened a list or an object, which can be empty.
+    opened: bool,
+}
+fn line<'a>(depth: usize, gap: &'a [u8], write: &mut impl FnMut(&'a [u8])) {
+    write(b"\n");
+    (0..depth).for_each(|_| write(gap));
+}
+impl Indent {
+    /// Gives `write` the part as `JSON.stringify` writes it with this indent.
+    fn read<'a>(&mut self, part: &'a [u8], gap: &'a [u8], mut write: impl FnMut(&'a [u8])) {
+        for byte in part.chunks(1) {
+            if self.quoted {
+                self.quoted = self.escaped || byte != b"\"";
+                self.escaped = !self.escaped && byte == b"\\";
+                write(byte);
+                continue;
+            }
+            let closes = matches!(byte, b"]" | b"}");
+            self.depth -= usize::from(closes);
+            if closes != self.opened {
+                line(self.depth, gap, &mut write);
+            }
+            self.opened = matches!(byte, b"[" | b"{");
+            self.depth += usize::from(self.opened);
+            self.quoted = byte == b"\"";
+            write(byte);
+            match byte {
+                b"," => line(self.depth, gap, &mut write),
+                b":" => write(b" "),
+                _ => {}
+            }
+        }
+    }
+}
+fn indents(
+    watch: Watch,
+    heap: usize,
+) -> impl for<'js> Fn(String<'js>, bool, String<'js>) -> Result<Value<'js>> {
+    let place = Cell::new(Indent::default());
+    move |part, first, gap| {
+        let ctx = part.ctx().clone();
+        spend(&ctx, &watch)?;
+        let (part, gap) = (Units::new(&part)?, Units::new(&gap)?);
+        let mut now = if first {
+            Indent::default()
+        } else {
+            place.get()
+        };
+        let (mut size, mut probe) = (0, now);
+        probe.read(part.bytes(), gap.bytes(), |piece| size += piece.len());
+        if size > heap {
+            // SAFETY: the context lives. The heap refuses this block, so the call
+            // ends like each other one that needs too much memory.
+            unsafe { qjs::js_malloc(ctx.as_raw().as_ptr(), size as _) };
+            return Err(Error::Exception);
+        }
+        let mut text = Vec::with_capacity(size);
+        now.read(part.bytes(), gap.bytes(), |piece| {
+            text.extend_from_slice(piece)
+        });
+        place.set(now);
+        // SAFETY: the context lives, and the engine copies the bytes.
+        let value = unsafe {
+            let text = qjs::JS_NewStringLen(ctx.as_raw().as_ptr(), text.as_ptr().cast(), size as _);
+            Value::from_raw(ctx.clone(), text)
+        };
+        match value.is_exception() {
+            true => Err(Error::Exception),
+            false => Ok(value),
+        }
+    }
+}
+
 /// `heap` is the most memory of the engine, in bytes.
 pub fn define(ctx: &Ctx, watch: &Watch, heap: usize) -> Result<()> {
     let globals = ctx.globals();
@@ -182,6 +261,8 @@ pub fn define(ctx: &Ctx, watch: &Watch, heap: usize) -> Result<()> {
     globals.set("nextName", Function::new(ctx.clone(), names)?)?;
     let depths = depths(watch.clone());
     globals.set("isDeep", Function::new(ctx.clone(), depths)?)?;
+    let indents = indents(watch.clone(), heap);
+    globals.set("indent", Function::new(ctx.clone(), indents)?)?;
     let searches = searches(watch.clone());
     globals.set("search", Function::new(ctx.clone(), searches)?)
 }

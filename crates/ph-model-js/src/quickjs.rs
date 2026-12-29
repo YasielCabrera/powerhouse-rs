@@ -4,7 +4,7 @@
 use crate::host::{Engine, Fault, Host};
 use ph_model::{Model, ModelError, Result, Value, limit};
 #[cfg(not(target_arch = "wasm32"))]
-use ph_quickjs::{Budget, Failure, Limits, Session};
+use ph_quickjs::{Budget, Failure, Limits, STACK, Session};
 use std::{sync::Arc, time::Duration};
 
 /// The work of one second, for an engine that cannot measure the time.
@@ -37,10 +37,19 @@ pub struct QuickJsAnswer {
     pub text: Vec<u8>,
 }
 
+/// The stack of the engine in WebAssembly, for the depth that `ph_quickjs::STACK`
+/// promises. The host has a stack of its own for the same calls, which JavaScript
+/// cannot change. That one ends the engine when it is full, so this one must be
+/// full first.
+#[cfg(target_arch = "wasm32")]
+const STACK: usize = 512 * 1024;
+
 #[derive(Clone)]
 pub struct QuickJsOptions {
     pub timeout: Duration,
     pub max_heap_bytes: usize,
+    /// How deep functions can call each other. The size for the same depth
+    /// depends on the system, so change it only for a reason.
     pub max_stack_bytes: usize,
     pub max_frame_bytes: usize,
     pub max_bundle_bytes: usize,
@@ -66,7 +75,7 @@ impl Default for QuickJsOptions {
         Self {
             timeout: Duration::from_secs(2),
             max_heap_bytes: 64 * 1024 * 1024,
-            max_stack_bytes: 512 * 1024,
+            max_stack_bytes: STACK,
             max_frame_bytes: 8 * 1024 * 1024,
             max_bundle_bytes: 16 * 1024 * 1024,
             module: None,

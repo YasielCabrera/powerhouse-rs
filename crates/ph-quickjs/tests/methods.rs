@@ -1,13 +1,11 @@
 //! The methods of `src/methods.js` give the results of the engine, and end at
 //! the limit of a call.
-use ph_quickjs::{Budget, Failure, Limits, Session, system_random};
+use ph_quickjs::{Budget, Failure, Limits, STACK, Session, system_random};
 use rquickjs::{Context, Runtime};
 use std::io::Write;
 use std::time::{Duration, Instant};
 
 const HEAP: usize = 64 * 1024 * 1024;
-/// The default of a server.
-const STACK: usize = 512 * 1024;
 
 fn session(body: &str, time: Duration) -> Session {
     session_with(HEAP, body, time)
@@ -434,6 +432,44 @@ return '' + JSON.stringify(Array(40000).fill({k1: 1, k7: 'a'}), names).length";
     assert_eq!(session.call("{}", 0.0).unwrap(), "720001");
 }
 
+/// The indent alone needs more than the memory here.
+#[test]
+fn a_text_that_is_too_large_with_its_indent_ends_the_call() {
+    let body = r"
+let one = Array(20000).fill(1);
+for (let i = 1; i < 500; i++) one = [one];
+try { return '' + JSON.stringify(one, null, 10).length; } catch { return 'caught'; }";
+    let session = start(HEAP, body, Budget::Time(Duration::from_secs(60))).unwrap();
+    let answer = session.call("{}", 0.0);
+    assert!(matches!(answer, Err(Failure::OutOfMemory)), "{answer:?}");
+}
+
+/// docs/packages.md promises these numbers. `tests/models.mjs` of `ph-worker` has
+/// them for the engine in WebAssembly.
+#[test]
+fn functions_call_each_other_as_deep_as_promised() {
+    let body = r"
+const most = (works) => { let low = 0, high = 20000; while (low < high) { const middle = (low + high + 1) >> 1; try { works(middle); low = middle; } catch { high = middle - 1; } } return low; };
+const chain = (depth) => { let one = {children: []}; for (let i = 1; i < depth; i++) one = {children: [one]}; return one; };
+const call = (n) => n && 1 + call(n - 1);
+const walk = (node) => { let count = 1; for (const child of node.children) count += walk(child); return count; };
+const map = (node) => ({...node, children: node.children.map(map)});
+const each = (node) => node.children.forEach((child) => each(child));
+const sum = (node) => node.children.reduce((all, child) => all + sum(child), 1);
+const parse = (depth) => JSON.parse('['.repeat(depth) + ']'.repeat(depth));
+return [most(call), most(parse), ...[walk, map, each, sum].map((f) => most((depth) => f(chain(depth))))].join(' ');";
+    // Less than the engine needs. The threads of a server have twice as much.
+    let small = std::thread::Builder::new().stack_size(1 << 20);
+    let run = || session(body, Duration::from_secs(60)).call("{}", 0.0);
+    let depths = small.spawn(run).unwrap().join().unwrap().unwrap();
+    // The log of a test that passes has this too.
+    let report = format!("nested calls with a stack of {STACK} bytes: {depths}\n");
+    std::io::stderr().write_all(report.as_bytes()).unwrap();
+    let depths: Vec<usize> = depths.split(' ').map(|n| n.parse().unwrap()).collect();
+    assert!(depths[0] >= 1000 && depths[1] >= 1000, "{report}");
+    assert!(depths.iter().all(|depth| *depth >= 250), "{report}");
+}
+
 /// How many lists and objects in each other a function takes depends on the stack
 /// that the engine needs for one, and so on the system. `JSON.stringify` has one
 /// limit that is the same on each system, with and without many names.
@@ -467,6 +503,9 @@ const texts = ['[{'.repeat(900), '\\\\\x22[{\\'.repeat(20000), '€\x22'.repeat(
 for (const text of texts) for (const by of [undefined, null, ['a']]) note('text', () => JSON.stringify(nest(400, [text, text]), by));
 for (const text of texts) note('one', () => JSON.stringify(text) + JSON.stringify([text]));
 for (const space of [new Number(2), {}, new String(' '), '[', '{\x22', '\\', ' ]', new String('['), 99]) note('space', () => JSON.stringify([nest(300), 5, 'x'.repeat(5000)], null, space));
+const marks = {a: [], b: {}, c: [[], {}], d: '[,:{\x22\\', e: ['\\\\', 'é€🚀\ud800', JSON.rawJSON('1e3')], '[:': {f: null, g: [undefined]}};
+for (const space of [0, 1, 2, 10, 99, -1, 1.9, NaN, Infinity, '', '\t', '12345678901', '[', '{\x22', '\\', ',:]', 'é', '€', '🚀', '\ud83d', '\udc00', null, true, new Number(3), new String('ab')]) for (const value of [marks, [marks, [marks]], [], {}, 1, 'a', undefined, () => 1]) for (const by of [undefined, null, ['e', 'c', '1'], (key, value) => value]) note('gap', () => JSON.stringify(value, by, space));
+note('long', () => JSON.stringify(Array(300).fill(marks).concat('🚀,'.repeat(40000)), null, ' ['));
 note('wide', () => JSON.stringify(Array(3000).fill([[1], {a: {}}])));
 return lines.join('\n');";
     assert_same(&format!("{TOOLS}{body}"));

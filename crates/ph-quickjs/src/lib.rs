@@ -40,6 +40,28 @@ const ERRORS: u64 = 1024 * 1024;
 /// takes about as long as some hundred steps that drop an error.
 const ROW: u64 = 64;
 
+/// The stack of a call. A small function can call itself at least 1,000 times in
+/// it on each system, and 250 times through `forEach`, `map` or `reduce`. The
+/// engine measures its stack and does not count calls, and one of them needs
+/// about 1 KB, but 5 KB in the code that the compiler of Microsoft writes.
+#[cfg(not(target_arch = "wasm32"))]
+pub const STACK: usize = if cfg!(windows) { 6 << 20 } else { 1280 << 10 };
+/// What the code below and above the engine needs next to its stack.
+#[cfg(not(target_arch = "wasm32"))]
+const AROUND: usize = 256 << 10;
+
+/// Threads of a server have 2 MiB, and another host can have less. So a call
+/// takes a new stack until it ends if this thread has not enough left.
+fn with_stack<T>(bytes: usize, work: impl FnOnce() -> T) -> T {
+    #[cfg(not(target_arch = "wasm32"))]
+    return stacker::maybe_grow(bytes + AROUND, bytes + 2 * AROUND, work);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = bytes;
+        work()
+    }
+}
+
 /// How long one call may run.
 #[derive(Clone, Copy, Debug)]
 pub enum Budget {
@@ -56,6 +78,7 @@ pub enum Budget {
 pub struct Limits {
     pub budget: Budget,
     pub heap_bytes: usize,
+    /// See `STACK`. The thread does not need this much.
     pub stack_bytes: usize,
 }
 
@@ -364,7 +387,7 @@ impl Session {
         self.exhausted.store(false, Ordering::Relaxed);
         let runtime = self.context.runtime();
         runtime.set_max_stack_size(self.stack_bytes);
-        let answer = self.context.with(work);
+        let answer = with_stack(self.stack_bytes, || self.context.with(work));
         watch.end();
         // JavaScript can catch this one and go on, so the answer means nothing.
         if self.exhausted.load(Ordering::Relaxed) {
@@ -476,7 +499,7 @@ mod tests {
         let limits = Limits {
             budget: Budget::Work(10_000_000),
             heap_bytes: 64 << 20,
-            stack_bytes: 512 << 10,
+            stack_bytes: STACK,
         };
         let (session, _) = Session::start(&bundle, limits, system_random).unwrap();
         let count = |count: &AtomicU64| count.load(Ordering::Relaxed);

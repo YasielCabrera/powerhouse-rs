@@ -20,8 +20,8 @@
     Object;
   const { ownKeys } = Reflect;
   const { spend, search, size, places, proxied, kind, timed } = globalThis;
-  const { nextName, isDeep } = globalThis;
-  for (const name of "spend search size places proxied kind timed nextName isDeep".split(
+  const { nextName, isDeep, indent } = globalThis;
+  for (const name of "spend search size places proxied kind timed nextName isDeep indent".split(
     " ",
   ))
     delete globalThis[name];
@@ -556,11 +556,15 @@
    * space for more on each system, but not for the same number. */
   const LEVELS = 500;
   const tooDeep = () => new TooDeep("Maximum call stack size exceeded");
-  const writeWith = (root, names, space) => {
+  /** What the engine writes for one level of this indent. */
+  const gapOf = (space) => {
     // Only the root of a value has its `toJSON` before this function.
     const lists = (key) => (key === "" ? [0] : 0);
     const sample = apply(stringify, JSON, [0, lists, space]);
-    const gap = cut(sample, 2, max(sample.length - 3, 2));
+    return cut(sample, 2, max(sample.length - 3, 2));
+  };
+  const writeWith = (root, names, space) => {
+    const gap = gapOf(space);
     const colon = gap === "" ? ":" : ": ";
     const open = new Texts();
     let result = "";
@@ -632,13 +636,6 @@
     if (type === NUMBER) return trunc(space);
     return type === TEXT ? `${space}` : undefined;
   };
-  /** Whether the indent has a bracket or a quote of its own. */
-  const marked = (space) => {
-    if (typeof space !== "string") return false;
-    for (let at = 0; at < 10 && at < space.length; at++)
-      if (apply(texts.includes, '[]{}"', [space[at]])) return true;
-    return false;
-  };
   define(JSON, {
     stringify(value, by, space) {
       if (by !== undefined && isArray(by)) {
@@ -648,15 +645,22 @@
       if (isObject(space)) space = spaceOf(space);
       if (by !== undefined && isArray(by) && size(by) > NAMES)
         return writeWith(value, by, space);
-      const text = apply(stringify, JSON, [value, by, space]);
-      // Each level has two units at least. One value alone has no level.
-      if (text === undefined || text.length <= 2 * LEVELS) return text;
+      const text = apply(stringify, JSON, [value, by]);
+      if (text === undefined) return text;
       if (typeof value === "string" && by === undefined) return text;
-      if (marked(space)) return text;
+      // Each level has two units at least.
+      if (text.length > 2 * LEVELS)
+        for (let at = 0; at < text.length; at += WINDOW)
+          if (isDeep(cut(text, at, at + WINDOW), at === 0, LEVELS))
+            throw tooDeep();
+      // With an indent, a deep value can be too large for the memory. So it
+      // comes after the look at the depth.
+      const gap = space === undefined ? "" : gapOf(space);
+      if (gap === "") return text;
+      let result = "";
       for (let at = 0; at < text.length; at += WINDOW)
-        if (isDeep(cut(text, at, at + WINDOW), at === 0, LEVELS))
-          throw tooDeep();
-      return text;
+        result += indent(cut(text, at, at + WINDOW), at === 0, gap);
+      return result;
     },
   });
 
