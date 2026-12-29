@@ -10,11 +10,11 @@ use ph_api::{
 };
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_reactor::{MemoryStore, Store};
-use ph_sdk::{Client, Creation, Document, Drive, Relationship, system_models};
+use ph_sdk::{Client, Creation, Document, DocumentKey, Drive, Relationship, system_models};
 use std::{
     collections::BTreeMap,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, atomic::Ordering::SeqCst},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use watched::Watched;
 
@@ -598,5 +598,124 @@ async fn a_query_reads_the_children_only_if_it_asks_for_them() -> Result<()> {
     let vars = json!({"id":parent.header.id});
     let answer = ask_in("", &api, &Identity::default(), query, vars).await?;
     assert_eq!(answer["found"]["childCount"], children.len());
+    Ok(())
+}
+
+const NEW: &str = "mutation($type:String!,$id:String){
+    new:createEmptyDocument(documentType:$type,parentIdentifier:$id){id}}";
+
+/// A server with a drive that the guest can read.
+struct Made {
+    api: Api,
+    store: Arc<Watched>,
+    owner: Identity,
+    drive: DocumentKey,
+}
+impl Made {
+    async fn on(disk: &Arc<MemoryStore>, kind: &str, wait: Duration) -> Result<Self> {
+        let store = Watched::new(disk.clone());
+        let mut registry = ph_examples::registry()?;
+        system_models::register(&mut registry)?;
+        let config = ph_reactor::Config {
+            read_timeout: wait,
+            ..common::config()
+        };
+        let reactor = common::builder(registry).config(config);
+        let auth = Authorization::new(AuthorizationPolicy::DocumentPermissions, [], true);
+        let host = Host::new(
+            reactor.store(store.clone()).build()?,
+            auth,
+            Credentials::default(),
+        );
+        let api = ApiBuilder::new(host).build()?;
+        let owner = login(&api.host, OWNER)?;
+        let ctx = api.host.request(owner.clone());
+        let drive = ctx.create(kind, named("Team")).await?.key();
+        let level = ph_identity::PermissionLevel::Read;
+        ctx.grant(&drive.document_id, GUEST, level).await?;
+        Ok(Self {
+            api,
+            store,
+            owner,
+            drive,
+        })
+    }
+    async fn create(&self, parent: Option<&DocumentKey>) -> Result<DocumentKey> {
+        let parent = parent.map(|key| &key.document_id);
+        let vars = json!({"type":ph_examples::SPRINT,"id":parent});
+        let new = ask_in("r", &self.api, &self.owner, NEW, vars).await?;
+        let id = new["new"]["id"].as_str().context("id")?;
+        Ok(DocumentKey::main(id))
+    }
+}
+
+/// The document with the job for it, its place in the drive, what others see of
+/// the drive, and its owner.
+#[tokio::test]
+async fn a_new_document_needs_few_commits() -> Result<()> {
+    for kind in [system_models::DRIVE, ph_examples::DRIVE] {
+        let made = Made::on(&Arc::default(), kind, Duration::from_secs(30)).await?;
+        for (parent, most) in [(None, 2), (Some(&made.drive), 4)] {
+            made.create(parent).await?;
+            made.store.commits.store(100, SeqCst);
+            made.create(parent).await?;
+            let needs = 100 - made.store.commits.swap(usize::MAX, SeqCst);
+            assert!(needs <= most, "{needs} commits, {parent:?}");
+        }
+    }
+    Ok(())
+}
+
+/// The drive never names a document that is not there. A document without its
+/// place belongs to its creator, and nobody else sees it.
+#[tokio::test]
+async fn a_stop_after_each_commit_leaves_no_half_document_in_a_drive() -> Result<()> {
+    // The request waits so long for what others see of the drive.
+    let wait = Duration::from_secs(2);
+    let kinds = [system_models::DRIVE, ph_examples::DRIVE];
+    let stops = kinds
+        .into_iter()
+        .flat_map(|kind| (0..=4).map(move |n| (kind, n)));
+    let stops = stops.map(|(kind, commits)| async move {
+        let disk = Arc::<MemoryStore>::default();
+        let made = Made::on(&disk, kind, wait).await?;
+        let whole = made.create(Some(&made.drive)).await?;
+        made.store.commits.store(commits, SeqCst);
+        let created = made.create(Some(&made.drive)).await;
+        assert_eq!(created.is_ok(), commits == 4, "{created:?}");
+        made.store.commits.store(0, SeqCst);
+        let Made { api, drive, .. } = made;
+        drop(api);
+
+        let api = build(disk.clone())?;
+        api.host.recover().await?;
+        let left = disk.scan(ph_reactor::CREATED, "", None, 10).await?;
+        assert!(left.is_empty());
+        let owner = api.host.request(login(&api.host, OWNER)?);
+        let guest = api.host.request(login(&api.host, GUEST)?);
+        let shared = guest.get(&whole).await?.is_some();
+        let auth = api.host.authorization()?;
+        let (mut there, mut placed) = (0, 0);
+        for head in disk.scan("reactor.head", "", None, 100).await? {
+            let header = &head.value["document"]["header"];
+            if header["documentType"] != ph_examples::SPRINT {
+                continue;
+            }
+            let key = DocumentKey::main(header["id"].as_str().context("id")?);
+            owner.require(&key).await?;
+            let permissions = auth.permissions(&key.document_id);
+            let permissions = permissions.context("no owner")?;
+            assert_eq!(permissions.owner.as_deref(), Some(OWNER));
+            let has_place = api.host.reactor.is_linked(&drive, &key).await?;
+            there += 1;
+            placed += usize::from(has_place);
+            let read = guest.get(&key).await?.is_some();
+            assert_eq!(read, has_place && shared, "{commits} commits");
+        }
+        let expected = (1 + usize::from(commits >= 1), 1 + usize::from(commits >= 2));
+        assert_eq!((there, placed), expected, "{commits} commits");
+        anyhow::Ok(())
+    });
+    futures::future::try_join_all(stops).await?;
     Ok(())
 }

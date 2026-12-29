@@ -117,6 +117,131 @@ async fn a_new_document_appears_with_its_owner_after_a_lost_answer() -> Result<(
     Ok(())
 }
 
+/// The document and the job of its creation are in the same commit, so its
+/// answer says whether there is a document without an owner.
+#[tokio::test]
+async fn a_new_document_is_hidden_while_nobody_knows_whether_the_store_has_it() -> Result<()> {
+    // Everyone can read a document without permissions of its own.
+    let store = Outage::new();
+    let (host, owner, guest) = open(&store, false)?;
+    let ctx = host.request(owner);
+    let is_open = |key: &DocumentKey| host.request(guest.clone()).can_read(&key.document_id);
+    let draft = ctx.draft(ph_examples::SPRINT, None, sprint())?;
+    let id = draft["header"]["id"].as_str().context("id")?;
+    let key = DocumentKey::main(id);
+    store.lose(ph_reactor::CREATED);
+    store.leaves.store(true, SeqCst);
+    let error = ctx.create_draft(&draft).await.err().context("it is away")?;
+    let lost = ph_api::unconfirmed(&error).context("unknown")?;
+    assert!(lost.job_id.is_some());
+    assert!(store.inner.feed(0, 1).await?.len() == 1 && !is_open(&key));
+    store.leaves.store(false, SeqCst);
+    store.heal();
+    let shown = async {
+        while !is_open(&key) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), shown).await?;
+    assert!(host.authorization()?.can_manage(id, Some(OWNER)));
+
+    // The store never got this one. The next request can make it.
+    let draft = ctx.draft(ph_examples::SPRINT, None, sprint())?;
+    let id = draft["header"]["id"].as_str().context("id")?;
+    let key = DocumentKey::main(id);
+    *store.unwritten.lock().unwrap() = ("reactor.job", usize::MAX);
+    assert!(ctx.create_draft(&draft).await.is_err());
+    *store.unwritten.lock().unwrap() = ("", 0);
+    ctx.create_draft(&draft).await?;
+    assert!(is_open(&key) && host.authorization()?.can_manage(id, Some(OWNER)));
+    Ok(())
+}
+
+/// The store has nothing when the request looks, and then everything.
+#[tokio::test]
+async fn a_new_document_that_arrives_late_has_its_owner() -> Result<()> {
+    let store = Outage::new();
+    let (host, owner, guest) = open(&store, false)?;
+    let ctx = host.request(owner);
+    let draft = ctx.draft(ph_examples::SPRINT, None, sprint())?;
+    let id = draft["header"]["id"].as_str().context("id")?;
+    *store.late.lock().unwrap() = Some(ph_reactor::CREATED);
+    *store.unwritten.lock().unwrap() = ("reactor.queue", usize::MAX);
+    assert!(ctx.create_draft(&draft).await.is_err());
+    *store.unwritten.lock().unwrap() = ("", 0);
+    assert_eq!(store.inner.feed(0, 1).await?.len(), 1);
+    assert!(host.request(guest).can_read(id));
+    assert!(host.authorization()?.can_manage(id, Some(OWNER)));
+    Ok(())
+}
+
+/// Nobody creates the document again, but a peer sends one with this ID.
+#[tokio::test]
+async fn a_new_document_that_the_store_never_got_does_not_hide_the_one_of_a_peer() -> Result<()> {
+    futures::try_join!(never_got(false), never_got(true))?;
+    Ok(())
+}
+/// The first commit gets no answer, or the job had to go into the queue first.
+async fn never_got(queued: bool) -> Result<()> {
+    let store = Outage::new();
+    let (host, owner, guest) = open(&store, false)?;
+    let ctx = host.request(owner);
+    let draft = ctx.draft(ph_examples::SPRINT, None, sprint())?;
+    let id = draft["header"]["id"].as_str().context("id")?;
+    let key = DocumentKey::main(id);
+    *store.unwritten.lock().unwrap() = ("reactor.job", usize::MAX);
+    if queued {
+        *store.raced.lock().unwrap() = ("reactor.job", 1);
+        *store.unwritten.lock().unwrap() = ("reactor.queue", usize::MAX);
+        *store.unread.lock().unwrap() = ("reactor.job", usize::MAX);
+    }
+    assert!(ctx.create_draft(&draft).await.is_err());
+    *store.unwritten.lock().unwrap() = ("", 0);
+    *store.unread.lock().unwrap() = ("", 0);
+
+    let same = common::builder(ph_examples::registry()?).identity(host.reactor.identity().clone());
+    let peer = Host::open(same.build()?);
+    peer.request(login(&peer, OWNER)?)
+        .create_draft(&draft)
+        .await?;
+    let rows = peer.reactor.local();
+    let rows = rows.operations(&key, &Default::default()).await?;
+    let job = host.reactor.ingest("peer", &rows).await?;
+    job.ensure_applied()?;
+    // The worker of the document looks after the store is back.
+    let shown = async {
+        while !host.request(guest.clone()).can_read(id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), shown).await?;
+    Ok(())
+}
+
+/// The first request gets no answer, and its job still waits. The client sends
+/// the same document again.
+#[tokio::test]
+async fn a_new_document_that_a_client_sends_again_appears() -> Result<()> {
+    let store = Outage::new();
+    let (host, owner, guest) = open(&store, false)?;
+    let ctx = host.request(owner);
+    let draft = ctx.draft(ph_examples::SPRINT, None, sprint())?;
+    let id = draft["header"]["id"].as_str().context("id")?;
+    *store.unwritten.lock().unwrap() = (ph_reactor::CREATED, 1);
+    store.lose("reactor.queue");
+    store.leaves.store(true, SeqCst);
+    assert!(ctx.create_draft(&draft).await.is_err());
+    store.leaves.store(false, SeqCst);
+    store.heal();
+    assert_eq!(store.inner.feed(0, 1).await?.len(), 0);
+    let again = ctx.create_draft(&draft).await.err();
+    let again = again.context("the first job made it")?;
+    assert!(Fault::DOCUMENT_ALREADY_EXISTS.caused(&again), "{again:#}");
+    assert!(host.request(guest).can_read(id));
+    assert!(host.authorization()?.can_manage(id, Some(OWNER)));
+    Ok(())
+}
+
 /// The first request fails, and nobody has to send another one.
 #[tokio::test]
 async fn a_new_document_without_an_owner_appears_after_a_failed_read() -> Result<()> {
@@ -126,10 +251,13 @@ async fn a_new_document_without_an_owner_appears_after_a_failed_read() -> Result
             .store(store.clone())
             .build()?,
     );
-    *store.unread.lock().unwrap() = ("reactor.input", 1);
+    // Somebody was faster, so the job goes into the queue, and there it fails.
+    *store.raced.lock().unwrap() = ("reactor.job", 1);
+    *store.unread.lock().unwrap() = ("reactor.input", usize::MAX);
     let ctx = host.request(Identity::default());
     let created = ctx.create(ph_examples::SPRINT, sprint());
     assert!(created.await.is_err());
+    *store.unread.lock().unwrap() = ("", 0);
     let shown = async {
         while store
             .inner

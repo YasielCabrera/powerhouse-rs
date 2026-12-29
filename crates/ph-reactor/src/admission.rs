@@ -657,6 +657,33 @@ impl Reactor {
         admission: Admission,
         receipt: Option<Value>,
     ) -> Result<WriteHandle> {
+        let prepared = self.prepare_creation(key, actions, admission, receipt);
+        self.enqueue(vec![prepared.await?.0], None)
+            .await?
+            .pop()
+            .context("missing write handle")
+    }
+    /// Like [`Reactor::accept_creation`], for a caller that waits for the end of
+    /// the job, see [`Reactor::submit_awaited`]. The document and its receipt
+    /// then need one commit. After an error, see [`Reactor::unanswered`].
+    pub async fn create_awaited(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<Action>,
+        admission: Admission,
+        receipt: Option<Value>,
+    ) -> Result<WriteHandle> {
+        let prepared = self.prepare_creation(key, actions, admission, receipt);
+        let (input, seen) = prepared.await?;
+        self.admit_awaited(key, input, seen).await
+    }
+    async fn prepare_creation(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<Action>,
+        admission: Admission,
+        receipt: Option<Value>,
+    ) -> Result<(Input, Seen)> {
         ensure!(
             !matches!(admission, Admission::Peer { .. }),
             "creation requires a direct submission"
@@ -674,12 +701,10 @@ impl Reactor {
             let what = || format!("a creation receipt has {size} bytes");
             ensure!(size <= most, exceeded(what(), "maxJobBytes", most));
         }
-        let mut input = self.prepare_input(key, actions, admission).await?;
+        let prepared = self.prepare_with(key, actions, admission, Checks::default());
+        let (mut input, seen) = prepared.await?;
         input.creation = Some(NewDocument { receipt });
-        self.enqueue(vec![input], None)
-            .await?
-            .pop()
-            .context("missing write handle")
+        Ok((input, seen))
     }
 
     /// Apply operations that a peer sent. Without an answer about a signer this
