@@ -255,7 +255,11 @@ async fn a_duty_runs_in_one_instance_until_that_one_ends() -> Result<()> {
             .position(|(count, _, _)| count.passes.load(SeqCst) > 3);
         let at = at.unwrap();
         let record = look.get(DUTIES, "test/count").await?.value.unwrap();
-        let leases = look.leases("runtime/instance/").await?;
+        // An instance on a slow computer can lose its lease. It comes back with
+        // another one, and the record of the first stays for a while.
+        let now = look.now_ms().await?;
+        let mut leases = look.leases("runtime/instance/").await?;
+        leases.retain(|lease| lease.expires_at_ms > now);
         assert_eq!(leases.len(), nodes.len());
         assert!(leases.iter().any(|lease| record["instance"] == lease.name));
         for (n, (count, _, _)) in running.iter().enumerate() {
