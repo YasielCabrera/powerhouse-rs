@@ -2,7 +2,7 @@
 // Builds the programs of a release with the profile `dist` and prints the size
 // of each one and the memory of its build. Publishes nothing.
 //   node scripts/release-build.mjs [ph-switchboard] [ph-cli] [ph-desktop]
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { freemem, totalmem } from "node:os";
 import { join } from "node:path";
@@ -26,6 +26,9 @@ const chosen = positionals.length ? positionals : Object.keys(programs);
 const system = `${process.platform}-${process.arch}`;
 const mac = process.platform === "darwin";
 const target = process.env.CARGO_TARGET_DIR ?? "target";
+// Some arm64 systems have memory pages of 64 KB, and a program for smaller ones
+// does not start there.
+if (system === "linux-arm64") process.env.JEMALLOC_SYS_WITH_LG_PAGE ??= "16";
 const used = () => totalmem() - freemem();
 const gb = (bytes) => `${(bytes / 1e9).toFixed(1)} GB`;
 
@@ -73,6 +76,15 @@ for (const name of chosen) {
         : `, at most ${gb(most)} of memory in use, ${gb(before)} before`),
   );
   if (limit && size > limit) large.push(programs[name]);
+  // The linker chooses between these settings and an empty text of jemalloc.
+  if (process.platform === "linux" && name !== "ph-desktop") {
+    const { stderr } = spawnSync(join(target, "dist", file), ["--version"], {
+      encoding: "utf8",
+      env: { ...process.env, MALLOC_CONF: "confirm_conf:true" },
+    });
+    if (!stderr.includes("narenas:4"))
+      throw Error(`${programs[name]} has an allocator without its settings`);
+  }
 }
 if (large.length) {
   console.error(`larger than the limit: ${large.join(", ")}`);

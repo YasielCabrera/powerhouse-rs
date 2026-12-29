@@ -7,8 +7,9 @@ use std::{io::Write, path::Path, pin::pin};
 static MEMORY: ph_switchboard::Memory = ph_switchboard::Memory;
 
 fn main() -> Result<()> {
-    // SAFETY: the runtime below starts the first threads. The options can
-    // come from the environment, so the file must load before they are read.
+    // SAFETY: the runtime below starts the first threads that read variables.
+    // The options can come from the environment, so the file must load before
+    // they are read.
     unsafe { dotenv::load(Path::new("."))? };
     serve(Options::parse())
 }

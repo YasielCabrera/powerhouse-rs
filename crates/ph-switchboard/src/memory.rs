@@ -4,12 +4,40 @@ use std::{
     sync::atomic::{AtomicIsize, Ordering::Relaxed},
 };
 
-// glibc keeps the memory of closed connections. After 14,000 clients, a server
-// with 60 MB of data had 760 MB of it, and with mimalloc 280 MB.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-use mimalloc::MiMalloc as Inner;
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+use jemalloc::Jemalloc as Inner;
+#[cfg(not(all(feature = "jemalloc", target_os = "linux", target_env = "gnu")))]
 use std::alloc::System as Inner;
+
+/// The blocks of a server are small, live for different times and come from many
+/// threads. mimalloc gives each thread pages of its own, so a few living blocks
+/// kept most pages, and more of them each hour. glibc keeps the memory of closed
+/// connections. "What holds memory" in `docs/operations.md` has the numbers.
+///
+/// It also serves SQLite and the other C code of the program, and it does so in
+/// a program that has another global allocator.
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+mod jemalloc {
+    use std::ffi::{CStr, c_char};
+    pub use tikv_jemallocator::Jemalloc;
+
+    /// - All threads share four arenas. Otherwise there are four for each
+    ///   processor.
+    /// - A thread of jemalloc gives free pages back after a second, also when
+    ///   no other thread works.
+    /// - No huge pages. One does not go back while a small part of it is in use.
+    const SETTINGS: &CStr = c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0,background_thread:true,max_background_threads:1,thp:never";
+
+    /// jemalloc reads this before the first allocation. `MALLOC_CONF` in the
+    /// environment is stronger.
+    #[unsafe(export_name = "malloc_conf")]
+    static POINTER: Pointer = Pointer(SETTINGS.as_ptr());
+
+    #[repr(transparent)]
+    struct Pointer(*const c_char);
+    // SAFETY: nobody writes to the text.
+    unsafe impl Sync for Pointer {}
+}
 
 /// Each thread counts in one of these, so that threads rarely wait for each
 /// other. One alone can be negative, because another thread can free a block.
@@ -28,6 +56,9 @@ fn count(bytes: isize) {
 /// The allocator of the programs in this repository. It counts the bytes in
 /// use. The process itself has more memory, because an allocator keeps free
 /// blocks for the next requests.
+///
+/// With the feature `jemalloc`, a default one, it is jemalloc on Linux with
+/// glibc. Other systems use their own allocator.
 ///
 /// ```
 /// #[global_allocator]

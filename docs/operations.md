@@ -1147,6 +1147,8 @@ The times above are from an earlier version of the test. Its replicas were in me
 
 No request failed, and no subscriber missed a change. In the second half of the 45 minutes, the memory of the server and of the clients did not grow, after 110,000 operations. A drive then had more history than after 24 hours of the day profile. A replica needs longer to open a longer history: half of them opened within 2.4 seconds in the runs of 15 minutes, and within 9 seconds in the run of 45. The slowest one there took 34 seconds.
 
+The numbers for the memory of the server in this section are from versions with another allocator. [What holds memory](#what-holds-memory) has newer ones.
+
 **Clients need less memory than before.** For the same 4,790 edits in one minute, all clients of the short profile needed 349 to 354 MB in the earlier version of the test, and 93 to 95 MB now, with their replicas in SQLite files. The server had 79 to 92 MB before and 82 to 89 MB now. An edit in a replica in memory needed 18 KB and needs 2.5 KB now. A server with 25,000 channels had 180 MB after 18 requests of `/metrics`, and has 55 MB now.
 
 **The disk limits the slow requests with SQLite.** The rates are fixed, and the processors were never all busy. But this disk sometimes needs 15 to 40 ms for a flush instead of 0.6 ms, for some seconds every one or two minutes. Each slow period of the large SQLite runs began with that, and the requests waited until the server caught up 10 to 15 seconds later. The same runs with the store in memory had no slow period, with 42–45 / 92–121 ms for an edit. SQLite writes one commit after the other. PostgreSQL shares a flush between commits, so it hardly notices. For many clients, use PostgreSQL or a disk with steady flushes.
@@ -1198,24 +1200,34 @@ These parts of the server stay in memory between two requests. All have a limit 
 
 **Keep the limit for Renown above the number of accounts that are connected at once**, each counted once per app. The server does not forget an answer that a connection still uses. If all of them are in use, further accounts get status 503 with `TRUST_UNAVAILABLE` until a connection ends. The gate only needs one entry for each account that it checks at the same moment.
 
-**The process has more memory than it uses.** The allocator keeps free blocks for the next requests, so the number of the system goes up with the busiest moments and stays there. `powerhouse_memory_used_bytes` in [the metrics](#scrape-the-metrics) is the memory in use. This is one run of the soak for 65 minutes, with 163,000 operations:
+**The process has more memory than it uses.** The allocator keeps free blocks for the next requests. `powerhouse_memory_used_bytes` in [the metrics](#scrape-the-metrics) is the memory in use by the Rust code. This is one run of the soak for 60 minutes, with 151,000 operations. The server started again after 3 minutes:
 
-| Minute | In use | Process |
+| Minute | In use | Process of the server | Process of 20 clients |
+| --- | --- | --- | --- |
+| 5 | 19 MB | 60 MB | 91 MB |
+| 10 | 20 MB | 63 MB | 93 MB |
+| 20 | 22 MB | 67 MB | 98 MB |
+| 30 | 22 MB | 79 MB | 102 MB |
+| 40 | 22 MB | 74 MB | 101 MB |
+| 50 | 24 MB | 80 MB | 107 MB |
+| 60 | 24 MB | 73 MB | 103 MB |
+| After 5 minutes of rest | 11 MB | 45 MB | 85 MB |
+
+**On Linux with glibc the programs use jemalloc**, also for SQLite and other code in C. It gives free memory back after a second. Earlier versions used mimalloc. That one gives each thread pages of its own, so a few small blocks in use kept most of the pages of about 45 threads, and more of them each hour. A soak of 65 minutes then went from 115 to 191 MB. These runs compare both on the same machine, with the same clients:
+
+| Load | mimalloc: load, then rest | jemalloc: load, then rest |
 | --- | --- | --- |
-| 5 | 30 MB | 115 MB |
-| 10 | 31 MB | 129 MB |
-| 20 | 34 MB | 156 MB |
-| 30 | 34 MB | 159 MB |
-| 40 | 36 MB | 162 MB |
-| 50 | 34 MB | 162 MB |
-| 58 | 34 MB | 164 MB |
-| 65 | 34 MB | 191 MB |
+| Soak, 2 minutes | 113 MB, 108 MB | 65 MB, 56 MB |
+| 1,200 reads, 300 lists and 60 edits per second, 3 runs of 1 minute | 143–149 MB, 134–140 MB | 82–87 MB, 65–66 MB |
+| 10,000 documents and 100 clients, 12 minutes | 343 MB, 193 MB | 144 MB, 83 MB |
 
-The memory in use rose for about 20 minutes and then stayed between 33 and 37 MB, except for one minute with 40 MB. It rose because the server remembers the documents of each client for 10 to 20 minutes, and because the load made 390 new documents. The process still rose, more slowly and in steps. The last step was 20 MB in minute 59 and 60, while the memory in use stayed the same. Free blocks of the allocator explain such a step, and a leak in Rust code would show in the memory in use. This run does not show where the steps end.
+The heavy load needed 6.9 processors instead of 7.2, and 99 of 100 edits took at most 35–49 ms instead of 52–63 ms.
 
-The caches are not the cause. In an earlier run the records had 6 MB of their 32, and no processor asked for a document state. With a limit of 1 MB for both caches, the process did not have less memory.
+An idle server needs 55 MB although its Rust code uses 22 MB. About 10 MB more are in use by SQLite, and the rest is free blocks, the stacks of the threads and the program itself. To change the settings of the allocator, set `MALLOC_CONF`, for example to `dirty_decay_ms:10000`. The defaults are in [memory.rs](../crates/ph-switchboard/src/memory.rs). Other systems use their own allocator, which was not measured.
 
-To find a leak, watch the memory in use first. It does not have the memory of SQLite and of other libraries in C, so a process that grows for hours is also a reason to look. On Linux with glibc the server uses mimalloc, because the allocator of glibc kept the memory of closed connections. Other systems use their own allocator, which was not measured.
+**Programs for Linux arm64 work with memory pages of up to 64 KB**, because some systems have them. The allocator then keeps larger parts, and a server needs about 20 MB more. If all your systems have pages of 4 KB, build the server yourself with `JEMALLOC_SYS_WITH_LG_PAGE=12`. Set it to `16` if you build a program with `cargo` for a system with larger pages.
+
+To find a leak, watch the memory in use first. It does not have the memory of SQLite and of other libraries in C, so a process that grows for hours is also a reason to look. The caches had no part in the growth of earlier versions: with a limit of 1 MB for both of them, the process did not have less memory.
 
 **A replica in memory keeps the whole history of its drives**, because a history that is not in a store cannot be read again. An edit needs about 2.5 KB there. For an app that runs for a long time, use [a store on the disk](applications.md#use-an-embedded-or-remote-reactor). The replica then needs memory for the documents in use, and not for the history.
 

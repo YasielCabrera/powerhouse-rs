@@ -30,10 +30,6 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 hmac = "0.12"
 zeroize = "1"
-# Huge pages do not go back to the system while a small part is in use. Without
-# them, the server had 133 MB instead of 174 MB under the same load, and was as
-# fast.
-mimalloc = { version = "0.1.52", features = ["no_thp"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +39,9 @@ sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
+# It also serves SQLite and the other C code of a program, which otherwise have
+# one arena of glibc for each thread.
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
 toml_edit = "0.25"
 tokio = "1"
 tower-http = "0.6"

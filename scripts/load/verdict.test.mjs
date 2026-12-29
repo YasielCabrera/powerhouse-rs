@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { failures, growth, thin } from "./verdict.mjs";
+import { failures, growth, hoards, thin } from "./verdict.mjs";
 
 const hour = 3600;
 /** Memory in MB, once a minute for `hours`. */
@@ -45,13 +45,24 @@ test("the process may keep free blocks, but not grow for ever", () => {
   const process = (memory) =>
     growth(
       Array.from({ length: 61 }, (_, i) => [i * 15, memory(i / 4)]),
-      64,
+      32,
     );
   // Two busy moments.
-  const steps = (minute) => 150 + (minute > 9 ? 40 : 0) + (minute > 13 ? 9 : 0);
+  const steps = (minute) => 60 + (minute > 9 ? 20 : 0) + (minute > 13 ? 9 : 0);
   assert.equal(process(steps).grows, false);
   // A library in C that loses 15 MB per minute.
-  assert.equal(process((minute) => 150 + 15 * minute).grows, true);
+  assert.equal(process((minute) => 60 + 8 * minute).grows, true);
+});
+
+test("an idle program gives its free memory back", () => {
+  const server = { usedMb: 24, memoryMb: 53, pagesMb: 8 };
+  assert.equal(hoards(server), false);
+  assert.equal(hoards({ ...server, memoryMb: 147 }), true);
+  assert.equal(hoards({ ...server, usedMb: undefined }), true);
+  // Ten replicas.
+  const clients = { usedMb: 14, memoryMb: 110, pagesMb: 80 };
+  assert.equal(hoards(clients), false);
+  assert.equal(hoards({ ...clients, memoryMb: 201 }), true);
 });
 
 test("each kind of damage fails the run", () => {
@@ -72,7 +83,7 @@ test("each kind of damage fails the run", () => {
       missingEdits: [],
       checkedEdits: 9,
     },
-    expected: { renewal: true, slow: true, restart: true },
+    expected: { renewal: true, slow: true, restart: true, idle: true },
     restartInRunSeconds: 0.2,
     restarted: { missingEdits: [] },
     server: { errors: 0, errorLines: [] },
@@ -80,6 +91,10 @@ test("each kind of damage fails the run", () => {
       used: { grows: false },
       server: { grows: false },
       clients: { grows: false },
+    },
+    idle: {
+      server: { usedMb: 24, memoryMb: 53, pagesMb: 8 },
+      clients: { usedMb: 14, memoryMb: 60, pagesMb: 80 },
     },
   });
   assert.deepEqual(failures(good()), []);
@@ -97,6 +112,8 @@ test("each kind of damage fails the run", () => {
     (result) => (result.memory.server.grows = true),
     (result) => (result.memory.postgres = { grows: true }),
     (result) => (result.memory.clients.grows = true),
+    (result) => (result.idle.server.memoryMb = 147),
+    (result) => (result.idle.clients.memoryMb = 201),
     (result) => result.check.unheard.push("subscriber 1: 2 documents"),
     (result) => delete result.run.requests.renew,
     (result) => delete result.run.ends["credential-revoked"],

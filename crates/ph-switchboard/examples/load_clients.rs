@@ -34,9 +34,8 @@ use tokio::{
 };
 
 // As in the server.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[global_allocator]
-static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static MEMORY: ph_switchboard::Memory = ph_switchboard::Memory;
 
 /// The accepted edits that the end of the run looks for on the server.
 const KEPT_EDITS: usize = 20_000;
@@ -1227,6 +1226,7 @@ async fn run(
         stop.run_until_cancelled(tokio::time::sleep(pause)).await;
         let mut sample = load.meter.report(last.elapsed().as_secs_f64(), false);
         sample["at"] = json!(start.elapsed().as_secs_f64().round());
+        sample["used"] = json!(ph_switchboard::Memory::used());
         last = Instant::now();
         say(json!({"sample":sample}))?;
     }
@@ -1417,6 +1417,7 @@ async fn main() -> Result<()> {
                 total
             }
             "check" => Box::pin(check(&load, &mut open)).await?,
+            "memory" => json!({"used":ph_switchboard::Memory::used()}),
             "restarted" => {
                 let url = command["url"].as_str().context("missing url")?;
                 let (edits, missing) = missing(&load, url).await?;

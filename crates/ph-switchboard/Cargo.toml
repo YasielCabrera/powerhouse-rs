@@ -59,7 +59,7 @@ hex.workspace = true
 url = "2"
 regex = "1"
 [features]
-default = ["native", "s3"]
+default = ["native", "s3", "jemalloc"]
 # The program: its listener, command line and log, the files and databases of
 # this computer, Node processes for packages and the exporters.
 # Without it, another host calls `Services::build`.
@@ -70,9 +70,12 @@ native = [
     "ph-telemetry/native", "ph-workflow/native", "tokio/rt-multi-thread", "tokio/time",
 ]
 s3 = ["native", "ph-attachments/s3"]
+# The allocator of the whole program on Linux with glibc. An app with windows
+# leaves it out, because its toolkit and drivers expect the one of the system.
+jemalloc = ["dep:tikv-jemallocator"]
 # The reason is in src/memory.rs.
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
-mimalloc.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "net", "process", "test-util"] }

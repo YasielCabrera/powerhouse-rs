@@ -14,12 +14,15 @@ WORKDIR /project
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install --no-self-update
 COPY . .
+# Some arm64 systems have memory pages of 64 KB, and a server for smaller ones
+# does not start there.
 # Cargo compares the times of files, and the cache can have a newer build of
 # older source. So it always builds the project itself again.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/project/target,id=@PROJECT@-$TARGETARCH \
     if [ -z "$CARGO_BUILD_JOBS" ]; then unset CARGO_BUILD_JOBS; fi \
+ && if [ "$TARGETARCH" = arm64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi \
  && find src -type f -exec touch {} + \
  && cargo build --locked --release --no-default-features --features server --bin @SERVER@ \
  && cp target/release/@SERVER@ /server

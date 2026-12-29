@@ -318,6 +318,7 @@ server.close().await?;
 - [Call the work](#call-the-background-work) of `runtime.duties()` and of `server.duties()`. The assembly starts no task and no timer. It refuses settings that need them or a listener: `telemetry`, `errorReports`, `server.metricsAddress`, `server.connect`, `attachments.directory` and `attachments.bucket`.
 - Give each request the address of its caller as the extension `ph_api::Peer`. [A host without a listener](implementation.md#where-to-make-a-change) tells how to answer a WebSocket.
 - The [MCP tools](operations.md#mcp-tools) only read until `mcp.allowWrites` is `true`.
+- **On Linux with glibc, the default feature `jemalloc` replaces the allocator of the whole program**, also for its code in C. This keeps [the memory of a server](operations.md#what-holds-memory) small. Take the features `native` and `s3` without it for an app with windows, or if your program has another replacement for `malloc`. A new project does so for its desktop app.
 
 ### Store attachments in another storage
 

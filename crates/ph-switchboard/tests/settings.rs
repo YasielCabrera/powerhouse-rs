@@ -364,3 +364,21 @@ fn a_peer_uses_plain_http_only_with_a_permission() -> Result<()> {
     start(peer("https://hub.example/graphql/r"))?;
     Ok(())
 }
+
+/// The linker chooses between the settings of the program and an empty text of
+/// jemalloc, so this asks the program and not the library.
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_env = "gnu"))]
+#[test]
+fn the_allocator_has_its_settings() -> Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_ph-switchboard"))
+        .arg("--version")
+        .env("MALLOC_CONF", "confirm_conf:true")
+        .output()?;
+    let errors = String::from_utf8(output.stderr)?;
+    ensure!(errors.contains("Set conf value: narenas:4"), "{errors}");
+    ensure!(
+        errors.contains("Set conf value: background_thread:true"),
+        "{errors}"
+    );
+    Ok(())
+}

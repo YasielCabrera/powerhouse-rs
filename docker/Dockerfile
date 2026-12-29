@@ -16,9 +16,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /source
 COPY . .
+# Some arm64 systems have memory pages of 64 KB, and a server for smaller ones
+# does not start there.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/source/target,id=target-$TARGETARCH \
     if [ -z "$CARGO_BUILD_JOBS" ]; then unset CARGO_BUILD_JOBS; fi \
+ && if [ "$TARGETARCH" = arm64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi \
  && cargo build --locked --release -p ph-switchboard \
  && cp target/release/ph-switchboard /ph-switchboard
 # The folders of both images. The empty one is the working directory, so that no

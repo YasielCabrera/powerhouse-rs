@@ -41,6 +41,15 @@ export function growth(samples, noise = 16) {
   };
 }
 
+/**
+ * Whether an idle program keeps far more memory than it uses, or nobody knows.
+ * The program and its threads need a part that does not depend on the use, and
+ * the numbers in use do not have the pages of SQLite.
+ * @param {{ usedMb?: number, memoryMb: number, pagesMb: number }} idle
+ */
+export const hoards = ({ usedMb, memoryMb, pagesMb }) =>
+  usedMb === undefined || memoryMb > 2 * usedMb + 24 + pagesMb;
+
 /** The reasons why a run with these results fails. */
 export function failures({
   run,
@@ -50,6 +59,7 @@ export function failures({
   server,
   expected,
   restartInRunSeconds,
+  idle: rest,
 }) {
   const found = [];
   for (const [text, count] of Object.entries(run?.messages ?? {}))
@@ -94,6 +104,11 @@ export function failures({
     if (memory?.[name]?.grows)
       found.push(
         `the memory ${name === "used" ? "in use of the server" : `of the ${name}`} grows: ${memory[name].thirdQuarterMb} MB, then ${memory[name].lastQuarterMb} MB, ${memory[name].mbPerHour} MB per hour`,
+      );
+  for (const [name, idle] of Object.entries((expected?.idle && rest) || {}))
+    if (hoards(idle))
+      found.push(
+        `the idle ${name} keeps ${idle.memoryMb} MB, with ${idle.usedMb} in use`,
       );
   return found;
 }
