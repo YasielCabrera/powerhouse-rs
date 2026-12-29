@@ -246,6 +246,14 @@ impl Budget {
         self.end = Some(end);
         self
     }
+    /// The same budget, which ends at the latest after this time. Both count the
+    /// work together.
+    #[must_use]
+    pub fn within(&self, time: Duration) -> Self {
+        let end = Instant::now() + time;
+        let end = self.end.map_or(end, |known| known.min(end));
+        self.ended_by(self.stop.clone()).until(end)
+    }
     /// End when the host cancels this.
     #[must_use]
     pub fn stopped_by(mut self, stop: CancellationToken) -> Self {
@@ -490,6 +498,23 @@ async fn run_here(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_of_a_budget_counts_with_the_whole_one() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        let whole = Budget::new(2, u64::MAX);
+        whole.within(HOUR).item();
+        assert!(whole.within(Duration::ZERO).spent() && !whole.spent());
+        whole.within(HOUR).item();
+        assert!(whole.spent());
+        // It does not go on after the end of the whole one.
+        let ended = Budget::unlimited().until(Instant::now());
+        assert!(ended.within(HOUR).spent());
+        let stopped = Budget::unlimited();
+        let part = stopped.within(HOUR);
+        stopped.stop().cancel();
+        assert!(part.spent());
+    }
 
     #[test]
     fn a_wait_ends_on_the_clock_that_is_first() {

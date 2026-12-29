@@ -389,6 +389,167 @@ async fn an_exchange_ends_while_somebody_edits_here() -> Result<()> {
     pair.assert_same("later").await
 }
 
+/// What a slow computer sends has the same limits as what it receives.
+#[tokio::test]
+async fn an_upload_after_the_last_page_ends_at_the_limit() -> Result<()> {
+    let pair = pair(1, 10).await?;
+    let key = &pair.documents[0];
+    pair.follower.add(key, "follower", &[now(); 95]).await?;
+    let sync = &pair.follower.sync;
+    let (mut parts, mut pushed) = (0, 0);
+    loop {
+        let line = pair.peer();
+        let budget = Budget::new(3, u64::MAX);
+        let report = sync.sync_within(&pair.remote, &line, TIME, &budget).await?;
+        assert!(report.polls <= 3, "{report:?}");
+        parts += 1;
+        pushed += report.pushed;
+        if !report.paused {
+            break;
+        }
+        assert!(report.pushed > 0);
+    }
+    assert!(parts > 3, "{parts}");
+    assert_eq!(pushed, 95);
+    pair.assert_same("all").await
+}
+
+/// It confirms late, so a part ends while a push waits for its confirmation.
+#[tokio::test]
+async fn the_next_part_sends_no_operation_again() -> Result<()> {
+    let pair = pair(4, 10).await?;
+    for key in &pair.documents {
+        pair.server.add(key, "server", &[now(); 20]).await?;
+        pair.follower.add(key, "follower", &[now(); 8]).await?;
+    }
+    let sync = &pair.follower.sync;
+    let line = pair.peer();
+    line.behind.store(true, SeqCst);
+    loop {
+        let budget = Budget::new(1, u64::MAX);
+        let report = sync.sync_within(&pair.remote, &line, TIME, &budget).await?;
+        if !report.paused {
+            break;
+        }
+    }
+    let pushes = line.calls().into_iter().map(|call| match call {
+        Call::Push(count) => count,
+        Call::Page(..) => 0,
+    });
+    assert_eq!(pushes.sum::<usize>(), 32, "{:?}", line.calls());
+    pair.assert_same("all").await
+}
+
+/// Between two parts, the server removes the channel. It confirms nothing of
+/// what it got in it.
+#[tokio::test(start_paused = true)]
+async fn the_next_part_does_not_wait_for_a_channel_that_is_gone() -> Result<()> {
+    let pair = pair(1, 10).await?;
+    let key = &pair.documents[0];
+    pair.server.add(key, "server", &[now(); 20]).await?;
+    pair.follower.add(key, "follower", &[now(); 5]).await?;
+    let sync = &pair.follower.sync;
+    let line = pair.peer();
+    line.behind.store(true, SeqCst);
+    let budget = Budget::new(1, u64::MAX);
+    let part = sync.sync_within(&pair.remote, &line, TIME, &budget).await?;
+    assert_eq!((part.paused, part.pushed), (true, 5));
+    pair.server.sync.remove(Role::Serve, "laptop").await?;
+    let began = tokio::time::Instant::now();
+    sync.sync(&pair.remote, &pair.peer(), TIME).await?;
+    assert!(began.elapsed() < Duration::from_secs(1));
+    pair.assert_same("all").await
+}
+
+/// The last page comes over a slow line, and only the answer after it confirms
+/// what this side sent before it.
+#[tokio::test(start_paused = true)]
+async fn a_slow_last_page_blames_no_document() -> Result<()> {
+    struct Slow<'a>(Line, &'a SyncManager);
+    #[async_trait]
+    impl Transport for Slow<'_> {
+        fn source(&self) -> Option<String> {
+            self.0.source()
+        }
+        async fn touch(&self, input: Touch) -> Result<Touched> {
+            self.0.touch(input).await
+        }
+        async fn poll(&self, input: Poll) -> Result<Page> {
+            let channel = self.1.load(Role::Request, "laptop").await?;
+            assert_eq!(channel.dead_letters, []);
+            let page = self.0.poll(input).await?;
+            if !page.has_more && !page.envelopes.is_empty() {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+            }
+            Ok(page)
+        }
+        async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
+            self.0.push(envelopes, revision).await
+        }
+    }
+    let pair = pair(1, 10).await?;
+    let key = &pair.documents[0];
+    pair.server.add(key, "server", &[now(); 15]).await?;
+    pair.follower.add(key, "follower", &[now()]).await?;
+    let sync = &pair.follower.sync;
+    let line = Slow(pair.peer(), sync);
+    line.0.behind.store(true, SeqCst);
+    let limit = Duration::from_secs(60);
+    sync.sync(&pair.remote, &line, limit).await?;
+    let calls = line.0.calls();
+    let pages = [Call::Page(10, true), Call::Push(1), Call::Page(5, false)];
+    assert_eq!(calls[..3], pages, "{calls:?}");
+    assert_eq!(
+        calls.iter().filter(|c| matches!(c, Call::Push(_))).count(),
+        1
+    );
+    pair.assert_same("all").await
+}
+
+/// The server always promises more and takes no page, with an error for each of
+/// its documents.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_moves_nothing_fails_also_in_parts() -> Result<()> {
+    struct Refuses(Line);
+    #[async_trait]
+    impl Transport for Refuses {
+        fn source(&self) -> Option<String> {
+            self.0.source()
+        }
+        async fn touch(&self, input: Touch) -> Result<Touched> {
+            self.0.touch(input).await
+        }
+        async fn poll(&self, input: Poll) -> Result<Page> {
+            let mut page = self.0.poll(input).await?;
+            page.has_more = true;
+            Ok(page)
+        }
+        async fn push(&self, envelopes: &[Envelope], _: Option<String>) -> Result<bool> {
+            ensure!(envelopes.len() == 1, "GraphQL HTTP 413");
+            anyhow::bail!("GraphQL HTTP 503")
+        }
+    }
+    let pair = pair(2, 10).await?;
+    for key in &pair.documents {
+        pair.follower.add(key, "follower", &[now()]).await?;
+    }
+    let line = Refuses(pair.peer());
+    let sync = &pair.follower.sync;
+    let began = tokio::time::Instant::now();
+    let budget = Budget::unlimited();
+    let error = loop {
+        let part = budget.within(Duration::from_secs(5));
+        let part = sync.sync_within(&pair.remote, &line, TIME, &part);
+        match timeout(3 * TIME, part).await? {
+            Ok(report) => assert!(report.paused && began.elapsed() < 2 * TIME),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.to_string(), "SyncTimeoutError");
+    assert!(began.elapsed() >= TIME);
+    Ok(())
+}
+
 /// The same numbers for the same seed.
 struct Dice(u64);
 impl Dice {

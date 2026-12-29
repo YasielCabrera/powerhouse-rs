@@ -688,7 +688,12 @@ test("a tab knows that the first download runs, and an idle remote is quiet", as
 });
 
 test("each part of a long download has a new token", async (t) => {
-  const steps = [{}, { paused: true }, { paused: true }, {}];
+  const steps = [
+    {},
+    { paused: true, pushFailures: 2 },
+    { paused: true, pushFailures: 0 },
+    {},
+  ];
   const tokens = [];
   const states = [];
   let given = 0;
@@ -697,7 +702,13 @@ test("each part of a long download has a new token", async (t) => {
     if (method === "statuses") return {};
     if (method === "exchange") {
       tokens.push(token);
-      states.push(network.entries.get("team").state.receivingPages);
+      const { state } = network.entries.get("team");
+      states.push([
+        state.receivingPages,
+        state.pushFailureCount,
+        state.failureCount,
+        state.requiresAuth,
+      ]);
     }
     return steps.shift();
   });
@@ -707,11 +718,17 @@ test("each part of a long download has a new token", async (t) => {
   await add("team");
   sent.length = 0;
   given = 0;
+  // An earlier exchange failed.
+  const { state } = network.entries.get("team");
+  Object.assign(state, { failureCount: 3, requiresAuth: true });
   await network.op("triggerPull", ["team"]);
   assert.deepEqual(sent, ["exchange", "exchange", "exchange"]);
   assert.deepEqual(tokens, ["token 1", "token 2", "token 3"]);
-  assert.deepEqual(states, [true, true, true]);
-  const { state } = network.entries.get("team");
+  assert.deepEqual(states, [
+    [true, 0, 3, true],
+    [true, 2, 0, false],
+    [true, 0, 0, false],
+  ]);
   assert.equal(state.state, "connected");
   assert.equal(state.receivingPages, false);
 });

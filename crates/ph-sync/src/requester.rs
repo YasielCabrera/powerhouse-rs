@@ -133,6 +133,11 @@ pub(crate) struct Session {
     /// The revision that the peer holds of this side. It stays behind when the
     /// clock here was ahead at an earlier start.
     held: Option<String>,
+    /// The last pushed position without a confirmation, if the limit ended the
+    /// exchange before that.
+    awaiting: u64,
+    /// How long nothing had moved then.
+    still: Duration,
 }
 
 /// What the store has of a channel. Another save moves its revision.
@@ -187,9 +192,10 @@ const MAX_POLLED_REFUSALS: usize = 100;
 const ROUNDS: usize = 10;
 /// Without own edits, the next look for them between two pages comes after so
 /// many times what the last one took, within these limits. Each look can go
-/// through all documents of a drive that is just arriving. After an error of the
-/// peer it comes after the longest time, because the peer still sends its own.
-const LOOK: (u32, Duration, Duration) = (20, Duration::from_secs(1), Duration::from_secs(3));
+/// through all documents of a drive that is just arriving.
+const LOOK: (u32, Duration, Duration) = (20, Duration::from_secs(1), Duration::from_secs(60));
+/// After an error of the peer, which still sends its own operations.
+const AGAIN: Duration = Duration::from_secs(3);
 
 async fn delay(ms: u32) {
     ph_rt::time::sleep(Duration::from_millis(ms.into())).await;
@@ -480,10 +486,10 @@ impl SyncManager {
         let mut sessions = sessions.unwrap_or_else(PoisonError::into_inner);
         sessions.remove(id)
     }
-    fn keep_session(&self, id: &str, announced: Option<String>, held: Option<String>) {
+    fn keep_session(&self, id: &str, session: Session) {
         let sessions = self.sessions.lock();
         let mut sessions = sessions.unwrap_or_else(PoisonError::into_inner);
-        sessions.insert(id.to_owned(), Session { announced, held });
+        sessions.insert(id.to_owned(), session);
     }
     /// Save the channel if anything changed.
     async fn keep(&self, ch: &mut Channel, stored: &mut Stored) -> Result<()> {
@@ -524,7 +530,7 @@ impl SyncManager {
         ch.drop_stale_refusals();
         let mut held = session.as_ref().and_then(|session| session.held.clone());
         let mut result = Exchange::default();
-        let mut awaiting = 0;
+        let mut awaiting = session.as_ref().map_or(0, |session| session.awaiting);
         let (mut idle, mut rounds) = (0, 0);
         // A part ends only after an answer that this side could use. A new
         // agreement alone is no progress, and the next part would repeat it.
@@ -533,11 +539,15 @@ impl SyncManager {
         let mut progress = Instant::now();
         let patience = PATIENCE.min(timeout / 3);
         // The last time that anything moved in one of the directions.
-        let mut moved = Instant::now();
+        let still = session.as_ref().map_or(Duration::ZERO, |s| s.still);
+        let mut moved = progress.checked_sub(still).unwrap_or(progress);
         // When own edits can go between two pages again.
         let mut look = Instant::now();
         // Whether the peer has more pages.
         let mut between = false;
+        // Whether own edits left, so that a part with a small limit has some
+        // progress too.
+        let mut pushed = false;
         loop {
             ensure!(moved.elapsed() < timeout, "SyncTimeoutError");
             // The wait for a confirmation has its own limit, and it finds the
@@ -545,12 +555,7 @@ impl SyncManager {
             // page.
             let waits = !between && awaiting > ch.progress.acknowledged;
             if heard && !waits && budget.spent() {
-                result.note_change(&mut ch)?;
-                self.keep(&mut ch, &mut stored).await?;
-                result.paused = true;
-                result.describe(&ch);
-                self.keep_session(&remote.id, announced, held);
-                return Ok(result);
+                break;
             }
             let poll = Poll {
                 channel_id: ch.transport_id().to_owned(),
@@ -570,13 +575,14 @@ impl SyncManager {
                 Err(error) if session.take().is_some() && is_unknown_channel(&error) => {
                     announced = self.handshake(&mut ch, remote, transport, false).await?;
                     held = None;
+                    awaiting = 0;
                     continue;
                 }
                 page => page?,
             };
             session = None;
             // The work for this page is no time that the peer needed.
-            let waited = progress.elapsed();
+            let mut waited = progress.elapsed();
             result.polls += 1;
             budget.item();
             let current = page.peer_manifest_revision.as_deref() == Some(&self.manifest().revision);
@@ -662,11 +668,13 @@ impl SyncManager {
             }
             // A side that is far behind sends its own edits between the pages. As
             // always, it sends the next ones when the peer has the last ones.
-            between = page.has_more;
+            if std::mem::replace(&mut between, page.has_more) && !between {
+                // Before this, the peer had more to do than to confirm.
+                waited = Duration::ZERO;
+                progress = Instant::now();
+            }
             if between && (awaiting > ch.progress.acknowledged || Instant::now() < look) {
                 self.keep(&mut ch, &mut stored).await?;
-                // The peer has more to do than to confirm.
-                progress = Instant::now();
                 if count == 0 {
                     delay(15).await;
                 }
@@ -692,6 +700,9 @@ impl SyncManager {
                 continue;
             }
             idle = 0;
+            if pushed && budget.spent() {
+                break;
+            }
             let began = Instant::now();
             // Somebody can edit here all the time too.
             let (envelopes, more) = match !between && rounds >= ROUNDS {
@@ -715,11 +726,12 @@ impl SyncManager {
                 });
                 if !supported {
                     ensure!(between, Fault::PEER_PROTOCOL_UNSUPPORTED);
-                    look = Instant::now() + LOOK.2;
+                    look = Instant::now() + AGAIN;
                     continue;
                 }
                 let rows = |list: &[Envelope]| list.iter().map(|e| e.rows().len()).sum::<usize>();
-                let pushed = rows(&envelopes);
+                let sending = rows(&envelopes);
+                pushed = true;
                 let highest = envelopes
                     .iter()
                     .flat_map(|e| e.rows())
@@ -729,19 +741,19 @@ impl SyncManager {
                 match push(transport, &envelopes, &announced).await {
                     Ok(()) => {
                         self.push_ended(&ch.id, true);
-                        result.pushed += pushed;
+                        result.pushed += sending;
                         awaiting = highest;
                         progress = Instant::now();
                         moved = progress;
                         continue;
                     }
                     Err(error) if is_refusal(&error) => {
-                        progress = Instant::now();
-                        moved = progress;
                         awaiting = if let [only] = envelopes.as_slice() {
                             self.reject(&mut ch, only.rows(), &error).await?;
+                            moved = Instant::now();
                             0
                         } else {
+                            let before = (result.pushed, ch.rejected.len());
                             let highest = self
                                 .push_documents(
                                     &mut ch,
@@ -751,15 +763,19 @@ impl SyncManager {
                                     &mut result,
                                 )
                                 .await;
+                            if highest.is_ok() || before != (result.pushed, ch.rejected.len()) {
+                                moved = Instant::now();
+                            }
                             // After an error of the own store, the channel here
                             // can be ahead of the stored one.
                             let own = |error: &anyhow::Error| error.is::<StoreError>();
                             if between && highest.as_ref().is_err_and(|error| !own(error)) {
-                                look = Instant::now() + LOOK.2;
+                                look = Instant::now() + AGAIN;
                                 continue;
                             }
                             highest?
                         };
+                        progress = Instant::now();
                         continue;
                     }
                     Err(error)
@@ -775,7 +791,7 @@ impl SyncManager {
                     Err(error) => {
                         self.push_ended(&ch.id, false);
                         if between {
-                            look = Instant::now() + LOOK.2;
+                            look = Instant::now() + AGAIN;
                             continue;
                         }
                         return Err(error);
@@ -795,8 +811,26 @@ impl SyncManager {
             result.note_change(&mut ch)?;
             self.keep(&mut ch, &mut stored).await?;
             result.describe(&ch);
-            self.keep_session(&remote.id, announced, held);
+            let session = Session {
+                announced,
+                held,
+                awaiting: 0,
+                still: Duration::ZERO,
+            };
+            self.keep_session(&remote.id, session);
             return Ok(result);
         }
+        result.note_change(&mut ch)?;
+        self.keep(&mut ch, &mut stored).await?;
+        result.paused = true;
+        result.describe(&ch);
+        let session = Session {
+            announced,
+            held,
+            awaiting,
+            still: moved.elapsed(),
+        };
+        self.keep_session(&remote.id, session);
+        Ok(result)
     }
 }

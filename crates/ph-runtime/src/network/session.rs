@@ -23,6 +23,10 @@ use tokio::sync::Mutex;
 
 /// The name in the log, which filters of operators use.
 const LOG: &str = "ph_runtime::network";
+/// A follower does not hold its channel longer than about this. Between two
+/// parts of an exchange, an erasure, a repair or a retry of the same channel
+/// gets its turn.
+const PART: Duration = Duration::from_secs(30);
 
 impl Peer {
     pub fn session(
@@ -159,21 +163,25 @@ impl PeerSession {
     }
     /// As [`PeerSession::sync_beside_files`], with one time for both and a
     /// limit for the operations. The files follow when all operations are here.
+    /// An exchange that takes long is [`Exchange::paused`] after a while, so
+    /// call this again at once.
     /// If the host stops, this ends soon, and [`PeerSession::stop`] ends the
     /// transfers.
     pub async fn sync_within(&self, timeout: Duration, budget: &Budget) -> Result<SyncReport> {
-        self.exchange(timeout, Some(timeout), budget).await
+        let part = budget.within(PART);
+        self.exchange(timeout, Some(timeout), &part).await
     }
     /// As [`PeerSession::sync`], but wait only this long for the files, so that
     /// the next operations do not wait for a large one. Transfers that take
-    /// longer continue between the calls, as long as this session exists.
+    /// longer continue between the calls, as long as this session exists. A
+    /// long exchange is paused as in [`PeerSession::sync_within`].
     pub async fn sync_beside_files(
         &self,
         timeout: Duration,
         files: Duration,
     ) -> Result<SyncReport> {
-        self.exchange(timeout, Some(files), &Budget::unlimited())
-            .await
+        let part = Budget::unlimited().within(PART);
+        self.exchange(timeout, Some(files), &part).await
     }
     async fn exchange(
         &self,
