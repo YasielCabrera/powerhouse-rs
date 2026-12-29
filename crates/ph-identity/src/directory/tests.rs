@@ -86,15 +86,15 @@ fn other_account(number: usize) -> String {
 
 #[tokio::test]
 async fn sign_ins_never_fill_the_directory() {
-    const COUNT: usize = 20_000;
     let case = Case::new();
-    // One account needs its own space, and many of them the space of all.
-    for accounts in [1, 40] {
+    // One account needs its own space, and many of them the space of all. Each
+    // is full before half of these.
+    for (accounts, count) in [(1, 3_000), (40, 12_000)] {
         let mut registry = Registry::default();
         let issued = &mut registry.directory.records;
         // One sign-in each hour, and the real one is the last.
-        for number in 0..COUNT - 1 {
-            let at = case.now - (COUNT - number) as i64 * HOUR;
+        for number in 0..count - 1 {
+            let at = case.now - (count - number) as i64 * HOUR;
             let account = match number % accounts {
                 0 => case.address().to_owned(),
                 other => other_account(other),
@@ -103,7 +103,7 @@ async fn sign_ins_never_fill_the_directory() {
             issued.issue(urn(number), record, None, at).unwrap();
         }
         // Nobody was signed out.
-        for number in COUNT - 24 * 7..COUNT - 1 {
+        for number in count - 24 * 7..count - 1 {
             assert!(issued.contains_key(&urn(number)), "{number}");
         }
         let exported = Credentials::from(registry).export().unwrap();
