@@ -5,7 +5,7 @@
 //! it, and so does each answer. A host such as a Worker ends if they need too
 //! much memory, so one that finds no room gets a refusal in place of the
 //! others. A native server has more room. There a request waits for it, see
-//! [`Room::enter`], and answers do not count.
+//! [`Room::enter`], and each answer has a limit of its own, see [`Own`].
 use super::{failure, later};
 use crate::limits::Callers;
 use axum::{
@@ -455,10 +455,11 @@ impl fmt::Display for NoAnswer {
             Full::Busy => f.write_str(
                 "The server works at other large requests, and has no memory for this answer.",
             )?,
-            Full::Never { .. } | Full::Kept { .. } | Full::Many { .. } => write!(
+            Full::Never { limit, .. } => write!(
                 f,
-                "The answer needs too much memory. Ask for less at once. Its values can have {MOST_ANSWER} bytes as JSON, with 32 more for each value and 320 for each object."
+                "The answer needs too much memory. Ask for less at once, and for each value only once. Its values can have {limit} bytes as JSON, with 32 more for each value and 320 for each object and for each field that runs."
             )?,
+            Full::Kept { .. } | Full::Many { .. } => self.full.fmt(f)?,
         }
         if self.changed {
             f.write_str(
@@ -474,29 +475,84 @@ impl fmt::Display for NoAnswer {
 #[derive(Clone)]
 pub struct Answer(Arc<Mutex<Growing>>);
 struct Growing {
-    room: Room,
-    place: Place,
+    within: Within,
     weight: usize,
     changed: bool,
+    /// So many fields had to run that no other object of it begins.
+    over: Option<Full>,
+}
+enum Within {
+    /// The room of all requests, on a host with little memory.
+    Room {
+        room: Room,
+        place: Place,
+    },
+    Own(Own),
+}
+/// The limit of one answer on a host with more memory. The server has what the
+/// resolvers return in any case, and a document can be large. So an answer can
+/// have this and one copy of it. Only the rest is limited to [`MOST_ANSWER`]:
+/// the names, what a query asks for again, and the fields that run.
+struct Own {
+    /// What the resolvers returned, also if it is gone.
+    returned: usize,
+    /// The largest of these values. A document that is here can be read.
+    largest: usize,
+    /// The most for all of it.
+    most: usize,
+}
+impl Within {
+    fn set(&mut self, weight: usize) -> Result<(), Full> {
+        match self {
+            Self::Room { room, place } => {
+                let limit = room.size * SHARE;
+                if weight > limit {
+                    return Err(Full::Never { weight, limit });
+                }
+                let needs = weight.div_ceil(SHARE);
+                room.grow(place, needs)?;
+                place.shrink(needs);
+                Ok(())
+            }
+            Self::Own(own) => {
+                let with = |size: usize| size.saturating_mul(2).saturating_add(MOST_ANSWER);
+                let limit = with(own.returned).min(own.most.max(with(own.largest)));
+                match weight > limit {
+                    true => Err(Full::Never { weight, limit }),
+                    false => Ok(()),
+                }
+            }
+        }
+    }
 }
 impl Growing {
     fn set(&mut self, weight: usize) -> Result<(), NoAnswer> {
-        let needs = weight.div_ceil(SHARE);
         let changed = self.changed;
-        let grown = self.room.grow(&mut self.place, needs);
-        grown.map_err(|full| NoAnswer { full, changed })?;
-        self.place.shrink(needs);
+        let set = self.within.set(weight);
+        set.map_err(|full| NoAnswer { full, changed })?;
         self.weight = weight;
         Ok(())
     }
 }
 impl Answer {
     pub(crate) fn new(room: Room) -> Self {
+        let place = Place::default();
+        Self::within(Within::Room { room, place })
+    }
+    /// With a limit of its own, whatever the others have.
+    pub(crate) fn alone(most: usize) -> Self {
+        Self::within(Within::Own(Own {
+            returned: 0,
+            largest: 0,
+            most,
+        }))
+    }
+    fn within(within: Within) -> Self {
         Self(Arc::new(Mutex::new(Growing {
-            room,
-            place: Place::default(),
+            within,
             weight: 0,
             changed: false,
+            over: None,
         })))
     }
     fn state(&self) -> MutexGuard<'_, Growing> {
@@ -509,10 +565,41 @@ impl Answer {
     /// Count a value for as long as the result lives, or longer after
     /// [`Held::keep`].
     pub(crate) fn hold(&self, value: &serde_json::Value) -> Result<Held, NoAnswer> {
-        // Writing a value into a counter cannot fail.
-        let weight = Weight::measure(value).unwrap_or_default().total();
+        self.held(weigh(value))
+    }
+    /// The same for what a resolver returned.
+    pub(crate) fn returned(&self, value: &serde_json::Value) -> Result<Held, NoAnswer> {
+        let weight = weigh(value);
+        self.expect(weight);
+        self.held(weight)
+    }
+    /// The server has so much of this answer in any case.
+    pub(crate) fn expect(&self, weight: usize) {
+        if let Within::Own(own) = &mut self.state().within {
+            own.returned = own.returned.saturating_add(weight);
+            own.largest = own.largest.max(weight);
+        }
+    }
+    /// Count the fields of an object before one of them runs. All of them need
+    /// memory until the last one is done, also those that ask for the same.
+    pub(crate) fn runs(&self, fields: usize) -> Result<Held, NoAnswer> {
+        let state = self.state();
+        let (over, changed) = (state.over, state.changed);
+        drop(state);
+        if let Some(full) = over {
+            return Err(NoAnswer { full, changed });
+        }
+        let held = self.held(fields.saturating_mul(Weight::OBJECT));
+        if let Err(refused) = &held
+            && matches!(refused.full, Full::Never { .. })
+        {
+            self.state().over = Some(refused.full);
+        }
+        held
+    }
+    fn held(&self, weight: usize) -> Result<Held, NoAnswer> {
         let mut state = self.state();
-        let all = state.weight + weight;
+        let all = state.weight.saturating_add(weight);
         state.set(all)?;
         Ok(Held {
             answer: self.clone(),
@@ -534,8 +621,17 @@ impl Answer {
     }
     /// The client has all of it, and the next event can come.
     pub(crate) fn clear(&self) {
-        let _ = self.state().set(0);
+        let mut state = self.state();
+        state.over = None;
+        if let Within::Own(own) = &mut state.within {
+            (own.returned, own.largest) = (0, 0);
+        }
+        let _ = state.set(0);
     }
+}
+fn weigh(value: &serde_json::Value) -> usize {
+    // Writing a value into a counter cannot fail.
+    Weight::measure(value).unwrap_or_default().total()
 }
 /// A value that belongs to an [`Answer`].
 pub(crate) struct Held {

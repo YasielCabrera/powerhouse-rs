@@ -51,6 +51,14 @@ impl Subgraph for Service {
     }
 }
 
+/// Whether this query can ask for the schema.
+pub(crate) fn introspects(query: &str) -> bool {
+    query.contains("__schema")
+        || query
+            .match_indices("__type")
+            .any(|(i, _)| !query[i..].starts_with("__typename"))
+}
+
 pub(crate) struct Discovery {
     service: Arc<Service>,
     index: Arc<Index>,
@@ -173,11 +181,7 @@ impl Extension for Inspect {
         next: NextParseQuery<'_>,
     ) -> ServerResult<async_graphql_parser::types::ExecutableDocument> {
         let parsed = next.run(ctx, query, variables).await?;
-        if query.contains("__schema")
-            || query
-                .match_indices("__type")
-                .any(|(i, _)| !query[i..].starts_with("__typename"))
-        {
+        if introspects(query) {
             let _ = self.request.set((query.to_owned(), variables.clone()));
         }
         Ok(parsed)

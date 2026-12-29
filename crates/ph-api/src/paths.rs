@@ -1,20 +1,21 @@
 //! Dynamic async-graphql resolvers can return an error without a path.
 //! Keep the public field alias and list indices on errors. A failed
 //! non-null root also invalidates the entire response data object.
-use crate::http::room::{Answer, NoAnswer};
+use crate::http::room::{Answer, Held, NoAnswer};
 use async_graphql::{
-    PathSegment, QueryPathSegment, Response, ServerError, ServerResult, Value,
+    PathSegment, Pos, QueryPathNode, QueryPathSegment, Response, ServerError, ServerResult, Value,
     extensions::{
         Extension, ExtensionContext, ExtensionFactory, NextExecute, NextResolve, ResolveInfo,
     },
 };
+use async_graphql_parser::types::Field;
 use async_trait::async_trait;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{Mutex, OnceLock},
 };
 
@@ -46,6 +47,44 @@ async fn inspect(
     Ok(value)
 }
 
+/// How many fields the selection of each field has, with those of fragments. A
+/// field that is there twice runs twice.
+#[derive(Clone, Default)]
+pub(crate) struct Copies {
+    pub fields: Arc<HashMap<Pos, usize>>,
+    /// Whether the operation is a mutation.
+    pub mutation: bool,
+}
+impl Copies {
+    pub fn of(all: Option<&Self>, field: &Field) -> Option<usize> {
+        all?.fields.get(&field.name.pos).copied()
+    }
+}
+/// Whether the field at this place can change something. A model has its
+/// mutations in an object below the root. Only the rows of a list never do.
+pub(crate) fn changes(mutation: bool, path: Option<&QueryPathNode<'_>>) -> bool {
+    let mut places = std::iter::successors(path, |at| at.parent);
+    mutation && !places.any(|at| matches!(at.segment, QueryPathSegment::Index(_)))
+}
+
+/// Count the fields of an object before one of them runs. The result is for as
+/// long as they run. Each row of a list is an object. A field that can change
+/// something always runs, and its resolver counts the fields below it then.
+fn begin(ctx: &ExtensionContext<'_>, info: &ResolveInfo<'_>) -> Result<Option<Held>, NoAnswer> {
+    let copies = ctx.data_opt::<Copies>();
+    let Some((answer, fields)) = ctx
+        .data_opt::<Answer>()
+        .zip(Copies::of(copies, info.field))
+        .filter(|_| !info.return_type.starts_with('['))
+    else {
+        return Ok(None);
+    };
+    match changes(copies.is_some_and(|all| all.mutation), Some(info.path_node)) {
+        true => Ok(answer.runs(fields).ok()),
+        false => answer.runs(fields).map(Some),
+    }
+}
+
 pub(crate) struct Paths;
 impl ExtensionFactory for Paths {
     fn create(&self) -> Arc<dyn Extension> {
@@ -55,9 +94,13 @@ impl ExtensionFactory for Paths {
 #[derive(Default)]
 struct Operation {
     failed_root: AtomicBool,
+    /// The changes after a failed one do not run. One that is done, and has only
+    /// no place for its answer, did not fail.
+    stopped: AtomicBool,
     // A failed required field makes its parent null. Propagate the
     // original error only once, including through multiple required fields.
-    null_parents: OnceLock<Mutex<HashSet<Vec<String>>>>,
+    // The value says whether the field failed, or had no place.
+    null_parents: OnceLock<Mutex<HashMap<Vec<String>, bool>>>,
     /// The library leaves the errors of the fields out of the events of a
     /// subscription. A client must learn that an event had no place. The
     /// subscription ends with it, so the client can begin again.
@@ -91,16 +134,17 @@ impl Extension for Operation {
     ) -> ServerResult<Option<Value>> {
         let path = *info.path_node;
         let root = path.parent.is_none();
-        if root && info.parent_type == "Mutation" && self.failed_root.load(Ordering::Acquire) {
+        if root && info.parent_type == "Mutation" && self.stopped.load(Ordering::Acquire) {
             return Ok(None);
         }
         if root && info.parent_type == "Subscription" {
             self.subscribes.store(true, Ordering::Release);
         }
         let required = info.return_type.ends_with('!');
-        let result = match info.is_for_introspection {
-            true => inspect(ctx, info, next).await,
-            false => next.run(ctx, info).await,
+        let result = match (begin(ctx, &info), info.is_for_introspection) {
+            (Err(full), _) => Err(full.error()),
+            (Ok(_running), true) => inspect(ctx, info, next).await,
+            (Ok(_running), false) => next.run(ctx, info).await,
         };
         let mut many = false;
         let result = result.map_err(|mut e| {
@@ -124,21 +168,26 @@ impl Extension for Operation {
             }
             e
         });
-        let bubble = self.null_parents.get().is_some_and(|pending| {
+        let below = self.null_parents.get().and_then(|pending| {
             pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&path.to_string_vec())
         });
+        let bubble = below.is_some();
         if required && (result.is_err() || bubble) {
+            let own = result.as_ref().err();
+            let failed = below == Some(true) || own.is_some_and(|e| !NoAnswer::made(e));
             if let Some(parent) = path.parent {
-                self.null_parents
+                let mut pending = self
+                    .null_parents
                     .get_or_init(Default::default)
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(parent.to_string_vec());
+                    .unwrap_or_else(|e| e.into_inner());
+                *pending.entry(parent.to_string_vec()).or_default() |= failed;
             } else {
                 self.failed_root.store(true, Ordering::Release);
+                self.stopped.fetch_or(failed, Ordering::AcqRel);
             }
         }
         if many || (bubble && result.is_ok()) {

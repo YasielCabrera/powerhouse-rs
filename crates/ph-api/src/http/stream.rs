@@ -248,13 +248,10 @@ fn run(
             },
             _=>None,
         };
-        let mut request=request.data(ctx.clone());
+        let answer=ctx.host.answer();
+        let mut request=request.data(ctx.clone()).data(answer.clone());
         if let Some(listening)=again{
             request=request.data(listening);
-        }
-        let answer=ctx.host.answer();
-        if let Some(answer)=&answer{
-            request=request.data(answer.clone());
         }
         let mut events=schema.execute_stream(request);
         loop{
@@ -269,7 +266,7 @@ fn run(
                     if guards&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
                     yield event;
                     // The client has this one, because it asks for the next.
-                    if let Some(answer)=&answer{answer.clear();}
+                    answer.clear();
                 }
                 // The events go on meanwhile. In the middle of a read they have
                 // a connection to the store, and the check can wait for that.

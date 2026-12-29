@@ -534,20 +534,12 @@ async fn execute(
     let identity = identity.for_request(&headers);
     let mut request = request.data(crate::Headers::new(&headers));
     let answer = api.host.answer();
-    if let Some(answer) = &answer {
-        request = request.data(answer.clone());
-    }
+    request = request.data(answer.clone());
     if let Some(ticket) = ticket {
         request = request.data(ticket);
     }
     match api.execute_admitted(route, identity, request, origin).await {
-        Ok(response) => {
-            let written = answered(response);
-            match answer {
-                Some(answer) => sending(written, answer),
-                None => written,
-            }
-        }
+        Ok(response) => sending(answered(response), answer),
         Err(_) => no_route(),
     }
 }

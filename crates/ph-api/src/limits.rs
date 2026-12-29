@@ -67,6 +67,7 @@ pub struct Limits {
     pub max_message_bytes: usize,
     /// The memory for the values of all requests that run at the same time, as
     /// an estimate. One caller can have half of it. Others wait for a place.
+    /// The values of one GraphQL answer can have half of it too.
     /// Without it, this is 16 times the largest request, and at least 256 MiB.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_parsed_bytes: Option<usize>,
