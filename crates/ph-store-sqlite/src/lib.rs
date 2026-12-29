@@ -201,6 +201,21 @@ impl SqliteStore {
     pub async fn close(&self) {
         self.pool.close().await;
     }
+
+    /// Close the database with everything in its one file, so that the file can
+    /// be moved without its `-wal`. After `close` the last changes can still be
+    /// there: two connections that close at the same moment stop each other,
+    /// and SQLite reports that to nobody.
+    pub async fn close_for_move(&self) -> Result<()> {
+        let moved = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)");
+        let busy: sqlx::Result<i64> = moved.fetch_one(&self.pool).await;
+        self.close().await;
+        if busy? != 0 {
+            let error = "another connection keeps changes out of the database file";
+            return Err(StoreError::Backend(error.into()));
+        }
+        Ok(())
+    }
 }
 
 impl Backend for SqliteStore {

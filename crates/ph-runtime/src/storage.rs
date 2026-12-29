@@ -179,8 +179,9 @@ impl Config {
         self.documents().join("attachments")
     }
 
-    /// The database file of this profile. Close it before you move the file:
-    /// `Store::close` keeps the connections, and Windows moves no open file.
+    /// The database file of this profile. Use `close_for_move` before you move
+    /// the file: `Store::close` keeps the connections, and Windows moves no open
+    /// file.
     pub async fn open_sqlite(&self) -> Result<ph_store_sqlite::SqliteStore> {
         sqlite_at(self.sqlite()).await
     }
@@ -229,7 +230,8 @@ impl Config {
         // In files, these stay too.
         ph_identity::copy_identity(&old, &mut batch).await?;
         owner.close().await?;
-        old.close().await;
+        // Its `-wal` goes before the file does, and an error can come between.
+        old.close_for_move().await?;
 
         let fresh = self.documents().join("reactor.cleared.sqlite3");
         let files = self.attachments();
@@ -248,11 +250,15 @@ impl Config {
         remove(std::fs::remove_dir_all(&aside))?;
         let store = sqlite_at(fresh.clone()).await?;
         store.commit(batch).await?;
-        store.close().await;
+        // Only this file gets the name of the store.
+        store.close_for_move().await?;
         // This fails while a program has one of the files open, on Windows.
         remove(std::fs::rename(&files, &aside))?;
         let replaced = (|| {
             for path in parts(&self.sqlite()) {
+                remove(std::fs::remove_file(path))?;
+            }
+            for path in parts(&fresh) {
                 remove(std::fs::remove_file(path))?;
             }
             std::fs::rename(&fresh, self.sqlite()).context("could not replace the store")
