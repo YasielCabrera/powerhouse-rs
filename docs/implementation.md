@@ -107,7 +107,7 @@ The rules are the same code for both. [Generated trees and changes](../crates/ph
 
 [The test](../crates/ph-switchboard/tests/start.rs) counts what a start reads, with 100 and with 2,000 documents.
 
-**A GraphQL schema is built at its first request** if [the store knows](../crates/ph-api/src/engine.rs) that the same subgraphs fitted together before. The record `runtime.checked` has a digest of their schemas, of the types of the installed models, and of the source of `ph-api` and `Cargo.lock`, which [the build](../crates/ph-api/build.rs) adds. It holds no schema: a schema needs the resolvers of the program, so the program always makes it from its present text.
+**A GraphQL schema is built at its first request** if [the store knows](../crates/ph-api/src/engine.rs) that the same subgraphs fitted together before. The record `runtime.checked` has a digest of their schemas, of the types of the installed models, and of the source of `ph-api` and `Cargo.lock`, which [the build](../crates/ph-api/build.rs) adds. It holds no schema: a schema needs the resolvers of the program, so the program always makes it from its present text. The start that checks new subgraphs builds each schema once and does not keep it. A change of the packages also checks them all, and keeps those of the routes that had a request. A build runs beside the requests, and only the requests of its route wait for it.
 
 **A sign-in is checked for each request and for each event of a subscription.** Two parts of this check do not repeat:
 

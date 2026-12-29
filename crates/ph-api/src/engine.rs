@@ -38,6 +38,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, OnceLock, RwLock, Weak},
 };
+use tokio::sync::OnceCell;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -198,7 +199,7 @@ impl ApiBuilder {
     ) -> Result<(Api, Vec<(usize, anyhow::Error)>)> {
         let checked = |graphs| {
             let compiled = self.compile(graphs);
-            compiled.schemas.check().map(|()| compiled)
+            compiled.schemas.check(|_| false).map(|()| compiled)
         };
         let with = |graphs: &Graphs, more: &[Arc<dyn Subgraph>]| checked(add(graphs, more)?);
         let mut refused = vec![];
@@ -358,16 +359,17 @@ impl Api {
         let mut graphs = compiled.graphs.values().filter(|graph| graph.holds_state());
         graphs.any(|graph| names.iter().any(|n| graph.custom_field("Subscription", n)))
     }
-    /// The schema of this route. The first request of a route builds it.
+    /// The schema of this route. If no request built it yet, this builds it and
+    /// holds up its thread meanwhile. A request uses [`Self::ready`].
     pub fn schema(&self, route: &str) -> Result<gql::Schema> {
         let schemas = self.schemas()?;
-        let schema = schemas.get(route);
-        if let Err(error) = &schema
-            && schemas.built.contains_key(route)
-        {
-            tracing::error!(route, "a schema could not be built: {error:#}");
-        }
-        schema
+        schemas.logged(route, schemas.get(route))
+    }
+    /// The schema of this route. The first request of a route builds it, and the
+    /// others wait for that. No thread of the runtime does.
+    pub(crate) async fn ready(&self, route: &str) -> Result<gql::Schema> {
+        let schemas = self.schemas()?;
+        schemas.logged(route, schemas.ready(route).await)
     }
     pub(crate) fn has_route(&self, route: &str) -> bool {
         let schemas = self.schemas();
@@ -416,7 +418,7 @@ impl Api {
         let mut ctx = self.host.request(identity).one_request();
         ctx.origin = origin;
         let request = request.data(ctx.clone());
-        let mut response = self.schema(route)?.execute(request).await;
+        let mut response = self.ready(route).await?.execute(request).await;
         ctx.name_accepted(&mut response);
         Ok(response)
     }
@@ -462,7 +464,7 @@ impl Api {
             .clone()
             .try_lock_owned()
             .context("another schema update is in progress")?;
-        let (mut graphs, revision, mut lifetimes) = {
+        let (mut graphs, revision, mut lifetimes, running) = {
             let current = self
                 .compiled
                 .read()
@@ -471,6 +473,7 @@ impl Api {
                 current.graphs.clone(),
                 current.revision,
                 current.lifetimes.clone(),
+                current.schemas.clone(),
             )
         };
         let validate = |name: &str| -> Result<()> {
@@ -515,7 +518,8 @@ impl Api {
         }
         let replacement =
             Compiled::new(graphs, revision + 1, lifetimes, registry, &self.host.limits);
-        replacement.schemas.check()?;
+        // Clients use these routes now, so their next request finds a schema.
+        replacement.schemas.check(|route| running.has(route))?;
         Ok(GraphChange {
             target: self.compiled.clone(),
             replacement,
@@ -538,13 +542,12 @@ impl Compiled {
         }
         let routes = routes(&graphs).cloned().chain([String::new()]);
         let schemas = Arc::new(Schemas {
-            built: routes.map(|route| (route, OnceLock::new())).collect(),
+            built: routes.map(|route| (route, OnceCell::new())).collect(),
             graphs: graphs.clone(),
             lifetimes: lifetimes.clone(),
             registry: registry.clone(),
             cost: limits.max_query_cost,
             shared: OnceLock::new(),
-            building: Mutex::default(),
         });
         Self {
             graphs,
@@ -562,9 +565,8 @@ struct Schemas {
     registry: ph_model::Registry,
     cost: u64,
     shared: OnceLock<SharedTypes>,
-    built: BTreeMap<String, OnceLock<gql::Schema>>,
     /// Two first requests at the same time need only one build.
-    building: Mutex<()>,
+    built: BTreeMap<String, OnceCell<gql::Schema>>,
 }
 /// The document types that the subgraphs of packages name.
 #[derive(Default)]
@@ -574,11 +576,16 @@ struct SharedTypes {
     scalars: Owners,
 }
 impl Schemas {
-    /// Build all of them, to find the ones that do not fit together.
-    fn check(&self) -> Result<()> {
+    /// Build all of them, to find the ones that do not fit together. Only these
+    /// stay, because many servers never need most of them.
+    fn check(&self, stays: impl Fn(&str) -> bool) -> Result<()> {
         let routes = routes(&self.graphs).map(String::as_str);
+        let shared = self.shared()?;
         for route in routes.chain([""]) {
-            self.get(route)?;
+            let schema = self.build(route, shared)?;
+            if let Some(built) = self.built.get(route).filter(|_| stays(route)) {
+                let _ = built.set(schema);
+            }
         }
         Ok(())
     }
@@ -587,13 +594,31 @@ impl Schemas {
         if let Some(schema) = built.get() {
             return Ok(schema.clone());
         }
-        let shared = self.shared()?;
-        let _building = self.building.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(schema) = built.get() {
-            return Ok(schema.clone());
+        let schema = self.build(route, self.shared()?)?;
+        // A request can build it at the same time. Both are the same.
+        let _ = built.set(schema.clone());
+        Ok(schema)
+    }
+    async fn ready(self: &Arc<Self>, route: &str) -> Result<gql::Schema> {
+        let built = self.built.get(route).context("SubgraphNotFoundError")?;
+        let build = || async {
+            let (all, route) = (self.clone(), route.to_owned());
+            let build = move || all.build(&route, all.shared()?);
+            ph_rt::spawn_blocking(build).await?
+        };
+        built.get_or_try_init(build).await.cloned()
+    }
+    /// Whether a request built the schema of this route.
+    fn has(&self, route: &str) -> bool {
+        self.built.get(route).is_some_and(OnceCell::initialized)
+    }
+    fn logged(&self, route: &str, schema: Result<gql::Schema>) -> Result<gql::Schema> {
+        if let Err(error) = &schema
+            && self.built.contains_key(route)
+        {
+            tracing::error!(route, "a schema could not be built: {error:#}");
         }
-        let schema = self.build(route, shared)?;
-        Ok(built.get_or_init(|| schema).clone())
+        schema
     }
     /// The subgraphs of packages, and the others. The aggregate has one
     /// definition of each type. A model graph already defines the types of its
@@ -606,10 +631,6 @@ impl Schemas {
         graphs.cloned().partition(|graph| graph.shared_types())
     }
     fn shared(&self) -> Result<&SharedTypes> {
-        if let Some(shared) = self.shared.get() {
-            return Ok(shared);
-        }
-        let _building = self.building.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(shared) = self.shared.get() {
             return Ok(shared);
         }

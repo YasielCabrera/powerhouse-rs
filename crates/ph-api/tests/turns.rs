@@ -56,6 +56,8 @@ async fn turns(api: &Api, query: &str) -> Result<usize> {
 async fn a_stopped_clock_does_not_stop_the_others() -> Result<()> {
     let host = Host::open(common::memory(ph_examples::registry()?)?);
     let api = ApiBuilder::new(host).graph(Table)?.build()?;
+    // The first request would also wait for its schema.
+    api.schema("table")?;
     let short = turns(&api, "{after}").await?;
     let long = turns(&api, "{rows{id}}").await?;
     ensure!(
