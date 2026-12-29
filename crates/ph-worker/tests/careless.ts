@@ -74,6 +74,18 @@ const operations = careless.module("operations", {
         state.text = String(down());
       },
     }),
+    /** As deep as `docs/packages.md` promises. */
+    descend: global({
+      input: none,
+      reduce(state) {
+        const down = (n: number): number => n && 1 + down(n - 1);
+        const each = (n: number): void =>
+          [n].forEach((n) => (n ? each(n - 1) : undefined));
+        each(250);
+        JSON.parse("[".repeat(1000) + "]".repeat(1000));
+        state.text = String(down(1000));
+      },
+    }),
     /** Deeper than the engine can read or write. */
     nest: global({
       input: none,

@@ -140,6 +140,9 @@ await check("A reducer without an end", without, async (host) => {
     await send(host, id, action("SET_TEXT", { text: type }));
     await send(host, id, action("SET_TEXT", { text: "before" }));
   }
+  await send(host, id, action("DESCEND"));
+  assert.equal(await text(), "1000");
+  await send(host, id, action("SET_TEXT", { text: "before" }));
   // This one is an error of the reducer, as in Node. The history has it.
   await send(host, id, action("RECURSE"));
   assert.match((await hashes(host, id)).at(-1)[3], /call stack/);

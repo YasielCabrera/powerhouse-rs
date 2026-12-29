@@ -24,6 +24,7 @@ sha2.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = "0.4"
+stacker = "0.1"
 rquickjs = { version = "0.15", features = ["parallel"] }
 
 # It has one thread. A build needs clang, because the engine is C code.

@@ -787,7 +787,9 @@ A call that reaches [`callSeconds`](operations.md#job-and-model-limits) ends, an
 
 Check the length of an input before you give it to any other function, such as `JSON.parse`, `Number` or a regular expression, and before you compare it with a `BigInt` by `==`. The engine looks at the clock only after such a step. A reducer that does this gives the same result on each computer.
 
-`JSON.stringify` writes at most 500 lists and objects in each other, on each computer. With more it throws the `RangeError` of a full stack. With a bracket or a quote in the indent, the limit depends on the computer. A [state](differences.md) can have 117 levels. How deep a function can call itself, and how deep a text `JSON.parse` reads, depends on the computer.
+`JSON.stringify` writes at most 500 lists and objects in each other, on each computer. With more it throws the `RangeError` of a full stack. A [state](differences.md) can have 117 levels.
+
+A small function can call itself 1,000 times on each system, and 250 times through `forEach`, `map` or `reduce`. Through other functions of the engine there can be fewer calls, for example about 130 through `replace` with a pattern and a function. A function with many variables or arguments also has fewer. The highest number is not the same on each system, so a model that needs more can work on one computer and fail on another. Use a loop with a list instead of deeper calls. How deep a text `JSON.parse` reads also depends on the system. It reads 1,000 levels on each one.
 
 `Error.stackTraceLimit` counts as 0 if you set it to an object.
 

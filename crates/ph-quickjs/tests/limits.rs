@@ -8,7 +8,7 @@ fn session(body: &str) -> Session {
     let limits = Limits {
         budget: Budget::Work(20_000_000),
         heap_bytes: 32 * 1024 * 1024,
-        stack_bytes: 512 * 1024,
+        stack_bytes: ph_quickjs::STACK,
     };
     let (session, descriptions) = Session::start(&bundle, limits, system_random).unwrap();
     assert_eq!(descriptions, "[]");
