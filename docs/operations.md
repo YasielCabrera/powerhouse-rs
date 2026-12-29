@@ -1872,7 +1872,8 @@ The whole history is in memory during an import, and nobody else can write to th
 
 - `maxImportBytes` in [`node.limits`](#job-and-model-limits) refuses a file that needs too much memory. Allow about 14 times the unpacked size.
 - An edit of another document waits for the commit, and then goes on.
-- [Several servers with one store](#several-servers-with-one-store) have a lease of 5 seconds. A commit of more than about 40,000 operations can take longer. The servers then answer with status 503 until they have a lease again, after some seconds, and the import can report that the store did not answer. Import the same file again to be sure. It is better to stop the other servers during such an import.
+- [Several servers with one store](#several-servers-with-one-store) have a lease of 5 seconds. A commit of more than about 40,000 operations can take longer. The servers then answer with status 503 until they have a lease again, after some seconds, and the import can report that the store did not answer. Import the same file again to be sure. It is better to stop the other servers during such an import. This also helps with package processors: when several servers share a store, a processor that reads the state of the document at each operation makes a long import much slower.
+- A Hypercore store can have 128 MiB in one commit, also for an import. This limit is fixed. An import above it fails with `WriteRefusedError` and stores nothing.
 
 When the state of a synchronized drive differs from the peer, Rust keeps the rows and adds a `HASH_MISMATCH` dead letter to the channel. The message names the row and both hashes. The dead letter goes away when a later row gives both peers the same state again. The usual cause is a peer with another version of the drive model. While the model of a drive is missing here, the drive is [read only](#models-that-change-or-disappear). Rust then compares nothing and keeps an earlier dead letter.
 
@@ -1972,7 +1973,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 | --- | --- | --- | --- |
 | `maxActions` | 4,096. On a Worker 2,048 | 10 to 100,000 | Actions in one job, and jobs in one batch |
 | `maxJobBytes` | 64 MiB. On a Worker 4 MiB | 1 MiB to 512 MiB | The actions of one job as JSON |
-| `maxImportBytes` | 256 MiB | 1 MiB to 2 GiB | The unpacked size of a document file that `ph-rs document import` or the desktop app reads. The two limits above do not count for [such an import](#drives-from-typescript). A request or a peer cannot use it |
+| `maxImportBytes` | 256 MiB | 1 MiB to 2 GiB | The unpacked size of a document file that `ph-rs document import` or the desktop app reads. The two limits above do not count for [such an import](#drives-from-typescript), but no single operation can be larger than `maxJobBytes`. A request or a peer cannot use it |
 | `maxStateBytes` | No limit. On a Worker 4 MiB | 1 MiB to 512 MiB | The `global` and `local` state of one document, as the bytes of its JSON with 32 more for each value and 320 for each object. The state and an edit of it can have half as much again together. The nodes of a `powerhouse/document-drive` do not count. An edit above the limit fails with `WriteRefusedError`. [Memory of a Worker](worker.md#memory) has more |
 | `maxQueuedJobs` | 8,192 | 1 to 100,000 | Jobs that wait for one document. The next one gets `QueueFullError` |
 | `maxRetries` | 3 | 0 to 10 | New attempts of a job after a [temporary failure](#temporary-failures) |

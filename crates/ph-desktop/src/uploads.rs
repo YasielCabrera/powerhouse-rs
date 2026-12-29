@@ -368,14 +368,15 @@ pub(crate) enum Seen {
     },
 }
 /// This waits for the disk.
-pub(crate) fn look(path: &Path, registry: &Registry) -> Seen {
+pub(crate) fn look(path: &Path, client: &Client) -> Seen {
     let source = Source::File(path.to_owned());
-    let archive = match read(&source, &CancellationToken::new(), Archive::decode) {
+    let decode = |bytes: &[u8]| client.read_archive(bytes);
+    let archive = match read(&source, &CancellationToken::new(), decode) {
         Err(_) => return Seen::Invalid,
         Ok(Content::Parts(..)) => return Seen::Folders,
         Ok(Content::Document(archive)) => archive,
     };
-    if let Err(newer) = check_version(&archive, registry) {
+    if let Err(newer) = check_version(&archive, &client.reactor().registry()) {
         return Seen::Newer(newer);
     }
     let text = |name: &str| archive.header[name].as_str().unwrap_or_default().to_owned();

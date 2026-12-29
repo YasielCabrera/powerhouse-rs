@@ -93,6 +93,20 @@ pub struct ResultSet {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
 }
+impl ResultSet {
+    /// Add what became of an action. An import can have very many, and its
+    /// caller only asks for the refused ones.
+    pub(crate) fn add(&mut self, id: String, op: &Operation, import: bool) {
+        let outcome = Outcome::from(op);
+        if import && matches!(outcome, Outcome::Applied) {
+            return;
+        }
+        self.outcomes.insert(id, outcome);
+        if !import {
+            self.operations.push(op.clone());
+        }
+    }
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchMeta {
