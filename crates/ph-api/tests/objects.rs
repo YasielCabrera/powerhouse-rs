@@ -14,14 +14,14 @@ use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credential
 use ph_sdk::{
     Action, Admission, Client, Creation, DocumentKey, Filter, GLOBAL, Grant, Principal, Reactor,
 };
-use ph_store::MemoryStore;
+use ph_store::{MemoryStore, Store as _};
 use ph_system_models::DRIVE;
 use ph_wire::Fault;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -43,6 +43,10 @@ struct Wire {
     apis: OnceLock<Vec<Api>>,
     down: [AtomicBool; 2],
     questions: AtomicUsize,
+    /// What the objects answered about groups.
+    shared: Mutex<Vec<String>>,
+    /// A group that the home seems not to have.
+    lost: Mutex<Option<String>>,
 }
 impl Wire {
     fn api(&self, object: usize) -> Result<&Api> {
@@ -58,7 +62,18 @@ impl Wire {
 impl Peers for Wire {
     async fn ask(&self, object: usize, question: String) -> Result<String> {
         self.questions.fetch_add(1, Ordering::SeqCst);
-        self.api(object)?.host.answer_object(&question).await
+        let mut answer = self.api(object)?.host.answer_object(&question).await?;
+        if question.contains(r#""kind":"shared""#) {
+            if let Some(lost) = &*self.lost.lock().unwrap() {
+                let mut changed: Value = serde_json::from_str(&answer)?;
+                if let Some(group) = changed["groups"].get_mut(lost) {
+                    *group = Value::Null;
+                }
+                answer = changed.to_string();
+            }
+            self.shared.lock().unwrap().push(answer.clone());
+        }
+        Ok(answer)
     }
     async fn send(&self, object: usize, request: Request) -> Result<Response> {
         Ok(ph_api::router(self.api(object)?.clone())
@@ -71,6 +86,9 @@ struct Pair {
     wire: Arc<Wire>,
     routers: Vec<Router>,
     app: AppKey,
+    stores: Vec<Arc<MemoryStore>>,
+    identity: ph_signing::Identity,
+    require_authenticated: bool,
 }
 impl Pair {
     async fn open() -> Result<Self> {
@@ -80,8 +98,6 @@ impl Pair {
         Self::made(count, false).await
     }
     async fn made(count: usize, require_authenticated: bool) -> Result<Self> {
-        let wire = Arc::new(Wire::default());
-        let mut apis = vec![];
         // All of them have the key of the server.
         let user = ph_signing::User {
             address: "0xowner".into(),
@@ -90,8 +106,25 @@ impl Pair {
         };
         let key = AppKey::generate();
         let identity = ph_signing::Identity::from_key(key.signing_key(), "test", user);
-        for own in 0..count {
-            let store = Arc::new(MemoryStore::default());
+        let stores = (0..count).map(|_| Arc::default()).collect();
+        Self::on(stores, identity, AppKey::generate(), require_authenticated).await
+    }
+    /// All objects end and start again.
+    async fn again(self) -> Result<Self> {
+        let (stores, identity) = (self.stores.clone(), self.identity.clone());
+        let require_authenticated = self.require_authenticated;
+        Self::on(stores, identity, self.app, require_authenticated).await
+    }
+    async fn on(
+        stores: Vec<Arc<MemoryStore>>,
+        identity: ph_signing::Identity,
+        app: AppKey,
+        require_authenticated: bool,
+    ) -> Result<Self> {
+        let wire = Arc::new(Wire::default());
+        let mut apis = vec![];
+        let count = stores.len();
+        for (own, store) in stores.iter().cloned().enumerate() {
             let mut registry = ph_examples::registry()?;
             ph_system_models::register(&mut registry)?;
             let reactor = common::builder(registry)
@@ -113,8 +146,14 @@ impl Pair {
         }
         let routers = apis.iter().cloned().map(ph_api::router).collect();
         ensure!(wire.apis.set(apis).is_ok());
-        let app = AppKey::generate();
-        Ok(Self { wire, routers, app })
+        Ok(Self {
+            wire,
+            routers,
+            app,
+            stores,
+            identity,
+            require_authenticated,
+        })
     }
     fn host(&self, object: usize) -> &Host {
         &self.wire.apis.get().expect("open")[object].host
@@ -545,6 +584,74 @@ async fn a_removed_member_loses_access_in_all_objects() -> Result<()> {
         ensure!(removed.elapsed() < Duration::from_secs(5), "still a member");
         sleep(Duration::from_millis(50)).await;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_object_takes_only_new_operations_of_groups_after_a_start() -> Result<()> {
+    let pair = Pair::open().await?;
+    pair.login().await?;
+    // Together they are too large for one answer.
+    let mut docs = vec![];
+    for _ in 0..6 {
+        let group = pair.group().await?;
+        let large = "x".repeat(1024 * 1024);
+        let large = Action::new("ADD_MEMBER", json!({ "address": large }));
+        pair.client(HOME).apply(&group, large).await?;
+        docs.push((pair.guarded(1, &group).await?.document_id, group));
+    }
+    let pair = pair.again().await?;
+    for (doc, _) in &docs {
+        assert!(pair.reads(1, doc).await?);
+    }
+    for answer in &*pair.wire.shared.lock().unwrap() {
+        assert!(!answer.contains("ADD_MEMBER"), "an old operation came");
+    }
+    // An object that knows nothing needs several answers.
+    let (stores, app) = (pair.stores.clone(), pair.app);
+    for (_, group) in &docs {
+        let mut batch = ph_store::Commit::default();
+        batch.delete("reactor.group-place", &group.document_id);
+        stores[1].commit(batch).await?;
+    }
+    let pair = Pair::on(stores, pair.identity, app, false).await?;
+    for (doc, _) in &docs {
+        assert!(pair.reads(1, doc).await?);
+    }
+    let answers = std::mem::take(&mut *pair.wire.shared.lock().unwrap());
+    let large: Vec<_> = answers
+        .iter()
+        .filter(|a| a.contains("ADD_MEMBER"))
+        .collect();
+    assert!(large.len() > 1);
+    assert!(large.iter().all(|answer| answer.len() < 6 * 1024 * 1024));
+    // What changes now still arrives.
+    let (doc, group) = &docs[0];
+    pair.client(HOME).roster(group).remove(MEMBER).await?;
+    let removed = Instant::now();
+    while pair.reads(1, doc).await? {
+        ensure!(removed.elapsed() < Duration::from_secs(5), "still a member");
+        sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_that_fails_does_not_stop_the_others() -> Result<()> {
+    let pair = Pair::open().await?;
+    pair.login().await?;
+    let mut groups = [pair.group().await?, pair.group().await?];
+    // The object takes them in this order.
+    groups.sort_by(|a, b| a.document_id.cmp(&b.document_id));
+    let [bad, good] = groups;
+    let hidden = pair.guarded(1, &bad).await?.document_id;
+    let doc = pair.guarded(1, &good).await?.document_id;
+    let pair = pair.again().await?;
+    *pair.wire.lost.lock().unwrap() = Some(bad.document_id);
+    assert!(pair.reads(1, &doc).await?);
+    // The question at the start of the request confirmed it.
+    assert_eq!(pair.wire.shared.lock().unwrap().len(), 2);
+    assert!(!pair.reads(1, &hidden).await?);
     Ok(())
 }
 

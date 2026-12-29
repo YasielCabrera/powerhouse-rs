@@ -6,6 +6,7 @@ use crate::{
     absent::Doomed,
     admission::Input,
     check_signature, conflict,
+    copies::PLACES,
     damage::parse,
     execution::{DISPATCH, Dispatch},
     index::Index,
@@ -594,6 +595,9 @@ impl Reactor {
             }
             if doc.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE {
                 self.purge_members(id, &mut batch).await?;
+                if self.copies_groups() {
+                    batch.delete(PLACES, id);
+                }
             }
         }
         index.finish(&mut batch).await?;

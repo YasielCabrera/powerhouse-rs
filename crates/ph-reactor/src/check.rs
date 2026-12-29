@@ -56,6 +56,7 @@ const OTHERS: &[&str] = &[
     "reactor.group-change",
     "reactor.group-dirty",
     "reactor.group-members",
+    "reactor.group-place",
     "reactor.held",
     "reactor.input",
     "reactor.job",
