@@ -247,7 +247,9 @@ export const tests = [
         const page = await server.fetch(back, { headers });
         assert.match(await page.text(), /Finish the sign-in/);
         assert.equal(asked.length, 0);
-        const answer = await server.fetch(back, { method: "POST", headers });
+        const body = new URLSearchParams({ confirm: "yes" });
+        const press = { method: "POST", headers, body };
+        const answer = await server.fetch(back, press);
         assert.equal(answer.status, 200, await answer.text());
         assert.equal(asked[0].client_secret, CLIENT_SECRET);
         // Until the end of the token, one step may still use it while the

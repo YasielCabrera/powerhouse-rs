@@ -1,9 +1,13 @@
 use super::*;
-use crate::{Engine, http::Page};
+use crate::{
+    Engine,
+    http::{Page, body_value},
+};
 use axum::{
     Router,
+    body::Bytes,
     extract::{Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
@@ -22,7 +26,7 @@ type Asked = Result<Query<ResponseQuery>, axum::extract::rejection::QueryRejecti
 /// The route that a provider sends the browser to, if this server has one.
 pub fn router(engine: Engine) -> Router {
     let route = match engine.oauth {
-        Some(_) => Router::new().route(CALLBACK, get(ask).post(finish)),
+        Some(_) => Router::new().route(CALLBACK, get(ask).post(answer)),
         None => Router::new(),
     };
     route.with_state(engine)
@@ -56,9 +60,18 @@ async fn ask(engine: State<Engine>, asked: Asked) -> Response {
     ];
     page.tone = "open";
     // It goes to the address of this page, which has the code.
-    page.form = Some(r#"<form method="post"><div class="actions"><button type="submit" class="approve">Continue</button></div></form>"#.into());
+    page.form = Some(r#"<form method="post"><div class="actions"><button type="submit" name="confirm" value="yes" class="approve">Continue</button></div></form>"#.into());
     page.next = question.next;
     page.answer(StatusCode::OK)
+}
+
+/// Only the button of the page ends the sign-in. A provider that answers its
+/// own form with a 307 makes the browser repeat this form here.
+async fn answer(engine: State<Engine>, asked: Asked, headers: HeaderMap, form: Bytes) -> Response {
+    match body_value(&headers, &form)["confirm"] == "yes" {
+        true => finish(engine, asked).await,
+        false => ask(engine, asked).await,
+    }
 }
 
 async fn finish(State(engine): State<Engine>, asked: Asked) -> Response {
