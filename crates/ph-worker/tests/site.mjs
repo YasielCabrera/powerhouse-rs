@@ -218,7 +218,7 @@ const second = settings({
 });
 const nested = check("A site below the prefix of a server", second, (host) =>
   beside(second, async (native) => {
-    const [, , , hashed, worker, off] = await same(host, native, [
+    const [, , , hashed, worker, , page] = await same(host, native, [
       ["/team", HTML],
       ["/team/connect?theme=dark"],
       ["/team/connect/main.js"],
@@ -231,7 +231,7 @@ const nested = check("A site below the prefix of a server", second, (host) =>
     ]);
     assert.match(hashed["cache-control"], /immutable/);
     assert.match(worker["cache-control"], /immutable/);
-    assert.equal(off["content-security-policy"], null);
+    assert.equal(page["content-security-policy"], null);
     assert.equal(host.count("start"), 0, "a file started the object");
     await same(host, native, [
       ["/team/connect/graphql", HTML],

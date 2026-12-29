@@ -10,6 +10,39 @@ const earlierWorker = async (namespace) => {
   return held.some(({ name }) => name === "ph-connect:pglite:" + namespace);
 };
 
+// The offline copy of the TypeScript site answers with its own worker, and it
+// stays until all tabs of the site are closed. Take it away and load the page
+// once again. Open tabs of the earlier site keep the copy. The new page then
+// installs its own.
+const OFFLINE = "ph-offline-copy";
+async function withoutEarlierCopy(url) {
+  // The browser also stores this answer, so its own earlier one goes away.
+  const answer = await fetch(url, { cache: "no-cache" }).catch(() => {});
+  if (!answer?.ok || (await answer.text()).includes("asset-worker-")) {
+    try {
+      sessionStorage.removeItem(OFFLINE);
+    } catch {}
+    return;
+  }
+  const { controller } = navigator.serviceWorker ?? {};
+  if (!controller) return;
+  let first = false;
+  try {
+    first = !sessionStorage.getItem(OFFLINE);
+    sessionStorage.setItem(OFFLINE, "1");
+  } catch {}
+  if (first) {
+    const registration = await navigator.serviceWorker.getRegistration();
+    // Another tab can have installed the new one already.
+    if (registration?.active === controller) await registration.unregister();
+    location.reload();
+    await new Promise(() => {});
+  }
+  throw new Error(
+    "This browser still has files of an earlier version. Close all tabs of this site, then open it again.",
+  );
+}
+
 // The wait for a worker below shows one that does not start. A slow connection
 // can need longer than that for the files, so get them first. The browser then
 // has them. A worker whose download stands still would also hold up the next
@@ -60,7 +93,7 @@ export async function prepareConnect({ namespace, version }) {
       // An earlier worker has its files. It sends its own events to each page.
       // A page that listens early knows soon that it is not the right one.
       if (attempt === 1 && !(await earlierWorker(namespace)))
-        await Promise.all(files.map(download));
+        await Promise.all([withoutEarlierCopy(url), ...files.map(download)]);
       const signer = await attachProfile({
         namespace,
         owner: new SharedWorker(url, { name, type: "module" }),
