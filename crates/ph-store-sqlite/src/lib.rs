@@ -44,11 +44,12 @@ FROM main.ph_store_events AS event;
 ";
 
 /// Reads run side by side, so a computer with more processors uses more
-/// connections. The pool opens one only while all others are busy, and closes
+/// connections. Two more are for the commits and the edits, which do not wait
+/// for the reads. The pool opens one only while all others are busy, and closes
 /// it later.
 fn connections() -> u32 {
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    processors.clamp(4, 10) as u32
+    processors.clamp(4, 10) as u32 + 2
 }
 
 impl SqliteStore {
@@ -238,12 +239,12 @@ impl Backend for SqliteStore {
     fn writers(&self) -> &sql::Writers {
         &self.writers
     }
-    fn monitor(&self) -> Option<&std::sync::Arc<sql::PoolMonitor>> {
-        Some(&self.monitor)
+    fn monitor(&self) -> &sql::PoolMonitor {
+        &self.monitor
     }
     async fn compact(&self, budget_ms: u64) -> Result<ph_store::Reclaim> {
         use ph_store::Reclaim;
-        let Some(mut connection) = self.pool.try_acquire() else {
+        let Some((mut connection, _place)) = sql::spare(self).await? else {
             return Ok(Reclaim::Busy);
         };
         let db = &mut *connection;

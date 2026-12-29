@@ -138,7 +138,9 @@ impl Endpoint {
         }
         let message = Arc::new(message);
         let turn = self.host.turn(&head, &identity).await;
-        let result = self.tools.answer(identity, &message, (place, turn)).await;
+        let share = turn.share(writes(&message));
+        let work = self.tools.answer(identity, &message, (place, turn));
+        let result = share.hold(work).await;
         let status = result.as_ref().err().map_or(StatusCode::OK, |error| {
             status(error, &message, &message.meta())
         });
@@ -160,10 +162,16 @@ impl Endpoint {
         let named = ["documentId", "driveId", "id", "parentId", "workflowId"];
         let named = named.iter().filter_map(|key| args[key].as_str());
         let named = named.map(str::to_owned).collect::<Vec<_>>();
-        let writes = crate::server::WRITES.iter().any(|(tool, _)| name == tool);
         let answer = self
             .host
-            .send_tool(path, headers, body, named, name == "addDrive", writes)
+            .send_tool(
+                path,
+                headers,
+                body,
+                named,
+                name == "addDrive",
+                writes(message),
+            )
             .await;
         answer.unwrap_or_else(|(status, code, message)| Err(rpc_failure(status, code, message)))
     }
@@ -214,6 +222,12 @@ impl Endpoint {
     }
 }
 
+/// Whether this message calls a tool that changes something.
+fn writes(message: &Message) -> bool {
+    let name = &message.params["name"];
+    let mut tools = crate::server::WRITES.iter();
+    message.method == "tools/call" && tools.any(|(tool, _)| name == tool)
+}
 /// Whether the client takes this kind of answer. A weight of 0 is a no.
 fn accepts(headers: &HeaderMap, kind: &[u8]) -> bool {
     let lists = headers.get_all(ACCEPT).iter();

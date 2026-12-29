@@ -145,7 +145,7 @@ pub(crate) async fn open(
     let demand = stream.demand.clone();
     let (events, mut receiver) = mpsc::channel(1);
     let (started, ready) = oneshot::channel();
-    ph_rt::spawn(async move {
+    let work = async move {
         let _place = place;
         let mut started = Some(started);
         let result = stream.run(request, &mut started, &events).await;
@@ -156,7 +156,8 @@ pub(crate) async fn open(
                 None => drop(events.send(Err(error)).await),
             }
         }
-    });
+    };
+    ph_rt::spawn(ph_store::Share::now().hold(work));
     ready.await.context("the subscription stopped")??;
     let mut taken = 0;
     Ok(Box::pin(futures::stream::poll_fn(move |cx| {

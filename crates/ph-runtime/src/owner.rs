@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use ph_sdk::CancellationToken;
 use ph_store::{
     AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Lease, Moved, Receipt, Record,
-    Result, Store, StoreError, Stream, TextVisitor, Visitor,
+    Result, Share, Store, StoreError, Stream, TextVisitor, Visitor,
 };
 use std::{
     io::ErrorKind,
@@ -661,7 +661,7 @@ impl Owner {
             state,
         };
         store.replace(Some(Term::new(held.lease, until, records)));
-        let renewal = tokio::spawn(keeper.run(last));
+        let renewal = tokio::spawn(Share::first().hold(keeper.run(last)));
         Ok(Self {
             store,
             cancel,

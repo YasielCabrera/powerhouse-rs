@@ -422,7 +422,7 @@ async fn deliver(web: &Web, token: &str, uri: axum::http::Uri, req: Request) -> 
         request: json!({"name":name,"input":input}),
     };
     // The sender can hang up. The call still ends, and so does its claim.
-    let Some(result) = ph_rt::spawn(delivery.run()).await?? else {
+    let Some(result) = ph_rt::spawn(ph_store::Share::now().hold(delivery.run())).await?? else {
         return Ok(StatusCode::OK.into_response());
     };
     let mut response_headers = Vec::new();

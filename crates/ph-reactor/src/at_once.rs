@@ -11,6 +11,7 @@ use crate::{
     scheduler::Direct,
 };
 use anyhow::{Context, Result};
+use ph_store::Share;
 use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
@@ -62,7 +63,7 @@ impl Reactor {
         let (tell, told) = tokio::sync::oneshot::channel();
         let (reactor, key) = (self.clone(), key.clone());
         // A caller that goes away does not stop it in the middle.
-        ph_rt::spawn(async move {
+        ph_rt::spawn(Share::now().hold(async move {
             let left = reactor.ahead().at_once(&key, input, &batch, &direct).await;
             let waits = left.is_some();
             let handle = match left {
@@ -85,7 +86,7 @@ impl Reactor {
             if more {
                 reactor.work(flight).await;
             }
-        });
+        }));
         told.await.with_context(|| Unanswered { job: id })?
     }
     async fn queue_direct(

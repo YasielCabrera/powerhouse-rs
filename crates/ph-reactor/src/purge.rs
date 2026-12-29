@@ -15,7 +15,7 @@ use crate::{
     unnamed::UNNAMED,
 };
 use anyhow::{Context, Result, ensure};
-use ph_store::Commit;
+use ph_store::{Commit, Share};
 use ph_wire::Fault;
 use ph_wire::{DOCUMENT, validate_name};
 use serde::{Deserialize, Serialize};
@@ -257,7 +257,7 @@ impl Reactor {
         let reactor = self.clone();
         let read = async move { reactor.read_erasures(looked).await };
         // As in `structure`, a caller that stops must not keep the lock.
-        ph_rt::spawn(read).await?
+        ph_rt::spawn(Share::needed().hold(read)).await?
     }
     async fn read_erasures(&self, looked: Looked) -> Result<Arc<Erasures>> {
         let known = &self.0.erasures;

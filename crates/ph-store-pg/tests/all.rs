@@ -10,6 +10,8 @@ mod crash;
 mod groups;
 #[path = "../../ph-store/tests/common/migration.rs"]
 mod migration;
+#[path = "../../ph-store/tests/common/places.rs"]
+mod places;
 #[allow(dead_code, reason = "the other tests use the rest")]
 #[path = "support/pooler.rs"]
 mod pooler;

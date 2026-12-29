@@ -28,6 +28,7 @@ use axum::{
     routing::get,
 };
 use futures::{Stream, StreamExt};
+use ph_store::Share;
 use ph_wire::Fault;
 use serde_json::{Value, json};
 use socket::Upgrade;
@@ -157,15 +158,37 @@ impl FromRequestParts<Api> for Client {
 /// The place of a caller among its own running requests, until it is dropped.
 pub struct Turn {
     _running: Option<tokio::sync::OwnedSemaphorePermit>,
+    caller: String,
+}
+impl Turn {
+    /// The part of the connections to the store that this caller can have for
+    /// a request that changes something, or one that only reads.
+    pub fn share(&self, changes: bool) -> Share {
+        share(&self.caller, changes)
+    }
+}
+fn share(caller: &str, changes: bool) -> Share {
+    match changes {
+        true => Share::edits(caller),
+        false => Share::reads(caller),
+    }
 }
 impl crate::Host {
     /// Wait until fewer than `maxRunningQueries` requests of this caller run.
     /// GraphQL does this itself. Another route that works for a caller asks
     /// here, and both count together.
     pub async fn turn(&self, parts: &Parts, identity: &crate::Identity) -> Turn {
+        let client = Client::of(self, parts);
         Turn {
-            _running: Client::of(self, parts).enter(self, identity).await,
+            _running: client.enter(self, identity).await,
+            caller: client.caller(Some(identity)),
         }
+    }
+    /// The part of the connections to the store for a request to any route,
+    /// before the server knows its account. GraphQL and MCP then choose theirs.
+    pub fn share_of(&self, request: &axum::extract::Request) -> Share {
+        let client = Client::from(self, request.headers(), request.extensions());
+        share(&client.caller(None), !request.method().is_safe())
     }
     /// The place for the values of this body, before somebody reads them. Hold
     /// it as long as them. A host that already counted the body has an empty
@@ -185,14 +208,22 @@ impl crate::Host {
 }
 impl Client {
     fn of(host: &crate::Host, parts: &Parts) -> Self {
-        let peer = parts.extensions.get::<Peer>();
-        let own = host.trust.client_address(&parts.headers);
+        Self::from(host, &parts.headers, &parts.extensions)
+    }
+    fn from(host: &crate::Host, headers: &HeaderMap, extensions: &axum::http::Extensions) -> Self {
+        let peer = extensions.get::<Peer>();
+        let own = host.trust.client_address(headers);
         Self(own.or_else(|| peer.map(|p| p.0.to_string())))
     }
     fn caller(&self, identity: Option<&crate::Identity>) -> String {
         let user = identity.and_then(|identity| identity.subject().address);
         let caller = user.or_else(|| self.0.clone()).unwrap_or_default();
         caller.to_ascii_lowercase()
+    }
+    /// The share of a request until the server knows whether it is an edit.
+    /// Before that it only looks up the rights of the caller.
+    fn edits(&self) -> Share {
+        share(&self.caller(None), true)
     }
     async fn place(
         &self,
@@ -219,6 +250,10 @@ impl Client {
 /// A load balancer waits only a short time for `/ready`.
 const STORE_ANSWER: Duration = Duration::from_secs(2);
 async fn ready(State(api): State<Api>) -> Response {
+    // The answer does not wait behind the reads of any other caller.
+    Share::reads("/ready").hold(readiness(api)).await
+}
+async fn readiness(api: Api) -> Response {
     let refuse = |reason: &'static str| (StatusCode::SERVICE_UNAVAILABLE, reason).into_response();
     if api.host.shutdown.is_cancelled() {
         return refuse("starting");
@@ -531,14 +566,17 @@ async fn execute(
     };
     let origin = origin(&headers);
     let _running = client.enter(&api.host, &identity).await;
-    let answer = api.host.answer(&client.caller(Some(&identity)));
+    let caller = client.caller(Some(&identity));
+    let answer = api.host.answer(&caller);
     let identity = identity.for_request(&headers);
     let mut request = request.data(crate::Headers::new(&headers));
     request = request.data(answer.clone());
     if let Some(ticket) = ticket {
         request = request.data(ticket);
     }
-    match api.execute_admitted(route, identity, request, origin).await {
+    let share = share(&caller, crate::text::changes(&mut request));
+    let work = api.execute_admitted(route, identity, request, origin);
+    match share.hold(work).await {
         Ok(response) => sending(answered(response), answer),
         Err(_) => no_route(),
     }
@@ -785,14 +823,17 @@ async fn ask(
     let sizes = request.extensions_mut().remove::<large::Sizes>();
     match (api.host.large.clone(), sizes) {
         (Some(large), Some(sizes)) => {
-            Box::pin(large::answer(api, route, client, &large, sizes, request)).await
+            let share = client.edits();
+            let work = large::answer(api, route, client, &large, sizes, request);
+            Box::pin(share.hold(work)).await
         }
         _ => asked(api, route, client, request).await,
     }
 }
 async fn asked(api: Api, route: &str, client: Client, request: axum::extract::Request) -> Response {
     let headers = request.headers().clone();
-    match arrive(&api, route, "", &client, request).await {
+    let arriving = arrive(&api, route, "", &client, request);
+    match client.edits().hold(arriving).await {
         Ok(arrived) => execute(api, route, client, headers, arrived).await,
         Err(refusal) => refusal,
     }

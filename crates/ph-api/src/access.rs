@@ -10,7 +10,7 @@ use ph_reactor::{
     Subject, Unanswered, View, Window, WriteHandle,
 };
 use ph_rt::time::{SystemTime, UNIX_EPOCH};
-use ph_store::{Commit, StoreError};
+use ph_store::{Commit, Share, StoreError};
 use ph_sync::{Access, AccessVersion, SyncManager};
 use ph_wire::Fault;
 use serde_json::json;
@@ -743,7 +743,7 @@ impl Host {
             futures::future::try_join(host.reactor.renew(), known).await?;
             host.admit_now(&identity).await
         };
-        ph_rt::spawn(check).await?
+        ph_rt::spawn(Share::now().hold(check)).await?
     }
     /// The same for a caller that just asked the store for changes.
     async fn admit_now(&self, identity: &Identity) -> Result<()> {
@@ -784,7 +784,8 @@ impl Host {
         }
         // It takes locks too, see `admit`.
         let reactor = self.reactor.clone();
-        ph_rt::spawn(async move { reactor.renew().await }).await?
+        let renewal = async move { reactor.renew().await };
+        ph_rt::spawn(Share::needed().hold(renewal)).await?
     }
     /// The record comes first and is durable at once, so an owner that one
     /// request saw is still the owner after a crash.
@@ -1267,7 +1268,7 @@ impl Host {
         let host = self.clone();
         let changed = stored.changed_by(&batch);
         let entering = self.reactor.enter(changed.keys().cloned())?;
-        ph_rt::spawn(async move {
+        let update = async move {
             let (_lock, _entering) = (lock, entering);
             let store = host.reactor.store().as_ref();
             if let Some(rows) = &host.permissions.4 {
@@ -1288,9 +1289,10 @@ impl Host {
                 Some((id, row)) => host.permissions.set(&id, row),
                 None => host.permissions.install(current),
             }
-        })
-        .await
-        .context("permission update stopped")??;
+        };
+        ph_rt::spawn(Share::needed().hold(update))
+            .await
+            .context("permission update stopped")??;
         Ok(result)
     }
 }

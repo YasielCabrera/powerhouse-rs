@@ -5,7 +5,7 @@ mod limited;
 use crate::{
     Changed, DocumentKey, HEAD, MAX_TRIES, PARENTS, Reactor, execution::Head, links, news::Told,
 };
-use ph_store::{Commit, Receipt, Store, StoreError, changes};
+use ph_store::{Commit, Receipt, Share, Store, StoreError, changes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -466,15 +466,18 @@ impl Reactor {
             return Ok(());
         }
         let _turn = self.0.following.lock().await;
-        let caught_up = match followed()? {
-            Some(known) if known >= revision => true,
-            Some(known) => self.catch_up_parents(index, known, revision).await?,
-            None => false,
+        let follow = async {
+            let caught_up = match followed()? {
+                Some(known) if known >= revision => true,
+                Some(known) => self.catch_up_parents(index, known, revision).await?,
+                None => false,
+            };
+            if !caught_up {
+                self.replace_parents(index, revision).await?;
+            }
+            Ok(())
         };
-        if !caught_up {
-            self.replace_parents(index, revision).await?;
-        }
-        Ok(())
+        Share::needed().hold(follow).await
     }
     /// Apply what happened between two revisions of the topic. False if the
     /// store does not have all of it any more.
@@ -596,7 +599,9 @@ impl Reactor {
             result
         };
         // As below, a caller that goes away must not split the two.
-        ph_rt::spawn(apply).await.map_err(|_| unavailable())?
+        ph_rt::spawn(Share::needed().hold(apply))
+            .await
+            .map_err(|_| unavailable())?
     }
     /// `told` are the events of this commit that no job has.
     pub(crate) async fn commit_heads(
@@ -706,7 +711,9 @@ impl Reactor {
         };
         // Caller cancellation must not split the durable change and cache
         // publication. The authorized host registers the index on native.
-        ph_rt::spawn(apply).await.map_err(|_| unavailable())?
+        ph_rt::spawn(Share::needed().hold(apply))
+            .await
+            .map_err(|_| unavailable())?
     }
 }
 

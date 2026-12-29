@@ -8,6 +8,7 @@ use crate::{
 };
 use ph_model::Engine;
 use ph_rt::time::Instant;
+use ph_store::Share;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -531,7 +532,7 @@ impl Reactor {
             let _writer = writer;
             let _ = tx.send(r.project(&id).await);
         };
-        ph_rt::spawn(task);
+        ph_rt::spawn(Share::needed().hold(task));
         rx.await?
     }
     /// Go on with the accepted jobs of a document, after [`Reactor::run`] failed.
@@ -548,7 +549,7 @@ impl Reactor {
         // A pause must not keep a closed Reactor alive.
         let origin = (Arc::downgrade(&self.0), self.1.clone());
         let (mut reactor, key) = (self, flight.key.clone());
-        async move {
+        Share::needed().hold(async move {
             let mut pause = RETRY;
             let mut told = Instant::now();
             loop {
@@ -585,7 +586,7 @@ impl Reactor {
                     break;
                 }
             }
-        }
+        })
     }
 }
 

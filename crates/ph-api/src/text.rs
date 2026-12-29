@@ -5,7 +5,7 @@
 #![allow(clippy::disallowed_methods)]
 use crate::weight::{PARSE_FAILED, aside, coded, refusal};
 use async_graphql::{Request, ServerResult};
-use async_graphql_parser::types::{ExecutableDocument, ServiceDocument};
+use async_graphql_parser::types::{ExecutableDocument, OperationType, ServiceDocument};
 
 /// Nested `{`, `[` and `(` in one text. A debug build parses twice as many with
 /// a stack of 1 MiB. The clients of TypeScript use at most 9, and the
@@ -28,6 +28,17 @@ pub(crate) fn parse(request: &mut Request) -> ServerResult<&ExecutableDocument> 
     }
     admit(&request.query)?;
     aside(|| request.parsed_query()).map_err(|error| coded(error, PARSE_FAILED))
+}
+/// Whether the operation that runs is a mutation.
+pub(crate) fn changes(request: &mut Request) -> bool {
+    let chosen = request.operation_name.clone();
+    parse(request).is_ok_and(|text| {
+        let mut runs = text.operations.iter().filter(|(name, _)| {
+            let named = |chosen: &String| name.is_some_and(|name| name.as_str() == chosen);
+            chosen.as_ref().is_none_or(named)
+        });
+        runs.any(|(_, one)| one.node.ty == OperationType::Mutation)
+    })
 }
 /// Whether the client sent the hash of a persisted query without its text. The
 /// server keeps no queries.

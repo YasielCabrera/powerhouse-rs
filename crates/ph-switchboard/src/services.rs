@@ -1085,6 +1085,7 @@ impl Installation {
         let store = reactor.store().clone();
         let timeout = Duration::from_secs(config.server.request_seconds);
         let room = host.large.as_ref().map(|large| large.room.clone());
+        let anchor = host.clone();
         router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             let unavailable = lost.is_cancelled() || cancelled.is_cancelled();
             let controller = priority.clone();
@@ -1096,6 +1097,7 @@ impl Installation {
             let answers = !mixed && path != "/ready";
             let store = store.clone();
             let room = room.clone();
+            let host = anchor.clone();
             async move {
                 let refuse = || {
                     let status = StatusCode::SERVICE_UNAVAILABLE;
@@ -1127,13 +1129,14 @@ impl Installation {
                 let moves = progress.clone();
                 let moves = api::Moves(Arc::new(move || moves.moved()));
                 req.extensions_mut().insert(moves);
-                let answer = async {
+                let share = host.share_of(&req);
+                let answer = share.hold(async {
                     match &room {
                         // An upload is never in the memory as a whole.
                         Some(room) if !uploads => room.answer(req, next).await,
                         _ => next.run(req).await,
                     }
-                };
+                });
                 let result = match progress.watch(timeout, answer).await {
                     Some(response) if plain_too_large(&response) => api::failure(
                         StatusCode::PAYLOAD_TOO_LARGE,

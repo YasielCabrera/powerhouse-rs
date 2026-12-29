@@ -4,6 +4,7 @@
 use super::*;
 use opentelemetry::context::FutureExt;
 use ph_reactor::{Batch, CREATED, Plan, is_outage};
+use ph_store::Share;
 use ph_wire::DOCUMENT;
 use ph_wire::Fault;
 use serde::{Deserialize, Serialize};
@@ -184,7 +185,7 @@ impl RequestContext {
             let link = link.map_err(|error| Kept::with_created(error, &created))?;
             Ok((link, hidden))
         };
-        ph_rt::spawn(work.with_current_context())
+        ph_rt::spawn(Share::now().hold(work).with_current_context())
             .await
             .context("creation task interrupted")?
     }
@@ -368,58 +369,57 @@ impl RequestContext {
         let host = self.host.clone();
         // Admission and local permission finalization survive loss of the HTTP
         // request. The ID stays hidden from readers until both commits finish.
-        let stored: Result<WriteHandle> = ph_rt::spawn(
-            async move {
+        let work = async move {
+            if restricted {
+                ensure!(
+                    host.hide_id(&key.document_id)?,
+                    Fault::DOCUMENT_ALREADY_EXISTS
+                );
+            }
+            let accepted = host
+                .reactor
+                .create_awaited(&key, actions, admission, receipt)
+                .await;
+            if let Err(error) = accepted {
                 if restricted {
-                    ensure!(
-                        host.hide_id(&key.document_id)?,
-                        Fault::DOCUMENT_ALREADY_EXISTS
-                    );
-                }
-                let accepted = host
-                    .reactor
-                    .create_awaited(&key, actions, admission, receipt)
-                    .await;
-                if let Err(error) = accepted {
-                    if restricted {
-                        match host.reactor.unanswered(&key, &error) {
-                            // The store can have the document without its owner.
-                            Some(lost) => host.leave_creation(&lost).await,
-                            None => {
-                                host.publish_id(&key.document_id)?;
-                                host.adopt_left(&key.document_id).await;
-                            }
+                    match host.reactor.unanswered(&key, &error) {
+                        // The store can have the document without its owner.
+                        Some(lost) => host.leave_creation(&lost).await,
+                        None => {
+                            host.publish_id(&key.document_id)?;
+                            host.adopt_left(&key.document_id).await;
                         }
                     }
-                    return Err(error);
                 }
-                let handle = accepted?;
-                // The archive of a move has the job already.
-                let moved = |error| Kept::with_job(handle.moved().unwrap_or(error), &handle.id);
-                if !restricted {
-                    let done = host.reactor.run(&key).await;
-                    if done.as_ref().is_err_and(is_outage) {
-                        // The store has the job, so it needs no new request.
-                        host.reactor.resume(&key);
-                    }
-                    done.map_err(moved)?;
-                    return Ok(handle);
-                }
-                let done = match placed {
-                    // The caller shows it, unless its request ends here.
-                    true => match host.run_creation(&handle).await {
-                        Ok(_) => return Ok(handle),
-                        Err(error) => Err(error),
-                    },
-                    false => host.finish_creation(&handle).await,
-                };
-                host.end_creation(&handle, done).await?;
-                Ok(handle)
+                return Err(error);
             }
-            .with_current_context(),
-        )
-        .await
-        .context("creation task interrupted")?;
+            let handle = accepted?;
+            // The archive of a move has the job already.
+            let moved = |error| Kept::with_job(handle.moved().unwrap_or(error), &handle.id);
+            if !restricted {
+                let done = host.reactor.run(&key).await;
+                if done.as_ref().is_err_and(is_outage) {
+                    // The store has the job, so it needs no new request.
+                    host.reactor.resume(&key);
+                }
+                done.map_err(moved)?;
+                return Ok(handle);
+            }
+            let done = match placed {
+                // The caller shows it, unless its request ends here.
+                true => match host.run_creation(&handle).await {
+                    Ok(_) => return Ok(handle),
+                    Err(error) => Err(error),
+                },
+                false => host.finish_creation(&handle).await,
+            };
+            host.end_creation(&handle, done).await?;
+            Ok(handle)
+        };
+        let work = Share::now().hold(work).with_current_context();
+        let stored: Result<WriteHandle> = ph_rt::spawn(work)
+            .await
+            .context("creation task interrupted")?;
         let handle = stored?;
         self.accepted.job(&handle.id);
         Ok(handle)

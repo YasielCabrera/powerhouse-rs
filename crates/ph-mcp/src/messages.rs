@@ -4,6 +4,7 @@
 //! line with one line back.
 use crate::Tools;
 use ph_api::{Identity, Value, json};
+use ph_store::Share;
 use rmcp::{ErrorData, model::*};
 use std::sync::Arc;
 
@@ -107,10 +108,13 @@ impl Tools {
             let _turn = turn;
             tools.now(identity, &message).await
         };
-        ph_rt::spawn(work).await.unwrap_or_else(|_| {
-            let text = "The call ended without an answer. The log of the server has the reason.";
-            Err(ErrorData::internal_error(text, None))
-        })
+        ph_rt::spawn(Share::now().hold(work))
+            .await
+            .unwrap_or_else(|_| {
+                let text =
+                    "The call ended without an answer. The log of the server has the reason.";
+                Err(ErrorData::internal_error(text, None))
+            })
     }
     async fn now(&self, identity: Identity, message: &Message) -> Result<Value, ErrorData> {
         let meta = message.meta();

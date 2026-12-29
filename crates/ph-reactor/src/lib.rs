@@ -676,7 +676,10 @@ impl Reactor {
             return Ok(self.store().get(ns, key).await?);
         }
         let (store, id) = (self.store().clone(), key.to_owned());
-        let read = async move { store.get(ns, &id).await };
+        let read = move || {
+            let (store, id) = (store.clone(), id.clone());
+            async move { store.get(ns, &id).await }
+        };
         Ok(self.0.reads.get(ns, key, read).await?)
     }
     async fn record<T: DeserializeOwned>(&self, ns: &str, key: &str) -> Result<(u64, Option<T>)> {

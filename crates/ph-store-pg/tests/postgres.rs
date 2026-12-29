@@ -1,6 +1,7 @@
 use crate::common;
 use crate::groups::{self, Watched};
 use crate::migration;
+use crate::places;
 
 use crate::pooler;
 use crate::support;
@@ -499,5 +500,38 @@ async fn commits_that_wait_share_a_flush() -> anyhow::Result<()> {
     // At most three of them begin in a quarter of a second, and one is first.
     let flushes = a.flushes() - before;
     assert!(flushes > 4, "{flushes}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn the_work_of_a_server_shares_the_connections() -> anyhow::Result<()> {
+    let cluster = Cluster::start();
+    let store = PgStore::connect(&cluster.url()).await?;
+    places::many_reads_of_a_caller_leave_room(Arc::new(store)).await?;
+    let limit = Duration::from_secs(1);
+    for max_connections in [2, 1] {
+        let store = async |acquire_timeout| {
+            let limits = ph_store_pg::PoolLimits {
+                max_connections,
+                acquire_timeout,
+            };
+            PgStore::connect_with(&cluster.url(), limits).await
+        };
+        let all = store(Duration::from_secs(30)).await?;
+        places::everybody_gets_a_place(Arc::new(all)).await?;
+        if max_connections > 1 {
+            continue;
+        }
+        // The limit is that of the pool, and somebody who waits hears of it.
+        let one = store(limit).await?;
+        let export = one.begin_export().await?;
+        let start = std::time::Instant::now();
+        let late = one.get("place", "a").await;
+        assert!(matches!(late, Err(StoreError::Backend(_))), "{late:?}");
+        assert!(start.elapsed() >= limit);
+        drop(export);
+        one.get("place", "a").await?;
+    }
     Ok(())
 }
