@@ -559,3 +559,190 @@ async fn a_job_shows_that_it_runs_without_a_commit() -> Result<()> {
     gate.1.notify_all();
     job.readable().await?.ensure_applied()
 }
+
+/// Each edit to the goal "wait" waits in the reducer until the gate opens.
+#[derive(Clone, Default)]
+struct Gate {
+    open: Arc<(Mutex<bool>, Condvar)>,
+    running: Arc<AtomicUsize>,
+}
+impl Gate {
+    fn new() -> Result<(Self, Registry)> {
+        let gate = Self::default();
+        let model = ph_examples::sprint()?;
+        let mut catalog = Registry::new();
+        let closed = gate.clone();
+        catalog.register(Model::new(
+            model.definition().clone(),
+            model.version(),
+            move |state, action, ctx| {
+                if action["input"]["goal"] == "wait" {
+                    closed.running.fetch_add(1, SeqCst);
+                    let (open, news) = &*closed.open;
+                    let limit = Duration::from_secs(60);
+                    drop(news.wait_timeout_while(open.lock().unwrap(), limit, |open| !*open));
+                }
+                model.reduce(state, action, ctx)
+            },
+        )?)?;
+        Ok((gate, catalog))
+    }
+    /// How many of these edits came until now.
+    fn running(&self) -> usize {
+        self.running.load(SeqCst)
+    }
+    fn open(&self) {
+        *self.open.0.lock().unwrap() = true;
+        self.open.1.notify_all();
+    }
+}
+
+/// The first action of a large job here waits until the test opens the gate.
+#[tokio::test]
+async fn large_jobs_leave_executors_free_for_small_ones() -> Result<()> {
+    for queued in [true, false] {
+        let (gate, catalog) = Gate::new()?;
+        let config = Config {
+            executors: 4,
+            ..config()
+        };
+        let r = Reactor::builder(catalog).config(config).build()?;
+        let small = [sprint(&r).await?, sprint(&r).await?];
+        let mut large = vec![];
+        for n in 0..5 {
+            let mut plan = plan(&format!("large-{n}"), &sprint(&r).await?, &[]);
+            plan.actions = many("wait");
+            large.push(plan);
+        }
+        let mut jobs = tokio::task::JoinSet::new();
+        if queued {
+            let r = r.clone();
+            jobs.spawn(async move {
+                let batch = r.submit_batch(large, Admission::Local).await?;
+                for (_, job) in batch.wait().await? {
+                    job.ensure_applied()?;
+                }
+                Ok::<_, anyhow::Error>(())
+            });
+        } else {
+            for plan in large {
+                let (r, key) = (r.clone(), DocumentKey::main(&plan.document_id_or_slug));
+                jobs.spawn(async move {
+                    r.execute(&key, plan.actions).await?.ensure_applied()?;
+                    Ok(())
+                });
+            }
+        }
+        let edits = async {
+            while gate.running() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            for n in 0..5 {
+                let (one, two) = (change(&n.to_string()), change(&n.to_string()));
+                let one = r.execute(&small[0], vec![one]);
+                let two = r.execute(&small[1], vec![two]);
+                let (one, two) = tokio::try_join!(one, two)?;
+                one.ensure_applied()?;
+                two.ensure_applied()?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let edits = tokio::time::timeout(Duration::from_secs(30), edits).await;
+        let at_once = gate.running();
+        gate.open();
+        edits.expect("small edits wait for the large jobs")?;
+        assert_eq!(at_once, 2, "half of the executors, queued: {queued}");
+        while let Some(done) = jobs.join_next().await {
+            done??;
+        }
+        assert_eq!(gate.running(), 5);
+    }
+    Ok(())
+}
+
+fn many(first: &str) -> Vec<Action> {
+    let rest = (1..101).map(|n: usize| change(&n.to_string()));
+    std::iter::once(change(first)).chain(rest).collect()
+}
+
+/// A job that is refused must leave the only place for large jobs.
+#[tokio::test]
+async fn one_executor_runs_large_jobs_one_after_another() -> Result<()> {
+    let config = Config {
+        executors: 1,
+        ..config()
+    };
+    let r = counted_with(config, || {})?;
+    let keys = [sprint(&r).await?, sprint(&r).await?, sprint(&r).await?];
+    let large = async {
+        for round in 0..3 {
+            let mut refused = many("refused");
+            refused[100] = Action::new("SET_GOAL", json!({"goal":round}));
+            let mut plans = vec![];
+            for (n, key) in keys.iter().enumerate() {
+                let mut plan = plan(&format!("{round}-{n}"), key, &[]);
+                plan.actions = if n == 0 { refused.clone() } else { many("one") };
+                plans.push(plan);
+            }
+            let batch = r.submit_batch(plans, Admission::Local).await?;
+            for (label, job) in batch.wait().await? {
+                let applied = job.ensure_applied().is_ok();
+                assert_eq!(applied, !label.ends_with("-0"), "{label}");
+            }
+            let direct = r.execute(&keys[0], refused).await;
+            assert!(direct.and_then(|job| job.ensure_applied()).is_err());
+            r.execute(&keys[0], many("direct"))
+                .await?
+                .ensure_applied()?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), large).await?
+}
+
+/// The recovery goes on with the small queues, and the large job that waits
+/// runs later.
+#[tokio::test]
+async fn a_recovery_does_not_wait_behind_a_large_job() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let ended = Reactor::builder(ph_examples::registry()?)
+        .store(store.clone())
+        .build()?;
+    let live = sprint(&ended).await?;
+    let mut keys = vec![];
+    for _ in 0..8 {
+        keys.push(sprint(&ended).await?);
+    }
+    // The first one in the order of the queues is large.
+    keys.sort_by_key(DocumentKey::storage_key);
+    for (n, key) in keys.iter().enumerate() {
+        let actions = if n == 0 {
+            many("large")
+        } else {
+            vec![change("small")]
+        };
+        ended.accept(key, actions, Admission::Local).await?;
+    }
+    drop(ended);
+
+    let (gate, catalog) = Gate::new()?;
+    let r = Reactor::builder(catalog)
+        .config(config())
+        .store(store)
+        .build()?;
+    let job = tokio::spawn({
+        let r = r.clone();
+        async move { r.execute(&live, many("wait")).await?.ensure_applied() }
+    });
+    while gate.running() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let recovered = tokio::time::timeout(Duration::from_secs(30), r.recover()).await;
+    gate.open();
+    assert_eq!(recovered.expect("the recovery waits for the large job")?, 7);
+    job.await??;
+    while r.local().require(&keys[0]).await?.state["global"]["goal"] != "100" {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}

@@ -329,6 +329,9 @@ pub(crate) enum Turn {
     Later(Duration),
     /// The first job needs answers of its model before it can go on.
     Asks,
+    /// The first job has many actions, and has to wait for one of the places
+    /// for such jobs.
+    Large,
 }
 
 /// A job that nothing holds up any more.
@@ -913,7 +916,8 @@ impl Reactor {
     }
 
     /// Run the queue until it is empty, blocked or waits for a retry. Without
-    /// `asks`, a job that needs another computer is also one that waits.
+    /// `asks`, a job that needs another computer or the place of another large
+    /// job is also one that waits.
     pub(crate) async fn run_ready(
         &self,
         key: &DocumentKey,
@@ -928,7 +932,7 @@ impl Reactor {
         self.verify_profile().await?;
         self.report_unsure(key).await?;
         let answers = self.3.clone().unwrap_or_default();
-        let mut place = None;
+        let (mut place, mut large) = (None, None);
         let mut count = 0;
         let mut conflicts = 0;
         loop {
@@ -944,7 +948,8 @@ impl Reactor {
                     return Ok((count, None));
                 }
                 let watched = std::sync::OnceLock::new();
-                let turn = self.advance(key, turn, conflicts == 0, &watched);
+                let again = conflicts > 0;
+                let turn = self.advance(key, turn, !again, &mut large, &watched);
                 let turn = self.watch_job(&watched, turn).await;
                 if let Some(job) = watched.into_inner() {
                     self.leave_job(job).await?;
@@ -953,14 +958,22 @@ impl Reactor {
             };
             match result {
                 Ok(Turn::Idle) => return Ok((count, None)),
+                Ok(Turn::Large | Turn::Asks) if !asks => {
+                    return Ok((count, Some(Duration::ZERO)));
+                }
+                // Other documents use the executor meanwhile.
+                Ok(Turn::Large) => {
+                    // A large job can wait for this place.
+                    place = None;
+                    large = Some(self.0.scheduler.large.acquire().await?);
+                }
                 Ok(Turn::Later(delay)) => return Ok((count, Some(delay))),
                 Ok(Turn::Done) => {
                     answers.clear();
-                    place = None;
+                    (place, large) = (None, None);
                     count += 1;
                     conflicts = 0;
                 }
-                Ok(Turn::Asks) if !asks => return Ok((count, Some(Duration::ZERO))),
                 Ok(Turn::Asks) => {
                     if place.is_none() {
                         place = self.0.waiting.now();
@@ -993,11 +1006,12 @@ impl Reactor {
 
     /// `join` is false after a conflict. The publication then gets a commit of
     /// its own, so that another change of a drive cannot refuse the write.
-    async fn advance(
-        &self,
+    async fn advance<'a>(
+        &'a self,
         key: &DocumentKey,
         turn: tokio::sync::SemaphorePermit<'_>,
         join: bool,
+        large: &mut Option<tokio::sync::SemaphorePermit<'a>>,
         watched: &std::sync::OnceLock<crate::careful::Watched>,
     ) -> Result<Turn> {
         let slot = key.storage_key();
@@ -1056,6 +1070,12 @@ impl Reactor {
         }
         if let Some(delay) = job.pause() {
             return Ok(Turn::Later(delay));
+        }
+        if input.is_large() && large.is_none() {
+            let Ok(free) = self.0.scheduler.large.try_acquire() else {
+                return Ok(Turn::Large);
+            };
+            *large = Some(free);
         }
         if let Some(job) = self.enter_job(&id).await? {
             let _ = watched.set(job);

@@ -182,6 +182,13 @@ impl Reactor {
         let Ok(turn) = self.0.scheduler.permits.try_acquire() else {
             return Ok(Turn::Idle);
         };
+        let large = match input.is_large() {
+            true => self.0.scheduler.large.try_acquire().map(Some),
+            false => Ok(None),
+        };
+        let Ok(_large) = large else {
+            return Ok(Turn::Idle);
+        };
         let begun = Begun {
             job: Job::of(input, batch, 0),
             revision: 0,

@@ -96,7 +96,15 @@ pub(crate) struct NewDocument {
     pub receipt: Option<Value>,
 }
 
+/// The work for each action grows with the state of its document. A job with
+/// more actions than this can keep an executor busy for many seconds.
+const MANY: usize = 100;
+
 impl Input {
+    /// See `Scheduler::large`.
+    pub(crate) fn is_large(&self) -> bool {
+        self.actions.len() > MANY
+    }
     pub(crate) fn queues(&self) -> std::collections::BTreeSet<DocumentKey> {
         std::iter::once(self.key.clone())
             .chain(self.actions.iter().map(|a| a.write_key(&self.key)))

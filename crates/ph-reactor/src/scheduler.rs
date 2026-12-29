@@ -50,6 +50,9 @@ type Newest = BTreeMap<String, i64>;
 pub(crate) struct Scheduler {
     limit: usize,
     pub permits: Semaphore,
+    /// The executors that jobs with many actions can have at once. Such a job
+    /// can run for minutes, and the others stay free for the small ones.
+    pub large: Semaphore,
     reductions: Arc<Semaphore>,
     projection: Arc<Semaphore>,
     pending: Mutex<BTreeMap<DocumentKey, bool>>,
@@ -103,6 +106,7 @@ impl Scheduler {
         Arc::new(Self {
             limit,
             permits: Semaphore::new(limit),
+            large: Semaphore::new((limit / 2).max(1)),
             reductions: Arc::new(Semaphore::new(limit)),
             pending: Mutex::default(),
             busy: Mutex::default(),
