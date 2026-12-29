@@ -488,6 +488,10 @@ pub struct Answer(Arc<Mutex<Growing>>);
 struct Growing {
     within: Within,
     weight: usize,
+    /// How much of the weight does not stay in the answer, as far as known.
+    passing: usize,
+    /// The refusals that let the others try. See [`Growing::fits_later`].
+    spared: usize,
     changed: bool,
     /// A part had no place, so nobody looks at the size of the others.
     over: Option<Full>,
@@ -568,6 +572,18 @@ impl Within {
     }
 }
 impl Growing {
+    /// How many refusals leave a chance to other values. Each one can cost the
+    /// time to weigh a large value again.
+    const SPARED: usize = 8;
+    /// Whether the value had a place without those that do not stay.
+    fn fits_later(&mut self, weight: usize, full: Full) -> bool {
+        let Full::Never { limit, .. } = full else {
+            return false;
+        };
+        self.spared += 1;
+        let stays = self.weight.saturating_sub(self.passing);
+        self.spared <= Self::SPARED && stays.saturating_add(weight) <= limit
+    }
     fn set(&mut self, weight: usize) -> Result<(), NoAnswer> {
         let changed = self.changed;
         let set = self.within.set(weight);
@@ -596,6 +612,8 @@ impl Answer {
         Self(Arc::new(Mutex::new(Growing {
             within,
             weight: 0,
+            passing: 0,
+            spared: 0,
             changed: false,
             over: None,
         })))
@@ -610,10 +628,13 @@ impl Answer {
     /// The next change begins. The one before it can have had no place for its
     /// answer, but most of that is gone.
     pub(crate) fn begins(&self) {
-        self.state().over = None;
+        let mut state = self.state();
+        (state.over, state.spared) = (None, 0);
     }
     /// Count a value for as long as the result lives, or longer after
-    /// [`Held::keep`]. After the first refusal nobody weighs another one.
+    /// [`Held::keep`]. After a refusal nobody weighs another one. But several
+    /// documents can be here at once, and most of them are gone soon. Then
+    /// other values can still fit.
     pub(crate) fn hold(&self, weigh: impl FnOnce() -> usize) -> Result<Held, NoAnswer> {
         let state = self.state();
         let (over, changed) = (state.over, state.changed);
@@ -621,9 +642,13 @@ impl Answer {
         if let Some(full) = over {
             return Err(NoAnswer { full, changed });
         }
-        let held = self.held(weigh());
+        let weight = weigh();
+        let held = self.held(weight);
         if let Err(refused) = &held {
-            self.state().over = Some(refused.full);
+            let mut state = self.state();
+            if !state.fits_later(weight, refused.full) {
+                state.over = Some(refused.full);
+            }
         }
         held
     }
@@ -654,6 +679,7 @@ impl Answer {
         let mut state = self.state();
         let all = state.weight.saturating_add(weight);
         state.set(all)?;
+        state.passing += weight;
         Ok(Held {
             answer: self.clone(),
             weight,
@@ -680,7 +706,7 @@ impl Answer {
     /// The client has all of it, and the next event can come.
     pub(crate) fn clear(&self) {
         let mut state = self.state();
-        state.over = None;
+        (state.over, state.spared) = (None, 0);
         if let Within::Own(own) = &mut state.within {
             (own.returned, own.largest) = (0, 0);
         }
@@ -708,13 +734,16 @@ pub(crate) struct Held {
 impl Held {
     /// The value goes into the answer.
     pub fn keep(&self) {
-        self.kept.store(true, Relaxed);
+        if !self.kept.swap(true, Relaxed) {
+            self.answer.state().passing -= self.weight;
+        }
     }
 }
 impl Drop for Held {
     fn drop(&mut self) {
         if !self.kept.load(Relaxed) {
             let mut state = self.answer.state();
+            state.passing -= self.weight;
             let left = state.weight.saturating_sub(self.weight);
             // Less always fits.
             let _ = state.set(left);
@@ -885,6 +914,25 @@ mod tests {
         assert!(answer.hold(|| unreachable!("it has no place")).is_err());
         answer.begins();
         assert!(answer.hold(|| 1).is_ok());
+    }
+
+    /// All fields of a query run at once, and each one has its whole document.
+    #[test]
+    fn documents_that_leave_again_do_not_refuse_every_value() {
+        const DOCUMENT: usize = MOST_ANSWER / 6;
+        let answer = Answer::new(Room::default());
+        let wholes: Vec<_> = (0..8).map(|_| answer.returned(DOCUMENT)).collect();
+        let wholes: Vec<_> = wholes.into_iter().flatten().collect();
+        assert_eq!(wholes.len(), 6);
+        let mut values = 0;
+        for whole in wholes {
+            if let Ok(part) = answer.hold(|| DOCUMENT) {
+                part.keep();
+                values += 1;
+            }
+            drop(whole);
+        }
+        assert_eq!(values, 5);
     }
 
     #[test]
