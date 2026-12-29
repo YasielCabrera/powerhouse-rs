@@ -40,6 +40,20 @@ async fn goals(reactor: &Reactor, key: &DocumentKey) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Opens the gate at the end, because a test that fails would wait for its
+/// reducers for ever.
+struct Keeper(Arc<Gate>);
+impl std::ops::Deref for Keeper {
+    type Target = Gate;
+    fn deref(&self) -> &Gate {
+        &self.0
+    }
+}
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
 /// Reducers wait while it is closed.
 #[derive(Default)]
 struct Gate {
@@ -63,10 +77,10 @@ impl Gate {
         }
     }
 }
-fn gated(config: Config) -> Result<(Reactor, Arc<Gate>)> {
+fn gated(config: Config) -> Result<(Reactor, Keeper)> {
     gated_over(Arc::new(MemoryStore::default()), config)
 }
-fn gated_over(store: Arc<dyn Store>, config: Config) -> Result<(Reactor, Arc<Gate>)> {
+fn gated_over(store: Arc<dyn Store>, config: Config) -> Result<(Reactor, Keeper)> {
     let (gate, model) = (Arc::new(Gate::default()), ph_examples::sprint()?);
     let (inside, mut registry) = (gate.clone(), Registry::new());
     registry.register(Model::new(
@@ -84,7 +98,7 @@ fn gated_over(store: Arc<dyn Store>, config: Config) -> Result<(Reactor, Arc<Gat
         ..config
     };
     let reactor = Reactor::builder(registry).store(store).config(config);
-    Ok((reactor.build()?, gate))
+    Ok((reactor.build()?, Keeper(gate)))
 }
 
 #[tokio::test]
