@@ -790,7 +790,6 @@ impl Reactor {
         let mut bindings = SubjectBindings::new();
         let local = matches!(admission, Admission::Local | Admission::LocalFor(_));
         let peer = matches!(admission, Admission::Peer { .. });
-        self.reserve_names(key, &actions, peer).await?;
         if local {
             self.check_author()?;
         }
@@ -900,6 +899,9 @@ impl Reactor {
                 bindings.insert(action.operation_id(key), verified);
             }
         }
+        // The other servers keep a name for a while, so nobody asks them for an
+        // action that is refused here.
+        self.reserve_names(key, &actions, peer).await?;
         let (source_peer, document_type, submitter) = match admission {
             Admission::Peer {
                 channel,
