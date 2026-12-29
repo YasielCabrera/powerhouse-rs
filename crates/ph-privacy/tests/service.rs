@@ -690,3 +690,28 @@ async fn a_peer_that_refuses_the_marker_has_one_entry() -> Result<()> {
     assert_eq!(r.status(request).await?.status, RequestStatus::Complete);
     Ok(())
 }
+
+/// The store had the operation before this version read it.
+#[tokio::test]
+async fn the_index_goes_on_after_a_long_key_in_a_condition() -> Result<()> {
+    let reactor = Reactor::memory(ph_examples::registry()?)?;
+    let client = Client::new(reactor.clone());
+    let doc = client.create_named(ph_examples::SPRINT, "real").await?;
+    let long = format!("did:key:z{}", "z".repeat(4 << 20));
+    let condition = json!({"in":[{"lit":OWNER},[{"lit":long}]]});
+    let read = json!({"id":"all","effect":"allow","description":"",
+        "principal":{"anyone":true},"capability":{"can":"read"}});
+    let mut some = read.clone();
+    (some["id"], some["where"]) = (json!("some"), condition);
+    let grants = json!({"version":1,"grants":[read, some]});
+    let grants = ph_sdk::Action::scoped(ph_sdk::AUTH, "INITIALIZE_AUTH", grants);
+    client.apply(&doc.key(), grants).await?;
+
+    let privacy = Privacy::new(host(reactor), key(), Options::default())?;
+    let began = std::time::Instant::now();
+    let found = privacy.disclose(OWNER).await?;
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(found["documents"][0]["documentId"], doc.header.id);
+    assert_eq!(found["documents"][0]["role"], "named");
+    Ok(())
+}
