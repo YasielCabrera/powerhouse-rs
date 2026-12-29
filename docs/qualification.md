@@ -87,6 +87,7 @@ These differences are on purpose too:
 - `addRemoteDrive` refuses a link to a drive that the server already has. TypeScript connects it, and then sends its own operations to that address too.
 - The instructions of the server describe the tools that Rust has. So do the descriptions of `addRemoteDrive` and the tools that delete. The other descriptions have the text of TypeScript.
 - `/mcp` takes one message in each request. A list of messages, which TypeScript answers, gets status 400. So does an answer of the client, because the server never asks it something.
+- A filter follows the JSONPath standard (RFC 9535), so it can have functions, `&&` and `||`, which TypeScript refuses. Three forms have another meaning there. `[?(@.done)]` finds a value that is there, and TypeScript leaves out `false`, `0`, `null` and an empty text. `[?(@.done != true)]` also finds an item without the field. `$.items.length` finds a field with this name, and in TypeScript the number of items. Rust stops a filter after [a number of steps](operations.md#request-limits). The pattern in `match` and `search` must be a text in the filter.
 - The [tools that write](operations.md#mcp-tools) are off by default on a network address, and a refusal has a hint.
 
 ### Platforms and limits of the tests
