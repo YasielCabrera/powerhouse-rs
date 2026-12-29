@@ -11,8 +11,39 @@ use ph_store::StoreError;
 use ph_wire::HoldReason;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    io,
     sync::Arc,
 };
+
+/// The most operations that a poll keeps between the search and the answer.
+const KEPT: usize = 32;
+/// The most bytes of them, as JSON.
+const KEPT_BYTES: usize = 1 << 20;
+
+/// Operations that this poll found and did not send yet.
+#[derive(Default)]
+struct Fresh(BTreeMap<u64, ph_store::Event>);
+impl Fresh {
+    fn keep(&mut self, events: Vec<ph_store::Event>) {
+        let mut room = Room(KEPT_BYTES);
+        let fits = |event: &ph_store::Event| serde_json::to_writer(&mut room, &event.payload);
+        if events.len() <= KEPT && events.iter().map(fits).all(|fits| fits.is_ok()) {
+            self.0 = events.into_iter().map(|e| (e.ordinal, e)).collect();
+        }
+    }
+}
+/// Counts a text, and fails as soon as it is too long.
+struct Room(usize);
+impl io::Write for Room {
+    fn write(&mut self, part: &[u8]) -> io::Result<usize> {
+        let rest = self.0.checked_sub(part.len());
+        self.0 = rest.ok_or(io::ErrorKind::FileTooLarge)?;
+        Ok(part.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 impl Channel {
     /// Whether this event goes to the peer.
@@ -161,8 +192,8 @@ impl SyncManager {
         ch.memo.deleted = Arc::new(deleted);
         Ok((result, Walk { others, groups }))
     }
-    fn queue_event(&self, ch: &mut Channel, event: ph_store::Event, late: bool) -> Result<()> {
-        if !ch.sends(&event)? {
+    fn queue_event(&self, ch: &mut Channel, event: &ph_store::Event, late: bool) -> Result<()> {
+        if !ch.sends(event)? {
             return Ok(());
         }
         // Backfilled history can predate already emitted rows. Allocate
@@ -174,8 +205,8 @@ impl SyncManager {
             marker: false,
             source: event.ordinal,
             ordinal: next,
-            id: event.stream.document_id,
-            scope: event.stream.scope,
+            id: event.stream.document_id.clone(),
+            scope: event.stream.scope.clone(),
             sent: false,
             taken: false,
             late,
@@ -184,7 +215,7 @@ impl SyncManager {
     }
 
     /// Queue the next operations of the log.
-    fn scan(&self, ch: &mut Channel, events: Vec<ph_store::Event>) -> Result<()> {
+    fn scan(&self, ch: &mut Channel, events: &[ph_store::Event]) -> Result<()> {
         for event in events {
             ch.scanned_events = true;
             ch.progress.scanned = event.ordinal;
@@ -230,6 +261,11 @@ impl SyncManager {
     /// Queue what the store has now. Returns the end of the log that this
     /// covers, or would cover if the queue had room.
     pub(crate) async fn derive_pending(&self, ch: &mut Channel) -> Result<u64> {
+        self.derive(ch, &mut Fresh::default()).await
+    }
+    /// The same for a caller that sends the queue. It gets the new operations of
+    /// a short queue, so that it does not read them again.
+    async fn derive(&self, ch: &mut Channel, fresh: &mut Fresh) -> Result<u64> {
         // Never use the permissions from this walk to emit edits that were
         // committed later. An arriving tail is picked up by the next page.
         let head = self.reactor.store().head().await?;
@@ -308,7 +344,7 @@ impl SyncManager {
                         break;
                     }
                     after = e.ordinal;
-                    self.queue_event(ch, e, true)?;
+                    self.queue_event(ch, &e, true)?;
                 }
                 if done {
                     ch.catch_up.remove(&id);
@@ -347,7 +383,7 @@ impl SyncManager {
                     .positions(&ids, &branch, range.0, range.1, range.2)
                     .await?;
                 for at in at.chunks(few) {
-                    self.scan(ch, store.events_at(at).await?)?;
+                    self.scan(ch, &store.events_at(at).await?)?;
                 }
                 at.len() < limit
             } else {
@@ -355,7 +391,11 @@ impl SyncManager {
                     .collection(&ids, &branch, range.0, range.1, range.2)
                     .await?;
                 let done = page.len() < limit;
-                self.scan(ch, page)?;
+                let first = ch.outbox.is_empty();
+                self.scan(ch, &page)?;
+                if first && done {
+                    fresh.keep(page);
+                }
                 done
             };
             if done {
@@ -366,7 +406,8 @@ impl SyncManager {
     }
 
     pub(crate) async fn outgoing(&self, ch: &mut Channel) -> Result<(Vec<Envelope>, bool)> {
-        let head = self.derive_pending(ch).await?;
+        let mut fresh = Fresh::default();
+        let head = self.derive(ch, &mut fresh).await?;
         let mut result = Vec::<Row>::new();
         let mut retired = BTreeSet::new();
         let (mut bytes, mut filling) = (0, self.reactor.filling());
@@ -390,17 +431,13 @@ impl SyncManager {
             }
             let sources = pending
                 .iter()
-                .filter(|p| !p.marker)
+                .filter(|p| !p.marker && !fresh.0.contains_key(&p.source))
                 .map(|p| p.source)
                 .collect::<Vec<_>>();
-            let mut events = self
-                .reactor
-                .store()
-                .events_at(&sources)
-                .await?
-                .into_iter()
-                .map(|e| (e.ordinal, e))
-                .collect::<BTreeMap<_, _>>();
+            if !sources.is_empty() {
+                let events = self.reactor.store().events_at(&sources).await?;
+                fresh.0.extend(events.into_iter().map(|e| (e.ordinal, e)));
+            }
             for pointer in pending {
                 let row = if pointer.marker {
                     let record = self
@@ -419,7 +456,7 @@ impl SyncManager {
                         operation: record.marker,
                     }
                 } else {
-                    let Some(event) = events.remove(&pointer.source) else {
+                    let Some(event) = fresh.0.remove(&pointer.source) else {
                         // An irreversible purge may have removed this referenced row.
                         retired.insert(pointer.source);
                         continue;

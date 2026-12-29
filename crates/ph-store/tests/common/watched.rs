@@ -25,6 +25,8 @@ pub struct Watched {
     collections: AtomicUsize,
     /// The documents in these questions.
     selected: AtomicUsize,
+    /// The events that a read returned by their positions.
+    fetched: AtomicUsize,
     /// The number of these records for each namespace.
     namespaces: Mutex<BTreeMap<String, usize>>,
     /// The keys of the documents whose state a read returned.
@@ -105,6 +107,7 @@ impl Watched {
             asked: AtomicUsize::new(0),
             collections: AtomicUsize::new(0),
             selected: AtomicUsize::new(0),
+            fetched: AtomicUsize::new(0),
             namespaces: Mutex::default(),
             documents: Mutex::default(),
             heads: Mutex::default(),
@@ -154,6 +157,10 @@ impl Watched {
     /// The documents that these searches named since the last call.
     pub fn take_selected(&self) -> usize {
         self.selected.swap(0, SeqCst)
+    }
+    /// The events that were read by their positions since the last call.
+    pub fn take_fetched(&self) -> usize {
+        self.fetched.swap(0, SeqCst)
     }
     fn ask(&self) {
         self.asked.fetch_add(1, SeqCst);
@@ -357,7 +364,9 @@ impl Store for Watched {
     }
     async fn events_at(&self, ordinals: &[u64]) -> Result<Vec<Event>> {
         self.ask();
-        Ok(self.rows(self.inner().events_at(ordinals).await?))
+        let events = self.inner().events_at(ordinals).await?;
+        self.fetched.fetch_add(events.len(), SeqCst);
+        Ok(self.rows(events))
     }
     async fn head(&self) -> Result<u64> {
         self.ask();
