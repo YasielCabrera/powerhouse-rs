@@ -264,7 +264,13 @@ impl Reactor {
     /// and a transactionally checked set of group changes. No domain effects
     /// are reissued. A dirty group marker survives interrupted rebuilding.
     pub async fn rebuild(&self, key: &DocumentKey) -> Result<Document> {
-        self.rederive(key, true, &SubjectBindings::new()).await
+        let (_, view) = self.published(&key.storage_key()).await?;
+        let listed = match (view, self.head(key).await?.1) {
+            (None, Some(head)) => self.listed(&head.document).await?,
+            _ => None,
+        };
+        self.calculate(key, true, &SubjectBindings::new(), listed)
+            .await
     }
     /// `found` has the accounts of stored operations that had none.
     pub(crate) async fn rederive(
@@ -272,6 +278,16 @@ impl Reactor {
         key: &DocumentKey,
         verify: bool,
         found: &SubjectBindings,
+    ) -> Result<Document> {
+        self.calculate(key, verify, found, None).await
+    }
+    /// `listed` is the time of the last change if the view is lost.
+    async fn calculate(
+        &self,
+        key: &DocumentKey,
+        verify: bool,
+        found: &SubjectBindings,
+        listed: Option<Arrival>,
     ) -> Result<Document> {
         for _ in 0..MAX_TRIES {
             let (rev, old) = self.head(key).await?;
@@ -307,7 +323,10 @@ impl Reactor {
             };
             let slot = key.storage_key();
             let (view_rev, mut previous) = self.published(&slot).await?;
-            let listed = self.listed(previous.as_mut(), &head.document).await?;
+            let arrived = match &previous {
+                Some(_) => None,
+                None => Some(listed.unwrap_or_else(|| Arrival::written(&head.document))),
+            };
             let edges = match &mut previous {
                 Some(Published {
                     document, links, ..
@@ -338,7 +357,7 @@ impl Reactor {
                 head.document,
                 head.links,
                 &self.0.clock,
-                listed,
+                arrived,
             );
             batch.put(VIEW, &slot, view.value()?);
             let mut index = Index::new(self);
@@ -400,9 +419,9 @@ impl Reactor {
         };
         let Some(last) = page.last() else {
             place.pass = match place.pass {
+                Pass::Entries => Pass::Groups,
                 Pass::Groups => Pass::Others,
-                Pass::Others => Pass::Entries,
-                Pass::Entries | Pass::Done => Pass::Done,
+                Pass::Others | Pass::Done => Pass::Done,
             };
             place.after = None;
             return Ok(done);
@@ -410,7 +429,9 @@ impl Reactor {
         let after = last.key.clone();
         if place.pass == Pass::Entries {
             for entry in page {
-                self.forget_stray(&entry.key).await?;
+                if let Some((key, time)) = self.settle_entry(&entry.key).await? {
+                    self.rebuild_known(&key, Some(time)).await?;
+                }
             }
             place.after = Some(after);
             return Ok(done);
@@ -421,21 +442,28 @@ impl Reactor {
             if group != (place.pass == Pass::Groups) {
                 continue;
             }
-            let key = head.document.key();
-            match self.rebuild(&key).await {
-                Err(error) if is_unavailable(&error) => {
-                    tracing::warn!(document = %key.document_id, "not rebuilt: {error}");
-                }
-                // A purge removed it after the read of the page.
-                Err(_) if self.head(&key).await?.1.is_none() => {}
-                result => {
-                    result.with_context(|| format!("document {}", key.document_id))?;
-                    done.rebuilt += 1;
-                }
+            if self.rebuild_known(&head.document.key(), None).await? {
+                done.rebuilt += 1;
             }
         }
         place.after = Some(after);
         Ok(done)
+    }
+    /// Rebuild a document of a page. False if its model is not there.
+    async fn rebuild_known(&self, key: &DocumentKey, listed: Option<Arrival>) -> Result<bool> {
+        let accounts = SubjectBindings::new();
+        match self.calculate(key, true, &accounts, listed).await {
+            Err(error) if is_unavailable(&error) => {
+                tracing::warn!(document = %key.document_id, "not rebuilt: {error}");
+                Ok(false)
+            }
+            // A purge removed it after the read of the page.
+            Err(_) if self.head(key).await?.1.is_none() => Ok(false),
+            result => {
+                result.with_context(|| format!("document {}", key.document_id))?;
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -450,15 +478,16 @@ impl Rebuilding {
         self.pass == Pass::Done
     }
 }
-/// A document can depend on its groups, so they come first. An entry that no
-/// document has any more can only go when all documents are right.
+/// The entries of the last changes come first. They have the times of lost
+/// views, and one look at all of them is enough. A document can depend on its
+/// groups, so they come before the others.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Pass {
     #[default]
+    Entries,
     Groups,
     Others,
-    Entries,
     Done,
 }
 /// What one page did.
