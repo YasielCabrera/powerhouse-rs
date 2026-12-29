@@ -1,6 +1,10 @@
 //! The accepted writes that wait in the store: after a start, after an outage
 //! and before the end of a host. They can be many, so the work goes in pages.
-use crate::{DocumentKey, JOB, Job, PROJECT, QUEUE, Reactor, jobs::Queue, refusal, wait};
+use crate::{
+    DocumentKey, JOB, Job, PROJECT, QUEUE, Reactor,
+    jobs::{Queue, Waits},
+    refusal, wait,
+};
 use anyhow::Result;
 use ph_store::Entry;
 use serde::Deserialize;
@@ -24,6 +28,8 @@ pub(crate) struct Recovery {
     waiting: Vec<DocumentKey>,
     /// The queues with a job that cannot run.
     blocked: BTreeSet<String>,
+    /// The host ends, so nobody runs later what waits for a job of this process.
+    ends: bool,
 }
 #[derive(Default, PartialEq)]
 enum Stage {
@@ -53,7 +59,8 @@ impl Reactor {
     /// Run all unfinished jobs in dependency order, including pending
     /// projections from a crash between commit and publication. Jobs that wait
     /// for another attempt go on in the background, and so do the documents
-    /// that wait for a changed group.
+    /// that wait for a changed group, for a job that runs already, or for a
+    /// place among the large jobs.
     ///
     /// With a shared store, the work can belong to another process that runs
     /// now. Then [`Reactor::take_over`] does this for a process that ended.
@@ -140,7 +147,10 @@ impl Reactor {
         }
         let writable = || self.store().writable();
         self.0.scheduler.direct_ended(writable).await;
-        let mut recovery = Recovery::default();
+        let mut recovery = Recovery {
+            ends: true,
+            ..Recovery::default()
+        };
         while !self.recover_page(&mut recovery, PAGE, &|| false).await? {}
         self.pause_queue();
         // One can have begun meanwhile.
@@ -204,7 +214,7 @@ impl Reactor {
         if at.blocked.contains(&entry.key) || self.queue_paused() {
             return Ok(());
         }
-        match self.run_first(entry).await {
+        match self.run_first(entry, at.ends).await {
             Ok((ended, later)) => {
                 at.progress += ended;
                 at.waiting.extend(later);
@@ -248,8 +258,8 @@ impl Reactor {
         Ok(())
     }
     /// Run the queue of one document. The result names the document if its next
-    /// job waits for a retry.
-    async fn run_first(&self, entry: &Entry) -> Result<(usize, Option<DocumentKey>)> {
+    /// job waits for a retry, or for another job unless the host `ends`.
+    async fn run_first(&self, entry: &Entry, ends: bool) -> Result<(usize, Option<DocumentKey>)> {
         let queue = Queue::deserialize(&entry.value)?;
         let Some(first) = queue.jobs.front() else {
             return Ok((0, None));
@@ -257,9 +267,13 @@ impl Reactor {
         let Some(job) = self.record::<Job>(JOB, first).await?.1 else {
             return Ok((0, None));
         };
-        // Nothing else must wait for a retry of this document, or for the
-        // computer of its model.
-        let (ended, delay) = self.run_ready(&job.key(), false).await?;
+        // Nothing else must wait for a retry of this document, for the computer
+        // of its model, or for a long job of a document that runs already.
+        let waits = match ends {
+            true => Waits::Jobs,
+            false => Waits::Nothing,
+        };
+        let (ended, delay) = self.run_ready(&job.key(), waits).await?;
         Ok((ended, delay.map(|_| job.key())))
     }
     pub(crate) async fn publish_unfinished(&self, id: &str) -> Result<()> {

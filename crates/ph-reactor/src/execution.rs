@@ -215,7 +215,35 @@ fn refuse_denied(key: &DocumentKey, op: &Operation, bindings: &SubjectBindings) 
     )))
 }
 
+/// The work of a job: its actions times the weight of the state that each of
+/// them reads, compares and writes. Above this, the job is large. A model in
+/// WebAssembly needs about half a second for as much, the others much less.
+const MUCH: usize = 16 * 1024 * 1024;
+
 impl Reactor {
+    /// Take a place among the large jobs for the job of this handle. False if
+    /// none is free now.
+    pub(crate) fn enter_large(&self) -> bool {
+        let answers = self.3.as_ref();
+        answers.is_none_or(|answers| answers.enter_large(&self.0.scheduler))
+    }
+    /// A job with much work needs a place among the large ones. If none is free,
+    /// this fails before the model reads this state, and the job starts again
+    /// when it has one.
+    fn check_room(&self, previous: &Head, actions: usize) -> Result<()> {
+        if self.3.as_ref().is_none_or(|answers| answers.is_large()) {
+            return Ok(());
+        }
+        let most = MUCH / actions.max(1);
+        let state = &previous.document.state;
+        let mut scopes = [GLOBAL, LOCAL].iter().filter_map(|scope| state.get(scope));
+        let left = scopes.try_fold(most, |left, state| Weight::leaves(state, left));
+        ensure!(
+            left.is_some() || self.enter_large(),
+            "the job waits for a place among the large ones"
+        );
+        Ok(())
+    }
     pub(crate) async fn head(&self, key: &DocumentKey) -> Result<(u64, Option<Head>)> {
         self.verify_profile().await?;
         let name = key.storage_key();
@@ -963,6 +991,9 @@ impl Reactor {
         if !input.import {
             self.check_edit(&input.key, previous.as_deref(), &actions)
                 .await?;
+        }
+        if let Some(head) = &previous {
+            self.check_room(head, actions.len())?;
         }
         let result = self.evaluate_input(input, previous.as_ref(), &actions, batch);
         let Evaluated {

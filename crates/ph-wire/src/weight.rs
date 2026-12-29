@@ -1,4 +1,5 @@
 use serde::Serialize;
+use serde_json::Value;
 use std::io;
 
 /// How much memory a JSON text needs as a value, for hosts that have little of
@@ -30,6 +31,29 @@ impl Weight {
         let mut weight = Self::default();
         serde_json::to_writer(&mut weight, value)?;
         Ok(weight)
+    }
+    /// What a value leaves of this limit, or nothing if it weighs more. This does
+    /// not write the text, so numbers and escaped characters count only about as
+    /// much as in `total`.
+    pub fn leaves(value: &Value, limit: usize) -> Option<usize> {
+        // Each item has a comma or bracket, and each name two quotes and a colon.
+        let items = |count: usize| count.max(1) * (Self::VALUE + 1) + 1;
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => limit.checked_sub(4),
+            Value::String(text) => limit.checked_sub(text.len() + 2),
+            Value::Array(all) => {
+                let limit = limit.checked_sub(items(all.len()))?;
+                all.iter()
+                    .try_fold(limit, |limit, one| Self::leaves(one, limit))
+            }
+            Value::Object(all) => {
+                let own = items(all.len()) + Self::OBJECT - Self::VALUE;
+                let limit = limit.checked_sub(own)?;
+                all.iter().try_fold(limit, |limit, (name, one)| {
+                    Self::leaves(one, limit.checked_sub(name.len() + 3)?)
+                })
+            }
+        }
     }
     /// The next part of the text.
     pub fn add(&mut self, part: &[u8]) {
@@ -90,5 +114,9 @@ mod tests {
         let measured = Weight::measure(&value).unwrap();
         let text = serde_json::to_vec(&value).unwrap();
         assert_eq!(measured.total(), Weight::of(&text).total());
+        let value = json!({"a": ["x,", null, []], "b": {}, "c": [{"d": "é", "e": true}]});
+        let total = Weight::measure(&value).unwrap().total();
+        assert_eq!(Weight::leaves(&value, total), Some(0));
+        assert_eq!(Weight::leaves(&value, total - 1), None);
     }
 }

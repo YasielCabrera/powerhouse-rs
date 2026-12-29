@@ -13,6 +13,7 @@ use ph_reactor::{
 };
 use ph_signing::Identity;
 use ph_store::Store;
+use ph_store_sqlite::SqliteStore;
 use ph_wire::Relationship;
 use serde_json::json;
 use std::{
@@ -200,6 +201,36 @@ async fn whoever_waits_for_the_writes_also_waits_for_an_awaited_one() -> Result<
     assert!(reactor.settle_writes(Duration::from_secs(60)).await);
     assert_eq!(goals(&reactor, &key).await?, ["1"]);
     Ok(())
+}
+
+/// A large edit gets into the queue at once. The store ends that commit although
+/// its caller goes away in the middle, and then somebody has to run the job.
+#[tokio::test]
+async fn a_large_edit_runs_although_its_caller_goes_away() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let store = SqliteStore::open(folder.path().join("a.sqlite")).await?;
+    let store = Outage::over(store);
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let key = create(&reactor).await?;
+    let commits = store.commits.load(SeqCst);
+    let writer = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        let edits = (0..101).flat_map(|n: usize| goal(&n.to_string())).collect();
+        async move { reactor.execute(&key, edits).await }
+    });
+    // This runtime has one thread, so the commit waits for the database now.
+    while store.commits.load(SeqCst) == commits {
+        tokio::task::yield_now().await;
+    }
+    writer.abort();
+    let applied = async {
+        while goals(&reactor, &key).await?.len() < 101 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(30), applied).await?
 }
 
 /// The caller must not send an edit again that the store has.

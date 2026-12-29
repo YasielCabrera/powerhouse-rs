@@ -47,7 +47,12 @@ pub(crate) struct Answers(Mutex<Kept>);
 struct Kept {
     run: Run,
     failed: Option<ModelError>,
-    large: bool,
+    /// The place of a large job. See [`Scheduler::large`].
+    large: Option<OwnedSemaphorePermit>,
+    /// The job is large, and had no such place.
+    waits: bool,
+    /// The job has no place in a queue, and so no such place either.
+    unqueued: bool,
     /// An engine had no place for the job.
     crowded: bool,
     /// Where the job needed a place and found none, in any attempt.
@@ -61,10 +66,40 @@ impl Answers {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// The job starts from its beginning.
-    pub fn begin(&self, large: bool) {
+    pub fn begin(&self) {
         let mut kept = self.kept();
-        kept.large = large;
+        kept.waits = false;
         kept.run.begin();
+    }
+    /// The job has a limit for its time, and starts again in a queue after it.
+    /// The model goes on meanwhile. So a large job goes into the queue before
+    /// its model runs.
+    pub fn is_unqueued(&self) {
+        self.kept().unqueued = true;
+    }
+    /// Take a place among the large jobs until the job ends, or note that none
+    /// is free. The job does not wait here, because it has an executor.
+    pub fn enter_large(&self, scheduler: &Scheduler) -> bool {
+        let mut kept = self.kept();
+        if kept.large.is_none() && !kept.unqueued {
+            kept.large = scheduler.large.clone().try_acquire_owned().ok();
+        }
+        kept.waits = kept.large.is_none();
+        !kept.waits
+    }
+    /// Whether the job has such a place.
+    pub fn is_large(&self) -> bool {
+        self.kept().large.is_some()
+    }
+    /// Whether the job stopped because it is large and has no place for that.
+    pub fn waits_for_large(&self) -> bool {
+        self.kept().waits
+    }
+    /// Wait for such a place. The caller has nothing that a large job can need.
+    pub async fn wait_for_large(&self, scheduler: &Scheduler) -> Result<(), AcquireError> {
+        let place = scheduler.large.clone().acquire_owned().await?;
+        self.kept().large = Some(place);
+        Ok(())
     }
     /// Take a place of the engine, or note that it has none now. The job does
     /// not wait here, because it has an executor and its document.
@@ -74,7 +109,7 @@ impl Answers {
         engine: &Engine,
     ) -> Option<Arc<Places<OwnedSemaphorePermit>>> {
         let mut kept = self.kept();
-        let needs = scheduler.steps(engine, kept.large);
+        let needs = scheduler.steps(engine, kept.large.is_some());
         let has = |places: &&Arc<Places<_>>| needs.keys().all(|name| places.contains_key(name));
         if let Some(places) = kept.places.as_ref().filter(has) {
             return Some(places.clone());
@@ -95,37 +130,43 @@ impl Answers {
     pub fn is_crowded(&self) -> bool {
         self.kept().crowded
     }
-    /// Wait for the places. The result is the one among the `large` jobs of all
-    /// models, if the job is large. The caller has none, so that everybody waits
-    /// in the same order.
-    pub async fn wait_for_engine<'a>(
-        &self,
-        large: &'a Semaphore,
-    ) -> Result<Option<SemaphorePermit<'a>>, AcquireError> {
+    /// Wait for the places, and again for the one among the large jobs of all
+    /// models, if the job is large. It gives that back first, so that everybody
+    /// waits in the same order.
+    pub async fn wait_for_engine(&self, scheduler: &Scheduler) -> Result<(), AcquireError> {
         let (needs, is_large) = {
             let mut kept = self.kept();
             kept.crowded = false;
             kept.places = None;
-            (kept.needs.clone(), kept.large)
+            (kept.needs.clone(), kept.large.take().is_some())
         };
         let mut places = Places::new();
-        let mut own = None;
         for (step, engine) in needs {
-            if is_large && own.is_none() && !step.is_large() {
-                own = Some(large.acquire().await?);
+            if is_large && !step.is_large() && self.kept().large.is_none() {
+                self.wait_for_large(scheduler).await?;
             }
             places.insert(step, engine.acquire_owned().await?);
         }
         self.kept().places = Some(Arc::new(places));
-        Ok(own)
+        Ok(())
     }
     /// The job reduces no more for now, and others can need its places.
     pub fn leave_engine(&self) {
         self.kept().places = None;
     }
-    /// Another job begins.
+    /// The job ended, or waits for another one. It needs none of its places.
+    pub fn leave_all(&self) {
+        let mut kept = self.kept();
+        (kept.places, kept.large) = (None, None);
+    }
+    /// Forget the answers. The job keeps its place among the large ones.
     pub fn clear(&self) {
-        *self.kept() = Kept::default();
+        let mut kept = self.kept();
+        let large = kept.large.take();
+        *kept = Kept {
+            large,
+            ..Kept::default()
+        };
     }
     /// Whether the job stopped because an answer is missing.
     pub fn asks(&self) -> bool {

@@ -56,9 +56,9 @@ type Newest = BTreeMap<String, i64>;
 pub(crate) struct Scheduler {
     limit: usize,
     pub permits: Semaphore,
-    /// The executors that jobs with many actions can have at once. Such a job
-    /// can run for minutes, and the others stay free for the small ones.
-    pub large: Semaphore,
+    /// The executors that large jobs can have at once. Such a job can run for
+    /// minutes, and the others stay free for the small ones.
+    pub large: Arc<Semaphore>,
     reductions: Arc<Semaphore>,
     /// The places that the models of all engines can have together. An engine
     /// has one call at a time, and the others wait.
@@ -167,7 +167,7 @@ impl Scheduler {
         Arc::new(Self {
             limit,
             permits: Semaphore::new(limit),
-            large: Semaphore::new(large_places(limit)),
+            large: Arc::new(Semaphore::new(large_places(limit))),
             reductions: Arc::new(Semaphore::new(limit)),
             engines: Part::of(limit, 1),
             parts: Mutex::default(),
