@@ -709,7 +709,7 @@ Its actions, triggers and dynamic fields work as on a native server. [All ten of
 - **If a step with an effect outside is lost**, for example because the object ended before the answer came, its run fails with the status `INDETERMINATE` for this step. The server never sends such a call twice. [Say what happened](operations.md#settle-a-step-whose-outcome-is-unknown), and run it again.
 - **A trigger that polls wakes the object each time**, by default every minute. Set `pollEverySeconds` higher if you do not need that, because the platform counts the time.
 
-A sign-in with OAuth ends at `/workflows/oauth/callback` of `server.publicUrl`. Register this address at the provider. A [connection document](operations.md#sign-in-with-oauth2) needs nothing else. An app of the settings names a secret of the Worker in place of its file, and the secret has the same JSON:
+A sign-in with OAuth ends at `/workflows/oauth/callback` of `server.publicUrl`, where a person confirms it. Register this address at the provider. A [connection document](operations.md#sign-in-with-oauth2) needs nothing else. An app of the settings names a secret of the Worker in place of its file, and the secret has the same JSON:
 
 ```json
 "workflowOauth": { "apps": [{ "id": "mail", "clients": { "web": "MAIL_CLIENT" } }], "connections": [] }

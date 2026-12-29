@@ -126,7 +126,9 @@ await live("OAuth provider", async (context) => {
       'mutation($to:String!){workflowRuntime{startOAuth(connectionId:"account",redirectUri:$to){authorizationUrl state}}}',
       { to: `${url}/api/@powerhousedao/switchboard/oauth/callback` },
     );
-    say(`Open this address and approve:\n\n  ${startOAuth.authorizationUrl}\n`);
+    say(
+      `Open this address, approve, and press the button on the page after it:\n\n  ${startOAuth.authorizationUrl}\n`,
+    );
     for (let wait = 0; wait < 300; wait++) {
       const { oauthAttempt } = await run(
         "query($state:String!){workflowRuntime{oauthAttempt(state:$state){status error}}}",

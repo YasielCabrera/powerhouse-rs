@@ -127,8 +127,24 @@ impl Desk {
     }
     /// The browser comes back from the provider.
     async fn back(&self, state: &str) -> Result<u16> {
-        let url = format!("{}?state={state}&code=one-time-code", self.redirect());
-        Ok(reqwest::get(url).await?.status().as_u16())
+        let (status, _) = self.page(state).await?;
+        match status {
+            200 => self.confirm(state).await,
+            _ => Ok(status),
+        }
+    }
+    fn returned(&self, state: &str) -> String {
+        format!("{}?state={state}&code=one-time-code", self.redirect())
+    }
+    /// The page that asks the person.
+    async fn page(&self, state: &str) -> Result<(u16, String)> {
+        let page = reqwest::get(self.returned(state)).await?;
+        Ok((page.status().as_u16(), page.text().await?))
+    }
+    /// The button of this page.
+    async fn confirm(&self, state: &str) -> Result<u16> {
+        let sent = reqwest::Client::new().post(self.returned(state)).send();
+        Ok(sent.await?.status().as_u16())
     }
     async fn attempt(&self, person: &Person, state: &str) -> Result<Value> {
         let field = format!(r#"oauthAttempt(state:"{state}"){{connectionId status error}}"#);
@@ -835,5 +851,53 @@ async fn the_workflows_of_a_list_share_one_sign_in() -> Result<()> {
         .await?;
     }
     assert_eq!(d.provider.heard().len(), 1);
+    d.stop().await
+}
+
+/// The browser that comes back is not signed in to the server, so its person
+/// sees whose connection it is before the server uses the code.
+#[tokio::test]
+async fn a_person_confirms_a_sign_in() -> Result<()> {
+    let clock = Arc::new(clock::Clock::default());
+    let mut w = World::on(clock.clone()).await?;
+    w.sign_ins = Some(local_only());
+    let d = Desk::open(&w).await?;
+    let me = &w.editor;
+    let key = d.connection(me).await?;
+    let name = json!({"name":"<b>Mail</b> & \"more\""});
+    let named = vec![Edit::new("SET_CONNECTION_NAME", name)];
+    d.s.edit(me, &key, named).await?;
+    d.client_secret(me, &key).await?;
+    let (state, _) = d.start(me, &key).await?;
+    for _ in 0..2 {
+        let (status, page) = d.page(&state).await?;
+        assert_eq!(status, 200);
+        let name = "&lt;b&gt;Mail&lt;/b&gt; &amp; &quot;more&quot;";
+        let shown =
+            page.contains(name) && page.contains(&me.claims().address) && !page.contains("<b>");
+        assert!(shown, "{page}");
+        assert!(!page.contains(&state) && !page.contains("one-time-code"));
+    }
+    assert!(d.provider.heard().is_empty());
+    assert_eq!(d.attempt(me, &state).await?["status"], "PENDING");
+    let refs = async || Ok::<_, anyhow::Error>(d.s.state(&key).await?["secretRefs"].clone());
+    assert_eq!(refs().await?.as_array().map(Vec::len), Some(1));
+
+    d.provider.says(tokens("access-refreshed", 3600));
+    assert_eq!(d.confirm(&state).await?, 200);
+    assert_eq!(d.provider.heard().len(), 1);
+    assert_eq!(d.attempt(me, &state).await?["status"], "OK");
+    assert_eq!(refs().await?.as_array().map(Vec::len), Some(2));
+    assert_eq!(d.confirm(&state).await?, 400);
+    assert_eq!(d.page(&state).await?.0, 400);
+
+    // Nobody can finish it after ten minutes.
+    let (state, _) = d.start(me, &key).await?;
+    assert_eq!(d.page(&state).await?.0, 200);
+    clock.pass(600);
+    assert_eq!(d.page(&state).await?.0, 400);
+    assert_eq!(d.confirm(&state).await?, 400);
+    assert_eq!(d.attempt(me, &state).await?["error"], "Sign-in expired");
+    assert!(d.provider.heard().is_empty());
     d.stop().await
 }

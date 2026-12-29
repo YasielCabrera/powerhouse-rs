@@ -473,8 +473,17 @@ impl Engine {
         let egress = self.egress(&url, source.client == Client::Relay)?;
         fields(&post_form(url, egress, &form, basic).await?, &sent)
     }
-    /// The browser came back with a code. Nobody signs this request in: the
-    /// state vouches for the person who started it.
+    /// The name of the connection, and the account that started the sign-in.
+    pub(super) async fn signing_in(&self, id: &str, sign_in: &SignIn) -> Result<(String, String)> {
+        let docs = self.documents.as_ref().context("no workflow documents")?;
+        let doc = docs.connection(id, None).await?;
+        let name = filled(&doc.state[GLOBAL]["name"]).unwrap_or(id);
+        let person = &sign_in.person;
+        let person = person.address.as_ref().or(person.key.as_ref());
+        Ok((name.into(), person.cloned().unwrap_or_default()))
+    }
+    /// Somebody confirmed the code that the browser came back with. Nobody
+    /// signs this request in: the state vouches for the person who started it.
     pub(super) async fn finish_sign_in(
         &self,
         manager: &Manager,

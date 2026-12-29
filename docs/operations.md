@@ -2298,7 +2298,11 @@ An editor can ask this server for a workflow document that another server or a b
 
 #### Sign in with OAuth2
 
-A connection document of the type `OAUTH2` needs no entry in the settings. `startOAuth` gives the address where a person signs in, and `oauthAttempt` says how the sign-in stands. `startOAuth` needs `READ` and `WRITE` for the connection, and the person must still have both when the provider sends the browser back. `oauthAttempt` needs `READ`.
+A connection document of the type `OAUTH2` needs no entry in the settings. `startOAuth` gives the address where a person signs in, and `oauthAttempt` says how the sign-in stands. `startOAuth` needs `READ` and `WRITE` for the connection, and the person must still have both when the sign-in ends. `oauthAttempt` needs `READ`.
+
+When the provider sends the browser back, the server shows a page and stores nothing yet. The page names the connection and the address of the account that started the sign-in. **Continue** ends it: the server then gets the token and stores it, once and at most 10 minutes after `startOAuth`. Press the button soon, because many providers accept their code only for a shorter time. The editor in Connect opens this page in its window and closes it at the end. If `startOAuth` had a `returnUrl`, the browser goes there.
+
+**Continue only if you started the sign-in yourself.** The browser has no sign-in to this server, so the page cannot check who reads it. If you continue the sign-in of somebody else, their connection uses your account at the service.
 
 The connection names its client in one of two ways:
 
@@ -2317,7 +2321,7 @@ The addresses of the provider come from the piece and the config of the connecti
 
 ### OAuth connections of the settings
 
-A workflow of the settings gets its OAuth connections from `workflowOauth.connections`, and an administrator signs them in with `startOAuth`. This connection is for the workflow `orders`:
+A workflow of the settings gets its OAuth connections from `workflowOauth.connections`, and an administrator signs them in with `startOAuth`. The sign-in ends with [the same page](#sign-in-with-oauth2). This connection is for the workflow `orders`:
 
 ```json
 "workflowOauth": {

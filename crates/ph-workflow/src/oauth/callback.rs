@@ -1,5 +1,5 @@
 use super::*;
-use crate::Engine;
+use crate::{Engine, http::Page};
 use axum::{
     Router,
     extract::{Query, State},
@@ -17,20 +17,52 @@ pub(super) struct ResponseQuery {
     pub iss: Option<String>,
 }
 
+type Asked = Result<Query<ResponseQuery>, axum::extract::rejection::QueryRejection>;
+
 /// The route that a provider sends the browser to, if this server has one.
 pub fn router(engine: Engine) -> Router {
     let route = match engine.oauth {
-        Some(_) => Router::new().route(CALLBACK, get(callback)),
+        Some(_) => Router::new().route(CALLBACK, get(ask).post(finish)),
         None => Router::new(),
     };
     route.with_state(engine)
 }
 
-async fn callback(
-    State(engine): State<Engine>,
-    query: Result<Query<ResponseQuery>, axum::extract::rejection::QueryRejection>,
-) -> Response {
-    let outcome = match query {
+/// The browser comes back without a sign-in to this server. So its person sees
+/// whose connection it is, and the code waits for the answer.
+async fn ask(engine: State<Engine>, asked: Asked) -> Response {
+    let Ok(Query(query)) = &asked else {
+        return finish(engine, asked).await;
+    };
+    let code = query.code.as_ref().filter(|code| !code.is_empty());
+    if code.is_none() || query.error.is_some() {
+        // The provider gave nothing that this server could store.
+        return finish(engine, asked).await;
+    }
+    let question = async {
+        let manager = engine.oauth.as_ref().context("no OAuth2 callback")?;
+        manager.question(&engine, &query.state).await
+    };
+    let Ok(question) = question.await else {
+        return result(None);
+    };
+    let mut page = Page::new(
+        "Finish the sign-in?",
+        "If you continue, this connection uses the account that you have just chosen at the service. Continue only if you started this sign-in yourself. If somebody sent you the address, close this window.",
+    );
+    page.facts = vec![
+        ("Connection", question.connection),
+        ("Started by", question.person),
+    ];
+    page.tone = "open";
+    // It goes to the address of this page, which has the code.
+    page.form = Some(r#"<form method="post"><div class="actions"><button type="submit" class="approve">Continue</button></div></form>"#.into());
+    page.next = question.next;
+    page.answer(StatusCode::OK)
+}
+
+async fn finish(State(engine): State<Engine>, asked: Asked) -> Response {
+    result(match asked {
         // The code is good for one exchange, so it goes on without the browser.
         Ok(Query(q)) => {
             let done = ph_rt::spawn(async move {
@@ -40,7 +72,10 @@ async fn callback(
             done.await.ok().and_then(Result::ok)
         }
         Err(_) => None,
-    };
+    })
+}
+
+fn result(outcome: Option<session::Outcome>) -> Response {
     // Do not reflect anything from the provider, including its error text.
     let result=match outcome{
         Some(session::Outcome{back:Some(url),..})=>Redirect::to(url.as_str()).into_response(),

@@ -69,6 +69,13 @@ pub(super) fn back(args: &Value, origin: Option<&str>) -> Result<Option<String>>
     );
     Ok(Some(url.to_string()))
 }
+/// What a person has to know before the server uses the code.
+pub(super) struct Question {
+    pub connection: String,
+    pub person: String,
+    /// The site of the page to go back to.
+    pub next: Option<String>,
+}
 pub(super) struct Outcome {
     pub ok: bool,
     pub back: Option<Url>,
@@ -270,17 +277,42 @@ impl Manager {
             .await?;
         self.sealed(TOKENS, &c.id, &token)
     }
+    /// A sign-in that can still go on.
+    async fn pending(&self, key: &str) -> Result<(u64, Attempt)> {
+        let (revision, row) = self.load(key).await?.context("unknown sign-in")?;
+        ensure!(
+            row.status == Status::Pending && !row.expired(self.0.store.now_ms().await?),
+            "sign-in expired or already consumed"
+        );
+        Ok((revision, row))
+    }
+    pub(super) async fn question(&self, engine: &crate::Engine, state: &str) -> Result<Question> {
+        let (_, row) = self.pending(&digest(&state)?).await?;
+        let id = &row.connection;
+        let (connection, person) = match &row.document {
+            Some(sign_in) => engine.signing_in(id, sign_in).await?,
+            None => {
+                let connection = self.connection(id).context("unregistered connection")?;
+                (connection.name.clone(), row.actor.clone())
+            }
+        };
+        let back = row.return_url.as_deref().map(Url::parse).transpose()?;
+        Ok(Question {
+            connection,
+            person,
+            next: back
+                .map(|url| url.origin().ascii_serialization())
+                // These two end a rule in the header of the page.
+                .filter(|site| !site.contains([';', ','])),
+        })
+    }
     pub(super) async fn complete(
         &self,
         engine: &crate::Engine,
         query: callback::ResponseQuery,
     ) -> Result<Outcome> {
         let key = digest(&query.state)?;
-        let (revision, mut row) = self.load(&key).await?.context("unknown sign-in")?;
-        ensure!(
-            row.status == Status::Pending && !row.expired(self.0.store.now_ms().await?),
-            "sign-in expired or already consumed"
-        );
+        let (revision, mut row) = self.pending(&key).await?;
         row.status = Status::Exchanging;
         let mut claim = Commit::default();
         claim
