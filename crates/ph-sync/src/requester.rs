@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use ph_rt::async_trait;
 use ph_rt::duty::{Budget, CancellationToken};
 use ph_rt::time::{Instant, SystemTime, UNIX_EPOCH};
-use ph_store::Commit;
+use ph_store::{Commit, StoreError};
 use ph_wire::Fault;
 use ph_wire::protocols;
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,10 @@ const MAX_POLLED_REFUSALS: usize = 100;
 /// How many times an exchange looks for news after it took everything that the
 /// peer had. Without a limit it would not end while others edit all the time.
 const ROUNDS: usize = 10;
+/// Without own edits, the next look for them between two pages comes after so
+/// many times what the last one took, within these limits. Each look can go
+/// through all documents of a drive that is just arriving.
+const LOOK: (u32, Duration, Duration) = (20, Duration::from_secs(1), Duration::from_secs(3));
 
 async fn delay(ms: u32) {
     ph_rt::time::sleep(Duration::from_millis(ms.into())).await;
@@ -393,7 +397,8 @@ impl SyncManager {
     /// ends with what the peer had after some rounds, and the next exchange
     /// takes the rest. A successful push is not an
     /// acknowledgement. Reconnects retransmit the same signed payloads after
-    /// reconciling the remote's durable ack from touchChannel.
+    /// reconciling the remote's durable ack from touchChannel. It fails after
+    /// this time without progress.
     pub async fn sync(
         &self,
         remote: &Remote,
@@ -498,7 +503,6 @@ impl SyncManager {
         let _guard = self.lock(&Role::Request.key(&remote.id)).await;
         let mut ch = self.register_unlocked(remote, transport.source()).await?;
         let mut stored = Stored::of(&mut ch);
-        let started = Instant::now();
         self.settle(&mut ch, false).await?;
         // An app without a server has no other time for this.
         self.retry_due(&mut ch).await?;
@@ -527,8 +531,13 @@ impl SyncManager {
         // The last time that the peer took or confirmed something.
         let mut progress = Instant::now();
         let patience = PATIENCE.min(timeout / 3);
+        // The last time that anything moved in one of the directions.
+        let mut moved = Instant::now();
+        // When own edits can go between two pages again. After an error of the
+        // peer they wait for the last page, because it still sends its own.
+        let mut look = Some(Instant::now());
         loop {
-            ensure!(started.elapsed() < timeout, "SyncTimeoutError");
+            ensure!(moved.elapsed() < timeout, "SyncTimeoutError");
             // The wait for a confirmation has its own limit, and it finds the
             // document that the peer never confirms.
             let waits = awaiting > ch.progress.acknowledged;
@@ -630,18 +639,30 @@ impl SyncManager {
             awaiting = ch.awaited(awaiting);
             if before != ch.progress.acknowledged {
                 progress = Instant::now();
+                moved = progress;
             }
             let count: usize = page.envelopes.iter().map(|e| e.rows().len()).sum();
             budget.rows(count);
             if count > 0 {
+                let known = ch.progress.processed;
                 let receipt = self.accept_page(&mut ch, page.envelopes.into()).await?;
+                // A peer can send the same page again and again.
+                if ch.progress.processed > known {
+                    moved = Instant::now();
+                }
                 result.received += count;
                 result.applied += receipt.applied;
                 result.rejected += receipt.rejected;
                 result.duplicates += receipt.duplicates;
             }
-            if page.has_more {
+            // A side that is far behind sends its own edits between the pages. As
+            // always, it sends the next ones when the peer has the last ones.
+            let between = page.has_more;
+            let early = look.is_none_or(|look| Instant::now() < look);
+            if between && (awaiting > ch.progress.acknowledged || early) {
                 self.keep(&mut ch, &mut stored).await?;
+                // The peer has more to do than to confirm.
+                progress = Instant::now();
                 if count == 0 {
                     delay(15).await;
                 }
@@ -669,21 +690,28 @@ impl SyncManager {
                 continue;
             }
             idle = 0;
+            let began = Instant::now();
             let (envelopes, more) = self.outgoing(&mut ch).await?;
             self.keep(&mut ch, &mut stored).await?;
+            if envelopes.is_empty() {
+                let pause = (began.elapsed() * LOOK.0).clamp(LOOK.1, LOOK.2);
+                look = Some(Instant::now() + pause);
+            }
             if !envelopes.is_empty() {
-                ensure!(
-                    ch.peer
-                        .as_ref()
-                        .is_some_and(|m| envelopes.iter().flat_map(|e| e.rows()).all(|r| {
-                            if r.operation.action.kind == ph_reactor::PURGE_ACTION {
-                                m.supports("document-purge", 1)
-                            } else {
-                                m.held(&protocols()).is_none()
-                            }
-                        })),
-                    Fault::PEER_PROTOCOL_UNSUPPORTED
-                );
+                let supported = ch.peer.as_ref().is_some_and(|m| {
+                    envelopes.iter().flat_map(|e| e.rows()).all(|r| {
+                        if r.operation.action.kind == ph_reactor::PURGE_ACTION {
+                            m.supports("document-purge", 1)
+                        } else {
+                            m.held(&protocols()).is_none()
+                        }
+                    })
+                });
+                if !supported {
+                    ensure!(between, Fault::PEER_PROTOCOL_UNSUPPORTED);
+                    look = None;
+                    continue;
+                }
                 let rows = |list: &[Envelope]| list.iter().map(|e| e.rows().len()).sum::<usize>();
                 let pushed = rows(&envelopes);
                 let highest = envelopes
@@ -698,22 +726,33 @@ impl SyncManager {
                         result.pushed += pushed;
                         awaiting = highest;
                         progress = Instant::now();
+                        moved = progress;
                         continue;
                     }
                     Err(error) if is_refusal(&error) => {
                         progress = Instant::now();
+                        moved = progress;
                         awaiting = if let [only] = envelopes.as_slice() {
                             self.reject(&mut ch, only.rows(), &error).await?;
                             0
                         } else {
-                            self.push_documents(
-                                &mut ch,
-                                transport,
-                                &envelopes,
-                                &announced,
-                                &mut result,
-                            )
-                            .await?
+                            let highest = self
+                                .push_documents(
+                                    &mut ch,
+                                    transport,
+                                    &envelopes,
+                                    &announced,
+                                    &mut result,
+                                )
+                                .await;
+                            // After an error of the own store, the channel here
+                            // can be ahead of the stored one.
+                            let own = |error: &anyhow::Error| error.is::<StoreError>();
+                            if between && highest.as_ref().is_err_and(|error| !own(error)) {
+                                look = None;
+                                continue;
+                            }
+                            highest?
                         };
                         continue;
                     }
@@ -729,9 +768,19 @@ impl SyncManager {
                     }
                     Err(error) => {
                         self.push_ended(&ch.id, false);
+                        if between {
+                            look = None;
+                            continue;
+                        }
                         return Err(error);
                     }
                 }
+            }
+            if between {
+                if count == 0 {
+                    delay(15).await;
+                }
+                continue;
             }
             rounds += 1;
             if more || count > 0 && rounds < ROUNDS {

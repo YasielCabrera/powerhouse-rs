@@ -553,7 +553,7 @@ export class Network {
         return result;
       } catch (error) {
         plan.waiting ||= waiting;
-        // One exchange has a time limit, and a large drive needs several.
+        // An exchange ends when nothing moves for a while. The next one goes on.
         if (
           downloads &&
           /SyncTimeoutError/.test(error.message) &&

@@ -371,6 +371,8 @@ The [outage example](../crates/ph-sync/examples/outage.rs) lets many peers edit 
 
 A late edit sorts before edits the host already holds, so the host appends that whole tail to its log again. The server sends each peer only the late edit, because peers order operations themselves. The host still does the reordering work, so the cost of one push grows with the edits made since the late one.
 
+A follower that is far behind does not wait until it has caught up: it sends its own edits between two received pages. In a debug build with stores in memory, the server had 5,000 newer operations in 5 documents, and the follower had 200 edits of its own in each. The server got the first of them after 0.9 seconds and the last after 8.2 seconds, and both had the same state after 14 seconds.
+
 Compare the same machine, build profile, persistence settings, payload distribution and peer count. Set operational limits against the target workload. The examples are small regression checks and do not predict production throughput.
 
 ### Measure a backup

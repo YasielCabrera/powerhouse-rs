@@ -1,0 +1,300 @@
+//! A follower that is far behind its server and has edits of its own.
+use anyhow::{Result, ensure};
+use async_trait::async_trait;
+use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Reactor, Subject};
+use ph_sync::{Envelope, LocalPeer, Page, Poll, Remote, SyncManager, Touch, Touched, Transport};
+use serde_json::{Value, json};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+    },
+    time::Duration,
+};
+
+const TIME: Duration = Duration::from_secs(20);
+
+struct Side {
+    client: Client,
+    sync: SyncManager,
+}
+impl Side {
+    fn new(page: usize) -> Result<Self> {
+        let reactor = Reactor::memory(ph_examples::registry()?)?;
+        Ok(Self {
+            client: reactor.clone().into(),
+            sync: SyncManager::new(reactor).with_page_size(page),
+        })
+    }
+    /// Add tasks with these times, in one job.
+    async fn add(&self, key: &DocumentKey, name: &str, times: &[i64]) -> Result<()> {
+        let task = |(n, time): (usize, &i64)| {
+            let id = format!("{name}-{n}");
+            let mut action = Action::new("ADD_TASK", json!({"id":id,"title":id}));
+            action.timestamp_utc_ms = ph_wire::millis_iso(*time).unwrap();
+            action
+        };
+        let tasks = times.iter().enumerate().map(task).collect();
+        self.client.execute(key, tasks).await?.written().await?;
+        Ok(())
+    }
+    async fn state(&self, key: &DocumentKey) -> Result<Value> {
+        Ok(self.client.read().require(key).await?.state[GLOBAL].clone())
+    }
+}
+fn now() -> i64 {
+    ph_wire::parse_millis(&ph_wire::timestamp()).unwrap()
+}
+
+/// A server with some documents in a drive, and a follower that has them.
+struct Pair {
+    server: Side,
+    follower: Side,
+    remote: Remote,
+    documents: Vec<DocumentKey>,
+}
+async fn pair(documents: usize, page: usize) -> Result<Pair> {
+    let (server, follower) = (Side::new(page)?, Side::new(page)?);
+    let hub = server
+        .client
+        .create_named(ph_examples::DRIVE, "Hub")
+        .await?;
+    let drive = server.client.drive(&hub.key());
+    let mut keys = vec![];
+    for n in 0..documents {
+        let name = format!("S{n}");
+        let sprint = drive.create(ph_examples::SPRINT, &name, None).await?;
+        keys.push(sprint.key());
+    }
+    let pair = Pair {
+        server,
+        follower,
+        remote: Remote::drive("laptop", &hub.header.id),
+        documents: keys,
+    };
+    pair.exchange().await?;
+    Ok(pair)
+}
+impl Pair {
+    fn peer(&self) -> Line {
+        Line {
+            peer: self.server.sync.peer(Subject::default()),
+            calls: Mutex::default(),
+            late: AtomicU64::new(0),
+            busy: AtomicBool::new(false),
+        }
+    }
+    async fn exchange(&self) -> Result<()> {
+        self.follower
+            .sync
+            .sync(&self.remote, &self.peer(), TIME)
+            .await?;
+        Ok(())
+    }
+    async fn assert_same(&self, what: &str) -> Result<()> {
+        for key in &self.documents {
+            let expected = self.server.state(key).await?;
+            assert_eq!(self.follower.state(key).await?, expected, "{what}");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Call {
+    /// Received operations, and whether more of them wait.
+    Page(usize, bool),
+    Push(usize),
+}
+/// The line to the server.
+struct Line {
+    peer: LocalPeer,
+    calls: Mutex<Vec<Call>>,
+    /// How many milliseconds each answer takes.
+    late: AtomicU64,
+    /// The server takes no operations now.
+    busy: AtomicBool,
+}
+impl Line {
+    fn note(&self, call: Call) {
+        self.calls.lock().unwrap().push(call);
+    }
+    fn calls(&self) -> Vec<Call> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+#[async_trait]
+impl Transport for Line {
+    fn source(&self) -> Option<String> {
+        self.peer.source()
+    }
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.peer.touch(input).await
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        tokio::time::sleep(Duration::from_millis(self.late.load(SeqCst))).await;
+        let page = self.peer.poll(input).await?;
+        let count = page.envelopes.iter().map(|e| e.rows().len()).sum();
+        self.note(Call::Page(count, page.has_more));
+        Ok(page)
+    }
+    async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
+        ensure!(!self.busy.load(SeqCst), "GraphQL HTTP 503");
+        let pushed = self.peer.push(envelopes, revision).await?;
+        self.note(Call::Push(envelopes.iter().map(|e| e.rows().len()).sum()));
+        Ok(pushed)
+    }
+}
+
+#[tokio::test]
+async fn own_edits_leave_between_two_received_pages() -> Result<()> {
+    let pair = pair(4, 10).await?;
+    let at = now();
+    for key in &pair.documents {
+        let times: Vec<_> = (0..20).map(|n| at + n).collect();
+        pair.server.add(key, "server", &times).await?;
+    }
+    // More than one page.
+    let times: Vec<_> = (0..25).map(|n| at + n).collect();
+    let (key, own) = (&pair.documents[0], "follower");
+    pair.follower.add(key, own, &times).await?;
+    let line = pair.peer();
+    pair.follower.sync.sync(&pair.remote, &line, TIME).await?;
+    let calls = line.calls();
+    let last = calls
+        .iter()
+        .position(|call| matches!(call, Call::Page(_, false)));
+    let before = &calls[..last.unwrap()];
+    let pushes: Vec<_> = before
+        .iter()
+        .filter(|c| matches!(c, Call::Push(_)))
+        .collect();
+    assert_eq!(
+        pushes,
+        [&Call::Push(10), &Call::Push(10), &Call::Push(5)],
+        "{calls:?}"
+    );
+    assert_eq!(&calls[..2], [Call::Page(10, true), Call::Push(10)]);
+    pair.assert_same("all").await
+}
+
+#[tokio::test]
+async fn a_server_that_takes_nothing_still_sends_all_pages() -> Result<()> {
+    let pair = pair(4, 10).await?;
+    for key in &pair.documents {
+        pair.server.add(key, "server", &[now(); 20]).await?;
+    }
+    pair.follower
+        .add(&pair.documents[0], "follower", &[now()])
+        .await?;
+    let line = pair.peer();
+    line.busy.store(true, SeqCst);
+    let sync = &pair.follower.sync;
+    let error = sync.sync(&pair.remote, &line, TIME).await.unwrap_err();
+    assert_eq!(error.to_string(), "GraphQL HTTP 503");
+    assert!(matches!(line.calls().last(), Some(Call::Page(_, false))));
+    for key in &pair.documents[1..] {
+        let expected = pair.server.state(key).await?;
+        assert_eq!(pair.follower.state(key).await?, expected);
+    }
+    pair.exchange().await?;
+    pair.assert_same("later").await
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_exchange_ends_only_without_progress() -> Result<()> {
+    let pair = pair(4, 10).await?;
+    for key in &pair.documents {
+        pair.server.add(key, "server", &[now(); 20]).await?;
+    }
+    let line = pair.peer();
+    line.late.store(3000, SeqCst);
+    let limit = Duration::from_secs(5);
+    let began = tokio::time::Instant::now();
+    let sync = &pair.follower.sync;
+    let report = sync.sync(&pair.remote, &line, limit).await?;
+    assert_eq!(report.applied, 80);
+    assert!(began.elapsed() > 4 * limit, "{:?}", began.elapsed());
+
+    /// It always promises more.
+    struct Empty<'a>(&'a Line);
+    #[async_trait]
+    impl Transport for Empty<'_> {
+        fn source(&self) -> Option<String> {
+            self.0.source()
+        }
+        async fn touch(&self, input: Touch) -> Result<Touched> {
+            self.0.touch(input).await
+        }
+        async fn poll(&self, input: Poll) -> Result<Page> {
+            let mut page = self.0.poll(input).await?;
+            page.has_more = true;
+            Ok(page)
+        }
+        async fn push(&self, envelopes: &[Envelope], revision: Option<String>) -> Result<bool> {
+            self.0.push(envelopes, revision).await
+        }
+    }
+    let error = sync.sync(&pair.remote, &Empty(&line), limit).await;
+    assert_eq!(error.unwrap_err().to_string(), "SyncTimeoutError");
+    Ok(())
+}
+
+/// The same numbers for the same seed.
+struct Dice(u64);
+impl Dice {
+    fn below(&mut self, end: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % end
+    }
+}
+#[tokio::test]
+async fn both_sides_agree_after_edits_of_the_same_documents() -> Result<()> {
+    // Set PH_ROUNDS to try more of them.
+    let rounds = std::env::var("PH_ROUNDS").ok().map(|n| n.parse().unwrap());
+    let mut pushed = 0;
+    for seed in 1..=rounds.unwrap_or(12) {
+        let mut dice = Dice(0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed));
+        let page = 1 + dice.below(8) as usize;
+        let pair = pair(1 + dice.below(3) as usize, page).await?;
+        let at = now();
+        for part in 0..3 {
+            let mut edits = vec![];
+            for n in 0..2 + dice.below(8) {
+                let side = [&pair.server, &pair.follower][dice.below(2) as usize];
+                let key = &pair.documents[dice.below(pair.documents.len() as u64) as usize];
+                let count = 1 + dice.below(6);
+                let times: Vec<_> = (0..count).map(|_| at + dice.below(50) as i64).collect();
+                edits.push((side, key, format!("{part}-{n}"), times));
+            }
+            let during = edits.split_off(edits.len() / 2);
+            for (side, key, name, times) in edits {
+                side.add(key, &name, &times).await?;
+            }
+            // The others arrive while the pages move.
+            let line = pair.peer();
+            let sync = pair.follower.sync.sync(&pair.remote, &line, TIME);
+            let more = async {
+                for (side, key, name, times) in during {
+                    side.add(key, &name, &times).await?;
+                }
+                anyhow::Ok(())
+            };
+            let (synced, added) = futures::join!(sync, more);
+            synced?;
+            added?;
+            let calls = line.calls();
+            pushed += calls
+                .windows(2)
+                .filter(|c| matches!(c, [Call::Page(_, true), Call::Push(_)]))
+                .count();
+        }
+        pair.exchange().await?;
+        pair.exchange().await?;
+        pair.assert_same(&format!("seed {seed}")).await?;
+    }
+    assert!(pushed > 0);
+    Ok(())
+}
