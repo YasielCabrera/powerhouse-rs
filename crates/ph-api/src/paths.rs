@@ -80,7 +80,7 @@ fn begin(ctx: &ExtensionContext<'_>, info: &ResolveInfo<'_>) -> Result<Option<He
         return Ok(None);
     };
     match changes(copies.is_some_and(|all| all.mutation), Some(info.path_node)) {
-        true => Ok(answer.runs(fields).ok()),
+        true => Ok(answer.always_runs(fields)),
         false => answer.runs(fields).map(Some),
     }
 }

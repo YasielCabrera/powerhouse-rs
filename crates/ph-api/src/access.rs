@@ -498,6 +498,8 @@ pub struct Host {
     pub(crate) callers: crate::limits::Callers,
     /// For the values of all requests, on a host without `large`.
     room: Arc<std::sync::OnceLock<crate::Room>>,
+    /// The same for the values of all answers.
+    answers: Arc<std::sync::OnceLock<crate::http::room::Answers>>,
     subscriptions: crate::limits::Subscriptions,
     /// The subgraphs of packages that this server runs without.
     pub omitted: crate::Omitted,
@@ -517,13 +519,16 @@ impl Host {
         let own = || crate::Room::with_callers(self.limits.parsed());
         self.large.is_none().then(|| self.room.get_or_init(own))
     }
-    /// The place of one more answer.
-    pub(crate) fn answer(&self) -> crate::Answer {
-        match &self.large {
-            Some(large) => crate::Answer::new(large.room.clone()),
-            // As much as one request of a caller can have.
-            None => crate::Answer::alone(self.limits.parsed() / 2),
+    /// The place of one more answer to this caller.
+    pub(crate) fn answer(&self, caller: &str) -> crate::Answer {
+        if let Some(large) = &self.large {
+            return crate::Answer::new(large.room.clone());
         }
+        // As much as all requests, and one answer as much as those of a caller.
+        let size = self.limits.parsed();
+        let answers = || crate::http::room::Answers::new(size);
+        let answers = self.answers.get_or_init(answers).clone();
+        crate::Answer::of(caller, answers, size / 2)
     }
     pub fn open(reactor: Reactor) -> Self {
         Self::new(
@@ -578,6 +583,7 @@ impl Host {
             recheck: Default::default(),
             callers: Default::default(),
             room: Default::default(),
+            answers: Default::default(),
             subscriptions: Default::default(),
             omitted: Default::default(),
             notice: None,
