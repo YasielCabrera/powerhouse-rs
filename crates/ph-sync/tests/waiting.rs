@@ -2,6 +2,7 @@
 use crate::watched::Watched;
 use anyhow::Result;
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Reactor, Registry, Subject};
+use ph_store::{Commit, Store};
 use ph_sync::{Envelope, Poll, Remote, Repair, Role, Row, SyncManager, Touch};
 use ph_wire::Fault;
 use serde_json::json;
@@ -228,7 +229,7 @@ async fn a_channel_without_room_refuses_more_and_loses_nothing() -> Result<()> {
     let documents = documents(5).await?;
     let mut server = Server::new(ph_examples::registry()?)?;
     let user = Subject::default();
-    let limited = |sync: SyncManager| sync.with_max_waiting(3);
+    let limited = |sync: SyncManager| sync.with_max_waiting(2);
     server.sync = limited(server.sync);
     for channel in [NAME, "other"] {
         let touch = server.touch(channel);
@@ -311,10 +312,12 @@ async fn a_failed_save_in_the_middle_of_a_repair_loses_nothing() -> Result<()> {
 async fn a_failed_save_of_a_channel_without_room_loses_nothing() -> Result<()> {
     let documents = documents(5).await?;
     let mut server = Server::new(ph_examples::registry()?)?;
-    server.sync = server.sync.with_max_waiting(3);
+    server.sync = server.sync.with_max_waiting(2);
     let touch = server.touch(NAME);
     server.sync.touch(&Subject::default(), touch).await?;
+    // The last part before the limit can go over it.
     assert!(server.push(NAME, edits(&documents[..3], 0)).await?);
+    assert_eq!(server.waiting().await?, 3);
 
     // One document can go on, and two others have no room.
     let mut page = beginnings(&documents[..1]);
@@ -325,7 +328,7 @@ async fn a_failed_save_of_a_channel_without_room_loses_nothing() -> Result<()> {
     refuse(&server);
     assert!(server.push(NAME, page).await?);
     let sync = Server::start(&server.store, ph_examples::registry()?)?;
-    server.sync = sync.with_max_waiting(3);
+    server.sync = sync.with_max_waiting(2);
     refuse(&server);
     server.processed(NAME).await?;
     assert_eq!(server.store.refused.lock().unwrap().take(), None);
@@ -343,5 +346,58 @@ async fn a_failed_save_of_a_channel_without_room_loses_nothing() -> Result<()> {
     for document in &documents {
         assert_eq!(server.tasks(document).await?, Some(1));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_start_goes_on_after_another_server_changed_the_channel() -> Result<()> {
+    let documents = documents(20).await?;
+    let mut server = Server::new(Registry::new())?;
+    let touch = server.touch(NAME);
+    server.sync.touch(&Subject::default(), touch).await?;
+    server.push(NAME, beginnings(&documents)).await?;
+    assert_eq!(server.parts().await?, documents.len());
+    server.store.shares.store(true, SeqCst);
+    let key = server.sync.load(Role::Serve, NAME).await?.storage_key();
+    // The start loses the changes of its first group.
+    *server.store.rival.lock().unwrap() = Some(("sync.channel".into(), key));
+    server.sync = Server::start(&server.store, ph_examples::registry()?)?;
+    server.sync.recover().await?;
+    assert_eq!(*server.store.rival.lock().unwrap(), None);
+    assert_eq!((server.waiting().await?, server.parts().await?), (0, 0));
+    for document in &documents {
+        assert_eq!(server.tasks(document).await?, Some(0));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_document_stops_only_itself() -> Result<()> {
+    let documents = documents(3).await?;
+    let mut server = Server::new(ph_examples::registry()?)?;
+    let touch = server.touch(NAME);
+    server.sync.touch(&Subject::default(), touch).await?;
+    server.push(NAME, beginnings(&documents[..2])).await?;
+    // An earlier version did not write the second record.
+    let key = documents[0].key.storage_key();
+    let mut damage = Commit::default();
+    damage.put("reactor.head", &key, json!("damaged"));
+    damage.delete("reactor.access", &key);
+    server.store.commit(damage).await?;
+    server.sync = Server::start(&server.store, ph_examples::registry()?)?;
+    assert!(server.push(NAME, edits(&documents, 0)).await?);
+    assert_eq!(server.processed(NAME).await?, server.position);
+    let channel = server.sync.load(Role::Serve, NAME).await?;
+    let letters: Vec<_> = channel
+        .dead_letters
+        .iter()
+        .map(|d| (&d.document_id, d.error.as_str()))
+        .collect();
+    assert_eq!(letters.len(), 2, "{letters:?}");
+    for (id, error) in letters {
+        let is_missing = error.contains("missing genesis");
+        assert_eq!(is_missing, *id == documents[2].key.document_id, "{error}");
+    }
+    assert_eq!(server.tasks(&documents[1]).await?, Some(1));
     Ok(())
 }

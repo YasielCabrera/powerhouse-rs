@@ -112,7 +112,14 @@ impl SyncManager {
     /// just now. What has no room stays, and that is no error.
     pub(crate) async fn settle(&self, state: &mut Channel, fresh: bool) -> Result<bool> {
         let key = state.storage_key();
-        if self.crowds.rests(&key) {
+        // Another server of this store can have applied the stored page.
+        if state.parts == 0
+            && self.crowds.has(&key)
+            && self.reactor.store().get(INBOX, &key).await?.value.is_none()
+        {
+            self.crowds.forget(&key);
+        }
+        if self.crowds.rests(&key, state.quarantined.len()) {
             return Ok(false);
         }
         if let Some(waiting) = &self.waiting
@@ -125,13 +132,8 @@ impl SyncManager {
             return Ok(false);
         }
         match self.resume_inbox(state, fresh).await {
-            Ok(resumed) => {
-                // Another server of this store can have made room.
-                self.crowds.forget(&key);
-                Ok(resumed)
-            }
             Err(error) if error.is::<NoRoom>() => Ok(false),
-            Err(error) => Err(error),
+            resumed => resumed,
         }
     }
     /// The next page can only be stored after the one before it.
