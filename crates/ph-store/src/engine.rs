@@ -136,6 +136,15 @@ impl Dialect {
         }
         lists
     }
+    /// The present time in milliseconds, for a statement that reads something
+    /// else too. A Durable Object asks its host.
+    pub(crate) fn time(self) -> Option<&'static str> {
+        match self {
+            Self::Sqlite => Some("CAST(unixepoch('subsec') * 1000 AS INTEGER)"),
+            Self::Postgres => Some("floor(EXTRACT(epoch FROM clock_timestamp())*1000)::bigint"),
+            Self::Embedded => None,
+        }
+    }
     /// Deleted keys leave a marker. The planner prefers the primary key, which
     /// reads all markers, and each of them costs money in a Durable Object.
     fn live_keys(self) -> &'static str {
@@ -242,6 +251,47 @@ impl<'a> Statement<'a> {
                 })
                 .push(")");
         })
+    }
+    /// The rows of an INSERT. PostgreSQL gets each column as one list. So the
+    /// text does not depend on the number of rows, and the connection knows the
+    /// statement the next time. A new one costs another answer.
+    fn table<T, const N: usize>(
+        &mut self,
+        dialect: Dialect,
+        types: [&str; N],
+        items: impl IntoIterator<Item = T>,
+        row: impl Fn(T) -> [Param<'a>; N],
+    ) -> &mut Self {
+        if dialect != Dialect::Postgres {
+            return self.values(items, row);
+        }
+        let mut columns = [const { String::new() }; N];
+        for item in items {
+            for (column, value) in columns.iter_mut().zip(row(item)) {
+                column.push(if column.is_empty() { '{' } else { ',' });
+                match value {
+                    Param::Int(n) => column.push_str(&n.to_string()),
+                    Param::Null => column.push_str("NULL"),
+                    Param::Text(text) => {
+                        column.push('"');
+                        for part in text.split_inclusive(['"', '\\']) {
+                            let end = part.len() - usize::from(part.ends_with(['"', '\\']));
+                            column.push_str(&part[..end]);
+                            if end < part.len() {
+                                column.push('\\');
+                                column.push_str(&part[end..]);
+                            }
+                        }
+                        column.push('"');
+                    }
+                }
+            }
+        }
+        self.push("SELECT * FROM unnest(")
+            .separated(columns.into_iter().zip(types), |s, (column, kind)| {
+                s.bind(column + "}").push("::").push(kind).push("[]");
+            })
+            .push(")")
     }
     /// ` IN (...)`
     fn within<T: Copy + Into<Param<'a>> + serde::Serialize>(
@@ -886,13 +936,14 @@ pub(crate) async fn is_purged<S: Session>(s: &mut S, doc: &str) -> Result<bool> 
 }
 
 /// Read what the batch depends on, and check all of its conditions. The
-/// caller took `head` with [`locked_head`] in the same transaction.
+/// caller took `head` with [`locked_head`] in the same transaction. It also
+/// gets the time that decided about the leases, or zero without any.
 pub(crate) async fn decide<'a, S: Session>(
     s: &mut S,
     batch: &'a Commit,
     mut inputs: validation::Inputs<'a>,
     head: Head,
-) -> Result<Receipt> {
+) -> Result<(Receipt, u64)> {
     if let Err(refused) = batch.admitted(head.closed) {
         if !matches!(refused, StoreError::Moved(_)) {
             return Err(refused);
@@ -901,19 +952,27 @@ pub(crate) async fn decide<'a, S: Session>(
         let mark = crate::Moved::of(get(s, namespace, key).await?.value)?;
         return Err(StoreError::Moved(mark.map_or_else(String::new, |m| m.to)));
     }
-    read_inputs(s, &mut inputs).await?;
-    let now = if batch.requires_time() {
-        s.now_ms().await?
-    } else {
-        0
+    let timed = batch.requires_time();
+    let now = match read_inputs(s, &mut inputs, timed).await? {
+        None if timed => s.now_ms().await?,
+        now => now.unwrap_or(0),
     };
-    batch.decide(inputs, head.ordinal, now)
+    Ok((batch.decide(inputs, head.ordinal, now)?, now))
 }
 
 /// Read only the requested revisions and stream heads, in bounded SQL
 /// batches. The input position joins each result to its original key
 /// without relying on the server's default sorting or collation.
-async fn read_inputs<S: Session>(s: &mut S, inputs: &mut validation::Inputs<'_>) -> Result<()> {
+///
+/// If it is `timed`, the records come with the present time where a statement
+/// can ask for it. A commit with a lease always reads one.
+async fn read_inputs<S: Session>(
+    s: &mut S,
+    inputs: &mut validation::Inputs<'_>,
+    timed: bool,
+) -> Result<Option<u64>> {
+    let time = S::DIALECT.time().filter(|_| timed);
+    let mut now = None;
     let mut keys = inputs.records.iter_mut().collect::<Vec<_>>();
     for chunk in keys.chunks_mut(S::DIALECT.rows(3)) {
         let mut q = Statement::new("WITH wanted(pos,ns,k) AS (").payload(1);
@@ -922,17 +981,23 @@ async fn read_inputs<S: Session>(s: &mut S, inputs: &mut validation::Inputs<'_>)
         });
         q.push(") SELECT COALESCE(r.revision,0), CASE WHEN r.namespace=")
             .bind(crate::lease::NAMESPACE)
-            .push(
-                " THEN r.payload ELSE NULL END
-                   FROM wanted w LEFT JOIN ph_store_kv r
-                   ON r.namespace=w.ns AND r.entry_key=w.k
-                   ORDER BY w.pos",
-            );
+            .push(" THEN r.payload ELSE NULL END");
+        if let Some(time) = time {
+            q.push(",").push(time);
+        }
+        q.push(
+            " FROM wanted w LEFT JOIN ph_store_kv r
+             ON r.namespace=w.ns AND r.entry_key=w.k
+             ORDER BY w.pos",
+        );
         let rows = s.rows(q).await?;
         if rows.len() != chunk.len() {
             return Err(StoreError::Backend("inconsistent metadata lookup".into()));
         }
-        for ((_, found), row) in chunk.iter_mut().zip(rows) {
+        for ((_, found), mut row) in chunk.iter_mut().zip(rows) {
+            if time.is_some() {
+                now = Some(row.counter(2)?);
+            }
             **found = record(row)?;
         }
     }
@@ -969,17 +1034,19 @@ async fn read_inputs<S: Session>(s: &mut S, inputs: &mut validation::Inputs<'_>)
             }
         }
     }
-    Ok(())
+    Ok(now)
 }
 
-/// Write a batch that [`decide`] accepted.
+/// Write a batch that [`decide`] accepted. The result is the place of the next
+/// commit in the same transaction.
 pub(crate) async fn write<S: Session>(
     s: &mut S,
-    batch: Commit,
+    batch: &Commit,
     receipt: &Receipt,
     head: Head,
-) -> Result<()> {
-    if let Some(closed) = batch.closes() {
+) -> Result<Head> {
+    let closes = batch.closes();
+    if let Some(closed) = closes {
         version(s, stored(head.version, closed)).await?;
     }
     if head.is_later::<S>() && !batch.is_of_program() {
@@ -993,38 +1060,111 @@ pub(crate) async fn write<S: Session>(
     // One final value per key keeps repeated in-batch writes legal on Postgres.
     let records = batch
         .changes
-        .into_iter()
+        .iter()
         .zip(&receipt.revisions)
-        .map(|((ns, key, value), revision)| ((ns, key), (*revision, value)))
+        .map(|((ns, key, value), revision)| ((ns, key), (*revision, value.as_ref())))
         .collect::<BTreeMap<_, _>>()
         .into_iter()
         .map(|((namespace, key), (revision, value))| StoredRecord {
-            namespace,
-            key,
+            namespace: namespace.clone(),
+            key: key.clone(),
             revision,
             value,
         })
         .collect::<Vec<_>>();
     let events = batch
         .appends
-        .into_iter()
+        .iter()
         .zip(&receipt.ordinals)
-        .map(|(a, n)| a.at(*n))
+        .map(|(a, n)| Event {
+            ordinal: *n,
+            stream: a.stream.clone(),
+            index: a.index,
+            operation_id: a.operation_id.clone(),
+            payload: &a.payload,
+            source_peer: a.source_peer.clone(),
+        })
         .collect::<Vec<_>>();
     let new_head = (head.ordinal != receipt.head).then_some(receipt.head);
-    write_rows(s, &records, &events, &fenced, new_head).await?;
+    let forgotten = batch.forgotten.iter();
+    let forgotten = forgotten.map(|(ns, key)| (ns.as_str(), key.as_str()));
+    let forgotten = forgotten.collect::<Vec<_>>();
+    let mut writes = Writes::default();
+    add_rows(s, &mut writes, &records, &events, &fenced, new_head).await?;
+    add_forgotten(s, &mut writes, &forgotten).await?;
+    writes.end(s).await?;
     for id in batch.purges.iter().chain(&batch.removals) {
         purge_page(s, id).await?;
     }
-    let forgotten = batch.forgotten.iter();
-    let forgotten = forgotten.map(|(ns, key)| (ns.as_str(), key.as_str()));
-    forget(s, &forgotten.collect::<Vec<_>>()).await
+    Ok(Head {
+        ordinal: receipt.head,
+        closed: closes.unwrap_or(head.closed),
+        ..head
+    })
+}
+
+/// The statements that write one commit.
+///
+/// PostgreSQL gets them as one. Each answer of a server on another computer
+/// takes time, and all other writers wait for it. No two of them may change the
+/// same row. SQLite has no such statement, and it answers in this process.
+#[derive(Default)]
+struct Writes<'a>(Option<Statement<'a>>);
+/// About the parameters of one statement in PostgreSQL. A part has at most 8,
+/// for 100 rows.
+const TOGETHER: usize = 32;
+impl<'a> Writes<'a> {
+    /// The place for the next one, which must have a parameter.
+    async fn next<S: Session>(&mut self, s: &mut S) -> Result<&mut Statement<'a>> {
+        let joined = S::DIALECT == Dialect::Postgres;
+        let before = self.0.as_ref().map_or(0, |q| q.params.len());
+        let fits = joined && before > 0 && before < TOGETHER;
+        if !fits {
+            self.end(s).await?;
+        }
+        let q = self.0.get_or_insert_with(|| Statement::new(""));
+        if joined {
+            q.push(if fits { "), part" } else { "WITH part" });
+            q.push(&format!("{before} AS ("));
+        }
+        Ok(q)
+    }
+    async fn end<S: Session>(&mut self, s: &mut S) -> Result<()> {
+        let Some(mut q) = self.0.take() else {
+            return Ok(());
+        };
+        if S::DIALECT == Dialect::Postgres {
+            q.push(") SELECT 1");
+        }
+        s.rows(q).await.map(drop)
+    }
 }
 
 async fn forget<S: Session>(s: &mut S, names: &[(&str, &str)]) -> Result<()> {
+    let mut writes = Writes::default();
+    add_forgotten(s, &mut writes, names).await?;
+    writes.end(s).await
+}
+async fn add_forgotten<'a, S: Session>(
+    s: &mut S,
+    writes: &mut Writes<'a>,
+    names: &[(&'a str, &'a str)],
+) -> Result<()> {
     // Two parameters for each, and an index looks up every pair.
     for chunk in names.chunks(S::DIALECT.rows(2)) {
-        let mut q = Statement::new("DELETE FROM ph_store_kv WHERE ");
+        let q = writes.next(s).await?;
+        if S::DIALECT == Dialect::Postgres {
+            q.push("DELETE FROM ph_store_kv k USING (")
+                .table(S::DIALECT, ["text"; 2], chunk, |(namespace, key)| {
+                    [(*namespace).into(), (*key).into()]
+                })
+                .push(
+                    ") AS gone(namespace,entry_key)
+                     WHERE k.namespace=gone.namespace AND k.entry_key=gone.entry_key",
+                );
+            continue;
+        }
+        q.push("DELETE FROM ph_store_kv WHERE ");
         for (n, (namespace, key)) in chunk.iter().enumerate() {
             q.push(if n > 0 {
                 " OR (namespace="
@@ -1036,7 +1176,6 @@ async fn forget<S: Session>(s: &mut S, names: &[(&str, &str)]) -> Result<()> {
             .bind(*key)
             .push(")");
         }
-        s.rows(q).await?;
     }
     Ok(())
 }
@@ -1048,10 +1187,23 @@ async fn write_rows<S: Session, V: Display>(
     purges: &[String],
     new_head: Option<u64>,
 ) -> Result<()> {
+    let mut writes = Writes::default();
+    add_rows(s, &mut writes, records, events, purges, new_head).await?;
+    writes.end(s).await
+}
+async fn add_rows<'a, S: Session, V: Display>(
+    s: &mut S,
+    writes: &mut Writes<'a>,
+    records: &'a [StoredRecord<V>],
+    events: &'a [Event<V>],
+    purges: &'a [String],
+    new_head: Option<u64>,
+) -> Result<()> {
     for chunk in records.chunks(S::DIALECT.rows(4)) {
-        let mut q =
-            Statement::new("INSERT INTO ph_store_kv(namespace,entry_key,revision,payload) ");
-        q.values(chunk, |record| {
+        let q = writes.next(s).await?;
+        q.push("INSERT INTO ph_store_kv(namespace,entry_key,revision,payload) ");
+        let types = ["text", "text", "bigint", "text"];
+        q.table(S::DIALECT, types, chunk, |record| {
             [
                 record.namespace.as_str().into(),
                 record.key.as_str().into(),
@@ -1060,13 +1212,16 @@ async fn write_rows<S: Session, V: Display>(
             ]
         });
         q.push(" ON CONFLICT(namespace,entry_key) DO UPDATE SET revision=excluded.revision,payload=excluded.payload");
-        s.rows(q).await?;
     }
     for chunk in events.chunks(S::DIALECT.rows(8)) {
-        let mut q = Statement::new(
+        let q = writes.next(s).await?;
+        q.push(
             "INSERT INTO ph_store_events(ordinal,document_id,branch,scope,stream_index,operation_id,payload,source_peer) ",
         );
-        q.values(chunk, |event| {
+        let types = [
+            "bigint", "text", "text", "text", "bigint", "text", "text", "text",
+        ];
+        q.table(S::DIALECT, types, chunk, |event| {
             [
                 (event.ordinal as i64).into(),
                 event.stream.document_id.as_str().into(),
@@ -1078,20 +1233,18 @@ async fn write_rows<S: Session, V: Display>(
                 event.source_peer.as_deref().into(),
             ]
         });
-        s.rows(q).await?;
     }
     for chunk in purges.chunks(S::DIALECT.rows(1)) {
-        let mut q = Statement::new("INSERT INTO ph_store_purges(document_id) ");
-        q.values(chunk, |id| [id.as_str().into()]);
+        let q = writes.next(s).await?;
+        q.push("INSERT INTO ph_store_purges(document_id) ");
+        q.table(S::DIALECT, ["text"], chunk, |id| [id.as_str().into()]);
         q.push(" ON CONFLICT(document_id) DO NOTHING");
-        s.rows(q).await?;
     }
     if let Some(head) = new_head {
-        s.rows(Statement::fixed(
-            "UPDATE ph_store_clock SET head=$1 WHERE singleton=1",
-            [validation::counter(head)?.into()],
-        ))
-        .await?;
+        let q = writes.next(s).await?;
+        q.push("UPDATE ph_store_clock SET head=")
+            .bind(validation::counter(head)?)
+            .push(" WHERE singleton=1");
     }
     Ok(())
 }
@@ -1527,7 +1680,7 @@ async fn append<S: Session>(s: &mut S, events: &[Event<Text>]) -> Result<()> {
     for event in events {
         inputs.streams.insert(&event.stream, 0);
     }
-    read_inputs(s, &mut inputs).await?;
+    read_inputs(s, &mut inputs, false).await?;
     for event in events {
         if let Some(next) = inputs.streams.get_mut(&event.stream) {
             if *next != event.index {

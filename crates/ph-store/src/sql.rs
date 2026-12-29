@@ -88,19 +88,20 @@ impl Dialect {
     fn write(self) -> &'static str {
         match self {
             Self::Sqlite | Self::Embedded => "BEGIN IMMEDIATE",
-            Self::Postgres => "BEGIN ISOLATION LEVEL READ COMMITTED",
+            // A platform can freeze this process later, and it holds the lock
+            // that every other server needs. The database then ends the
+            // transaction, before the leases of the others end.
+            Self::Postgres => {
+                "BEGIN ISOLATION LEVEL READ COMMITTED;
+                 SET LOCAL synchronous_commit=on;
+                 SET LOCAL idle_in_transaction_session_timeout='3s'"
+            }
         }
     }
     fn snapshot(self) -> &'static str {
         match self {
             Self::Sqlite | Self::Embedded => "BEGIN",
             Self::Postgres => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-        }
-    }
-    fn now(self) -> &'static str {
-        match self {
-            Self::Sqlite | Self::Embedded => "SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER)",
-            Self::Postgres => "SELECT floor(EXTRACT(epoch FROM clock_timestamp())*1000)::bigint",
         }
     }
 }
@@ -231,8 +232,7 @@ where
         Ok(())
     }
     async fn now_ms(&mut self) -> Result<u64> {
-        let now = self.first(Statement::new(B::DIALECT.now())).await?;
-        now.map_or(Ok(0), |mut row| engine::Row::counter(&mut row, 0))
+        now(self).await
     }
 }
 
@@ -261,6 +261,12 @@ where
         let rows = q.fetch_all(&mut *self.0).await?;
         Ok(rows.into_iter().map(SqlRow).collect())
     }
+}
+
+async fn now<S: Session>(s: &mut S) -> Result<u64> {
+    let time = S::DIALECT.time().unwrap_or("NULL");
+    let now = s.first(Statement::new(format!("SELECT {time}"))).await?;
+    now.map_or(Ok(0), |mut row| engine::Row::counter(&mut row, 0))
 }
 
 /// Whether the connection ended, and not only the statement. The database also
@@ -335,8 +341,7 @@ where
         self.connection(false).await?.script(text).await
     }
     async fn now_ms(&mut self) -> Result<u64> {
-        let now = self.first(Statement::new(B::DIALECT.now())).await?;
-        now.map_or(Ok(0), |mut row| engine::Row::counter(&mut row, 0))
+        now(self).await
     }
 }
 
@@ -355,10 +360,7 @@ where
     if matches!(B::DIALECT, Dialect::Postgres) {
         // CREATE TABLE IF NOT EXISTS alone races in PostgreSQL catalogs.
         session
-            .script(
-                "SET LOCAL synchronous_commit=on;
-                 SELECT pg_advisory_xact_lock(1885892453, 1)",
-            )
+            .script("SELECT pg_advisory_xact_lock(1885892453, 1)")
             .await?;
     }
     engine::migrate(&mut session).await?;
@@ -431,17 +433,6 @@ where
     let begin = B::DIALECT.write().into_sql_str();
     let mut tx = begin_with(adapter, begin).await?;
     let mut session = Connected::<B>(&mut tx);
-    if matches!(B::DIALECT, Dialect::Postgres) {
-        // A platform can freeze this process here, and it holds the lock that
-        // every other server needs. The database then ends the transaction,
-        // before the leases of the others end.
-        session
-            .script(
-                "SET LOCAL synchronous_commit=on;
-                 SET LOCAL idle_in_transaction_session_timeout='3s'",
-            )
-            .await?;
-    }
     let head = engine::locked_head(&mut session).await?;
     Ok((turn, tx, head))
 }
@@ -463,8 +454,8 @@ where
     let inputs = batch.inputs()?;
     let (turn, mut tx, head) = writer(adapter).await?;
     let mut session = Connected::<B>(&mut tx);
-    let receipt = engine::decide(&mut session, &batch, inputs, head).await?;
-    engine::write(&mut session, batch, &receipt, head).await?;
+    let (receipt, _) = engine::decide(&mut session, &batch, inputs, head).await?;
+    engine::write(&mut session, &batch, &receipt, head).await?;
     Ok((turn, tx, receipt))
 }
 /// Whether the database refused the end of a commit. It then has nothing of it.
