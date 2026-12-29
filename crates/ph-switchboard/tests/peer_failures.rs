@@ -134,7 +134,10 @@ async fn the_log_has_the_reason_of_a_refusal_without_the_token() -> Result<()> {
     let token = seen.lock().unwrap().clone().context("no request")?;
     ensure!(token.len() > 100, "no token: {token}");
     ensure!(!log.contains(&token), "the log has the token");
-    ensure!(!log.contains("eyJ") && !log.contains("jwt="), "{log}");
+    ensure!(
+        !log.contains(&token[..20]) && !log.contains("jwt="),
+        "{log}"
+    );
     ensure!(log.contains("FORBIDDEN: Forbidden: no access"), "{log}");
     server.kill()
 }

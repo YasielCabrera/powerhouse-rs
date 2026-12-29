@@ -32,7 +32,9 @@ impl Transport for Refuses {
         self.0.poll(input).await
     }
     async fn push(&self, _: &[Envelope], _: Option<String>) -> Result<bool> {
-        bail!("Forbidden: no access with Bearer zq7.def-123 at http://a:zq7@c/r?jwt=zq7")
+        bail!(
+            "Forbidden: no access with Bearer zq7zq7zq7.def-123 at http://a:zq7zq7zq7@c/r?jwt=zq7zq7zq7"
+        )
     }
 }
 
@@ -63,6 +65,6 @@ async fn the_log_of_a_refused_push_has_the_reason_without_the_token() -> Result<
 
     let text = String::from_utf8(log.0.lock().unwrap().clone())?;
     assert!(text.contains("no access with Bearer"), "{text}");
-    assert!(!text.contains("zq7"), "{text}");
+    assert!(!text.contains("zq7zq7zq7"), "{text}");
     Ok(())
 }

@@ -68,7 +68,7 @@ fn grant(group: &str) -> Action {
 }
 /// Lists in each other.
 fn nested(levels: usize) -> Value {
-    (0..levels).fold(json!("deep"), |value, _| json!([value]))
+    (0..levels).fold(json!("deep text"), |value, _| json!([value]))
 }
 fn link(key: &DocumentKey, metadata: Value) -> Action {
     let input = json!({
@@ -146,7 +146,9 @@ async fn a_store_with_a_job_that_it_refuses_opens_and_the_document_goes_on() -> 
         let stored = store.get("reactor.job", &id).await?.value.unwrap();
         let stored = stored.to_string();
         assert!(!stored.contains("secret"), "{name}: {stored}");
-        assert!(!stored.contains("ggg") && !stored.contains("deep"));
+        // The job also has random IDs, so look for what cannot be in one.
+        let (long, deep) = ("g".repeat(50), "deep text");
+        assert!(!stored.contains(&long) && !stored.contains(deep), "{name}");
         for id in [next, elsewhere] {
             reactor.handle(&id).await?.readable().await?;
         }
