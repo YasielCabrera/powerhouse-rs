@@ -1762,6 +1762,7 @@ mutation { syncRequeueDeadLetter(remoteName: "office", id: "<id>") }
 - **Nothing is lost.** The server keeps the operations that it has stored, and answers the next push with status 503 and `SERVER_BUSY`. A Rust and a TypeScript client keep their operations after that and send them again. Each still gets the edits of others.
 - **The other channels continue.** The log of the server has an error with the name of the channel.
 - **To make room, remove the cause**, for example a missing model, and call `syncResetChannel` or restart the server. The channel continues with the next push or poll. If another channel brings what was missing, this can take a minute longer.
+- **A channel without room takes nothing, also not what its own waiting documents miss.** Another client can bring it. Otherwise, make room with `syncClearDeadLetter` for documents whose operations this server can lose.
 - The channels that this server opens at other servers do not have this limit.
 
 When the peer refuses a document from this server, only that document stops. Its dead letter is on the sending side. The sender tries the document again by itself, soon at first and later every 10 minutes, so it continues after access is granted. A retry or a clear there sends it at once. A client also lists what a server reported about its own waiting documents. Repair those on that server. Then the client continues by itself, and its dead letter goes away.

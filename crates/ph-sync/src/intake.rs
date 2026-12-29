@@ -6,7 +6,7 @@ use crate::{
     Channel, Envelope, INBOX, Role, Row, SyncManager,
     inbox::{Admission, Part, Step, Stored, Weighed, ordered, steps},
     moves::door,
-    quarantine::{Crowds, temporary},
+    quarantine::{Crowds, NoRoom, temporary},
     received::pack,
 };
 use anyhow::{Result, ensure};
@@ -112,7 +112,7 @@ impl SyncManager {
     /// just now. What has no room stays, and that is no error.
     pub(crate) async fn settle(&self, state: &mut Channel, fresh: bool) -> Result<bool> {
         let key = state.storage_key();
-        if self.crowds.has(&key) {
+        if self.crowds.rests(&key) {
             return Ok(false);
         }
         if let Some(waiting) = &self.waiting
@@ -125,18 +125,20 @@ impl SyncManager {
             return Ok(false);
         }
         match self.resume_inbox(state, fresh).await {
-            Err(_) if self.crowds.has(&key) => Ok(false),
-            resumed => resumed,
+            Ok(resumed) => {
+                // Another server of this store can have made room.
+                self.crowds.forget(&key);
+                Ok(resumed)
+            }
+            Err(error) if error.is::<NoRoom>() => Ok(false),
+            Err(error) => Err(error),
         }
     }
     /// The next page can only be stored after the one before it.
     pub(crate) fn settled(&self, state: &Channel) -> Result<()> {
+        ensure!(!self.crowds.has(&state.storage_key()), Crowds::refusal());
         ensure!(
-            state.parts == 0 || !self.crowds.has(&state.storage_key()),
-            Crowds::refusal()
-        );
-        ensure!(
-            self.waiting.is_none() || state.parts == 0,
+            state.parts == 0,
             Fault::SERVER_BUSY.because(
                 "The server still works at the last operations of this channel. Try again later."
             )
@@ -162,7 +164,7 @@ impl SyncManager {
         let _guard = self.lock(&turn.role.key(&turn.id)).await;
         match self.take_step(&turn).await {
             // The next push or poll begins with it again.
-            Err(_) if self.crowds.has(&turn.role.key(&turn.id)) => Ok(Some(0)),
+            Err(error) if error.is::<NoRoom>() => Ok(Some(0)),
             Ok((rows, more)) => {
                 if more {
                     waiting.add(turn);
