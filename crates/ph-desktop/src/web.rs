@@ -334,15 +334,12 @@ mod native {
         dpi::{LogicalPosition, LogicalSize},
     };
 
+    /// The parser puts the code at the end of the body.
     const BOOT: &str = concat!(
-        r#"<!doctype html><html><head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; connect-src 'none'">
-<style>body{margin:0;background:#fcfcfc;color:#404446;font:15px system-ui}*{box-sizing:border-box}input,button{font:inherit}</style>
-</head><body><div id="root"></div><script>
-"#,
+        include_str!("../js/page.html"),
+        "<script>",
         include_str!("../js/page.js"),
-        "</script></body></html>"
+        "</script>"
     );
 
     #[derive(Deserialize)]

@@ -13,8 +13,9 @@ const design = join(source, "packages/design-system/dist/connect/index.js");
 const definition = JSON.parse(
   await readFile("crates/ph-examples/definitions/sprint.definition.json"),
 );
-const rust = await readFile("crates/ph-desktop/src/web.rs", "utf8");
-const boot = rust.match(/const BOOT: &str = r#"(.*?)"#;/s)[1];
+// The page of the app, as crates/ph-desktop/src/web.rs puts it together.
+const part = (name) => readFile(join("crates/ph-desktop/js", name), "utf8");
+const boot = `${await part("page.html")}<script>${await part("page.js")}</script>`;
 const dir = await mkdtemp(join(tmpdir(), "ph-toolbar-"));
 let browser;
 try {
