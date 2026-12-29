@@ -400,7 +400,7 @@ impl Desktop {
         }));
         // GTK needs to know before the window whether a package has an editor.
         #[cfg(all(feature = "webview", target_os = "linux"))]
-        let opened = rt.block_on(opening.end())?;
+        let ready = rt.block_on(opening.end())?;
         let viewport = egui::ViewportBuilder::default()
             .with_inner_size(self.initial_size)
             .with_min_inner_size(self.min_size)
@@ -425,15 +425,15 @@ impl Desktop {
             ..Default::default()
         };
         #[cfg(all(feature = "webview", target_os = "linux"))]
-        let native = match web::linux_options(native, &opened.0.runtime.manager) {
+        let native = match web::linux_options(native, &ready.0.runtime.manager) {
             Ok(options) => options,
             Err(error) => {
-                let _ = rt.block_on(opened.0.close());
+                let _ = rt.block_on(ready.0.close());
                 return Err(error);
             }
         };
         #[cfg(all(feature = "webview", target_os = "linux"))]
-        let opening = Opening(rt.spawn(async { Ok(opened) }));
+        let opening = Opening(rt.spawn(async { Ok(ready) }));
         let mut opening = Some(opening);
         let mut failed = None;
         let mut actor = None;
@@ -500,10 +500,11 @@ impl Desktop {
             }),
         );
         // Nobody waited for the store if the system made no window.
-        if let Some(opening) = opening
-            && let Ok((workspace, _)) = rt.block_on(opening.end())
-        {
-            let _ = rt.block_on(workspace.close());
+        if let Some(opening) = opening {
+            match rt.block_on(opening.end()) {
+                Ok((workspace, _)) => drop(rt.block_on(workspace.close())),
+                Err(error) => failed = Some(error),
+            }
         }
         closed.cancel();
         instance.close();

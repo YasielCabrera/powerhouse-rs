@@ -294,16 +294,26 @@ impl Start {
 pub(crate) struct Listed {
     events: broadcast::Receiver<Event>,
     catalog: Catalog,
+    logins: u64,
 }
 impl Listed {
     pub async fn read(ws: &Workspace) -> Result<Self> {
         let events = ws.runtime.reactor().subscribe();
         let catalog = ws.catalog().await?;
-        Ok(Self { events, catalog })
+        Ok(Self {
+            events,
+            catalog,
+            logins: ws.logins,
+        })
     }
     /// Also with what the workspace got since the read.
     pub async fn start(mut self, ws: &Workspace) -> Result<Start> {
+        if self.logins != ws.logins {
+            // Another account can read other documents, also in another store.
+            self = Self::read(ws).await?;
+        }
         self.catalog.receive(&mut self.events);
+        self.catalog.sort_again();
         self.catalog.refresh(&ws.runtime.client.read()).await?;
         let initial = ws.show(&mut self.catalog).await?;
         Ok(Start {

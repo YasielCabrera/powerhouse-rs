@@ -313,6 +313,15 @@ async fn a_group_without_a_replay_has_no_members() -> Result<()> {
         let found = view.find(&sprints).await?;
         let mut found: Vec<_> = found.iter().map(ph_reactor::Document::key).collect();
         found.sort();
+        let mut small = vec![];
+        let each = |one: ph_reactor::Listed| {
+            if one.child.document_type == ph_examples::SPRINT {
+                small.push(DocumentKey::main(one.id));
+            }
+        };
+        view.list_all("main", each).await?;
+        small.sort();
+        assert_eq!(small, found);
         anyhow::Ok(found)
     };
     assert_eq!(listed().await?, std::slice::from_ref(&free));

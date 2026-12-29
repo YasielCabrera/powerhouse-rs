@@ -378,7 +378,12 @@ impl View {
             // An earlier version can still write a row without a summary.
             let rows = rows.into_iter();
             let rows = rows.filter_map(|row| serde_json::from_value::<Summary>(row.value).ok());
-            shown.extend(rows.map(|summary| (summary.id.clone(), Shown::from(summary))));
+            for summary in rows {
+                // The latest change comes first. An earlier version can leave
+                // an older row too.
+                let id = summary.id.clone();
+                shown.entry(id).or_insert_with(|| summary.into());
+            }
             if done {
                 return Ok(shown);
             }
