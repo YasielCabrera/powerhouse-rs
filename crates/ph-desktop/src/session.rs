@@ -186,9 +186,18 @@ struct ReturnPath {
 impl Drop for ReturnPath {
     /// Also after a panic, so that a window never waits for nobody.
     fn drop(&mut self) {
-        if !self.closing {
-            self.send(Update::Closed);
+        if self.closing {
+            return;
         }
+        if !std::thread::panicking() {
+            return self.send(Update::Closed);
+        }
+        let _ = self.target.send(Update::Closed);
+        // The lock of the window can be what failed: in a debug build it panics
+        // after 10 seconds. A second panic here would end the app at once, and
+        // a test program then says nothing at all.
+        let context = self.context.clone();
+        let _ = std::thread::Builder::new().spawn(move || context.request_repaint());
     }
 }
 impl ReturnPath {
