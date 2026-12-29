@@ -3,16 +3,12 @@ use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use ph_extensions::{Delivery, Processor};
-use ph_identity::{Authorization, GrantRecord};
+use ph_identity::{Authorization, Few, GrantRecord};
 use ph_sdk::{DOCUMENT, Reactor};
 use ph_store::Commit;
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{cmp::Ordering, collections::BTreeSet, sync::Arc};
 use zeroize::Zeroizing;
 const SUBJECTS: &str = "privacy.subjects";
 const BY_DOCUMENT: &str = "privacy.by-document";
@@ -276,7 +272,7 @@ fn permissions(authorization: &Authorization, identifier: &str) -> Vec<Value> {
     let mut direct = vec![];
     let mut operations = vec![];
     let mut owned = vec![];
-    let granted = |records: &BTreeMap<String, GrantRecord>, user: &String| {
+    let granted = |records: &Few<GrantRecord>, user: &String| {
         records.get(user).is_some_and(|r| r.granted_by == address)
     };
     for (id, row) in authorization.permission_rows() {
@@ -291,7 +287,7 @@ fn permissions(authorization: &Authorization, identifier: &str) -> Vec<Value> {
             }
         }
         for (kind, users) in &row.operations {
-            let none = BTreeMap::new();
+            let none = Few::default();
             let records = row.operation_records.get(kind).unwrap_or(&none);
             for user in users {
                 let detail = json!({ "operationType": kind });

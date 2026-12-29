@@ -1,6 +1,6 @@
 //! Host-level permissions are distinct from document-scope grants. A resolver
 //! must pass both checks before exposing a protected scope or mutating it.
-use crate::{Claims, IdentityError, Result, key::store::LockedFile};
+use crate::{Claims, Few, IdentityError, Result, key::store::LockedFile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -51,12 +51,12 @@ pub struct DocumentPermissions {
     pub owner: Option<String>,
     pub protected: Option<bool>,
     pub parents: BTreeSet<String>,
-    pub grants: BTreeMap<String, PermissionLevel>,
+    pub grants: Few<PermissionLevel>,
     pub operations: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "Few::is_empty")]
+    pub records: Few<GrantRecord>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub records: BTreeMap<String, GrantRecord>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub operation_records: BTreeMap<String, BTreeMap<String, GrantRecord>>,
+    pub operation_records: BTreeMap<String, Few<GrantRecord>>,
 }
 
 /// A serializable snapshot of the Switchboard permission tables and the

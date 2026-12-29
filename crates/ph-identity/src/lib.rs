@@ -17,7 +17,9 @@ mod console;
 mod credentials;
 mod delegation;
 mod directory;
+mod few;
 pub use directory::{Enrollment, ProfileUpdate, RenownAuth, RenownRecord, UserProfile};
+pub use few::Few;
 #[cfg(feature = "renown-http")]
 mod http;
 #[cfg(feature = "renown-http")]
