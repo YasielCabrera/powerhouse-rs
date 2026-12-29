@@ -1,7 +1,7 @@
 //! The answers for an assistant that builds workflows. Each one comes from the
 //! fields of this graph, with the access of the caller.
 use super::*;
-use crate::{CORE, connections::piece_of};
+use crate::{CORE, connections::piece_of, sources::MIN_INTERVAL};
 use ph_sdk::GLOBAL;
 
 const MOST_CONNECTORS: usize = 20;
@@ -297,8 +297,14 @@ impl RuntimeGraph {
             .map(describe_prop)
             .collect::<Vec<_>>();
         if entry["strategy"] == "POLLING" && !core && block["pieceName"] != REACTOR {
-            props.push(json!({"name":"pollEverySeconds","label":"Poll every (seconds)","type":"NUMBER",
-                "required":false,"description":"How often the reactor checks this trigger; 60 at the least. Omit to follow the piece's own cadence."}));
+            let least = MIN_INTERVAL.as_secs();
+            let description = format!(
+                "How often the reactor checks this trigger; {least} at the least. Omit to follow the piece's own cadence."
+            );
+            props.push(
+                json!({"name":"pollEverySeconds","label":"Poll every (seconds)","type":"NUMBER",
+                "required":false,"description":description}),
+            );
         }
         let ports = list(&entry["ports"]).iter().filter(|port| *port != "error");
         Ok(Some(json!({

@@ -69,6 +69,15 @@ async fn an_assistant_finds_pieces_and_describes_their_blocks() -> Result<()> {
     let mode = props["props"].as_array().context("props")?;
     let mode = mode.iter().find(|prop| prop["name"] == "mode");
     assert_eq!(mode.context("mode")?["default"], "fast");
+    let polls = config(block("piece-test", "feed", "trigger")).await?;
+    let polls = polls["props"].as_array().context("props")?;
+    let often = polls.iter().find(|prop| prop["name"] == "pollEverySeconds");
+    let often = often.context("no interval")?["description"].as_str();
+    // The shortest interval that the server uses.
+    assert!(
+        often.context("text")?.contains("; 1 at the least."),
+        "{often:?}"
+    );
     let event = config(block(REACTOR, "document-event", "trigger")).await?;
     assert_eq!(event["title"], "Reactor · Document event", "{event}");
     assert_eq!(event["requireReactor"], "read");

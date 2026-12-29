@@ -412,3 +412,26 @@ async fn passes_of_one_trigger_find_the_same_mails_as_the_loop() -> Result<()> {
     assert_eq!(found[0], found[1]);
     Ok(())
 }
+
+/// The time of the next poll is always a date in the future, however long or
+/// short the interval of the trigger is.
+#[tokio::test]
+async fn an_interval_stays_between_a_second_and_a_hundred_years() -> Result<()> {
+    const YEAR: u64 = 365 * 86_400;
+    let checks = [(0.001, 0..=1), (1e17, 99 * YEAR..=100 * YEAR)];
+    let checks = checks.into_iter().map(async |(seconds, expected)| {
+        let mailbox = Mailbox::new()?;
+        let mut trigger = mailbox.trigger();
+        trigger["config"]["pollEverySeconds"] = json!(seconds);
+        let engine = mailbox.engine(trigger, json!({})).await?;
+        engine.poll_now("mail").await?;
+        assert_eq!(stored(&engine, "polls").await?, 1);
+        let rows = mailbox.store.scan("workflow.sources", "", None, 9).await?;
+        let next = rows[0].value["next"].as_u64().context("next")?;
+        let wait = next.saturating_sub(mailbox.now().await?) / 1000;
+        assert!(expected.contains(&wait), "{seconds}: {wait}");
+        Ok::<_, anyhow::Error>(())
+    });
+    futures::future::try_join_all(checks).await?;
+    Ok(())
+}
