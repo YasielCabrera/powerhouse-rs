@@ -74,11 +74,16 @@ impl Awaited {
     }
 }
 
+/// What each connection reserves to read. Most messages are smaller, and a
+/// larger one is read in several parts.
+const READ_BUFFER: usize = 8 * 1024;
+
 /// `name` is the selected protocol as the client wrote it.
 pub(super) fn open(socket: WebSocketUpgrade, name: String, connection: Connection) -> Response {
     let largest = connection.host().limits.max_message_bytes;
     socket
         .protocols([name])
+        .read_buffer_size(READ_BUFFER)
         .max_message_size(largest)
         .max_frame_size(largest)
         .on_upgrade(move |socket| serve(socket, connection))

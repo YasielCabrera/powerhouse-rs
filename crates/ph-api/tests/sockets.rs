@@ -373,6 +373,35 @@ async fn an_operation_with_too_many_values_ends_alone() -> Result<()> {
     server.stop().await
 }
 
+#[tokio::test]
+async fn a_message_of_the_largest_size_arrives() -> Result<()> {
+    const LARGEST: usize = 300 * 1024;
+    let limits = ph_api::Limits {
+        max_message_bytes: LARGEST,
+        ..Default::default()
+    };
+    let (server, _) = slow(limits).await?;
+    let (mut socket, _) = open(server.address, &["graphql-transport-ws"]).await?;
+    let ping = |bytes: usize| {
+        let around = r#"{"type":"ping","payload":{"x":""}}"#.len();
+        format!(
+            r#"{{"type":"ping","payload":{{"x":"{}"}}}}"#,
+            "x".repeat(bytes - around)
+        )
+    };
+    say(&mut socket, &[INIT, &ping(LARGEST)]).await?;
+    ensure!(hear(&mut socket).await?.contains("connection_ack"));
+    assert_eq!(hear(&mut socket).await?, PONG);
+    // The server closes the connection, with or without the reason. This can be
+    // before it has the whole message.
+    let _ = say(&mut socket, &[&ping(LARGEST + 1)]).await;
+    match hear(&mut socket).await {
+        Ok(end) => ensure!(end.starts_with("1009"), "{end}"),
+        Err(end) => ensure!(!end.is::<tokio::time::error::Elapsed>(), "it stays open"),
+    }
+    server.stop().await
+}
+
 /// The other operations go on while a message waits for its place.
 #[tokio::test]
 async fn a_message_waits_for_the_place_of_another_one() -> Result<()> {
