@@ -4,7 +4,9 @@
 //! first new operation of a document it gets the older ones that it missed, so
 //! the rows stay as they are, to tell which those are.
 use crate::{
-    Result, Runner, json,
+    Result, Runner,
+    hold::Hold,
+    json,
     processor::{Checkpoint, LAYOUT},
     records::{self, Drives, Failure, applied, prefix},
 };
@@ -13,7 +15,7 @@ use ph_sdk::{
     DocumentKey,
     reactor::{Row, event_row},
 };
-use ph_store::{Commit, Lease};
+use ph_store::Commit;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -200,7 +202,7 @@ impl Runner {
     /// safe to stop at any time: the checkpoint says when all are done.
     pub(crate) async fn converted_drives(
         &self,
-        lease: &mut Lease,
+        lease: &mut Hold,
         revision: &mut u64,
         cp: &mut Checkpoint,
     ) -> Result<Drives> {
@@ -250,7 +252,7 @@ impl Runner {
     /// Without a row of an earlier version nobody needs the progress.
     pub(crate) async fn forget_progress(
         &self,
-        lease: &mut Lease,
+        lease: &mut Hold,
         revision: &mut u64,
         cp: &Checkpoint,
     ) -> Result<()> {

@@ -1,5 +1,5 @@
 //! A new build of the code of a processor goes on where the one before is.
-use crate::{Commit, Result, Runner, json, processor::CHECKPOINTS};
+use crate::{Commit, Result, Runner, hold::Hold, json, processor::CHECKPOINTS};
 use ph_rt::{
     async_trait,
     time::{Instant, sleep, timeout},
@@ -36,7 +36,7 @@ pub struct Handover {
     taken: Vec<(Runner, Lease)>,
     old: Vec<Runner>,
     /// The old runners of this process would take the lease again.
-    paused: Vec<OwnedMutexGuard<()>>,
+    paused: Vec<OwnedMutexGuard<Hold>>,
 }
 /// A server that ends in between holds the processors up for this long.
 const HELD: u64 = 60_000;

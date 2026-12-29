@@ -13,6 +13,7 @@ mod factory;
 pub use factory::{DriveFactory, FactoryHost, GuestEnded, HandlerFailed, TablesConflict};
 mod handover;
 pub use handover::{Handover, Installation, Succession};
+mod hold;
 mod inspection;
 pub use inspection::inspect_processors;
 mod moves;

@@ -140,7 +140,7 @@ impl Runner {
             self.persist(&mut lease, &mut revision, &cp, batch).await
         }
         .await;
-        let release = self.reactor.store().release_lease(&lease).await;
+        let release = self.release(lease).await;
         changed?;
         release?;
         let mut sessions = lock(&self.sessions);
