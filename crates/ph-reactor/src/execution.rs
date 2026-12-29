@@ -374,16 +374,35 @@ impl Reactor {
         };
         Ok((projection, head))
     }
+    /// Whether the log has a later event of the same document.
+    pub async fn has_later(&self, event: &Stored) -> Result<bool> {
+        let (store, stream) = (self.store(), &event.stream);
+        let ids = [&*stream.document_id];
+        let through = store.head().await?;
+        let later = store.collection(&ids, &stream.branch, event.ordinal, through, 1);
+        Ok(!later.await?.is_empty())
+    }
     /// Trusted materializers can read the committed head before publication.
-    /// If a writer changes it in the meantime, the derived transaction must
-    /// retry. Never serve this method to clients in place of an authorized view.
+    /// Never serve this method to clients in place of an authorized view.
+    ///
+    /// The batch commits only if the document is still as it was read. But if
+    /// the document already has a later event, that one corrects what the batch
+    /// writes, and edits without a pause must not hold up the caller. So a
+    /// caller must get every event of the document. Nothing corrects a row after
+    /// an erasure, so the batch then always fails.
     pub async fn projection_input(
         &self,
-        key: &DocumentKey,
+        event: &Stored,
         batch: &mut Commit,
     ) -> Result<Option<Document>> {
-        let (revision, head) = self.linked_head(key).await?;
-        batch.guard(HEAD, key.storage_key(), revision);
+        let stream = &event.stream;
+        let key = DocumentKey::new(&stream.document_id, &stream.branch);
+        batch.guard(crate::PURGED, &key.document_id, 0);
+        let corrected = self.has_later(event).await?;
+        let (revision, head) = self.linked_head(&key).await?;
+        if !corrected {
+            batch.guard(HEAD, key.storage_key(), revision);
+        }
         head.map(|h| h.document)
             .filter(|d| d.ready() && !d.deleted())
             .map(Document::joined)

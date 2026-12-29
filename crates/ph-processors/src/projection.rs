@@ -134,13 +134,25 @@ impl Processor for Projection {
     async fn clear(&self, batch: &mut Commit) -> Result<()> {
         self.delete_prefix(batch, "").await
     }
+    /// An entry has the document of its time, and with it all events before.
+    /// The last event writes the entry in any case. So a replay corrects it, and
+    /// so does an event that follows a new decision about earlier operations.
+    async fn has(&self, delivery: &Delivery) -> Result<bool> {
+        let Some(event) = &delivery.event else {
+            return Ok(false);
+        };
+        let slot = slot(&delivery.key);
+        let entry = self.reactor.store().get(&self.table, &slot).await?.value;
+        let next = entry.and_then(|entry| entry["revisions"][&event.stream.scope].as_u64());
+        Ok(next.is_some_and(|next| event.index < next) && self.reactor.has_later(event).await?)
+    }
     async fn process(&self, delivery: &Delivery, _: &mut Value, batch: &mut Commit) -> Result<()> {
         let key = &delivery.key;
-        if delivery.event.is_none() {
+        let Some(event) = &delivery.event else {
             return self.delete_prefix(batch, &prefix(&key.document_id)).await;
-        }
+        };
         let slot = slot(key);
-        let doc = self.reactor.projection_input(key, batch).await?;
+        let doc = self.reactor.projection_input(event, batch).await?;
         if let Some(doc) = doc
             && let Some(data) = (self.map)(&doc)?
         {
