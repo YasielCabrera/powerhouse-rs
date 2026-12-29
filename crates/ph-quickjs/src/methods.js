@@ -11,11 +11,26 @@
   const { isArray } = Array;
   const { match, replace: replaces, split: splits } = Symbol;
   const Relay = Proxy;
-  const { spend, search, size, places } = globalThis;
-  for (const name of ["spend", "search", "size", "places"])
+  const Pattern = RegExp;
+  const Texts = Set;
+  const Twins = WeakMap;
+  const Wrong = TypeError;
+  const TooDeep = RangeError;
+  const { defineProperty, getOwnPropertyDescriptor, getPrototypeOf, hasOwn } =
+    Object;
+  const { ownKeys } = Reflect;
+  const { spend, search, size, places, proxied, kind, timed } = globalThis;
+  const { nextName, isDeep } = globalThis;
+  for (const name of "spend search size places proxied kind timed nextName isDeep".split(
+    " ",
+  ))
     delete globalThis[name];
   const texts = methods(String.prototype);
   const lists = methods(Array.prototype);
+  const sets = methods(Set.prototype);
+  const iterators = methods(Iterator.prototype);
+  const twinned = methods(WeakMap.prototype);
+  const { stringify } = JSON;
   const patterns = Object.getOwnPropertyDescriptors(RegExp.prototype);
   const replacePattern = patterns[replaces].value;
   const sourceOf = patterns.source.get;
@@ -322,11 +337,19 @@
     "copyWithin fill includes indexOf lastIndexOf reverse set sort".split(" "),
   );
 
+  /** A proxy without its object has an error only once the engine reads it. */
+  const isList = (value) => {
+    try {
+      return isArray(value);
+    } catch {
+      return false;
+    }
+  };
   // A list can have more places than fit into the memory, because an empty one
   // needs none, and the engine walks over all of them without asking for the
   // limit. With a relay, it calls a function for each place, and asks.
   const relay = (list, depth, note) =>
-    new Relay(isArray(list) ? [] : {}, {
+    new Relay(isList(list) ? [] : {}, {
       __proto__: null,
       has: (_, name) => name in list,
       get(_, name) {
@@ -377,15 +400,20 @@
     });
   }
   const spreads = Symbol.isConcatSpreadable;
+  const concats = (list) =>
+    isList(list) ? isHuge(list) : proxied(list) || spreads in list;
   define(Array.prototype, {
     concat(item) {
-      // A list can say that it is one element. The result has it then, and not
-      // its relay.
+      // A list can say that it is one element, and another object that it is a
+      // list. The result has an element itself, and not its relay.
       const whole = [];
       const spread = (list) => {
-        if (!isArray(list) || !isHuge(list)) return list;
+        if (!isObject(list) || !concats(list)) return list;
         const by = relay(list, 0, (name, value) => {
-          if (name === spreads && value !== undefined && !value)
+          if (
+            name === spreads &&
+            !(value === undefined ? isArray(list) : value)
+          )
             whole[whole.length] = { by, list };
         });
         return by;
@@ -426,6 +454,382 @@
         : apply(lists.flatMap, list, args);
     },
   });
+  // The engine takes the steps of its own iterators without asking. With a relay
+  // each one is a call. `keys` is a method that gives another iterator.
+  const called = (object, keys) =>
+    isObject(object)
+      ? new Relay(
+          {},
+          {
+            __proto__: null,
+            get(_, name) {
+              const value = object[name];
+              if (typeof value !== "function") return value;
+              return function () {
+                const result = apply(value, object, arguments);
+                return name === keys ? called(result) : result;
+              };
+            },
+          },
+        )
+      : object;
+  define(Iterator.prototype, {
+    // The engine never frees the objects that it drops from its own iterators,
+    // and cannot close then.
+    drop(count) {
+      return apply(iterators.drop, called(this), arguments);
+    },
+    includes(item) {
+      return apply(iterators.includes, called(this), arguments);
+    },
+    join(separator) {
+      return apply(iterators.join, called(this), arguments);
+    },
+  });
+  const SET = kind(new Texts());
+  const { prototype: setPrototype } = Set;
+  /** Whether the engine takes the steps of its own iterator for this one. */
+  const isPlainSet = (set) =>
+    isObject(set) &&
+    kind(set) === SET &&
+    getPrototypeOf(set) === setPrototype &&
+    !hasOwn(set, "keys") &&
+    getOwnPropertyDescriptor(setPrototype, "keys")?.value === sets.keys;
+  for (const name of "difference intersection isDisjointFrom isSupersetOf symmetricDifference union".split(
+    " ",
+  ))
+    define(Set.prototype, {
+      [name](other) {
+        const own = isPlainSet(other);
+        if (own) spend();
+        return apply(sets[name], this, [own ? other : called(other, "keys")]);
+      },
+    });
+
+  const Digits = BigInt;
+  const digits = new Relay(Digits, {
+    __proto__: null,
+    apply(own, self, args) {
+      const text = args[0];
+      if (typeof text === "string" && text.length > 4096) spend();
+      return apply(own, self, args);
+    },
+  });
+  Object.defineProperty(Digits.prototype, "constructor", { value: digits });
+  Object.defineProperty(globalThis, "BigInt", { value: digits });
+
+  // For JSON with a list of names, the engine compares each name with all others,
+  // and looks for each one in each object. So a long list has each name once
+  // here, and with many of them this code writes the lists and objects.
+  const NUMBER = kind(Object(0));
+  const TEXT = kind(Object(""));
+  /** The objects that JSON has as one value. */
+  const single = { __proto__: null, [NUMBER]: true, [TEXT]: true };
+  for (const value of [Object(true), Object(0n), JSON.rawJSON("0")])
+    single[kind(value)] = true;
+  const LONGEST = Number.MAX_SAFE_INTEGER;
+  const lengthOf = (list) => min(max(trunc(list.length) || 0, 0), LONGEST);
+  const namesOf = (list) => {
+    const names = [];
+    const known = new Texts();
+    const length = lengthOf(list);
+    for (let at = 0; at < length; at++) {
+      let name = list[at];
+      if (isObject(name)) {
+        const type = kind(name);
+        if (type !== NUMBER && type !== TEXT) continue;
+        name = `${name}`;
+      } else if (typeof name === "number") name = `${name}`;
+      else if (typeof name !== "string") continue;
+      if (name.length > 4096) spend();
+      if (apply(sets.has, known, [name])) continue;
+      apply(sets.add, known, [name]);
+      names[names.length] = name;
+    }
+    return names;
+  };
+  /** The most names that the engine gets. */
+  const NAMES = 128;
+  /** The engine writes this value as it is, without a look for `toJSON`. */
+  const written = (value) => apply(stringify, JSON, [0, () => value]);
+  /** The most lists and objects in each other. The stack of the engine has
+   * space for more on each system, but not for the same number. */
+  const LEVELS = 500;
+  const tooDeep = () => new TooDeep("Maximum call stack size exceeded");
+  const writeWith = (root, names, space) => {
+    // Only the root of a value has its `toJSON` before this function.
+    const lists = (key) => (key === "" ? [0] : 0);
+    const sample = apply(stringify, JSON, [0, lists, space]);
+    const gap = cut(sample, 2, max(sample.length - 3, 2));
+    const colon = gap === "" ? ":" : ": ";
+    const open = new Texts();
+    let result = "";
+    /** The list or object that is open, with the one around it in `up`. */
+    let level = null;
+    const read = (holder, key) => {
+      const value = holder[key];
+      if (!isObject(value) && typeof value !== "bigint") return value;
+      const { toJSON } = value;
+      return typeof toJSON === "function" ? apply(toJSON, value, [key]) : value;
+    };
+    const opens = (value) =>
+      isObject(value) && typeof value !== "function" && !single[kind(value)];
+    const enter = (value) => {
+      const depth = level === null ? 1 : level.depth + 1;
+      if (depth > LEVELS) throw tooDeep();
+      if (apply(sets.has, open, [value])) throw new Wrong("circular reference");
+      apply(sets.add, open, [value]);
+      const outer = level === null ? "" : level.inner;
+      const list = isArray(value);
+      const length = list ? lengthOf(value) : names.length;
+      const inner = outer + gap;
+      const up = level;
+      level = {
+        up,
+        depth,
+        value,
+        list,
+        length,
+        outer,
+        inner,
+        at: 0,
+        some: false,
+      };
+      result += list ? "[" : "{";
+    };
+    const first = read({ __proto__: null, "": root }, "");
+    if (!opens(first)) return written(first);
+    enter(first);
+    while (level !== null) {
+      const { value, list } = level;
+      // Most objects have few of the names.
+      const at = list ? level.at : nextName(value, names, level.at);
+      if (at >= level.length) {
+        apply(sets.delete, open, [value]);
+        if (level.some && gap !== "") result += `\n${level.outer}`;
+        result += list ? "]" : "}";
+        level = level.up;
+        continue;
+      }
+      level.at = at + 1;
+      const name = list ? `${at}` : names[at];
+      const item = read(value, name);
+      const more = opens(item);
+      const text = more ? "" : written(item);
+      if (text === undefined && !list) continue;
+      if (level.some) result += ",";
+      level.some = true;
+      if (gap !== "") result += `\n${level.inner}`;
+      if (!list) result += written(name) + colon;
+      if (more) enter(item);
+      else result += text === undefined ? "null" : text;
+    }
+    return result;
+  };
+  /** The engine reads the indent once, and after the names. */
+  const spaceOf = (space) => {
+    const type = kind(space);
+    if (type === NUMBER) return trunc(space);
+    return type === TEXT ? `${space}` : undefined;
+  };
+  /** Whether the indent has a bracket or a quote of its own. */
+  const marked = (space) => {
+    if (typeof space !== "string") return false;
+    for (let at = 0; at < 10 && at < space.length; at++)
+      if (apply(texts.includes, '[]{}"', [space[at]])) return true;
+    return false;
+  };
+  define(JSON, {
+    stringify(value, by, space) {
+      if (by !== undefined && isArray(by)) {
+        const length = size(by);
+        if (length < 0 || length > NAMES || isObject(space)) by = namesOf(by);
+      }
+      if (isObject(space)) space = spaceOf(space);
+      if (by !== undefined && isArray(by) && size(by) > NAMES)
+        return writeWith(value, by, space);
+      const text = apply(stringify, JSON, [value, by, space]);
+      // Each level has two units at least. One value alone has no level.
+      if (text === undefined || text.length <= 2 * LEVELS) return text;
+      if (typeof value === "string" && by === undefined) return text;
+      if (marked(space)) return text;
+      for (let at = 0; at < text.length; at += WINDOW)
+        if (isDeep(cut(text, at, at + WINDOW), at === 0, LEVELS))
+          throw tooDeep();
+      return text;
+    },
+  });
+
+  // The engine never frees another value than a number here, and cannot close
+  // then. It reads the number for each error.
+  let stackTraceLimit = Error.stackTraceLimit;
+  const limits = getOwnPropertyDescriptor(Error, "stackTraceLimit");
+  const setLimit = limits.set;
+  const limited = {
+    get stackTraceLimit() {
+      return this == null ? apply(limits.get, this, []) : stackTraceLimit;
+    },
+    set stackTraceLimit(value) {
+      const none = isObject(value) || typeof value === "symbol";
+      apply(setLimit, this, [none || typeof value === "bigint" ? 0 : +value]);
+      stackTraceLimit = value;
+    },
+  };
+  const { get, set } = getOwnPropertyDescriptor(limited, "stackTraceLimit");
+  defineProperty(Error, "stackTraceLimit", { __proto__: null, get, set });
+
+  // The engine asks after 10,000 steps of a regular expression, and a back
+  // reference compares a long text in one step. So for a long text, an expression
+  // with one has a twin with more steps, which are empty groups on both sides:
+  // the engine reads what is behind `(?<=` from the end.
+  const FAR = 16384;
+  const twins = new Twins();
+  const flagOf =
+    "hasIndices global ignoreCase multiline dotAll unicode unicodeSets sticky";
+  const flagsOf = (pattern) => {
+    let flags = "";
+    const names = apply(texts.split, flagOf, [" "]);
+    for (let at = 0; at < names.length; at++)
+      if (apply(patterns[names[at]].get, pattern, [])) flags += "dgimsuvy"[at];
+    return flags;
+  };
+  /** The source, and where its back references begin and end. */
+  const readPattern = (pattern) => {
+    const source = apply(sourceOf, pattern, []);
+    const flags = flagsOf(pattern);
+    const has = (flag) => apply(texts.indexOf, flags, [flag]) >= 0;
+    let slow = has("i");
+    const nested = has("v");
+    const found = [];
+    let groups = 0;
+    let named = false;
+    for (let at = 0, depth = 0; at < source.length; at++) {
+      const char = source[at];
+      const next = source[at + 1];
+      if (char === "\\") {
+        let end = at + 2;
+        if (depth === 0 && next >= "1" && next <= "9") {
+          while (source[end] >= "0" && source[end] <= "9") end++;
+          const group = +cut(source, at + 1, end);
+          found[found.length] = { at, end, group };
+        } else if (depth === 0 && next === "k") {
+          end = apply(texts.indexOf, source, [">", at]) + 1 || end;
+          found[found.length] = { at, end, group: 0 };
+        }
+        at++;
+      } else if (char === "[") depth = nested ? depth + 1 : 1;
+      else if (char === "]") depth = max(depth - 1, 0);
+      else if (char === "(" && depth === 0) {
+        const flag = next === "?" ? source[at + 2] : "";
+        const name =
+          flag === "<" && source[at + 3] !== "=" && source[at + 3] !== "!";
+        if (name) named = true;
+        if (name || flag === "") groups++;
+        // Such as `(?i:`, for a part of the expression.
+        if (flag === "i" || flag === "m" || flag === "s") slow = true;
+      }
+    }
+    // Without such a group, these are other characters.
+    const marks = [];
+    for (let at = 0; at < found.length; at++) {
+      const { group } = found[at];
+      if (group === 0 ? named : group <= groups)
+        marks[marks.length] = found[at];
+    }
+    const moves = has("g") || has("y");
+    return { source, flags, slow, marks, moves, steps: 0, twin: null };
+  };
+  const twinOf = (pattern, length, always) => {
+    let own = apply(twinned.get, twins, [pattern]);
+    if (own === undefined) {
+      own = readPattern(pattern);
+      apply(twinned.set, twins, [pattern, own]);
+    }
+    if (own.marks.length === 0 && !always) return null;
+    // Without the difference of `A` and `a`, a comparison is much faster.
+    const part = own.slow ? 32768 : 131072;
+    let steps = 1;
+    if (own.marks.length > 0) while (steps * part < length) steps *= 2;
+    if (own.steps !== steps) {
+      let source = "";
+      let end = 0;
+      // The search forgets the steps of a part that must not match.
+      const more = `(?!(?:){${steps}}[])`;
+      for (let n = 0; n < own.marks.length; n++) {
+        const { at, end: next } = own.marks[n];
+        const mark = cut(own.source, at, next);
+        source += `${cut(own.source, end, at)}(?:${more}${mark}${more})`;
+        end = next;
+      }
+      own.steps = steps;
+      try {
+        own.twin = new Pattern(source + cut(own.source, end), own.flags);
+        defineProperty(own.twin, "exec", { __proto__: null, value: exec });
+      } catch {
+        own.twin = null;
+      }
+    }
+    return own.twin === null ? null : own;
+  };
+  const PATTERN = kind(RUN);
+  const { value: exec } = patterns.exec;
+  // A host without a clock counts these steps already.
+  if (timed) {
+    define(RegExp.prototype, {
+      exec(text) {
+        if (typeof text === "string" && text.length <= FAR)
+          return apply(exec, this, arguments);
+        if (!isObject(this) || kind(this) !== PATTERN)
+          return apply(exec, this, arguments);
+        // A template copies the text, and a search for all matches comes back here
+        // for each one.
+        if (typeof text !== "string") text = `${text}`;
+        const own = text.length > FAR ? twinOf(this, text.length, false) : null;
+        if (own === null) return apply(exec, this, [text]);
+        const { twin } = own;
+        twin.lastIndex = this.lastIndex;
+        const result = apply(exec, twin, [text]);
+        if (own.moves) this.lastIndex = twin.lastIndex;
+        return result;
+      },
+      compile(pattern, flags) {
+        try {
+          return apply(patterns.compile.value, this, arguments);
+        } finally {
+          // The text of the new pattern can run code that uses the old one.
+          if (isObject(this)) apply(twinned.delete, twins, [this]);
+        }
+      },
+    });
+    // To delete all matches, the engine keeps none of them, but only for a pattern
+    // with its own `exec`. A twin has that one.
+    const { prototype } = RegExp;
+    const ours = prototype.exec;
+    const isPlain = (pattern) =>
+      kind(pattern) === PATTERN &&
+      getPrototypeOf(pattern) === prototype &&
+      ownKeys(pattern).length === 1 &&
+      pattern.exec === ours &&
+      pattern.constructor === Pattern;
+    const replacing = {
+      [replaces](text, by) {
+        if (by !== "" || !isObject(this))
+          return apply(replacePattern, this, [text, by]);
+        if (typeof text !== "string") text = `${text}`;
+        const own =
+          text.length > 4096 && isPlain(this)
+            ? twinOf(this, text.length, true)
+            : null;
+        if (own === null) return apply(replacePattern, this, [text, by]);
+        const { twin } = own;
+        twin.lastIndex = this.lastIndex;
+        const result = apply(replacePattern, twin, [text, by]);
+        if (own.moves) this.lastIndex = twin.lastIndex;
+        return result;
+      },
+    }[replaces];
+    defineProperty(prototype, replaces, { value: replacing });
+  }
   function define(prototype, methods) {
     for (const name of Object.keys(methods)) {
       const { length } = prototype[name];
