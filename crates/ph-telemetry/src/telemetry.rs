@@ -1,5 +1,5 @@
 //! The exporters of a program, with threads of their own.
-use crate::{Options, Record, provider::Providers};
+use crate::{Options, Record, provider::Providers, record::Callers};
 use anyhow::Result;
 use opentelemetry::{metrics::MeterProvider, trace::TracerProvider};
 use opentelemetry_sdk::trace::SdkTracer;
@@ -30,10 +30,12 @@ impl Telemetry {
     pub async fn open(options: Options) -> Result<Self> {
         let interval = Duration::from_millis(options.interval_ms);
         let metrics = options.metrics;
+        let callers = Callers::new(&options);
         let providers =
             Arc::new(tokio::task::spawn_blocking(move || Providers::new(&options)).await??);
         let tracer = providers.traces.tracer("powerhouse.reactor");
-        let record = Arc::new(Record::new(|name| providers.metrics.meter(name), tracer));
+        let meter = |name| providers.metrics.meter(name);
+        let record = Arc::new(Record::new(meter, tracer, callers));
         Ok(Self {
             providers,
             record,

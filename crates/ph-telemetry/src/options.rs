@@ -20,6 +20,10 @@ pub struct Options {
     pub timeout_ms: u64,
     /// The part of the traces to send, from 0 to 1.
     pub sample_ratio: f64,
+    /// Whether the caller of a request decides if its trace is sent, with the
+    /// flag of its `traceparent`. Set it only if every request comes through a
+    /// proxy of yours that sets this header. Without it, `sampleRatio` decides.
+    pub trust_callers: bool,
     /// Describe this server in all exported data, such as `tenant.id`.
     pub attributes: BTreeMap<String, String>,
 }
@@ -34,6 +38,7 @@ impl Default for Options {
             interval_ms: 5000,
             timeout_ms: 3000,
             sample_ratio: 1.,
+            trust_callers: false,
             attributes: Default::default(),
         }
     }

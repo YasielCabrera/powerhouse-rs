@@ -1,6 +1,9 @@
 //! The metrics and traces of one Reactor and its server. An exporter gives the
 //! instruments and the tracer.
-use crate::metrics::{Metrics, Workflows, consumer, ms, pool, truth};
+use crate::{
+    Options,
+    metrics::{Metrics, Workflows, consumer, ms, pool, truth},
+};
 use anyhow::Result;
 use opentelemetry::{
     Context, KeyValue,
@@ -28,11 +31,39 @@ struct Life {
     started: Instant,
     written: Option<Instant>,
 }
+/// Which requests of a caller with a trace are recorded.
+pub(crate) struct Callers {
+    ratio: f64,
+    trusted: bool,
+}
+impl Callers {
+    pub(crate) fn new(options: &Options) -> Self {
+        Self {
+            ratio: options.sample_ratio,
+            trusted: options.trust_callers,
+        }
+    }
+    /// `wanted` is the flag of the caller. The caller also chose the ID of the
+    /// trace, so a random number decides and not the ID.
+    pub(crate) fn samples(&self, wanted: bool) -> bool {
+        if self.trusted {
+            return wanted;
+        }
+        let mut bytes = [0; 8];
+        getrandom::getrandom(&mut bytes).is_ok() && takes(u64::from_be_bytes(bytes), self.ratio)
+    }
+}
+/// Whether a random number is in this part of all numbers.
+pub(crate) fn takes(number: u64, ratio: f64) -> bool {
+    ratio >= 1. || (number >> 1) < (ratio * (1u64 << 63) as f64) as u64
+}
+
 /// Turns the observations of a Reactor into metrics and spans.
 pub struct Record<T> {
     pub(crate) metrics: Metrics,
     workflows: Workflows,
     pub(crate) tracer: T,
+    pub(crate) callers: Callers,
     jobs: Mutex<HashMap<String, Life>>,
 }
 impl<T> std::fmt::Debug for Record<T> {
@@ -42,11 +73,12 @@ impl<T> std::fmt::Debug for Record<T> {
 }
 impl<T: Traces> Record<T> {
     /// `meter` gives the instruments of a library with this name.
-    pub(crate) fn new(meter: impl Fn(&'static str) -> Meter, tracer: T) -> Self {
+    pub(crate) fn new(meter: impl Fn(&'static str) -> Meter, tracer: T, callers: Callers) -> Self {
         Self {
             metrics: Metrics::new(&meter("@powerhousedao/reactor")),
             workflows: Workflows::new(&meter("reactor-workflow")),
             tracer,
+            callers,
             jobs: Default::default(),
         }
     }
