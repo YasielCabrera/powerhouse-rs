@@ -115,6 +115,31 @@ async fn an_edit_costs_a_poll_a_look_at_one_document() -> Result<()> {
     Ok(())
 }
 
+/// A poll sends the operations that it just found. It keeps only a few of them
+/// in memory for that.
+#[tokio::test]
+async fn a_poll_reads_a_new_edit_once() -> Result<()> {
+    let store = watched();
+    let (host, server) = node(store.clone())?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let file = add(&host, &drive, "File").await?;
+    let (client, sync) = node(Arc::new(MemoryStore::default()))?;
+    let remote = Remote::drive("laptop", &drive.document_id);
+    let peer = server.peer(Subject::default());
+    sync.sync(&remote, &peer, TIME).await?;
+    for (edits, again) in [(1, 0), (32, 0), (33, 33)] {
+        let goals = (1..=edits).map(|n| goal(&format!("{n} of {edits}")));
+        let edit = host.execute(&file, goals.collect()).await?;
+        edit.written().await?;
+        store.take_fetched();
+        sync.sync(&remote, &peer, TIME).await?;
+        assert_eq!(store.take_fetched(), again, "{edits} edits");
+        let copy = client.read().require(&file).await?;
+        assert_eq!(copy.state[GLOBAL]["goal"], format!("{edits} of {edits}"));
+    }
+    Ok(())
+}
+
 /// The first process of a server, or one of several, saw other events.
 #[tokio::test]
 async fn a_new_process_finds_what_happened_before_it() -> Result<()> {

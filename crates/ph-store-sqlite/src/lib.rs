@@ -79,6 +79,8 @@ impl SqliteStore {
         let pool = loop {
             match SqlitePoolOptions::new()
                 .max_connections(connections())
+                // A connection to a file does not break while it waits.
+                .test_before_acquire(false)
                 .connect_with(options.clone())
                 .await
             {
