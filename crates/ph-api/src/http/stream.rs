@@ -2,6 +2,7 @@
 //! execution stream and Axum's SSE framing for data and EOF. Axum has a timer
 //! for keepalives only on native hosts.
 use super::{
+    room::Full,
     socket::{ByHost, Connection, Protocol, Saved},
     *,
 };
@@ -409,7 +410,7 @@ async fn stream(
     };
     let Arrived {
         mut request,
-        ticket: place,
+        ticket: mut place,
         ..
     } = arrived;
     if !api.has_route(route) {
@@ -424,6 +425,18 @@ async fn stream(
         header: identity.clone(),
         by_host: server.by_host,
     };
+    let caller = connection.client.caller(Some(&identity));
+    // The text of a GET request is in its address, and nobody counted it.
+    if place.is_none()
+        && let Some(room) = connection.host().room()
+    {
+        let text = serde_json::to_vec(&request).unwrap_or_default();
+        let found = room.enter(&caller, &text).await.map_err(Full::answer);
+        match found.and_then(|found| with_query(room, &caller, found, &request.query)) {
+            Ok(ticket) => place = Some(ticket),
+            Err(refusal) => return refusal,
+        }
+    }
     let lasts = subscribes(&mut request);
     let left = server.by_host && lasts;
     // The operation runs after the answer began, and needs its place until it
@@ -431,11 +444,11 @@ async fn stream(
     // have a limit of their own. A small host counts them itself.
     let keeps = lasts && connection.host().room().is_some();
     let place = place.filter(|_| !lasts || keeps);
-    if keeps && let Some(place) = &place {
-        let caller = connection.client.caller(Some(&identity));
-        if let Err(full) = place.keep(&caller) {
-            return full.answer();
-        }
+    if keeps
+        && let Some(place) = &place
+        && let Err(full) = place.keep(&caller)
+    {
+        return full.answer();
     }
     let mut response = match left.then(|| serde_json::to_string(&request)) {
         Some(Ok(text)) => {
