@@ -158,8 +158,11 @@ async fn a_second_small_message_follows_at_once() -> Result<()> {
     server.stop().await
 }
 
-/// A query and a subscription that wait until the test opens the gate.
-struct Slow(Arc<Semaphore>);
+/// A query and a subscription that wait until the test opens their gate.
+struct Slow {
+    query: Arc<Semaphore>,
+    feed: Arc<Semaphore>,
+}
 #[async_trait]
 impl Subgraph for Slow {
     fn name(&self) -> &str {
@@ -169,20 +172,27 @@ impl Subgraph for Slow {
         "type Query{slow:Int!} type Subscription{slowFeed:Int!}"
     }
     async fn resolve(&self, _: &RequestContext, _: FieldRequest) -> Result<Value> {
-        self.0.acquire().await?.forget();
+        self.query.acquire().await?.forget();
         Ok(json!(1))
     }
     async fn subscribe(&self, _: RequestContext, _: FieldRequest) -> Result<Events> {
-        self.0.acquire().await?.forget();
+        self.feed.acquire().await?.forget();
         Ok(Box::pin(futures::stream::pending()))
     }
 }
 async fn slow(limits: ph_api::Limits) -> Result<(ph_api::Server, Arc<Semaphore>)> {
     let gate = Arc::new(Semaphore::new(0));
+    let slow = Slow {
+        query: gate.clone(),
+        feed: gate.clone(),
+    };
+    Ok((serve_slow(limits, slow).await?, gate))
+}
+async fn serve_slow(limits: ph_api::Limits, slow: Slow) -> Result<ph_api::Server> {
     let mut host = Host::open(common::memory(ph_examples::registry()?)?);
     host.limits = Arc::new(limits);
-    let api = ApiBuilder::new(host).graph(Slow(gate.clone()))?.build()?;
-    Ok((serve(api, "127.0.0.1:0".parse()?).await?, gate))
+    let api = ApiBuilder::new(host).graph(slow)?.build()?;
+    serve(api, "127.0.0.1:0".parse()?).await
 }
 /// The next text message, or the end.
 async fn hear(socket: &mut Socket) -> Result<String> {
@@ -405,7 +415,12 @@ async fn a_message_of_the_largest_size_arrives() -> Result<()> {
 /// The other operations go on while a message waits for its place.
 #[tokio::test]
 async fn a_message_waits_for_the_place_of_another_one() -> Result<()> {
-    let (server, gate) = slow(with_room(1024 * 1024)).await?;
+    let (query, feed) = (Arc::new(Semaphore::new(0)), Arc::new(Semaphore::new(0)));
+    let slow = Slow {
+        query: query.clone(),
+        feed: feed.clone(),
+    };
+    let server = serve_slow(with_room(1024 * 1024), slow).await?;
     let transport = &["graphql-transport-ws"];
     let (mut first, _) = open(server.address, transport).await?;
     say(&mut first, &[INIT, &large("a", "{slow}", 400 * 1024), PING]).await?;
@@ -415,10 +430,11 @@ async fn a_message_waits_for_the_place_of_another_one() -> Result<()> {
     let waits = large("w", "{__typename}", 400 * 1024);
     say(&mut second, &[INIT, FEED, PING, &waits]).await?;
     ensure!(hear(&mut second).await?.contains("connection_ack"));
-    // The first one ends, or the feed begins. Both waited for the gate.
-    gate.add_permits(2);
-    ensure!(hear(&mut first).await?.contains(r#""slow":1"#));
+    // The feed begins while the first one still has the place.
+    feed.add_permits(1);
     assert_eq!(hear(&mut second).await?, PONG);
+    query.add_permits(1);
+    ensure!(hear(&mut first).await?.contains(r#""slow":1"#));
     ensure!(hear(&mut second).await?.contains(r#""id":"w""#));
     server.stop().await
 }
