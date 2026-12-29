@@ -205,6 +205,7 @@ impl Config {
             settings.max_rewind = limit;
         }
         self.limits.apply(&mut settings);
+        settings.settings = self.place;
         // A state in memory says nothing about the commits of other servers.
         settings.state_cache = match self.instances {
             Instances::One => (self.state_cache_mb as usize).saturating_mul(1024 * 1024),

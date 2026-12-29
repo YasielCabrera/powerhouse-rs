@@ -130,7 +130,7 @@ impl Reactor {
             *index = (*index).max(c.operation_index);
             ensure!(
                 required.len() <= self.config().max_actions,
-                crate::exceeded(
+                self.exceeded(
                     "invalid consistency token: it names too many documents",
                     "maxActions",
                     self.config().max_actions
@@ -157,7 +157,10 @@ impl Reactor {
     }
     pub(crate) fn late(&self, what: impl std::fmt::Display) -> String {
         let seconds = self.config().read_timeout.as_secs_f64();
-        format!("{what}. The limit node.limits.readSeconds is {seconds}")
+        format!(
+            "{what}. The limit {}limits.readSeconds is {seconds}",
+            self.config().settings
+        )
     }
     pub async fn wait_for(&self, token: &ConsistencyToken) -> Result<()> {
         let start = Instant::now();

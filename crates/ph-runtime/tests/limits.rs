@@ -104,6 +104,20 @@ async fn job_limits_follow_the_settings_and_errors_name_them() -> Result<()> {
     node.close().await
 }
 
+/// The file of `ph-rs --config` has these settings at its top.
+#[tokio::test]
+async fn a_message_names_the_setting_as_its_file_does() -> Result<()> {
+    let mut config = config(json!({"limits": {"maxActions": 10}}), None)?;
+    config.place = "";
+    let node = Runtime::open(config.clone()).await?;
+    let goals = vec![Action::new("SET_GOAL", json!({"goal": "short"})); 11];
+    let written = write(&node, ph_examples::SPRINT, goals).await;
+    refused(written, &["The limit limits.maxActions is 10"])?;
+    node.close().await?;
+    config.limits.max_actions = Some(1);
+    refused(config.validate(), &["limits.maxActions is 1,"])
+}
+
 #[test]
 fn a_value_out_of_range_stops_the_start() -> Result<()> {
     for (settings, message) in [

@@ -108,7 +108,7 @@ fn run(args: Options) -> Result<()> {
     let service_profile = no_services();
     let explicit_profile = args.config.is_some() || service_profile.is_some();
     let config = if let Some(path) = args.config {
-        let mut config: Config = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let mut config: Config = Config::from_file(&std::fs::read(&path)?)?;
         config.resolve_paths(path.parent().unwrap_or(std::path::Path::new(".")));
         config
     } else {
