@@ -13,8 +13,9 @@ mod search;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use heap::Heap;
-use rquickjs::{CatchResultExt, Context, Ctx, FromJs, Function, Runtime};
+use rquickjs::{CatchResultExt, Context, Ctx, FromJs, Function, Persistent, Runtime, qjs};
 use sha2::Digest;
+use std::ffi::{c_int, c_void};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -29,6 +30,15 @@ const STEP: u64 = 10_000;
 const ALLOCATION: u64 = 20;
 /// After so much work of allocations, a call with a time asks for it.
 const LOOK: u64 = 65_536;
+/// More bytes than the engine asks for to make an error. It takes small blocks
+/// from pages of 4 KB, and can need a new page for each part of the error.
+const ERROR: u64 = 32 * 1024;
+/// The most bytes for such errors in one call. Code that goes on after a stop
+/// can keep what it gets.
+const ERRORS: u64 = 1024 * 1024;
+/// So many stops use up the steps of the engine, for each one that does not. That
+/// takes about as long as some hundred steps that drop an error.
+const ROW: u64 = 64;
 
 /// How long one call may run.
 #[derive(Clone, Copy, Debug)]
@@ -53,7 +63,7 @@ pub struct Limits {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     OutOfMemory,
-    /// The budget is used up.
+    /// The budget is used up. A next call has no `Error.prepareStackTrace`.
     Interrupted,
     /// JavaScript threw this, or the bundle is not one of a model.
     Broken(String),
@@ -76,6 +86,12 @@ struct Watch {
     /// Whether a function had to stop. JavaScript can catch this and go on, so
     /// the answer means nothing.
     stopped: Arc<AtomicBool>,
+    /// Whether the engine had to end the call.
+    ending: Arc<AtomicBool>,
+    /// The bytes that the engine still gets for the error of this stop.
+    grant: Arc<AtomicU64>,
+    /// The bytes that are left for all stops of the call.
+    grants: Arc<AtomicU64>,
 }
 impl Watch {
     fn new(budget: Budget) -> Self {
@@ -86,6 +102,9 @@ impl Watch {
             end: Arc::default(),
             work: Arc::default(),
             stopped: Arc::default(),
+            ending: Arc::default(),
+            grant: Arc::default(),
+            grants: Arc::default(),
         }
     }
     fn now(&self) -> u64 {
@@ -103,6 +122,9 @@ impl Watch {
         });
         self.end.store(end, Ordering::Relaxed);
         self.stopped.store(false, Ordering::Relaxed);
+        self.ending.store(false, Ordering::Relaxed);
+        self.grant.store(0, Ordering::Relaxed);
+        self.grants.store(ERRORS, Ordering::Relaxed);
         #[cfg(target_arch = "wasm32")]
         blocks::allow(match self.budget {
             Budget::Work(work) => work.saturating_mul(blocks::IN_A_STEP),
@@ -127,11 +149,18 @@ impl Watch {
     /// Whether the code may allocate this block. A loop over long texts uses up
     /// its budget long before the engine asks again.
     fn allocates(&self, size: usize) -> bool {
-        // Somebody has to fill the bytes too.
-        let work = ALLOCATION + size as u64 / 8;
+        // Somebody has to fill the bytes too. The engine takes pages of 4 KB for its
+        // small blocks, and gives one back when it is empty. So a loop can take a
+        // page for each object or for none, which is luck and about as fast.
+        let work = ALLOCATION + (size as u64).saturating_sub(4096) / 8;
         let before = self.work.fetch_add(work, Ordering::Relaxed);
         if self.counts() {
             return !self.is_over();
+        }
+        // The rest of the call only has to end, and code that catches the error
+        // would go on until the engine asks.
+        if self.stopped.load(Ordering::Relaxed) {
+            return false;
         }
         // The clock costs as much as a small allocation.
         before / LOOK == (before + work) / LOOK || !self.stops()
@@ -142,15 +171,143 @@ impl Watch {
     /// The engine asks this again and again while code runs.
     fn step(&self) -> bool {
         self.work.fetch_add(STEP, Ordering::Relaxed);
-        self.is_over()
+        let over = self.is_over();
+        if over {
+            self.ending.store(true, Ordering::Relaxed);
+            let grant = ERROR.min(self.grants.load(Ordering::Relaxed));
+            self.grant.store(grant, Ordering::Relaxed);
+        }
+        over
+    }
+    /// Whether this block is for the error of a stop. The engine asks for that
+    /// one first, before other code runs. Code that goes on can use what is left,
+    /// so there is an end for all stops together. Without memory for the error,
+    /// the engine throws `null`, which JavaScript can catch. The call ends then
+    /// too, see `Engine::end`, but only after more of its code.
+    fn grants(&self, size: usize) -> bool {
+        let size = size as u64;
+        let grant = self.grant.load(Ordering::Relaxed);
+        if size > grant {
+            return false;
+        }
+        self.grant.store(grant - size, Ordering::Relaxed);
+        self.grants.fetch_sub(size, Ordering::Relaxed);
+        true
+    }
+}
+
+/// What answers the engine when it asks whether it has to stop.
+struct Engine {
+    watch: Watch,
+    context: *mut qjs::JSContext,
+    /// See `Engine::end`.
+    last: qjs::JSValue,
+    /// Keeps `last`.
+    _last: Persistent<Function<'static>>,
+    /// Whether `last` runs. The engine can ask in it too.
+    ending: AtomicBool,
+    /// How many rows are over, and the stops in this one.
+    rows: AtomicU64,
+    stops: AtomicU64,
+}
+// SAFETY: a session is the only owner of its engine, and moves with all of it.
+// One thread at a time uses a session.
+unsafe impl Send for Engine {}
+unsafe impl Sync for Engine {}
+impl Engine {
+    /// The engine asks this from now on, until the session goes.
+    fn watch(ctx: &Ctx, watch: Watch) -> rquickjs::Result<Arc<Self>> {
+        let last = "(() => {
+            const { set } = Object.getOwnPropertyDescriptor(Error, 'prepareStackTrace');
+            const error = Object.defineProperty({ __proto__: null }, 'prepare', { set });
+            return (turns) => {
+                error.prepare = undefined;
+                do {} while (--turns);
+            };
+        })()";
+        let last: Function = ctx.eval(last)?;
+        let engine = Arc::new(Self {
+            watch,
+            context: ctx.as_raw().as_ptr(),
+            last: last.as_raw(),
+            _last: Persistent::save(ctx, last),
+            ending: AtomicBool::default(),
+            rows: AtomicU64::default(),
+            stops: AtomicU64::default(),
+        });
+        // SAFETY: the session keeps the value at this place until it takes the
+        // question back.
+        unsafe {
+            let runtime = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+            let state = Arc::as_ptr(&engine).cast_mut().cast();
+            qjs::JS_SetInterruptHandler(runtime, Some(Self::asked), state);
+        }
+        Ok(engine)
+    }
+    unsafe extern "C" fn asked(_: *mut qjs::JSContext, state: *mut c_void) -> c_int {
+        // SAFETY: `watch` gave this pointer, and nobody has a `&mut` of it.
+        let engine = unsafe { &*state.cast::<Self>() };
+        // A regular expression asks without a new count, so `end` gets here too.
+        if engine.ending.load(Ordering::Relaxed) || !engine.watch.step() {
+            return 0;
+        }
+        engine.ending.store(true, Ordering::Relaxed);
+        engine.end();
+        engine.ending.store(false, Ordering::Relaxed);
+        1
+    }
+    /// JavaScript cannot catch the error of a stop, but some parts of the engine
+    /// drop it and go on, such as `using`, the `return` of an iterator and
+    /// `Error.prepareStackTrace`. So from the first stop on:
+    ///
+    /// - No other function starts, because each one has a full stack.
+    /// - The engine asks again at the next step, and not after [`STEP`] of them.
+    ///   Each loop has a step where it goes back, so it cannot go back.
+    ///
+    /// What runs already can only go on to the end of its own code then. But to use
+    /// up the steps takes time, and a function of the engine can drop an error for
+    /// each item of a long list. So after a row of [`ROW`] stops, one does not do
+    /// it. Each row and its pause are twice as long as the ones before, so one row
+    /// is longer than all code that is left.
+    fn end(&self) {
+        let rows = self.rows.load(Ordering::Relaxed);
+        let stops = self.stops.fetch_add(1, Ordering::Relaxed);
+        let pause = 1 << rows.min(32);
+        let row = ROW * pause;
+        if stops + 1 == row + pause {
+            self.rows.store(rows + 1, Ordering::Relaxed);
+            self.stops.store(0, Ordering::Relaxed);
+        }
+        // The call of `last` and the one of `set` are a step too, and one is left.
+        let turns = if stops < row { STEP - 3 } else { 1 };
+        // SAFETY: the engine asks from a call in this context, the only one of the
+        // session, so both live. The function needs a stack for itself. It sets a
+        // count and frees the old `prepareStackTrace` with all that only this one
+        // holds. A free runs no JavaScript, and `build_backtrace` has a reference of
+        // its own.
+        unsafe {
+            let runtime = qjs::JS_GetRuntime(self.context);
+            qjs::JS_SetMaxStackSize(runtime, 0);
+            let mut turns = qjs::JS_MKVAL(qjs::JS_TAG_INT, turns as i32);
+            qjs::JS_Call(self.context, self.last, qjs::JS_UNDEFINED, 1, &mut turns);
+            qjs::JS_SetMaxStackSize(runtime, 1);
+        }
+    }
+    /// A next call begins with a short row.
+    fn begin(&self) {
+        self.rows.store(0, Ordering::Relaxed);
+        self.stops.store(0, Ordering::Relaxed);
+        self.watch.begin();
     }
 }
 
 /// One bundle that is loaded.
 pub struct Session {
+    /// This goes before the context does.
+    engine: Arc<Engine>,
     context: Context,
-    watch: Watch,
     exhausted: Arc<AtomicBool>,
+    stack_bytes: usize,
 }
 
 impl Session {
@@ -167,19 +324,20 @@ impl Session {
         let heap = Heap::new(limits.heap_bytes, exhausted.clone(), watch.clone());
         let runtime = Runtime::new_with_alloc(heap).map_err(broken)?;
         runtime.set_max_stack_size(limits.stack_bytes);
-        let interrupt = watch.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || interrupt.step())));
         let context = Context::full(&runtime).map_err(broken)?;
-        let watched = watch.clone();
+        let engine = context
+            .with(|ctx| Engine::watch(&ctx, watch.clone()))
+            .map_err(broken)?;
         let session = Self {
+            engine,
             context,
-            watch,
             exhausted,
+            stack_bytes: limits.stack_bytes,
         };
         let descriptions = session.run(|ctx| {
             primitives(&ctx, random).catch(&ctx).map_err(broken)?;
             evaluate::<()>(&ctx, include_str!("prelude.js"))?;
-            search::define(&ctx, &watched, limits.heap_bytes)
+            search::define(&ctx, &watch, limits.heap_bytes)
                 .catch(&ctx)
                 .map_err(broken)?;
             evaluate::<()>(&ctx, include_str!("methods.js"))?;
@@ -201,19 +359,32 @@ impl Session {
     }
 
     fn run<T>(&self, work: impl FnOnce(Ctx) -> Result<T>) -> Result<T> {
-        self.watch.begin();
+        let watch = &self.engine.watch;
+        self.engine.begin();
         self.exhausted.store(false, Ordering::Relaxed);
+        let runtime = self.context.runtime();
+        runtime.set_max_stack_size(self.stack_bytes);
         let answer = self.context.with(work);
-        self.watch.end();
+        watch.end();
         // JavaScript can catch this one and go on, so the answer means nothing.
         if self.exhausted.load(Ordering::Relaxed) {
             return Err(Failure::OutOfMemory);
         }
-        let unsure = answer.is_err() || self.watch.counts();
-        if self.watch.stopped.load(Ordering::Relaxed) || unsure && self.watch.is_over() {
+        // Some functions of the engine drop the error that ended the call.
+        if watch.ending.load(Ordering::Relaxed) {
+            return Err(Failure::Interrupted);
+        }
+        let unsure = answer.is_err() || watch.counts();
+        if watch.stopped.load(Ordering::Relaxed) || unsure && watch.is_over() {
             return Err(Failure::Interrupted);
         }
         answer
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.context.runtime().set_interrupt_handler(None);
     }
 }
 
@@ -291,4 +462,53 @@ fn uuid(mut bytes: [u8; 16]) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn system_random(bytes: &mut [u8]) -> bool {
     getrandom::fill(bytes).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The questions of the engine in a call with this code, the rows of
+    /// `Engine::end` that are over, and the stops in the last one.
+    fn asks(body: &str) -> [u64; 3] {
+        let bundle =
+            format!("globalThis.PowerhouseCodeFirst = {{descriptions: '[]', call() {{ {body} }}}}");
+        let limits = Limits {
+            budget: Budget::Work(10_000_000),
+            heap_bytes: 64 << 20,
+            stack_bytes: 512 << 10,
+        };
+        let (session, _) = Session::start(&bundle, limits, system_random).unwrap();
+        let count = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        let before = count(&session.engine.watch.work);
+        let _ = session.call("{}", 0.0);
+        let asks = (count(&session.engine.watch.work) - before) / STEP;
+        [
+            asks,
+            count(&session.engine.rows),
+            count(&session.engine.stops),
+        ]
+    }
+
+    /// `STEP` has to be the number in the engine. With another one, a stop leaves
+    /// more than one step, or the call counts wrong.
+    #[test]
+    fn the_engine_asks_at_each_step_after_a_stop() {
+        let turns = |count| format!("let turns = {count}; do {{}} while (--turns);");
+        assert_eq!(asks(&turns(5_000_000)), [500, 0, 0]);
+        // The engine drops the error of each of these functions.
+        let stops = |count| {
+            let [_, rows, stops] = asks(&format!(
+                "const stack = new DisposableStack();
+                for (let i = 0; i < {count}; i++) stack.defer(() => {{ for (;;); }});
+                stack.dispose();"
+            ));
+            [rows, stops]
+        };
+        // The last stop ends the call.
+        assert_eq!(stops(60), [0, 61]);
+        // A pause is one count of the engine, however many errors it drops.
+        assert_eq!([stops(64), stops(10_000)], [[1, 0]; 2]);
+        assert_eq!(stops(10_065), [1, 5]);
+    }
 }

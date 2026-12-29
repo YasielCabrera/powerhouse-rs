@@ -1,7 +1,8 @@
 //! What `methods.js` needs to stay within the limit of a call.
 use crate::Watch;
 use memchr::memmem;
-use rquickjs::{Ctx, Error, Exception, Function, Result, String, Value, qjs};
+use rquickjs::{Array, Atom, Ctx, Error, Exception, Function, Object, Result, String, Value, qjs};
+use std::cell::Cell;
 
 /// A text with each of its units of UTF-16 in UTF-8 by itself. No unit begins
 /// inside of another one, so a match of bytes is a match of units, also with
@@ -80,6 +81,91 @@ fn size(list: Value) -> f64 {
     length as f64
 }
 
+/// Whether the object or one of its prototypes is a proxy. A look for a property
+/// can run code of the package then.
+fn proxied(value: Value) -> bool {
+    let mut next = value.into_object();
+    while let Some(object) = next {
+        if object.is_proxy() {
+            return true;
+        }
+        next = object.get_prototype();
+    }
+    false
+}
+
+/// The number of the class that the engine gave to an object. JavaScript cannot
+/// change it.
+fn kind(value: Value) -> u32 {
+    // SAFETY: this only reads the value.
+    unsafe { qjs::JS_GetClassID(value.as_raw()) }
+}
+
+/// The next place, from `at` on, of a name that the object has. A proxy can run
+/// code of the package to tell this, so it has each name here.
+fn next_name<'js>(
+    watch: &Watch,
+    object: Object<'js>,
+    names: Array<'js>,
+    at: usize,
+) -> Result<usize> {
+    spend(object.ctx(), watch)?;
+    if proxied(object.clone().into_value()) {
+        return Ok(at);
+    }
+    for at in at..names.len() {
+        if object.contains_key(Atom::from_value(names.ctx().clone(), &names.get(at)?)?)? {
+            return Ok(at);
+        }
+    }
+    Ok(names.len())
+}
+fn next_names(watch: Watch) -> impl for<'js> Fn(Object<'js>, Array<'js>, usize) -> Result<usize> {
+    move |object, names, at| next_name(&watch, object, names, at)
+}
+
+/// Where a text of JSON is after one of its parts.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    depth: u32,
+    quoted: bool,
+    escaped: bool,
+}
+impl Place {
+    /// Whether the part has more lists and objects in each other than this.
+    fn passes(&mut self, part: &[u8], levels: u32) -> bool {
+        for byte in part {
+            if self.escaped {
+                self.escaped = false;
+            } else if self.quoted {
+                self.escaped = *byte == b'\\';
+                self.quoted = *byte != b'"';
+            } else {
+                match byte {
+                    b'"' => self.quoted = true,
+                    b'[' | b'{' => self.depth += 1,
+                    b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                    _ => {}
+                }
+                if self.depth > levels {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+fn depths(watch: Watch) -> impl for<'js> Fn(String<'js>, bool, u32) -> Result<bool> {
+    let place = Cell::new(Place::default());
+    move |part, first, levels| {
+        spend(part.ctx(), &watch)?;
+        let mut now = if first { Place::default() } else { place.get() };
+        let passes = now.passes(Units::new(&part)?.bytes(), levels);
+        place.set(now);
+        Ok(passes)
+    }
+}
+
 /// `heap` is the most memory of the engine, in bytes.
 pub fn define(ctx: &Ctx, watch: &Watch, heap: usize) -> Result<()> {
     let globals = ctx.globals();
@@ -87,8 +173,15 @@ pub fn define(ctx: &Ctx, watch: &Watch, heap: usize) -> Result<()> {
     let spends = move |ctx: Ctx| spend(&ctx, &spends);
     globals.set("spend", Function::new(ctx.clone(), spends)?)?;
     globals.set("size", Function::new(ctx.clone(), size)?)?;
+    globals.set("proxied", Function::new(ctx.clone(), proxied)?)?;
+    globals.set("kind", Function::new(ctx.clone(), kind)?)?;
+    globals.set("timed", !watch.counts())?;
     // No list has more places with a value.
     globals.set("places", (heap / size_of::<qjs::JSValue>()) as f64)?;
+    let names = next_names(watch.clone());
+    globals.set("nextName", Function::new(ctx.clone(), names)?)?;
+    let depths = depths(watch.clone());
+    globals.set("isDeep", Function::new(ctx.clone(), depths)?)?;
     let searches = searches(watch.clone());
     globals.set("search", Function::new(ctx.clone(), searches)?)
 }
