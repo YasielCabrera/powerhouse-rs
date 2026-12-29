@@ -69,6 +69,27 @@ const refusal = (status, code, message, headers) =>
  * document can get a slug. An object without it says so: `isMoved`. */
 const known = new Map();
 const KNOWN = 10_000;
+/** The names that no object has, with the end of this knowledge. A client that
+ * repeats a wrong name asks nobody again meanwhile. */
+const missing = new Map();
+const MISSING = 3000;
+/** The names that somebody may have made since a question about them began. */
+let made = 0;
+
+/** Each question goes to all objects and starts those that sleep, before one of
+ * them checks who asks. So an isolate has so many open questions at most. */
+const OPEN = 100;
+/** The open questions, with the time when each one stops to count. The platform
+ * can end a request without a word if its client leaves. */
+const open = new Map();
+const PATIENCE = 30_000;
+
+/** `ph_wire::validate_name`: whether this can be an ID or a slug. */
+const CONTROL = /\p{Cc}/u;
+const valid = (name) =>
+  name.trim() !== "" &&
+  !CONTROL.test(name) &&
+  new TextEncoder().encode(name).length <= 512;
 
 const DRIVE = /(?:^|\/)d\/([^/]+)\/?$/;
 const FILE =
@@ -133,18 +154,36 @@ const moving = () =>
     { "retry-after": "1" },
   );
 
-/** The number of the object that says yes, or an answer, or nothing. */
-async function find(objects, ids, name, question, has) {
-  if (known.has(name)) return known.get(name);
-  const answers = await Promise.allSettled(
-    ids.map(async (id) => has(JSON.parse(await objects.get(id).ask(question)))),
+/** Too many names wait for an answer of the objects. */
+const BUSY = "busy";
+const busy = () =>
+  refusal(
+    503,
+    "SERVER_BUSY",
+    "The server looks for the drives of many other requests at the moment. Send the request again.",
+    { "retry-after": "1" },
   );
-  const found = answers.findIndex(({ value }) => value === true);
-  if (found >= 0) {
-    if (known.size >= KNOWN) known.clear();
-    known.set(name, found);
-    return found;
+
+/** The number of the object that says yes, or `BUSY`, or an answer, or nothing. */
+async function ask(objects, ids, question, has) {
+  const now = Date.now();
+  for (const [key, end] of open) {
+    if (end > now) break;
+    open.delete(key);
   }
+  if (open.size >= OPEN) return BUSY;
+  const key = Symbol();
+  open.set(key, now + PATIENCE);
+  let answers;
+  try {
+    const asked = async (id) =>
+      has(JSON.parse(await objects.get(id).ask(question)));
+    answers = await Promise.allSettled(ids.map(asked));
+  } finally {
+    open.delete(key);
+  }
+  const found = answers.findIndex(({ value }) => value === true);
+  if (found >= 0) return found;
   if (answers.some(({ value }) => value === MOVING)) return moving();
   const silent = answers.find(({ reason }) => reason);
   if (!silent) return;
@@ -156,14 +195,29 @@ async function find(objects, ids, name, question, has) {
     { "retry-after": "1" },
   );
 }
-/** The object with this drive or document. */
-function holder(objects, ids, name) {
-  const of = { documents: [name], jobs: [], channels: [] };
-  const question = JSON.stringify({ kind: "holds", of });
-  const has = ({ documents, moving }) =>
-    documents.length > 0 || (moving?.length > 0 && MOVING);
-  return find(objects, ids, name, question, has);
+/** The same for a name, with what this isolate knows. */
+async function find(objects, ids, name, question, has) {
+  if (known.has(name)) return known.get(name);
+  if (missing.get(name) > Date.now()) return;
+  const before = made;
+  const found = await ask(objects, ids, question, has);
+  if (found === BUSY) return busy();
+  if (typeof found === "number") {
+    if (known.size >= KNOWN) known.clear();
+    known.set(name, found);
+  } else if (found === undefined && made === before) {
+    if (missing.size >= KNOWN) missing.clear();
+    missing.set(name, Date.now() + MISSING);
+  }
+  return found;
 }
+/** The question for the object with this drive or document. */
+const holds = (name) => {
+  const of = { documents: [name], jobs: [], channels: [] };
+  return JSON.stringify({ kind: "holds", of });
+};
+const holding = ({ documents, moving }) =>
+  documents.length > 0 || (moving?.length > 0 && MOVING);
 
 /**
  * The object for this request: its number and the `name` that it has to know.
@@ -172,10 +226,13 @@ function holder(objects, ids, name) {
  */
 export async function route(request, url, headers, objects, ids) {
   const home = { to: HOME };
-  const holding = async (name) => {
-    const found = await holder(objects, ids, name);
+  const holder = async (name) => {
+    // No object can have it, and the first one says so.
+    if (!valid(name)) return home;
+    const found = await find(objects, ids, name, holds(name), holding);
     if (found instanceof Response) return found;
-    return { to: found ?? bucket(name, ids.length), name };
+    if (found !== undefined) return { to: found, name };
+    return { to: bucket(name, ids.length), absent: true };
   };
 
   const { pathname, searchParams } = url;
@@ -188,13 +245,13 @@ export async function route(request, url, headers, objects, ids) {
   const named = headers.get("drive-id") || searchParams.get("drive-id");
   if (named) {
     if (!headers.get("drive-id")) headers.set("drive-id", named);
-    return holding(named);
+    return holder(named);
   }
   const drive = DRIVE.exec(pathname)?.[1];
-  if (drive) return holding(decoded(drive));
+  if (drive) return holder(decoded(drive));
   if (FILE.test(pathname)) {
     const document = searchParams.get("documentId");
-    return document ? holding(document) : home;
+    return document ? holder(document) : home;
   }
   const upload = UPLOAD.exec(pathname);
   if (upload?.[1]) {
@@ -206,7 +263,7 @@ export async function route(request, url, headers, objects, ids) {
   }
   if (upload && request.method === "POST") {
     const document = await ordered(request);
-    if (document) return holding(String(document));
+    if (document) return holder(String(document));
     return refusal(
       400,
       "DRIVE_NEEDED",
@@ -220,9 +277,20 @@ export async function route(request, url, headers, objects, ids) {
  * has it now. The body of the request is gone, so the client sends it again. */
 export async function isMoved({ to, name }, status, objects, ids) {
   if (name === undefined || (status !== 421 && status !== 404)) return;
+  const now = await ask(objects, ids, holds(name), holding);
+  // The answer of the object is good enough then.
+  if (now === BUSY || now === to) return;
   known.delete(name);
-  const now = await holder(objects, ids, name);
-  if (now === undefined || now === to) return;
+  if (now === undefined) return;
   if (now instanceof Response) return now;
+  known.set(name, now);
   return moving();
+}
+
+/** A request without a drive, or with one that nobody had, can have made a
+ * drive or given a slug. This isolate then finds it at once. */
+export function isMade({ name }, method, status) {
+  if (name !== undefined || method !== "POST" || status >= 300) return;
+  made++;
+  missing.clear();
 }
