@@ -31,7 +31,7 @@ use ph_model::{DomainError, ModelError};
 use ph_policy::PolicyError;
 use ph_reactor::{Failure, ModelUnavailable, Observation};
 use ph_signing::SignatureError;
-use ph_store::StoreError;
+use ph_store::{Store, StoreError};
 use ph_wire::{Fault, Weight};
 use serde_json::{Value, json};
 use std::{
@@ -846,7 +846,16 @@ pub const STORE_UNAVAILABLE: &str = "STORE_UNAVAILABLE";
 /// the new documents.
 pub const WRITE_UNCONFIRMED: &str = "WRITE_UNCONFIRMED";
 /// Why a write is refused while the server has no lease on its store.
-pub const NOT_WRITABLE: &str = "The server cannot check permissions or write now, because it lost the connection to its store. Try again later.";
+const NOT_WRITABLE: &str = "The server cannot check permissions or write now, because it lost the connection to its store. Try again later.";
+/// Why it is refused while the database has no room.
+const FULL: &str = "The server cannot check permissions or write now, because the disk of its store is full. Try again later.";
+/// The text for a client while `store` takes no writes.
+pub fn not_writable(store: &dyn Store) -> &'static str {
+    match store.outage().is_some_and(|error| error.is_full()) {
+        true => FULL,
+        false => NOT_WRITABLE,
+    }
+}
 
 /// The store of the server moved to another one. HTTP answers have the status
 /// 421, and `movedTo` has the address.
@@ -1165,6 +1174,7 @@ impl Place<'_> {
 /// text of the database is for the log, not for a client.
 pub fn store_unavailable(error: &anyhow::Error) -> Option<&'static str> {
     error.chain().find_map(|cause| match cause.downcast_ref()? {
+        error if error.is_full() => Some(FULL),
         StoreError::LeaseLost(_) => Some(NOT_WRITABLE),
         StoreError::Backend(_) | StoreError::Unwritten(_) => {
             Some("The server lost the connection to its store. Try again later.")
@@ -1546,7 +1556,13 @@ fn field(
                         let own = result.err();
                         let own = own.filter(|error| unconfirmed(error).is_some());
                         Err(own.unwrap_or_else(|| {
-                            StoreError::LeaseLost("before the answer".into()).into()
+                            let store = session.host.reactor.store();
+                            let known = store.outage();
+                            known
+                                .unwrap_or_else(|| {
+                                    StoreError::LeaseLost("before the answer".into())
+                                })
+                                .into()
                         }))
                     };
                     let result = result.map_err(|error| session.with_accepted(error));

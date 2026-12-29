@@ -195,6 +195,8 @@ pub(crate) struct GuardedStore {
     term: State<Option<Arc<Term>>>,
     /// A commit found that the lease is not valid.
     refused: Notify,
+    /// Why the last renewal failed. None after one that succeeded.
+    failed: Mutex<Option<String>>,
     /// A commit failed, and it can still have reached the store.
     uncertain: AtomicBool,
     /// The bytes of memory for the records of one term.
@@ -208,6 +210,25 @@ pub(crate) struct GuardedStore {
 impl GuardedStore {
     fn moves(&self, to: Option<Arc<str>>) {
         *self.moved.lock().unwrap_or_else(PoisonError::into_inner) = to;
+    }
+    /// Remember why a renewal failed, or that it succeeded.
+    fn renewed(&self, failed: Option<String>) {
+        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = failed;
+    }
+    /// No answer says less than an error before it.
+    fn unanswered(&self) {
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        failed.get_or_insert_with(|| "no answer".into());
+    }
+    /// The error of a commit without a lease, with the reason if it is known.
+    fn lost(&self) -> StoreError {
+        let failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*failed {
+            Some(reason) => {
+                StoreError::LeaseLost(format!("{NAME}. It could not be renewed: {reason}"))
+            }
+            None => lost(),
+        }
     }
     pub fn term(&self) -> Option<Arc<Term>> {
         let term = self.term.read().unwrap_or_else(PoisonError::into_inner);
@@ -366,13 +387,20 @@ impl Keeper {
                     self.fence = next.fence;
                     *lease = next.lease;
                     term.extend(end);
+                    self.store.renewed(None);
                     return Renewal::Kept { retried: !first };
                 }
                 Ok(Ok(None)) => return Renewal::Taken,
                 // The others count this instance as dead, so it needs a new name.
                 Ok(Err(StoreError::LeaseLost(_))) if many => return Renewal::Ended,
-                Ok(Err(error)) => tracing::debug!("the writer lease was not renewed: {error}"),
-                Err(_) => tracing::debug!("the renewal of the writer lease got no answer"),
+                Ok(Err(error)) => {
+                    tracing::debug!("the writer lease was not renewed: {error}");
+                    self.store.renewed(Some(error.to_string()));
+                }
+                Err(_) => {
+                    tracing::debug!("the renewal of the writer lease got no answer");
+                    self.store.unanswered();
+                }
             }
             if !std::mem::take(&mut first) {
                 sleep(RETRY).await;
@@ -397,6 +425,7 @@ impl Keeper {
                 Ok(Ok(Some(next))) => {
                     self.fence = next.fence;
                     let term = Term::new(next.lease, end, self.store.records);
+                    self.store.renewed(None);
                     // The database refuses what the earlier term still sends.
                     if let Some(before) = self.store.replace(Some(term)) {
                         before.over.cancel();
@@ -417,6 +446,7 @@ impl Keeper {
                 Ok(Err(error)) => error.to_string(),
                 Err(_) => "no answer".into(),
             };
+            self.store.renewed(Some(reason.clone()));
             if !self.store.backend.healthy().await {
                 tracing::error!("{} must be opened again: {reason}", self.name);
                 return Writer::Broken;
@@ -497,8 +527,9 @@ impl Keeper {
                     if freezes {
                         tracing::debug!("this server slept longer than its lease of {name}");
                     } else {
+                        let reason = self.store.lost();
                         tracing::error!(
-                            "the {lease} lease of {name} ended without a renewal. This process refuses writes until it has a lease again"
+                            "the {lease} lease of {name} ended without a renewal ({reason}). This process refuses writes until it has a lease again"
                         );
                     }
                     // Commits that still wait for an answer end now.
@@ -643,6 +674,7 @@ impl Owner {
             terms: AtomicU64::new(0),
             term: State::new(None),
             refused: Notify::new(),
+            failed: Mutex::new(None),
             uncertain: AtomicBool::new(false),
             records,
             lock: Mutex::new(door.lock),
@@ -706,9 +738,9 @@ impl Owner {
             // A commit without an answer can hold the lock until the end.
             Some(term) => match timeout_at(term.until(), term.lease.write()).await {
                 Ok(lease) => self.store.release(&lease).await,
-                Err(_) => Err(lost()),
+                Err(_) => Err(self.store.lost()),
             },
-            None => Err(lost()),
+            None => Err(self.store.lost()),
         };
         released.and(self.store.backend.close().await)
     }
@@ -753,6 +785,9 @@ pub(crate) async fn released() {
 impl Store for GuardedStore {
     fn writable(&self) -> bool {
         self.term().is_some_and(|term| term.valid())
+    }
+    fn outage(&self) -> Option<StoreError> {
+        (!self.writable()).then(|| self.lost())
     }
     fn moved_to(&self) -> Option<Arc<str>> {
         let moved = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
@@ -899,7 +934,8 @@ impl Store for GuardedStore {
         ))
     }
     async fn commit(&self, mut batch: Commit) -> Result<Receipt> {
-        let term = self.term().filter(|t| t.valid()).ok_or_else(lost)?;
+        let term = self.term().filter(|term| term.valid());
+        let term = term.ok_or_else(|| self.lost())?;
         let moves = batch.moves()?;
         let sent = AtomicBool::new(false);
         let write = async {
@@ -935,7 +971,7 @@ impl Store for GuardedStore {
                 true => StoreError::Backend(
                     "the lease ended before the store answered a commit".into(),
                 ),
-                false => lost(),
+                false => self.lost(),
             }),
         };
         match (&result, moves) {

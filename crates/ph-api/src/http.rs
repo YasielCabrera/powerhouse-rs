@@ -260,7 +260,10 @@ async fn readiness(api: Api) -> Response {
     }
     let store = api.host.reactor.store();
     if !store.writable() {
-        return refuse("the server lost its store and waits for it");
+        return refuse(match store.outage().is_some_and(|error| error.is_full()) {
+            true => "the server cannot write, because the disk of its store is full",
+            false => "the server lost its store and waits for it",
+        });
     }
     let head = ph_rt::time::timeout(STORE_ANSWER, store.head()).await;
     if !matches!(head, Ok(Ok(_))) {

@@ -55,6 +55,9 @@ async fn postgres_contract() -> Result<()> {
         .await?;
     assert_eq!(a.reclaim(2000).await?, ph_store::Reclaim::Busy);
     blocker.rollback().await?;
+    let full = "DO $$ BEGIN RAISE 'no space left' USING ERRCODE = '53100'; END $$";
+    let full = sqlx::raw_sql(full).execute(a.pool()).await.unwrap_err();
+    assert!(StoreError::from(full).is_full());
     // Explicitly check a connection out first, since compaction never queues.
     drop(a.pool().acquire().await?);
     tokio::task::yield_now().await;

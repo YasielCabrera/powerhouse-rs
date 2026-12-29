@@ -1101,7 +1101,8 @@ impl Installation {
             async move {
                 let refuse = || {
                     let status = StatusCode::SERVICE_UNAVAILABLE;
-                    api::failure(status, api::STORE_UNAVAILABLE, api::NOT_WRITABLE)
+                    let reason = api::not_writable(store.as_ref());
+                    api::failure(status, api::STORE_UNAVAILABLE, reason)
                 };
                 if unavailable && req.uri().path() != "/health" {
                     return (StatusCode::SERVICE_UNAVAILABLE, "starting").into_response();
