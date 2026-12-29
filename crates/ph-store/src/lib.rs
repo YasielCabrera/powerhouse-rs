@@ -25,7 +25,7 @@ mod validation;
 
 use async_trait::async_trait;
 pub use layout::Layout;
-pub use lease::{Lease, acquire as acquire_lease, stored as stored_lease};
+pub use lease::{Lease, acquire as acquire_lease, lease_left, stored as stored_lease};
 pub use memory::MemoryStore;
 pub use moved::{Moved, Moves};
 use serde::{Deserialize, Serialize};
@@ -356,7 +356,9 @@ impl Commit {
     }
     /// Give a lease back as a part of this batch.
     pub fn release(&mut self, lease: &Lease) -> &mut Self {
-        self.fence(lease).delete(lease::NAMESPACE, &lease.name)
+        self.fence(lease)
+            .delete(lease::NAMESPACE, &lease.name)
+            .forget(lease::LENGTHS, &lease.name)
     }
     /// Give a lease back, or remove one that has ended, together with its
     /// fence. It fails if somebody changed the lease since. This is only right
@@ -742,6 +744,11 @@ pub trait Store: Send + Sync {
     /// The stored lease, also after it has expired. None after a release.
     async fn lease(&self, name: &str) -> Result<Option<Lease>> {
         lease::read(self, name).await
+    }
+    /// The time until somebody else can have this lease of [`Self::acquire_lease`],
+    /// if its owner does not renew it.
+    async fn lease_left(&self, lease: &Lease) -> Result<std::time::Duration> {
+        lease::left(self, lease).await
     }
     /// The stored leases with this beginning of their names, also those that
     /// have expired. A lease and its revision come from one read.

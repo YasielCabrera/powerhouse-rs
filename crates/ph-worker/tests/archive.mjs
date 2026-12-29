@@ -134,6 +134,7 @@ function closed(all, end) {
 /** What each server writes for itself. */
 const OWN = [
   "$ph/lease",
+  "$ph/lease-length",
   "attachments.compared",
   "attachments.names",
   "attachments.names.position",

@@ -595,11 +595,11 @@ impl Owner {
             let Some(held) = backend.lease(NAME).await? else {
                 continue;
             };
-            let left = held.expires_at_ms.saturating_sub(backend.now_ms().await?);
-            if left == 0 {
+            let left = backend.lease_left(&held).await?;
+            if left.is_zero() {
                 continue;
             }
-            let left = left.div_ceil(1000);
+            let left = left.as_millis().div_ceil(1000);
             let waited = start.elapsed();
             if waited >= wait.time {
                 let after = match waited.as_secs() {

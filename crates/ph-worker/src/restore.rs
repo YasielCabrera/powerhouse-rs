@@ -31,6 +31,7 @@ use wasm_bindgen::prelude::*;
 /// What a start writes into an empty store. A store with anything else keeps it.
 const START: &[&str] = &[
     "$ph/lease",
+    "$ph/lease-length",
     "attachments.compared",
     // What the code of the deployment said about itself, soon after a start.
     "extensions.descriptions",

@@ -73,6 +73,8 @@ const QUIET: Duration = Duration::from_secs(10);
 const KEPT: Duration = ABSENT.saturating_mul(2);
 /// A start warns if its clock differs more than this from the database.
 const CLOCKS: Duration = Duration::from_secs(1);
+/// How far the clock of the database can be from an earlier one.
+const APART: Duration = Duration::from_secs(5);
 /// How often a lease is written again when another instance was faster.
 const TRIES: usize = 64;
 
@@ -83,17 +85,28 @@ async fn hold(store: &dyn Store, batch: &mut Commit, now: u64, end: u64) -> ph_s
     match writer {
         Some(writer) if writer.expires_at_ms > now => {
             if writer.owner != *OWNER {
-                return Err(StoreError::Conflict(format!("active lease {NAME}")));
+                if !store.lease_left(&writer).await?.is_zero() {
+                    return Err(StoreError::Conflict(format!("active lease {NAME}")));
+                }
+                // The clock was wrong. The caller reads it again.
+                store.release_lease(&writer).await?;
+                return Err(StoreError::LeaseLost(NAME.into()));
             }
-            batch.renew(&writer, end.max(writer.expires_at_ms));
+            // A clock that was wrong can have written any other end.
+            let last = now + LEASE.saturating_add(APART).as_millis() as u64;
+            batch
+                .renew(&writer, end.max(writer.expires_at_ms.min(last)))
+                .lease_length(&writer, LEASE.as_millis() as u64);
         }
         _ => {
-            batch.acquire(&Lease {
+            let writer = Lease {
                 name: NAME.into(),
                 owner: OWNER.clone(),
                 fence: revision + 1,
                 expires_at_ms: end,
-            });
+            };
+            let length = LEASE.as_millis() as u64;
+            batch.acquire(&writer).lease_length(&writer, length);
         }
     }
     Ok(revision + 1)
@@ -145,7 +158,10 @@ pub(crate) async fn join(
         };
         let mut batch = Commit::default();
         batch.acquire(&lease);
-        let fence = hold(store, &mut batch, now, lease.expires_at_ms).await?;
+        let fence = match hold(store, &mut batch, now, now + ttl).await {
+            Err(error) if raced(&error) => continue,
+            held => held?,
+        };
         match store.commit(batch).await {
             Err(error) if raced(&error) => {}
             // The batch reached a busy database after the end of this lease,
@@ -168,7 +184,10 @@ pub(crate) async fn renew(store: &dyn Store, lease: &Lease, ttl: u64) -> ph_stor
         let found = found.ok_or_else(|| StoreError::LeaseLost(lease.name.clone()))?;
         let mut batch = Commit::default();
         batch.renew(&found, now + ttl);
-        let fence = hold(store, &mut batch, now, now + ttl).await?;
+        let fence = match hold(store, &mut batch, now, now + ttl).await {
+            Err(error) if raced(&error) => continue,
+            held => held?,
+        };
         match store.commit(batch).await {
             Err(error) if raced(&error) => {}
             result => {
@@ -198,7 +217,7 @@ pub(crate) async fn leave(store: &dyn Store, lease: &Lease) -> ph_store::Result<
     }
     store.commit(batch).await?;
     let others = store.leases(INSTANCES).await?;
-    if others.iter().all(|other| other.expires_at_ms <= now)
+    if others.iter().all(|other| left(other, now).is_zero())
         && let Some(writer) = writer.filter(|writer| writer.owner == *OWNER)
     {
         // It fails if another instance joined since the first line.
@@ -207,6 +226,11 @@ pub(crate) async fn leave(store: &dyn Store, lease: &Lease) -> ph_store::Result<
     Ok(())
 }
 
+/// The time until the lease of an instance ends, also after the clock of the
+/// database was wrong.
+fn left(lease: &Lease, now: u64) -> Duration {
+    ph_store::lease_left(lease, LEASE.as_millis() as u64, now)
+}
 /// Whether an instance with this name does background work.
 fn works(name: &str) -> bool {
     let name = name.strip_prefix(INSTANCES);
@@ -222,7 +246,10 @@ pub(crate) async fn has_worker(store: &dyn Store) -> ph_store::Result<bool> {
     let now = store.now_ms().await?;
     let leases = store.leases(INSTANCES).await?;
     let absent = ABSENT.as_millis() as u64;
-    let alive = |lease: &Lease| works(&lease.name) && lease.expires_at_ms + absent > now;
+    let alive = |lease: &Lease| {
+        let ended = lease.expires_at_ms <= now && lease.expires_at_ms + absent > now;
+        works(&lease.name) && (ended || !left(lease, now).is_zero())
+    };
     if leases.iter().any(alive) {
         return Ok(true);
     }
@@ -249,7 +276,7 @@ pub(crate) async fn free(store: &GuardedStore, name: &str) -> ph_store::Result<(
     }
     let mut batch = Commit::default();
     match backend.lease(instance).await? {
-        Some(alive) if alive.expires_at_ms > now => return Ok(()),
+        Some(alive) if !left(&alive, now).is_zero() => return Ok(()),
         Some(ended) => {
             batch.unchanged(&ended);
         }
@@ -376,10 +403,12 @@ impl Fleet {
         let backend = &self.store.backend;
         let rows = backend.lookup(DUTIES, duties).await?;
         let instances = backend.leases(INSTANCES).await?;
+        let now = backend.now_ms().await?;
         let ends = rows.iter().filter_map(|row| {
             let owner = |lease: &&Lease| row.value["instance"] == lease.name;
             let owner = instances.iter().find(owner)?;
-            (!works(&owner.name)).then_some(owner.expires_at_ms)
+            let end = now + left(owner, now).as_millis() as u64;
+            (!works(&owner.name)).then_some(end.min(owner.expires_at_ms))
         });
         Ok(ends.min())
     }
@@ -452,7 +481,7 @@ impl Fleet {
                     let owner = instances.iter().find(|lease| row["instance"] == lease.name);
                     if let Some(owner) = owner.filter(|owner| owner.name != term.name) {
                         // Only a dead instance has so little time left.
-                        let left = Duration::from_millis(owner.expires_at_ms.saturating_sub(now));
+                        let left = left(owner, now);
                         if !left.is_zero() {
                             next = next.min(left + MARGIN);
                             continue;
@@ -736,6 +765,31 @@ mod tests {
         let ttl = LEASE.as_millis() as u64;
         let held = join(&store, "a server", ttl, Role::All).await?;
         assert_eq!(store.0.lease(&held.lease.name).await?, Some(held.lease));
+        Ok(())
+    }
+    /// A server for itself crashed while the clock was a day ahead.
+    #[tokio::test]
+    async fn an_instance_starts_after_a_lease_with_a_wrong_clock() -> Result<()> {
+        let store = MemoryStore::default();
+        let writer = Lease {
+            name: NAME.into(),
+            owner: "a crashed server".into(),
+            fence: 1,
+            expires_at_ms: store.now_ms().await? + 86_400_000,
+        };
+        let mut batch = Commit::default();
+        batch.acquire(&writer).lease_length(&writer, 100);
+        store.commit(batch).await?;
+        let ttl = LEASE.as_millis() as u64;
+        let join = || join(&store, "a server", ttl, Role::All);
+        assert!(matches!(join().await, Err(StoreError::Conflict(_))));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let held = join().await?;
+        assert_eq!(
+            store.lease(NAME).await?.map(|now| now.fence),
+            Some(held.fence)
+        );
+        assert!(has_worker(&store).await?);
         Ok(())
     }
 }
