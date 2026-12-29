@@ -96,6 +96,11 @@
     actionCount: Int!
     operationCount: Int!
     retryCount: Int!
+    """
+    The model that this server lacks for the job. The other jobs of its
+    documents wait until a server with the model ran it.
+    """
+    missingModel: String
   }
 
   type InspectionQueueState {

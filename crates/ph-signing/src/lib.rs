@@ -168,6 +168,15 @@ impl Identity {
         let previous = last.split(", ").nth(3).unwrap_or_default().to_owned();
         self.sign_for(doc, branch, action, &previous)
     }
+    /// The second in which this identity signed the action, in milliseconds.
+    /// Nothing if somebody else signed it, too.
+    pub fn signed_at(&self, action: &Action) -> Option<i64> {
+        let (did, _, last) = signed(action).ok()?;
+        let signer = &action.context.as_ref()?["signer"];
+        let alone = signer["signatures"].as_array()?.len() == 1;
+        let seconds: i64 = last.split(", ").next()?.parse().ok()?;
+        (alone && did == self.did()).then(|| seconds.checked_mul(1000))?
+    }
 }
 
 /// Verify the last signature against the document and the signed action.

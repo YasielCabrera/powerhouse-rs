@@ -2,13 +2,17 @@
 //! signed history stay readable. Everything that needs the reducer waits for
 //! the model, and no other document waits with them.
 use crate::{
-    HEAD, HELD, INPUT, MAX_TRIES, QUEUE, Reactor, admission::Input, execution::Head, jobs::Queue,
-    over_limit, recovery::AT_START,
+    HEAD, HELD, INPUT, MAX_TRIES, QUEUE, Reactor,
+    admission::Input,
+    execution::Head,
+    jobs::{Queue, is_own_time},
+    over_limit,
+    recovery::AT_START,
 };
 use anyhow::Result;
 use ph_history::ModelUnavailable;
 use ph_store::Commit;
-use ph_wire::{Action, DocumentKey};
+use ph_wire::{Action, DocumentKey, millis_iso, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -127,6 +131,14 @@ impl Reactor {
 
     /// Whether these actions on a document wait for a model that is missing.
     pub async fn needs_model(&self, key: &DocumentKey, actions: &[&Action]) -> Result<bool> {
+        Ok(self.missing_model(key, actions).await?.is_some())
+    }
+    /// The model that this host lacks for these actions on a document.
+    async fn missing_model(
+        &self,
+        key: &DocumentKey,
+        actions: &[&Action],
+    ) -> Result<Option<ModelUnavailable>> {
         let head = self.head(key).await?.1;
         // A document that is not created yet takes its model from the creation
         // that waits with the other actions.
@@ -137,18 +149,31 @@ impl Reactor {
                 created.and_then(|a| a.input["model"].as_str())
             }
         };
-        let Some(kind) = kind else { return Ok(false) };
+        let Some(kind) = kind else { return Ok(None) };
         let current = match &head {
             Some(head) => self.check_head(head),
             None => self.check_model(kind, 0),
         };
         // An accepted upgrade needs its target version as well.
-        let mut targets = actions
+        let targets = actions
             .iter()
             .filter(|a| a.kind == "UPGRADE_DOCUMENT")
             .filter_map(|a| u32::try_from(a.input["toVersion"].as_u64()?).ok());
-        Ok(current.is_err() || targets.any(|v| self.check_model(kind, v).is_err()))
+        let mut checks = std::iter::once(current).chain(targets.map(|v| self.check_model(kind, v)));
+        Ok(checks.find_map(Result::err))
     }
+    /// The same for a job, with all documents that it writes to.
+    pub(crate) async fn missing_for(&self, input: &Input) -> Result<Option<ModelUnavailable>> {
+        for key in input.queues() {
+            let own = input.actions.iter().filter(|_| key == input.key);
+            let own: Vec<_> = own.collect();
+            if let Some(missing) = self.missing_model(&key, &own).await? {
+                return Ok(Some(missing));
+            }
+        }
+        Ok(None)
+    }
+
     /// The documents that wait for a missing model, and the jobs that cannot
     /// run: they write to such a document, or depend on a job that does.
     async fn unrunnable(
@@ -163,7 +188,7 @@ impl Reactor {
         {
             let own = inputs.values().filter(|i| i.key == key);
             let actions: Vec<_> = own.flat_map(|i| &i.actions).collect();
-            if self.needs_model(&key, &actions).await? {
+            if self.missing_model(&key, &actions).await?.is_some() {
                 missing.insert(key);
             }
         }
@@ -208,7 +233,8 @@ impl Reactor {
             self.store().scan(QUEUE, "", None, AT_START),
             self.store().scan(HELD, "", None, AT_START)
         )?;
-        if queues.len().max(held.len()) < AT_START as usize {
+        let nothing = self.shares() && held.is_empty();
+        if nothing || queues.len().max(held.len()) < AT_START as usize {
             return self.hold_unrunnable().await;
         }
         *self.0.unheld.lock().await = true;
@@ -235,15 +261,26 @@ impl Reactor {
     /// input and its place, so nothing is lost, and a queue that it shared with
     /// another document moves on. Call this only during startup, before
     /// `recover`.
+    ///
+    /// With a shared store this holds nothing new, because another process can
+    /// have the model. What was held before still comes back. The other
+    /// processes took edits meanwhile, so it goes behind them.
     pub async fn hold_unrunnable(&self) -> Result<usize> {
+        let shares = self.shares();
         for _ in 0..MAX_TRIES {
+            if shares && self.store().scan(HELD, "", None, 1).await?.is_empty() {
+                self.set_held(Held::default());
+                return Ok(0);
+            }
             let mut queues = BTreeMap::new();
             for entry in self.entries(QUEUE).await? {
                 let queue: Queue = serde_json::from_value(entry.value)?;
                 queues.insert(entry.key, (entry.revision, queue));
             }
             let mut parked = BTreeMap::<String, u64>::new();
+            let mut revisions = BTreeMap::new();
             for entry in self.entries(HELD).await? {
+                revisions.insert(entry.key.clone(), entry.revision);
                 parked.insert(entry.key, serde_json::from_value(entry.value)?);
             }
             if queues.is_empty() && parked.is_empty() {
@@ -252,17 +289,22 @@ impl Reactor {
             }
             let waiting = queues.values().flat_map(|(_, queue)| &queue.jobs);
             let ids: BTreeSet<_> = waiting.chain(parked.keys()).cloned().collect();
-            let inputs = self.inputs(ids.into_iter()).await?;
-            let (documents, held) = self.unrunnable(&inputs).await?;
+            let mut inputs = self.inputs(ids.into_iter()).await?;
+            let (mut documents, mut held) = self.unrunnable(&inputs).await?;
+            if shares {
+                held.retain(|id| parked.contains_key(id));
+                // The other processes accept writes to them.
+                documents.clear();
+            }
             // Held writes were accepted before the ones that still wait.
             let mut first: Vec<_> = parked.keys().collect();
             first.sort_by_key(|id| parked[*id]);
-            let mut lines = vec![first];
-            lines.extend(
-                queues
-                    .values()
-                    .map(|(_, queue)| queue.jobs.iter().collect()),
-            );
+            let mut lines: Vec<Vec<_>> = queues
+                .values()
+                .map(|(_, queue)| queue.jobs.iter().collect())
+                .collect();
+            let place = if shares { lines.len() } else { 0 };
+            lines.insert(place, first);
             let order: Vec<String> = accepted_order(&lines, &inputs)
                 .into_iter()
                 .cloned()
@@ -272,11 +314,12 @@ impl Reactor {
             let mut changed = BTreeSet::new();
             for (place, id) in order.iter().enumerate() {
                 let place = place as u64;
-                if held.contains(id) && parked.get(id) != Some(&place) {
+                if !shares && held.contains(id) && parked.get(id) != Some(&place) {
                     batch.put(HELD, id, json!(place));
                 }
                 if parked.contains_key(id) && !held.contains(id) {
-                    batch.delete(HELD, id);
+                    let revision = revisions.get(id).copied().unwrap_or_default();
+                    batch.guard(HELD, id, revision).delete(HELD, id);
                     for key in inputs.get(id).into_iter().flat_map(Input::queues) {
                         let name = key.storage_key();
                         if !queues.contains_key(&name) {
@@ -289,6 +332,13 @@ impl Reactor {
                         changed.insert(name);
                     }
                 }
+            }
+            if shares {
+                let back = order.iter().filter(|id| parked.contains_key(*id));
+                let back = back.filter(|id| !held.contains(*id));
+                let back = back.filter_map(|id| Some((id, inputs.remove(id)?)));
+                self.move_behind(back.unzip(), &mut queues, &mut batch)
+                    .await?;
             }
             let places: HashMap<_, _> = order.iter().enumerate().map(|(i, id)| (id, i)).collect();
             for (name, (revision, queue)) in &mut queues {
@@ -319,6 +369,40 @@ impl Reactor {
             return Ok(writes);
         }
         Err(over_limit())
+    }
+    /// Give these jobs times behind everything that is stored or waits, as if
+    /// they came now. A time that a client chose stays, and so does everything
+    /// from a peer. A peer has it already, also if this server signed it once.
+    async fn move_behind(
+        &self,
+        (ids, mut inputs): (Vec<&String>, Vec<Input>),
+        queues: &mut BTreeMap<String, (u64, Queue)>,
+        batch: &mut Commit,
+    ) -> Result<()> {
+        let sent_here = inputs
+            .iter_mut()
+            .filter(|input| input.source_peer.is_none());
+        for action in sent_here.flat_map(|input| &mut input.actions) {
+            let time = parse_millis(&action.timestamp_utc_ms)?;
+            // A client that writes its times in another way chose this one. The
+            // signature covers the text.
+            let made_here = action.timestamp_utc_ms == millis_iso(time)?;
+            let signed = self.identity().signed_at(action).filter(|_| made_here);
+            if signed.is_some_and(|signed| is_own_time(signed, time)) {
+                action.set_own_time(time)?;
+            }
+        }
+        let followed = self.follow_queues(&mut inputs, queues).await?;
+        batch.guards.extend(followed.heads);
+        for (name, time) in followed.newest {
+            if let Some((_, queue)) = queues.get_mut(&name) {
+                queue.newest = queue.newest.max(Some(time));
+            }
+        }
+        for (id, input) in ids.into_iter().zip(inputs) {
+            batch.put(INPUT, id, json!(input));
+        }
+        Ok(())
     }
     fn set_held(&self, held: Held) {
         *self.0.held.write().unwrap_or_else(|e| e.into_inner()) = held;

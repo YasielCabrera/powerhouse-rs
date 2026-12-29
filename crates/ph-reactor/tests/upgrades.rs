@@ -19,8 +19,8 @@ struct Preferences {
 struct Rename {
     title: String,
 }
-const KIND: &str = "lab/upgrades";
-fn model(version: u32) -> Result<Model> {
+pub(crate) const KIND: &str = "lab/upgrades";
+pub(crate) fn model(version: u32) -> Result<Model> {
     Ok(ModelBuilder::new(KIND, "Notes", version, Note::default())
         .local_state(Preferences::default())
         .global::<Rename>("editing", "rename", |s, i, _| {
@@ -56,7 +56,7 @@ async fn setup(transition: bool) -> Result<(Reactor, Document)> {
         .await?;
     Ok((r, doc))
 }
-fn upgrade(doc: &Document, to: u32) -> Action {
+pub(crate) fn upgrade(doc: &Document, to: u32) -> Action {
     Action::scoped(
         DOCUMENT,
         "UPGRADE_DOCUMENT",

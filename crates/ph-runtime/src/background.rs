@@ -52,6 +52,12 @@ impl Runtime {
                 reactor: reactor.clone(),
                 seen: Mutex::default(),
             }));
+            if self.config.role != crate::Role::Requests {
+                duties.push(Arc::new(Stuck {
+                    reactor: reactor.clone(),
+                    seen: Mutex::default(),
+                }));
+            }
         }
         if let Some(authority) = &self.authority {
             duties.push(Arc::new(Kept(authority.clone())));
@@ -304,6 +310,29 @@ impl Duty for Left {
             }
         };
         Ok(Next::after(Duration::from_secs(pause)))
+    }
+}
+
+/// Goes on with the writes whose model the instance with [`Left`] lacks.
+struct Stuck {
+    reactor: Reactor,
+    seen: Mutex<TakeOver>,
+}
+#[ph_rt::async_trait]
+impl Duty for Stuck {
+    fn name(&self) -> &str {
+        "powerhouse/stuck-writes"
+    }
+    fn place(&self) -> Place {
+        Place::Process
+    }
+    async fn pass(&self, budget: &Budget) -> Result<Next> {
+        budget.item();
+        let mut seen = std::mem::take(&mut *lock(&self.seen));
+        let ran = self.reactor.run_stuck(&mut seen).await;
+        *lock(&self.seen) = seen;
+        ran?;
+        Ok(Next::after(Duration::from_secs(5)))
     }
 }
 

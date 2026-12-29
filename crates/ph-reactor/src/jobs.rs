@@ -473,6 +473,13 @@ pub(crate) struct Queue {
 /// saw, so a clock that is further ahead gets no company.
 const FOLLOW_MS: i64 = 5_000;
 
+/// Whether a server gave the action this time when it signed it. The store does
+/// not keep that. The time can be up to [`FOLLOW_MS`] ahead, and the signature
+/// has whole seconds.
+pub(crate) fn is_own_time(signed: i64, time: i64) -> bool {
+    (signed - FOLLOW_MS..=signed + FOLLOW_MS + 1_000).contains(&time)
+}
+
 /// The times that new actions for one document have to follow.
 struct Before<'a> {
     /// Of the newest operation.
@@ -1209,6 +1216,9 @@ impl Reactor {
             let waiting = waiting.ok_or_else(raced)?;
             if waiting.jobs.front() != Some(&id) {
                 ensure!(waiting.jobs.contains(&id), raced());
+                if let Some(first) = waiting.jobs.front() {
+                    self.0.absent.follow(&id, first);
+                }
                 return Ok(Turn::Idle);
             }
         }
@@ -1221,6 +1231,7 @@ impl Reactor {
                 .status
                 .finished()
             {
+                self.0.absent.follow(&id, parent);
                 return Ok(Turn::Idle);
             }
         }
@@ -1347,8 +1358,15 @@ impl Reactor {
                 }
             }
             Err(err) if is_outage(&err) => return Err(err),
-            // Another process can have the model. The write waits for it.
-            Err(err) if self.shares() && is_unavailable(&err) => return Ok(Turn::Idle),
+            // Another process can have the model. The write waits for it. Without
+            // the model there can be another error first.
+            Err(err)
+                if self.shares()
+                    && (is_unavailable(&err) || self.missing_for(input).await?.is_some()) =>
+            {
+                self.0.absent.note(&id);
+                return Ok(Turn::Idle);
+            }
             Err(_) if self.has_old_head(input).await? => return Ok(Turn::Idle),
             Err(err) => {
                 // No partial operations, aliases or derived state survive an

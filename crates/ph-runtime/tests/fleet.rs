@@ -729,3 +729,38 @@ async fn every_subscriber_gets_the_edits_of_both_instances_once_and_in_order() -
     println!("through a pooler: {:?}", started.elapsed());
     Ok(())
 }
+
+/// The instance that goes on with the writes of the others lacks the model. It
+/// has 10 seconds before another one looks, so this test takes longer than most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_waiting_write_runs_on_the_instance_with_its_model() -> Result<()> {
+    let (pg, dir) = (Cluster::start(), tempfile::tempdir()?);
+    let url = pg.url();
+    let start = async |examples| {
+        let mut config = config(dir.path(), Instances::Many)?;
+        config.examples = examples;
+        Builder::new(config).store(store(&url).await?).open().await
+    };
+    let without = start(false).await?;
+    let with = start(true).await?;
+    let sprint = with.client.create_named(ph_examples::SPRINT, "Release");
+    let key = sprint.await?.key();
+    let goal = Action::new("SET_GOAL", json!({"goal": "waits"}));
+    // Nobody runs it here, as after the end of the instance that accepted it.
+    let job = with.reactor().accept(&key, vec![goal], Admission::Local);
+    let job = job.await?;
+    let state = without.reactor().queue_state().await?;
+    let model = state.pending_jobs[0].missing_model.as_deref();
+    assert_eq!(model, Some("lab/sprint v1"));
+
+    // A start of another instance without the model does not move it.
+    let late = start(false).await?;
+    let held = with.store().scan("reactor.held", "", None, 1).await?;
+    assert!(held.is_empty());
+    timeout(LIMIT, job.readable()).await??.ensure_applied()?;
+    for node in [with, without, late] {
+        node.close().await?;
+    }
+    Ok(())
+}
