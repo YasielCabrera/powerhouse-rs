@@ -428,7 +428,13 @@ together("A client that does not read", OPEN, async (host) => {
   await listens();
   // Many events of 100 KB, in edits that are small.
   await host.edit(id, "n".repeat(100_000));
-  const estimate = () => reads.answers("a").length;
+  const heard = () => {
+    const events = reads.answers("a");
+    const { data, errors } = events.at(-1) ?? {};
+    assert(!errors, `after ${events.length} events: ${JSON.stringify(errors)}`);
+    assert(!reads.end, `after ${events.length} events: ${reads.end}`);
+    return data ? events.length : 0;
+  };
   const goal = `mutation ($id: String!, $actions: [JSONObject!]!) {
     mutateDocumentAsync(documentIdentifier: $id, actions: $actions)
   }`;
@@ -443,8 +449,11 @@ together("A client that does not read", OPEN, async (host) => {
       }),
     );
     sent += 50;
+    // Edits and events share one thread. Without this, the edits can come so far
+    // ahead that this client is behind by more than 1,024 events too.
+    await until("the events before", () => heard() > sent - 50, 60);
   }
-  await until("all events of the other client", () => estimate() > sent, 60);
+  await until("all events of the other client", () => heard() > sent, 60);
   const after = await host.usage();
   assert(after.memory < memory + 40 * 2 ** 20, `${after.memory} bytes`);
   // On a busy computer the edits take more than a minute, and the server then
