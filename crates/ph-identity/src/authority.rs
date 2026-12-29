@@ -2,8 +2,8 @@
 //! entries are transient and never become local grants on disk. Only a host
 //! that asks for it keeps confirmed credentials for an outage.
 use crate::{
-    Claims, IdentityError, Records, RenownClient, Result, TokenRules, credentials::Binding,
-    http::Refusal, offline::Keep, verify_bearer,
+    Claims, IdentityError, Records, RenownClient, Result, TokenRules, bearer::check_bearer,
+    credentials::Binding, http::Refusal, offline::Keep,
 };
 use ph_rt::time::{Duration, Instant};
 use serde_json::Value;
@@ -275,15 +275,15 @@ impl Authority {
         now: i64,
         rules: &TokenRules,
     ) -> Result<(Claims, RemoteGrant)> {
-        let claims = verify_bearer(header, now, rules)?;
-        let binding = Binding::from(&claims);
+        let bearer = check_bearer(header, now, rules)?;
+        let binding = Binding::from(&bearer.claims);
         let grant = RemoteGrant {
             slot: self.slot(&binding)?,
             issuer: self.0.clone(),
             binding,
         };
-        grant.refresh(self, &claims, now).await?;
-        Ok((claims, grant))
+        grant.refresh(self, &bearer.claims, now).await?;
+        Ok((bearer.admitted(now), grant))
     }
 
     /// The proof for claims that this program accepted before it lost its
