@@ -170,7 +170,7 @@ A server sends requests to addresses that a document, a peer or a setting names:
 | --- | --- |
 | Start a workflow without the secret | A signature or a token, compared in constant time. With the scheme `none`, the random part of the address is the only credential |
 | Send a delivery again | `dedupeField` in the trigger, and a time limit for signatures with a time. **Without `dedupeField`, a repeated delivery starts another run** |
-| Send very much | `workflowLimits.inputBytes` for each delivery and `workflowLimits.maxQueuedPerWorkflow` for the runs that wait |
+| Send very much | `workflowLimits.inputBytes` for each delivery, `workflowLimits.maxQueuedPerWorkflow` for the runs that wait and `workflowLimits.refusedBytes` for the payloads of refused runs |
 | Approve a step with a link | The link has a random token. Opening it only shows a page. The answer needs a click |
 
 An approval link needs no sign-in, so **everybody who has the link can decide**. The address of an open webhook works in the same way. Both can appear in the log of a proxy.

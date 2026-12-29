@@ -511,3 +511,96 @@ async fn a_clean_up_in_passes_of_one_row_leaves_the_same_runs() -> Result<()> {
     assert_eq!(found[0], found[1]);
     Ok(())
 }
+
+/// The payloads of refused calls have a limit for each workflow. The runs stay.
+#[tokio::test]
+async fn the_history_keeps_only_the_latest_payloads_of_refused_calls() -> Result<()> {
+    const LIMIT: usize = 20_000;
+    const REFUSED: &str = "workflow.refused";
+    let store = memory();
+    let stop = json!({"id":"a","key":"a","actionName":"stop","pieceName":CORE,"pieceVersion":"1"});
+    let engine = Builder::new(store.clone())
+        .limits(Limits {
+            max_queued_per_workflow: 1,
+            refused_bytes: LIMIT,
+            ..Default::default()
+        })
+        .workflow(flow("flow", Value::Null, vec![stop.clone()])?)?
+        .workflow(flow("other", Value::Null, vec![stop])?)?
+        .build()?;
+    let call = |n: usize, size: usize| json!({"n":n,"text":"x".repeat(size)});
+    // Nothing runs, so the first call of each workflow fills its line.
+    let mut ids = vec![];
+    for id in ["other", "flow"] {
+        engine.fire(id, "first", call(0, 3000)).await?;
+        for n in 1..4 {
+            let run = engine.fire(id, &format!("call {n}"), call(n, 3000)).await?;
+            assert_eq!(run.status, Status::Cancelled);
+            ids.push(run.id);
+        }
+    }
+    let others = ids.drain(..3).collect::<Vec<_>>();
+    for n in 4..40 {
+        let run = engine
+            .fire("flow", &format!("call {n}"), call(n, 3000))
+            .await?;
+        ids.push(run.id);
+    }
+    let kept = async |engine: &Engine, ids: &[String]| -> Result<Vec<usize>> {
+        let mut kept = vec![];
+        for (n, id) in ids.iter().enumerate() {
+            let run = engine.get(id).await?;
+            assert_eq!(run.status, Status::Cancelled);
+            assert!(run.error.context("reason")?.contains("queued"));
+            if run.trigger["text"].is_string() {
+                assert_eq!(run.trigger, call(n + 1, 3000));
+                kept.push(n);
+            }
+        }
+        Ok(kept)
+    };
+    // The latest ones, and none of another workflow is gone.
+    assert_eq!(kept(&engine, &ids).await?, (33..39).collect::<Vec<_>>());
+    assert_eq!(kept(&engine, &others).await?, [0, 1, 2]);
+    assert_eq!(engine.list(None, 100).await?.len(), 2 + 3 + 39);
+
+    // The same call is still known, and what is gone cannot run again.
+    let again = engine.fire("flow", "call 1", call(1, 3000)).await?;
+    assert_eq!(again.id, ids[0]);
+    let error = engine.rerun(&ids[0], "again").await.unwrap_err();
+    assert!(
+        error.to_string().contains("no longer has its payload"),
+        "{error}"
+    );
+    engine.rerun(&ids[38], "again").await?;
+
+    // One that is larger than the limit takes the place of all others.
+    let large = engine.fire("flow", "large", call(0, LIMIT)).await?;
+    assert!(engine.get(&large.id).await?.trigger["text"].is_null());
+    assert_eq!(kept(&engine, &ids).await?, [0; 0]);
+    // Small ones count too, so their number has a limit as well.
+    for n in 0..50 {
+        engine
+            .fire("flow", &format!("small {n}"), json!({}))
+            .await?;
+    }
+    let rows = store.scan(REFUSED, "flow/", None, 100).await?;
+    assert_eq!(rows.len(), LIMIT / 1024);
+
+    // Nothing is left of the runs that are gone.
+    assert_eq!(engine.expire(u64::MAX).await?, 93);
+    let duties = engine.duties();
+    let duty = duties
+        .iter()
+        .find(|duty| duty.name() == "workflows/clean-up");
+    let duty = duty.context("duty")?;
+    while duty.pass(&Budget::unlimited()).await? == Next::Now {}
+    assert_eq!(engine.list(None, 100).await?.len(), 3);
+    for namespace in [REFUSED, "workflow.refused.bytes"] {
+        assert!(
+            store.scan(namespace, "", None, 9).await?.is_empty(),
+            "{namespace}"
+        );
+    }
+    Ok(())
+}

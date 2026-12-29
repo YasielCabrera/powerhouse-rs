@@ -56,6 +56,9 @@ pub struct Limits {
     pub max_queued: usize,
     /// More queued runs of one workflow are recorded as cancelled.
     pub max_queued_per_workflow: usize,
+    /// The size of the payloads of refused runs that the history keeps for each
+    /// workflow. The oldest go first, and their runs stay in the list.
+    pub refused_bytes: usize,
     /// The largest input of a run. The input of a step can have this size or
     /// that of `outputBytes`, if that is larger.
     pub input_bytes: usize,
@@ -152,6 +155,7 @@ impl Default for Limits {
             max_parallel: 16,
             max_queued: 1024,
             max_queued_per_workflow: 100,
+            refused_bytes: 64 * 1024 * 1024,
             input_bytes: 1024 * 1024,
             output_bytes: 1024 * 1024,
             journal_bytes: 128 * 1024 * 1024,

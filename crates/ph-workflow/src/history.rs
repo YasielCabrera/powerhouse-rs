@@ -8,6 +8,7 @@ use crate::{
     json,
     redact::{Known, is_marked},
     references,
+    refused::REFUSED,
     sealed::{Keeper, step_part},
     services::find_documents,
 };
@@ -222,6 +223,8 @@ pub(crate) struct Listed {
     pub complete: bool,
     /// An earlier version started it, and may not know all of its documents.
     pub earlier: bool,
+    /// Its row in [`REFUSED`], if a payload of a refused call is in this row.
+    refused: Option<String>,
 }
 impl Listed {
     pub(crate) fn decode(mut row: Value, revision: u64) -> Result<Self> {
@@ -234,6 +237,7 @@ impl Listed {
         Ok(Self {
             complete,
             earlier,
+            refused: row["refused"].as_str().map(str::to_owned),
             run,
             claim: serde_json::from_value(row["claim"].take())?,
             revision,
@@ -531,8 +535,13 @@ impl View {
     }
 }
 /// In TypeScript, this key marks a value that was too large to show.
+const TRUNCATED: &str = "@powerhousedao/reactor-workflow:runJournal";
 pub(crate) fn too_large(bytes: usize) -> Value {
-    json!({"@powerhousedao/reactor-workflow:runJournal":"truncated-payload/v1","bytes":bytes,"prefix":""})
+    json!({TRUNCATED:"truncated-payload/v1","bytes":bytes,"prefix":""})
+}
+/// The history kept a run that was refused, and not its payload.
+pub(crate) fn lost_payload(run: &Run) -> bool {
+    run.status == crate::Status::Cancelled && run.trigger[TRUNCATED] == "truncated-payload/v1"
 }
 /// Leave out what no longer fits in the answer.
 fn shrink(value: &mut Value, budget: &mut usize) -> Result<()> {
@@ -856,6 +865,9 @@ impl Engine {
             .delete(RUNS, id)
             .delete(PROGRESS, id)
             .put(REMOVED, id, json!(true));
+        if let Some(key) = &job.refused {
+            batch.delete(REFUSED, key);
+        }
         index::remove(batch, &job.run)
     }
     /// Delete the other rows of removed runs, also after an interruption.

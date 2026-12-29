@@ -30,6 +30,7 @@ pub mod pieces;
 mod pool;
 mod redact;
 mod references;
+mod refused;
 mod replay;
 mod resting;
 mod room;
