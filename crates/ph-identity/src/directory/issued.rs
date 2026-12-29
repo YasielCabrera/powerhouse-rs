@@ -24,8 +24,16 @@ const REVOKED: i64 = 30 * 24 * 3600;
 #[serde(from = "BTreeMap<String, RenownRecord>")]
 pub(crate) struct Issued {
     records: BTreeMap<String, RenownRecord>,
-    /// The ids of each account, with the size of the record.
-    accounts: BTreeMap<String, BTreeMap<String, usize>>,
+    accounts: BTreeMap<String, Account>,
+    /// The sizes of all records together.
+    bytes: usize,
+}
+/// The ids of one account, each with the size of its record.
+#[derive(Clone, Default)]
+struct Account {
+    ids: BTreeMap<String, usize>,
+    /// These sizes together, so that a sign-in need not add them up.
+    bytes: usize,
 }
 impl Deref for Issued {
     type Target = BTreeMap<String, RenownRecord>;
@@ -73,22 +81,28 @@ fn recently_revoked(record: &RenownRecord, now: i64) -> bool {
 impl Issued {
     pub(crate) fn insert(&mut self, id: String, record: RenownRecord) {
         self.remove(&id);
-        let ids = self.accounts.entry(account(&record.claims.address));
-        ids.or_default().insert(id.clone(), size(&id, &record));
+        let size = size(&id, &record);
+        let account = self.accounts.entry(account(&record.claims.address));
+        let account = account.or_default();
+        account.ids.insert(id.clone(), size);
+        account.bytes += size;
+        self.bytes += size;
         self.records.insert(id, record);
     }
     fn remove(&mut self, id: &str) {
         if let Some(record) = self.records.remove(id)
-            && let Some(ids) = self.accounts.get_mut(&account(&record.claims.address))
+            && let Some(account) = self.accounts.get_mut(&account(&record.claims.address))
+            && let Some(size) = account.ids.remove(id)
         {
-            ids.remove(id);
+            account.bytes -= size;
+            self.bytes -= size;
         }
     }
     /// The records of this account.
     pub(super) fn of(&self, address: &str) -> impl Iterator<Item = &RenownRecord> {
-        let ids = self.accounts.get(&account(address));
-        let ids = ids.into_iter().flat_map(BTreeMap::keys);
-        ids.filter_map(move |id| self.records.get(id))
+        let account = self.accounts.get(&account(address));
+        let ids = account.into_iter().flat_map(|account| account.ids.keys());
+        ids.filter_map(|id| self.records.get(id))
     }
     /// Revoke the credentials that match and are not revoked. Returns their
     /// number.
@@ -119,13 +133,14 @@ impl Issued {
         let new = size(&id, &record);
         // First decide, so that a refused sign-in changes nothing.
         let left = |record: &RenownRecord| !ended(record, now);
-        let own = new + self.bytes(&name, left);
-        let share = if own <= ACCOUNT_BYTES {
+        let own = || new + self.bytes(&name, left);
+        let all = self.accounts.get(&name).map_or(0, |account| account.bytes);
+        let share = if new + all <= ACCOUNT_BYTES || own() <= ACCOUNT_BYTES {
             ACCOUNT_BYTES
         } else {
             // Revoked ones that have not ended have a share too. If both shares
             // are full, it does not help to revoke one more.
-            if own > 2 * ACCOUNT_BYTES {
+            if own() > 2 * ACCOUNT_BYTES {
                 return Err(IdentityError::TooManyRevoked);
             }
             let active = |record: &RenownRecord| left(record) && !record.revoked;
@@ -138,7 +153,7 @@ impl Issued {
             // An account can take at most half of what the others leave, so no
             // single account takes the last space.
             Some(space) => {
-                let limit = space.saturating_sub(own);
+                let limit = space.saturating_sub(own());
                 let names = self.accounts.keys();
                 let all = names.map(|name| self.bytes(name, left)).sum::<usize>();
                 if new + all > limit {
@@ -165,7 +180,8 @@ impl Issued {
     }
     /// The ids of this account with the sizes of their records.
     fn ids(&self, name: &str) -> impl Iterator<Item = (&String, &usize)> {
-        self.accounts.get(name).into_iter().flatten()
+        let account = self.accounts.get(name);
+        account.into_iter().flat_map(|account| &account.ids)
     }
     /// What the records of this account that match need.
     fn bytes(&self, name: &str, matches: impl Fn(&RenownRecord) -> bool) -> usize {
@@ -177,19 +193,16 @@ impl Issued {
     /// `new` more bytes below the limit. All others stay, also if they need more
     /// than the limit.
     pub(super) fn trim(&mut self, account: Option<&str>, new: usize, limit: usize, now: i64) {
-        let accounts = self.accounts.iter();
-        let accounts = accounts.filter(|(name, _)| account.is_none_or(|a| a == name.as_str()));
-        let mut bytes = new;
-        bytes += accounts
-            .clone()
-            .flat_map(|(_, ids)| ids.values())
-            .sum::<usize>();
+        let one = |name| self.accounts.get(name).map_or(0, |account| account.bytes);
+        let mut bytes = new + account.map_or(self.bytes, one);
         if bytes <= limit {
             return;
         }
+        let accounts = self.accounts.iter();
+        let accounts = accounts.filter(|(name, _)| account.is_none_or(|a| a == name.as_str()));
         let (mut last, mut old) = (BTreeMap::new(), vec![]);
-        for (name, ids) in accounts {
-            for (id, size) in ids {
+        for (name, account) in accounts {
+            for (id, size) in &account.ids {
                 let Some(record) = self.records.get(id) else {
                     continue;
                 };
