@@ -22,14 +22,14 @@ pub struct WasmOptions {
     pub max_memory_bytes: usize,
     pub max_frame_bytes: usize,
     pub max_table_elements: usize,
-    /// The instructions of one call. It gets 1,000 more for each byte of its
+    /// The instructions of one call. It gets 3,000 more for each byte of its
     /// state and its request, up to ten times this number.
     pub fuel: u64,
 }
-/// The guest reads, copies, compares and writes the values. A state of 1 MB
-/// needs 60 to 940 instructions for each byte in one request, and more only if
-/// it also needs too much memory.
-const PER_BYTE: u64 = 1000;
+/// The guest reads, copies, compares and writes the values. That needs 60
+/// instructions for each byte of a long text, up to 1,000 with common records,
+/// and up to 2,800 with many small objects of any shape.
+const PER_BYTE: u64 = 3000;
 /// A call never gets more than so many times the limit for its bytes. So a
 /// reducer without an end stops soon, also with the largest state.
 const MOST: u64 = 10;
@@ -89,6 +89,8 @@ enum Stop {
     Fuel(ModelError),
     /// The model refused the action.
     Refusal(ModelError),
+    /// The memory or a message was too large.
+    Full(ModelError),
     /// Another limit, or a fault of the guest.
     Host(ModelError),
 }
@@ -103,7 +105,9 @@ impl From<ModelError> for Stop {
 impl From<Stop> for ModelError {
     fn from(stop: Stop) -> Self {
         match stop {
-            Stop::Fuel(error) | Stop::Refusal(error) | Stop::Host(error) => error,
+            Stop::Fuel(error) | Stop::Refusal(error) | Stop::Full(error) | Stop::Host(error) => {
+                error
+            }
         }
     }
 }
@@ -547,8 +551,9 @@ impl Guest {
         let most = self.options.max_frame_bytes;
         let edit = match self.ask(&mut own, "chain", &request, fuel, most) {
             Ok((edit, _)) => serde_json::from_value::<Edit>(edit).ok()?,
-            Err(Stop::Fuel(error) | Stop::Refusal(error)) => return Some(Err(error)),
-            Err(Stop::Host(_)) => return None,
+            Err(Stop::Full(_)) => return None,
+            // The code of the package ran, and would do the same again.
+            Err(stop) => return Some(Err(stop.into())),
         };
         let mut next = Transition::new(state.clone());
         if let Some(change) = edit.change {
@@ -580,7 +585,7 @@ impl Guest {
         most: usize,
     ) -> std::result::Result<(Value, Cost), Stop> {
         if request.len() > most {
-            return Err(too_large("a call", request.len(), most).into());
+            return Err(Stop::Full(too_large("a call", request.len(), most)));
         }
         let Running {
             store,
@@ -598,10 +603,12 @@ impl Guest {
             .get_typed_func::<(), u32>(&*store, "output")
             .map_err(fault)?;
         let trap = |error: wasmi::Error| {
-            let spent = matches!(error.as_trap_code(), Some(TrapCode::OutOfFuel));
-            match (spent, trap(&self.options, error)) {
-                (true, error) => Stop::Fuel(error),
-                (false, error) => Stop::Host(error),
+            let code = error.as_trap_code();
+            let error = trap(&self.options, error);
+            match code {
+                Some(TrapCode::OutOfFuel) => Stop::Fuel(error),
+                Some(TrapCode::GrowthOperationLimited) => Stop::Full(error),
+                _ => Stop::Host(error),
             }
         };
         let ptr = prepare
@@ -612,7 +619,7 @@ impl Guest {
             .map_err(fault)?;
         let len = run.call(&mut *store, ()).map_err(trap)? as usize;
         if len > most {
-            return Err(too_large("an answer", len, most).into());
+            return Err(Stop::Full(too_large("an answer", len, most)));
         }
         let start = output.call(&mut *store, ()).map_err(trap)? as usize;
         let end = start

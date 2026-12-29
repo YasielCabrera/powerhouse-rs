@@ -343,7 +343,7 @@ async fn a_union_takes_a_value_that_the_package_refuses_for_one_member() -> anyh
     Ok(())
 }
 
-/// A state of 1 MB takes an edit, and a reducer without an end still ends.
+/// A state of 1 MB takes an edit, also one of 300 KB with many small values, and a reducer without an end still ends.
 #[test]
 #[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
 fn a_large_state_takes_an_edit_with_the_default_limits() {
@@ -354,11 +354,13 @@ fn a_large_state_takes_an_edit_with_the_default_limits() {
         .unwrap()
         .try_into()
         .unwrap();
-    let state = |name: &str, one: Value| {
+    let of = |bytes: usize, name: &str, one: Value| {
         let mut state = model.initial("global").clone();
-        state["data"][name] = vec![one.clone(); 1_000_000 / (one.to_string().len() + 1)].into();
+        state["data"][name] = vec![one.clone(); bytes / (one.to_string().len() + 1)].into();
         state
     };
+    let state = |name: &str, one: Value| of(1_000_000, name, one);
+    let maps = of(300_000, "maps", json!({"a":{"b":[1, 2]}}));
     let numbers = state("numbers", json!(0.25));
     let more = grow("parts", json!([part]));
     let mark = json!({"type":"ADD_MARK", "scope":"global", "input":{"value":"right"}});
@@ -369,6 +371,8 @@ fn a_large_state_takes_an_edit_with_the_default_limits() {
         (&model, &native, state("parts", part.clone()), &more),
         (&model, &native, state("texts", json!(text)), &more),
         (&model, &native, numbers.clone(), &more),
+        (&model, &native, maps, &more),
+        (&model, &native, of(300_000, "texts", json!("a")), &more),
         (&marks, &native_marks, all_marks, &mark),
     ];
     std::thread::scope(|threads| {
