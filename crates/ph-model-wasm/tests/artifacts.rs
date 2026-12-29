@@ -157,7 +157,7 @@ async fn a_batch_gives_the_operations_of_single_calls() -> anyhow::Result<()> {
 }
 
 /// The models of `statics.rs` in `ph-sprint-example`.
-fn statics(options: WasmOptions) -> [Model; 3] {
+fn statics(options: WasmOptions) -> [Model; 4] {
     let wasm = "wasm32-unknown-unknown/release/examples/statics_model.wasm";
     let wasm = fs::read(target("PH_GUEST_TARGET").join(wasm)).unwrap();
     options.load_all(&wasm).unwrap().try_into().unwrap()
@@ -211,7 +211,11 @@ fn a_batch_has_the_limits_of_single_calls() {
         grow("tail", json!("/more")),
         grow("drop", json!(2)),
     ];
-    let mixed = [(&bytes, 1, 3), (&memory, 4, 150)].map(|(options, seed, times)| {
+    let few = WasmOptions {
+        max_frame_bytes: 48 * 1024,
+        ..bytes.clone()
+    };
+    let mixed = [(&few, 1, 3), (&memory, 4, 150)].map(|(options, seed, times)| {
         let mut seed = seed;
         let actions = (0..400).map(|_| {
             seed = seed * 48271 % 0x7fff_ffff_usize;
@@ -291,7 +295,7 @@ fn a_batch_ends_after_some_bytes() {
 #[test]
 #[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
 fn a_batch_checks_the_scalars_of_the_package_as_single_calls() {
-    let [_, model, _] = statics(WasmOptions::default());
+    let [_, model, ..] = statics(WasmOptions::default());
     let set = |value: &str| json!({"type":"SET_ITEM", "scope":"global", "input":{"value":value}});
     let mut actions = ["one", "two", "wrong", "three"].map(set).to_vec();
     let (rows, batches) = both_ways(&model, &actions);
@@ -312,7 +316,7 @@ fn a_batch_checks_the_scalars_of_the_package_as_single_calls() {
 #[tokio::test]
 #[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
 async fn a_union_takes_a_value_that_the_package_refuses_for_one_member() -> anyhow::Result<()> {
-    let [_, guest, _] = statics(WasmOptions::default());
+    let [_, guest, ..] = statics(WasmOptions::default());
     let native = ph_sprint_example::statics::marks()?;
     for model in [native, guest] {
         let state = |value: Value| json!({"item":{"value":value}, "marks":[]});
@@ -349,8 +353,8 @@ async fn a_union_takes_a_value_that_the_package_refuses_for_one_member() -> anyh
 fn a_large_state_takes_an_edit_with_the_default_limits() {
     let part = json!({"id":"5f0c9d5e-3a41-4a7e-9d5a-1f6f1d2c3b4a", "on":true});
     let text = "A normal sentence that a person wrote in a field.";
-    let [model, marks, _] = statics(WasmOptions::default());
-    let [native, native_marks, _] = ph_sprint_example::statics::models()
+    let [model, marks, ..] = statics(WasmOptions::default());
+    let [native, native_marks, ..]: [Model; 4] = ph_sprint_example::statics::models()
         .unwrap()
         .try_into()
         .unwrap();
@@ -392,12 +396,58 @@ fn a_large_state_takes_an_edit_with_the_default_limits() {
     });
 }
 
+/// The text of a change has three times as many levels as the state, and the host
+/// reads at most 127 of them.
+#[test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+fn a_deep_state_takes_an_edit_at_each_level() {
+    let [.., guest] = statics(WasmOptions::default());
+    let native = ph_sprint_example::statics::tree().unwrap();
+    let plant = |levels| json!({"type":"PLANT", "scope":"global", "input":{"levels":levels}});
+    let accepts = |model: &Model, levels: &u32| {
+        let first = model.initial("global");
+        model.reduce(first, &plant(*levels), &Value::Null).is_ok()
+    };
+    // The check of the schema has a limit of its own.
+    let most = (1..60)
+        .rev()
+        .find(|levels| accepts(&native, levels))
+        .unwrap();
+    assert!(most > 40 && accepts(&guest, &most) && !accepts(&guest, &(most + 1)));
+    for levels in [25, most] {
+        let rename = |level| {
+            let input = json!({"level":level, "name":format!("level {level}")});
+            json!({"type":"RENAME", "scope":"global", "input":input})
+        };
+        let mut actions = vec![plant(levels)];
+        actions.extend((0..=levels + 1).map(rename));
+        actions.extend([levels, 0, levels, 1].map(rename));
+        let (expected, _) = both_ways(&native, &actions);
+        let (rows, batches) = both_ways(&guest, &actions);
+        assert!(rows == expected && rows.len() == actions.len());
+        assert!(batches[0] > 9, "{batches:?}");
+
+        let mut states = [
+            native.initial("global").clone(),
+            guest.initial("global").clone(),
+        ];
+        for action in &actions {
+            for (model, state) in [&native, &guest].into_iter().zip(&mut states) {
+                if let Ok(next) = model.reduce(state, action, &Value::Null) {
+                    *state = next.state;
+                }
+            }
+            assert_eq!(states[0], states[1]);
+        }
+    }
+}
+
 /// Random values in two scopes give the same texts, also `null` beside a
 /// missing value, `-0.0`, large integers and deep lists.
 #[test]
 #[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
 fn a_batch_gives_the_states_of_single_calls() {
-    let [.., model] = statics(WasmOptions::default());
+    let [.., model, _] = statics(WasmOptions::default());
     let mut seed = 7_u64;
     let mut random = move |limit: usize| {
         seed ^= seed << 13;

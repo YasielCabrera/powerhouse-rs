@@ -371,6 +371,7 @@ if (hosts) {
       "--",
       "--ignored",
       "a_batch_counts",
+      "a_batch_has_the_instructions",
       "artifacts::",
     );
     cargo(

@@ -261,6 +261,43 @@ pub fn values() -> Result<Model> {
         .build()
 }
 
+/// A tree, with changes far below its root.
+#[derive(Default, Serialize, Deserialize, ModelType)]
+struct Node {
+    name: String,
+    nodes: Vec<Node>,
+}
+#[derive(Serialize, Deserialize, ModelType)]
+struct Plant {
+    levels: u32,
+}
+#[derive(Serialize, Deserialize, ModelType)]
+struct Rename {
+    level: u32,
+    name: String,
+}
+
+pub fn tree() -> Result<Model> {
+    ModelBuilder::new("lab/tree", "Tree", 1, Node::default())
+        .global::<Plant>("tree", "plant", |state, input, _| {
+            *state = (0..input.levels).fold(Node::default(), |node, _| Node {
+                name: String::new(),
+                nodes: vec![node],
+            });
+            Ok(())
+        })
+        .global::<Rename>("tree", "rename", |state, input, _| {
+            let mut node = state;
+            for _ in 0..input.level {
+                let missing = || DomainError::new("MISSING", "no such level".to_owned());
+                node = node.nodes.first_mut().ok_or_else(missing)?;
+            }
+            node.name = input.name;
+            Ok(())
+        })
+        .build()
+}
+
 pub fn models() -> Result<Vec<Model>> {
-    Ok(vec![model()?, marks()?, values()?])
+    Ok(vec![model()?, marks()?, values()?, tree()?])
 }
