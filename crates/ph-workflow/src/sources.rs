@@ -32,7 +32,10 @@ use uuid::Uuid;
 const SOURCES: &str = "workflow.sources";
 const TOKENS: &str = "workflow.sources.tokens";
 const SEEN: &str = "workflow.sources.seen";
+/// The shortest time between two polls, as in TypeScript.
 pub(crate) const MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// A hundred years. The time of the next poll has to stay a date.
+const MAX_INTERVAL: Duration = Duration::from_secs(100 * 365 * 86_400);
 const MAX_BACKOFF: u64 = 30 * 60_000;
 const DEDUPE_MS: u64 = 30_000;
 const DELIVERY_ATTEMPTS: u32 = 8;
@@ -194,6 +197,13 @@ fn poll_every(trigger: &Trigger) -> Option<u64> {
 }
 pub(crate) fn cron(expression: &str, timezone: &str) -> Result<Schedule> {
     Schedule::of_piece(expression, timezone)
+}
+/// The milliseconds between two polls if somebody asks for so many.
+fn interval(ms: u64) -> u64 {
+    ms.clamp(
+        MIN_INTERVAL.as_millis() as u64,
+        MAX_INTERVAL.as_millis() as u64,
+    )
 }
 fn backoff(interval: u64, failures: u32) -> u64 {
     interval
@@ -836,9 +846,7 @@ impl Engine {
             trigger: t.clone(),
             status: SourceStatus::Error,
             webhook,
-            interval: poll_every(t)
-                .unwrap_or(self.limits.poll_interval.as_millis() as u64)
-                .max(MIN_INTERVAL.as_millis() as u64),
+            interval: interval(poll_every(t).unwrap_or(self.poll_interval())),
             next: None,
             last: None,
             error: None,
@@ -890,7 +898,7 @@ impl Engine {
                 source.status = SourceStatus::Enabled;
                 source.failures = 0;
                 if webhook {
-                    source.interval = self.limits.webhook_reconcile.as_millis() as u64;
+                    source.interval = interval(self.limits.webhook_reconcile.as_millis() as u64);
                     if let Some(expression) = block.renewal() {
                         source.renew_at = Some(cron(expression, "UTC")?.next(now)?);
                     }
@@ -927,9 +935,8 @@ impl Engine {
             && p.version == self.source_version(flow, &p.trigger, block)?)
     }
     fn asked_interval(&self, asked: &Value, now: u64) -> u64 {
-        let floor = MIN_INTERVAL.as_millis() as u64;
         if let Some(ms) = asked["intervalMs"].as_u64() {
-            return ms.max(floor);
+            return interval(ms);
         }
         let gap = || -> Result<u64> {
             let text = |name: &str| asked[name].as_str().context("incomplete schedule");
@@ -937,9 +944,10 @@ impl Engine {
             let first = cron.next(now)?;
             Ok(cron.next(first)?.saturating_sub(first))
         };
-        gap()
-            .unwrap_or(self.limits.poll_interval.as_millis() as u64)
-            .max(floor)
+        interval(gap().unwrap_or(self.poll_interval()))
+    }
+    fn poll_interval(&self) -> u64 {
+        self.limits.poll_interval.as_millis() as u64
     }
     async fn renew_source(
         &self,
@@ -1022,7 +1030,7 @@ impl Engine {
                 batch.polled = Some(true);
                 source.failures = 0;
                 source.error = None;
-                source.next = Some(now + source.interval);
+                source.next = Some(now + interval(source.interval));
                 source.batch = Some(batch);
                 self.commit_batch(flow, source, values, None, lease).await?;
                 self.fire_batch(flow, source, lease).await?;
