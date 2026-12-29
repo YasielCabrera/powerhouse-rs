@@ -241,9 +241,12 @@ impl Builder {
             _ => cfg.record_cache_mb.unwrap_or(32),
         };
         let records = (megabytes as usize).saturating_mul(1024 * 1024);
-        let (backend, name) = match self.backend {
-            Some(store) => (store, "the store".into()),
-            None => (cfg.database().await?, cfg.store_name()),
+        let (backend, place) = match self.backend {
+            Some(store) => {
+                let name = "the store".into();
+                (store, owner::Place { name, lock: None })
+            }
+            None => (cfg.database().await?, cfg.place()),
         };
         ensure!(!many || backend.takes_many(), instances::POSTGRES);
         let (lease_ms, sharing) = match many {
@@ -255,7 +258,7 @@ impl Builder {
             false => (cfg.lease_ms, Sharing::One),
         };
         let trial = self.trial;
-        let owner = owner::Owner::acquire(backend, name, lease_ms, records, self.wait, sharing);
+        let owner = owner::Owner::acquire(backend, place, lease_ms, records, self.wait, sharing);
         let owner = owner.await?;
         let started = async {
             let (claims, credentials) = match local {

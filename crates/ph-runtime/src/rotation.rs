@@ -58,9 +58,10 @@ impl Config {
     }
     /// The same, but an empty folder or database gets a new store.
     pub(crate) async fn writable_store(&self) -> Result<StoppedStore> {
-        let (store, name) = (self.database().await?, self.store_name());
+        let (store, place) = (self.database().await?, self.place());
+        let name = place.name.clone();
         let (wait, sharing) = (Default::default(), owner::Sharing::One);
-        let owner = owner::Owner::acquire(store, name.clone(), self.lease_ms, 0, wait, sharing)
+        let owner = owner::Owner::acquire(store, place, self.lease_ms, 0, wait, sharing)
             .await
             .context("stop the server first")?;
         Ok(StoppedStore { owner, name })

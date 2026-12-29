@@ -7,6 +7,7 @@
 use crate::{
     Role,
     fleet::{self, CLAIM},
+    lock::Lock,
     records::Records,
     writer::Writer,
 };
@@ -18,6 +19,8 @@ use ph_store::{
     Result, Store, StoreError, Stream, Visitor,
 };
 use std::{
+    io::ErrorKind,
+    path::PathBuf,
     sync::{
         Arc, Mutex, PoisonError, RwLock as State,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
@@ -56,6 +59,58 @@ fn label() -> String {
     let on = host.map(|host| format!(" on {host}")).unwrap_or_default();
     let id = uuid::Uuid::new_v4();
     format!("Process {}{on} ({id})", std::process::id())
+}
+
+/// Where a store is.
+pub(crate) struct Place {
+    /// In the words of an operator.
+    pub name: String,
+    /// The file that its writer locks, if the store has such a file.
+    pub lock: Option<PathBuf>,
+}
+
+/// The lock of a store. Without one, a start after a crash waits for the lease.
+struct Door {
+    file: Option<PathBuf>,
+    lock: Option<Lock>,
+}
+impl Door {
+    /// Try to get the lock, if this process does not have it.
+    fn knock(&mut self) {
+        let Some(file) = self.file.as_ref().filter(|_| self.lock.is_none()) else {
+            return;
+        };
+        match Lock::take(file) {
+            Ok(lock) => self.lock = lock,
+            Err(error) => {
+                let file = file.display();
+                match error.kind() {
+                    ErrorKind::PermissionDenied => tracing::warn!(
+                        "cannot open {file}: {error}. So the next start after a crash waits for the lease of this process. Give the file to the user of this process, or delete it while no process uses the store"
+                    ),
+                    _ => tracing::debug!("cannot lock {file}: {error}"),
+                }
+                self.file = None;
+            }
+        }
+    }
+    /// Give the lease of the last writer back, if the lock proves its end.
+    async fn end_last(&self, store: &dyn Store, name: &str) -> Result<()> {
+        let Some(gone) = self.lock.as_ref().and_then(Lock::last) else {
+            return Ok(());
+        };
+        // Another writer can have followed it without the lock.
+        let lease = store.lease(NAME).await?;
+        let Some(lease) = lease.filter(|lease| lease.owner == gone) else {
+            return Ok(());
+        };
+        tracing::info!("{gone} ended without giving {name} back, so this process takes it over");
+        match store.release_lease(&lease).await {
+            // It ended just now.
+            Err(StoreError::LeaseLost(_)) => Ok(()),
+            released => released,
+        }
+    }
 }
 
 /// Who else can write to the store at the same time.
@@ -147,6 +202,8 @@ pub(crate) struct GuardedStore {
     /// Set in a store that moved, see [`Store::moved_to`]. Another instance can
     /// close it, and the next commit of this one then finds out.
     moved: Mutex<Option<Arc<str>>>,
+    /// It stays as long as something in this process can use the store.
+    lock: Mutex<Option<Lock>>,
 }
 impl GuardedStore {
     fn moves(&self, to: Option<Arc<str>>) {
@@ -164,6 +221,12 @@ impl GuardedStore {
         }
     }
     async fn release(&self, lease: &Lease) -> Result<()> {
+        // The next writer tries the lock before the lease.
+        let lock = &self.lock;
+        let lock = lock.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(Err(error)) = lock.map(Lock::give_back) {
+            tracing::debug!("could not give the lock of the store back: {error}");
+        }
         match self.sharing {
             Sharing::One => self.backend.release_lease(lease).await,
             Sharing::Many(_) => fleet::leave(self.backend.as_ref(), lease).await,
@@ -478,24 +541,23 @@ pub(crate) struct Owner {
     renewal: Option<JoinHandle<()>>,
 }
 impl Owner {
-    /// `name` describes the store to an operator. `records` is the memory for
-    /// its records, in bytes.
+    /// `records` is the memory for the records of the store, in bytes.
     pub(crate) async fn acquire(
         backend: Arc<dyn Store>,
-        name: String,
+        place: Place,
         ttl_ms: u64,
         records: usize,
         wait: Wait,
         sharing: Sharing,
     ) -> anyhow::Result<Self> {
         let last = crate::shutdown::last_moment();
-        Self::acquire_until(last, backend, name, ttl_ms, records, wait, sharing).await
+        Self::acquire_until(last, backend, place, ttl_ms, records, wait, sharing).await
     }
     /// `last` comes when the lease must go back, whatever still runs.
     async fn acquire_until(
         last: impl Future<Output = ()> + Send + 'static,
         backend: Arc<dyn Store>,
-        name: String,
+        place: Place,
         ttl_ms: u64,
         records: usize,
         mut wait: Wait,
@@ -509,8 +571,15 @@ impl Owner {
         let owner = label();
         let start = Instant::now();
         let mut seen = None;
-        let (held, end) = loop {
-            let end = End::after(ttl);
+        let Place { name, lock: file } = place;
+        let mut door = Door { file, lock: None };
+        let (held, until) = loop {
+            if door.lock.is_none() {
+                door.knock();
+                let ended = door.end_last(backend.as_ref(), &name).await;
+                ended.context("could not take the store over")?;
+            }
+            let until = End::after(ttl);
             let attempt = match sharing {
                 Sharing::Many(role) => fleet::join(backend.as_ref(), &owner, ttl_ms, role).await,
                 Sharing::One => {
@@ -519,7 +588,7 @@ impl Owner {
                 }
             };
             match attempt {
-                Ok(held) => break (held, end),
+                Ok(held) => break (held, until),
                 Err(StoreError::Conflict(_)) => {}
                 Err(error) => return Err(error).context("could not acquire the writer lease"),
             }
@@ -555,6 +624,11 @@ impl Owner {
             }
             sleep(RETRY.min(wait.time - waited)).await;
         };
+        // The last writer can have given both back since the look at the lock.
+        door.knock();
+        if let Some(Err(error)) = door.lock.as_ref().map(|lock| lock.sign(&owner)) {
+            tracing::debug!("could not write to the lock of {name}: {error}");
+        }
         let mark = Moved::read(backend.as_ref()).await?;
         if let Some(mark) = &mark {
             tracing::warn!(
@@ -571,6 +645,7 @@ impl Owner {
             refused: Notify::new(),
             uncertain: AtomicBool::new(false),
             records,
+            lock: Mutex::new(door.lock),
         });
         let cancel = CancellationToken::new();
         let (regained, receiver) = watch::channel(0);
@@ -585,7 +660,7 @@ impl Owner {
             regained,
             state,
         };
-        store.replace(Some(Term::new(held.lease, end, records)));
+        store.replace(Some(Term::new(held.lease, until, records)));
         let renewal = tokio::spawn(keeper.run(last));
         Ok(Self {
             store,
@@ -884,11 +959,14 @@ mod tests {
         let last = async move {
             let _ = told.await;
         };
-        let name = || "a test".to_owned();
+        let place = || Place {
+            name: "a test".into(),
+            lock: None,
+        };
         let (wait, one) = (Wait::default(), Sharing::One);
-        let owner = Owner::acquire_until(last, backend.clone(), name(), 60_000, 0, wait, one);
+        let owner = Owner::acquire_until(last, backend.clone(), place(), 60_000, 0, wait, one);
         let owner = owner.await?;
-        let other = || Owner::acquire(backend.clone(), name(), 60_000, 0, Wait::default(), one);
+        let other = || Owner::acquire(backend.clone(), place(), 60_000, 0, Wait::default(), one);
         assert!(other().await.is_err());
         let _ = tell.send(());
         owner.lost().cancelled().await;

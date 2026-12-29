@@ -14,7 +14,7 @@ RUST_LOG=debug ph-switchboard               # more details in the log
 
 | Message | Cause | What to do |
 | --- | --- | --- |
-| `could not acquire the writer lease of …` | Another process has the store. The message names the process and the seconds that are left | Stop that process. After a crash, wait until the lease ends. For a document command, add `--url` to [use the running server](operations.md#work-with-a-running-server). Never delete the lease. See [one writer for each store](operations.md#one-writer-for-each-store) |
+| `could not acquire the writer lease of …` | Another process has the store. The message names the process and the seconds that are left | Stop that process. If it [crashed](operations.md#a-start-after-a-crash), wait until the lease ends. For a document command, add `--url` to [use the running server](operations.md#work-with-a-running-server). Never delete the lease. See [one writer for each store](operations.md#one-writer-for-each-store) |
 | `port 4001 on 127.0.0.1 is in use`, or `Address already in use` | Another program has the port | Stop it, or select [another port](operations.md#a-port-that-is-in-use) with `--port` |
 | `an OPEN server on a network address lets everybody read and write` | The server has no sign-in and listens on more than this computer | Turn on [a policy with sign-in](operations.md#choose-the-trust-boundary) |
 | `… is a PGlite folder, the format of a TypeScript server` | The store belongs to the TypeScript server | Use another folder, and [import the documents](moving.md) |

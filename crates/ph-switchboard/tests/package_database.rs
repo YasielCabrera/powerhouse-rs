@@ -93,8 +93,8 @@ async fn tables_survive_a_crash_and_a_restart_without_settings() -> Result<()> {
     let server = probe.start()?;
     use_both(&server).await?;
     ensure!(std::fs::read_dir(probe.path("data/package-databases"))?.count() == 2);
-    // Nobody closes the databases. One start is enough, because a server waits
-    // until the lease of the killed one expires.
+    // Nobody closes the databases. One start is enough, because a server takes
+    // the lease of the killed one, or waits until it expires.
     server.kill()?;
     let server = probe.start()?;
     kept(&server).await?;
