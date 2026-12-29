@@ -43,6 +43,14 @@ SELECT ordinal, document_id, branch, scope, stream_index, operation_id,
 FROM main.ph_store_events AS event;
 ";
 
+/// Reads run side by side, so a computer with more processors uses more
+/// connections. The pool opens one only while all others are busy, and closes
+/// it later.
+fn connections() -> u32 {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    processors.clamp(4, 10) as u32
+}
+
 impl SqliteStore {
     /// Open or create an app-owned database. SQLx handles paths directly, so
     /// special characters in file names are not interpreted as URL options.
@@ -70,7 +78,7 @@ impl SqliteStore {
         let mut backoff = [5, 10, 20, 40, 80, 160, 320].into_iter();
         let pool = loop {
             match SqlitePoolOptions::new()
-                .max_connections(4)
+                .max_connections(connections())
                 .connect_with(options.clone())
                 .await
             {
