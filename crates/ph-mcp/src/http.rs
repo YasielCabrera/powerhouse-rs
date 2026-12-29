@@ -16,7 +16,7 @@ use axum::{
     routing::any,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ph_api::{Host, Identity, authorization, rpc_failure};
+use ph_api::{Full, Host, Identity, authorization, rpc_failure};
 use rmcp::{ErrorData, model::*};
 use std::sync::Arc;
 
@@ -114,6 +114,14 @@ impl Endpoint {
                 false => refuse(StatusCode::BAD_REQUEST, "the request body did not arrive"),
             }
         })?;
+        let place = self.host.weigh(&head, &identity, &bytes).await;
+        let place = place.map_err(|full| match full {
+            Full::Busy => {
+                let status = StatusCode::SERVICE_UNAVAILABLE;
+                ph_api::later(rpc_failure(status, "SERVER_BUSY", &full.to_string()))
+            }
+            Full::Never { .. } => refuse(StatusCode::PAYLOAD_TOO_LARGE, &full.to_string()),
+        })?;
         let message = Message::read(&bytes)
             .map_err(|error| (StatusCode::BAD_REQUEST, Json(error)).into_response())?;
         agree(&head.headers, &message)?;
@@ -127,7 +135,8 @@ impl Endpoint {
             return Ok(StatusCode::ACCEPTED.into_response());
         }
         let message = Arc::new(message);
-        let result = self.tools.answer(identity, &message).await;
+        let turn = self.host.turn(&head, &identity).await;
+        let result = self.tools.answer(identity, &message, (place, turn)).await;
         let status = result.as_ref().err().map_or(StatusCode::OK, |error| {
             status(error, &message, &message.meta())
         });

@@ -471,6 +471,7 @@ The HTTP server. See [addresses, browsers and proxies](operations.md#addresses-b
 | `server.limits.routeBodyBytes` | number by name |  | Works | Other body limits by GraphQL path without the mount prefix, for instance `/graphql/r` for sync pushes. |
 | `server.limits.maxPushOperations` | number | `100000` | Works | The most operations in one sync push. |
 | `server.limits.maxMessageBytes` | number | `52428800` | Works | The largest WebSocket message. |
+| `server.limits.maxParsedBytes` | number |  | No meaning: the room of a Worker belongs to its memory | The memory for the values of all requests that run at the same time, as an estimate. One caller can have half of it. Others wait for a place. Without it, this is 16 times the largest request, and at least 256 MiB. |
 | `server.limits.maxConnections` | number | `1024` | Works | Open connections, including WebSocket and event streams. |
 | `server.limits.headerSeconds` | number | `60` | No meaning: the platform has the connections | How long a connection may wait for a complete request header. |
 | `server.limits.connectionSeconds` | number |  | No meaning: the platform has the connections | How long one WebSocket or event stream of a subscription stays open. Then the server ends it, and the client opens it again. Set it below the longest time that the platform gives to a request. Without it there is no such end. |

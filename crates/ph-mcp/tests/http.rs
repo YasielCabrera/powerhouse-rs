@@ -381,3 +381,24 @@ async fn a_filter_stops_after_its_steps() -> Result<()> {
     }
     Ok(())
 }
+
+/// GraphQL and MCP count the running requests of a caller together.
+#[tokio::test]
+async fn a_call_waits_for_the_other_requests_of_its_caller() -> Result<()> {
+    let mut host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    host.limits = std::sync::Arc::new(ph_api::Limits {
+        max_running_queries: 1,
+        ..Default::default()
+    });
+    let router = router(host.clone(), Options::default(), None, None);
+    let (parts, _) = Request::new(()).into_parts();
+    let running = host.turn(&parts, &Default::default()).await;
+    let mut ping = Box::pin(send(&router, &[], call("ping", json!({}))));
+    for _ in 0..100 {
+        assert!(futures::poll!(&mut ping).is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(running);
+    assert_eq!(ping.await?.0, 200);
+    Ok(())
+}

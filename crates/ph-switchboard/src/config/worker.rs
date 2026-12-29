@@ -113,6 +113,10 @@ const MARKS: &[(&str, Mark)] = &[
         NoMeaning("the platform has the connections"),
     ),
     (
+        "server.limits.maxParsedBytes",
+        NoMeaning("the room of a Worker belongs to its memory"),
+    ),
+    (
         "server.limits.platform",
         NoMeaning("a Worker has the limits of its own platform"),
     ),

@@ -54,7 +54,7 @@ If one of these leaks, [replace the key](operations.md#replace-a-leaked-key).
 | Read or change a document | The policy, for each document. A document that the caller cannot read looks like a missing one |
 | Use the server from a hostile web page | `server.origins` is empty, so other origins are refused. Cookies are never used. GraphQL takes a change only from a `POST` with a JSON body, which a browser does not send to another origin without permission |
 | Point a hostile host name at a local server | The [host check](operations.md#addresses-browsers-and-proxies), on loopback addresses and on `OPEN` servers |
-| Use up the server | [Request limits](operations.md#request-limits) for the body, the query cost, running queries and connections |
+| Use up the server | [Request limits](operations.md#request-limits) for the body, the memory of its values, the query cost, running queries and MCP calls, the steps of an MCP filter, connections, and the time to read an answer. With `authorization.requireAuthenticatedCaller`, the token is checked before the body is read |
 
 Not protected:
 

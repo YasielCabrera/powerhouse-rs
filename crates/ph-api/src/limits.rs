@@ -9,6 +9,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// A package worker receives a body as one string, and V8 refuses strings of
 /// 512 MiB.
 pub(crate) const MAX_SIZE: usize = 256 * 1024 * 1024;
+const MAX_PARSED: usize = MAX_SIZE.saturating_mul(16);
 
 /// A service that runs the server and has limits of its own in front of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +65,11 @@ pub struct Limits {
     pub max_push_operations: usize,
     /// The largest WebSocket message.
     pub max_message_bytes: usize,
+    /// The memory for the values of all requests that run at the same time, as
+    /// an estimate. One caller can have half of it. Others wait for a place.
+    /// Without it, this is 16 times the largest request, and at least 256 MiB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_parsed_bytes: Option<usize>,
     /// Open connections, including WebSocket and event streams.
     pub max_connections: usize,
     /// How long a connection may wait for a complete request header.
@@ -93,6 +99,7 @@ impl Default for Limits {
             route_body_bytes: BTreeMap::new(),
             max_push_operations: ph_sync::MAX_PUSH_OPERATIONS,
             max_message_bytes: 50 * 1024 * 1024,
+            max_parsed_bytes: None,
             max_connections: 1024,
             header_seconds: 60,
             connection_seconds: None,
@@ -117,6 +124,11 @@ impl Limits {
                 .keys()
                 .all(|path| path == "/graphql" || path.starts_with("/graphql/")),
             "server.limits.routeBodyBytes takes GraphQL paths such as /graphql/r"
+        );
+        ensure!(
+            self.max_parsed_bytes
+                .is_none_or(|bytes| (1024 * 1024..=MAX_PARSED).contains(&bytes)),
+            "server.limits.maxParsedBytes must be from 1 MiB to 4 GiB"
         );
         let count = 1..=1_000_000;
         ensure!(
@@ -176,6 +188,15 @@ impl Limits {
             .copied()
             .unwrap_or(self.max_body_bytes)
     }
+    /// The room for the values of all requests. A usual operation of a sync
+    /// push weighs about seven times its text, and one caller has half of this.
+    pub(crate) fn parsed(&self) -> usize {
+        let routes = self.route_body_bytes.values();
+        let sizes = routes.chain([&self.max_body_bytes, &self.max_message_bytes]);
+        let largest = sizes.max().copied().unwrap_or_default();
+        let usual = largest.saturating_mul(16).max(256 * 1024 * 1024);
+        self.max_parsed_bytes.unwrap_or(usual)
+    }
     pub(crate) fn push(&self, path: &str) -> usize {
         let own = self.route_body_bytes.get(path).copied();
         own.or(self.max_push_bytes).unwrap_or(self.max_body_bytes)
@@ -187,7 +208,7 @@ impl Limits {
 #[derive(Clone, Default)]
 pub(crate) struct Callers(Arc<Mutex<HashMap<String, Arc<Semaphore>>>>);
 impl Callers {
-    fn line(&self, caller: &str, limit: usize) -> Arc<Semaphore> {
+    pub(crate) fn line(&self, caller: &str, limit: usize) -> Arc<Semaphore> {
         let mut lines = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if lines.len() >= 1024 {
             lines.retain(|_, line| Arc::strong_count(line) > 1);
@@ -237,5 +258,37 @@ impl Subscriptions {
             .try_acquire_owned()
             .map_err(|_| full("server", limit))?;
         Ok(SubscriptionPlace { _all, _caller })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A body that fits finds a place for its values too.
+    #[test]
+    fn the_largest_usual_push_finds_room() {
+        let signer = json!({"user":{"address":"0x000000000000000000000000000000000000aaaa",
+                "networkId":"eip155","chainId":1},
+            "app":{"name":"connect","key":format!("did:key:{}", "z".repeat(49))},
+            "signatures":[["1764547200","k".repeat(44),"h".repeat(28),"h".repeat(28),
+                format!("0x{}", "s".repeat(128))]]});
+        for context in [json!({}), json!({ "signer": signer })] {
+            let id = "01a2c040-2f6a-716a-98f2-87fbf1330e14";
+            let time = "2026-12-01T00:00:00.000Z";
+            let row = json!({
+                "operation":{"index":100,"skip":0,"timestampUtcMs":time,"id":"i".repeat(32),
+                    "hash":"h".repeat(28),"action":{"id":id,"type":"SET_GOAL","scope":"global",
+                    "timestampUtcMs":time,"input":{"goal":"A goal"},"context":context}},
+                "context":{"documentId":id,"documentType":"lab/sprint","scope":"global",
+                    "branch":"main","ordinal":100},
+            });
+            let text = row.to_string();
+            let limits = Limits::default();
+            let count = limits.max_body_bytes.div_ceil(text.len());
+            let weight = ph_wire::Weight::of(text.as_bytes()).total() * count;
+            assert!(weight < limits.parsed() / 2, "{count} operations: {weight}");
+        }
     }
 }

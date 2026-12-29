@@ -54,6 +54,8 @@ fn limits_have_checked_settings() -> Result<()> {
         json!({"maxSubscriptions":0}),
         json!({"maxRunningQueries":0}),
         json!({"maxQueryCost":0}),
+        json!({"maxParsedBytes":1000}),
+        json!({"maxParsedBytes":5_000_000_000_u64}),
         json!({"routeBodyBytes":{"r":MIB}}),
         json!({"unknown":1}),
     ] {
@@ -94,6 +96,59 @@ async fn large_mutations_work_and_larger_ones_get_a_json_error() -> Result<()> {
     // The same route, however the client writes it.
     for path in ["/graphql/r", "/graphql/%72"] {
         refused(graphql(&server, path, body(2 * MIB)).await?, large, code).await?;
+    }
+    server.stop().await
+}
+
+/// A small text can have values that need much memory.
+#[tokio::test]
+async fn the_values_of_all_requests_have_a_common_limit() -> Result<()> {
+    let mut config = memory();
+    config.server.limits.max_parsed_bytes = Some(2 * MIB);
+    let server = Switchboard::start(config).await?;
+    let ask = |numbers: usize| {
+        let query = "{system{version}}";
+        json!({"query":query,"variables":{"more":vec![0; numbers]}})
+    };
+    let response = graphql(&server, "/graphql", ask(100)).await?;
+    assert_eq!(response.status(), 200);
+    let response = graphql(&server, "/graphql", ask(50_000)).await?;
+    assert_eq!(response.status(), 413);
+    let body: Value = response.json().await?;
+    let error = &body["errors"][0];
+    assert_eq!(error["extensions"]["code"], "PAYLOAD_TOO_LARGE");
+    // One caller can have half of it.
+    let message = error["message"].as_str().context("no message")?;
+    ensure!(message.contains("the limit is 1048576"), "{message}");
+    // The same values in the text of the query.
+    let query = format!("{{system(a:[{}]){{version}}}}", "0 ".repeat(20_000));
+    let response = graphql(&server, "/graphql", json!({"query":query})).await?;
+    refused(response, StatusCode::PAYLOAD_TOO_LARGE, "PAYLOAD_TOO_LARGE").await?;
+    let call = json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":vec![0; 50_000]}});
+    let request = Client::new().post(format!("{}/mcp", server.url()));
+    let request = request.header("accept", "application/json, text/event-stream");
+    assert_eq!(request.json(&call).send().await?.status(), 413);
+    server.stop().await
+}
+
+#[tokio::test]
+async fn a_server_that_needs_a_token_asks_for_it_before_it_reads_a_body() -> Result<()> {
+    let mut config = memory();
+    config.authorization.require_authenticated_caller = true;
+    let server = Switchboard::start(config).await?;
+    let send = async |path: &str, body: String| {
+        let request = Client::new().post(format!("{}{path}", server.url()));
+        let request = request
+            .header("content-type", "application/json")
+            .body(body);
+        anyhow::Ok(request.send().await?)
+    };
+    // The end of this text is missing, and no parser says so.
+    let wrong = format!(r#"{{"query":"{{a}}","variables":[{}"#, "0,".repeat(MIB));
+    for path in ["/graphql", "/graphql/r", "/graphql/stream"] {
+        let response = send(path, wrong.clone()).await?;
+        assert_eq!(response.status(), 401, "{path}");
+        assert!(response.text().await?.contains("Authentication required"));
     }
     server.stop().await
 }

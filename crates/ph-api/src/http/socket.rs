@@ -295,6 +295,31 @@ impl Connection {
     fn limit(&self) -> usize {
         self.host().limits.max_subscriptions
     }
+    /// The place for the values of a message. The first message is small.
+    #[cfg(feature = "native")]
+    pub(super) async fn place(
+        &self,
+        identity: Option<&Identity>,
+        message: &[u8],
+    ) -> Result<super::room::Place, super::room::Full> {
+        match identity {
+            Some(_) => self.client.place(self.host(), identity, message).await,
+            None => Ok(Default::default()),
+        }
+    }
+    /// Add the syntax tree of a long query to the place of its message.
+    #[cfg(feature = "native")]
+    pub(super) fn widen(
+        &self,
+        identity: &Identity,
+        place: &mut super::room::Place,
+        query: &str,
+    ) -> Result<(), super::room::Full> {
+        let weight = crate::text::weight(query);
+        let caller = self.client.caller(Some(identity));
+        let room = self.host().room();
+        room.map_or(Ok(()), |room| room.add(&caller, place, weight))
+    }
 
     /// Who the client is, for [`Output::Verify`].
     pub async fn verify(&self, params: Value) -> Result<Identity, Close> {

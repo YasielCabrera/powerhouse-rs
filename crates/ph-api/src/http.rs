@@ -109,7 +109,9 @@ async fn body_limit(
         let mut request = axum::extract::Request::from_parts(parts, body);
         DefaultBodyLimit::max(limit).apply(&mut request);
         let response = next.run(request).await;
-        if response.status() != StatusCode::PAYLOAD_TOO_LARGE {
+        // One for the values of a body says so itself.
+        let explained = response.extensions().get::<room::Full>().is_some();
+        if explained || response.status() != StatusCode::PAYLOAD_TOO_LARGE {
             return response;
         }
     }
@@ -149,16 +151,59 @@ struct Client(Option<String>);
 impl FromRequestParts<Api> for Client {
     type Rejection = Infallible;
     async fn from_request_parts(parts: &mut Parts, api: &Api) -> Result<Self, Infallible> {
-        let peer = parts.extensions.get::<Peer>();
-        let own = api.host.trust.client_address(&parts.headers);
-        Ok(Self(own.or_else(|| peer.map(|p| p.0.to_string()))))
+        Ok(Self::of(&api.host, parts))
+    }
+}
+/// The place of a caller among its own running requests, until it is dropped.
+pub struct Turn {
+    _running: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+impl crate::Host {
+    /// Wait until fewer than `maxRunningQueries` requests of this caller run.
+    /// GraphQL does this itself. Another route that works for a caller asks
+    /// here, and both count together.
+    pub async fn turn(&self, parts: &Parts, identity: &crate::Identity) -> Turn {
+        Turn {
+            _running: Client::of(self, parts).enter(self, identity).await,
+        }
+    }
+    /// The place for the values of this body, before somebody reads them. Hold
+    /// it as long as them. A host that already counted the body has an empty
+    /// one here.
+    pub async fn weigh(
+        &self,
+        parts: &Parts,
+        identity: &crate::Identity,
+        body: &[u8],
+    ) -> Result<room::Place, room::Full> {
+        if parts.extensions.get::<room::Ticket>().is_some() {
+            return Ok(Default::default());
+        }
+        let client = Client::of(self, parts);
+        client.place(self, Some(identity), body).await
     }
 }
 impl Client {
-    fn caller(&self, identity: &crate::Identity) -> String {
-        let user = identity.subject().address;
+    fn of(host: &crate::Host, parts: &Parts) -> Self {
+        let peer = parts.extensions.get::<Peer>();
+        let own = host.trust.client_address(&parts.headers);
+        Self(own.or_else(|| peer.map(|p| p.0.to_string())))
+    }
+    fn caller(&self, identity: Option<&crate::Identity>) -> String {
+        let user = identity.and_then(|identity| identity.subject().address);
         let caller = user.or_else(|| self.0.clone()).unwrap_or_default();
         caller.to_ascii_lowercase()
+    }
+    async fn place(
+        &self,
+        host: &crate::Host,
+        identity: Option<&crate::Identity>,
+        text: &[u8],
+    ) -> Result<room::Place, room::Full> {
+        match host.room() {
+            Some(room) => room.enter(&self.caller(identity), text).await,
+            None => Ok(Default::default()),
+        }
     }
     async fn enter(
         &self,
@@ -166,7 +211,9 @@ impl Client {
         identity: &crate::Identity,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let limit = host.limits.max_running_queries;
-        host.callers.enter(&self.caller(identity), limit).await
+        host.callers
+            .enter(&self.caller(Some(identity)), limit)
+            .await
     }
 }
 /// A load balancer waits only a short time for `/ready`.
@@ -424,11 +471,15 @@ pub(crate) struct Drive(pub String);
 async fn authenticate(
     api: &Api,
     headers: &HeaderMap,
-    request: &mut Request,
+    arrived: &mut Arrived,
     route: &str,
     suffix: &str,
 ) -> Result<crate::Identity, Response> {
-    let identity = admission(api, headers, route, suffix).await?;
+    let identity = match arrived.identity.take() {
+        Some(known) => known?,
+        None => admission(api, headers, route, suffix).await?,
+    };
+    let request = &mut arrived.request;
     // Two headers name no drive, as in TypeScript, which joins them.
     let named = headers.get_all("drive-id").iter();
     let named: Vec<_> = named
@@ -462,13 +513,17 @@ async fn execute(
     route: &str,
     client: Client,
     headers: HeaderMap,
-    ticket: Option<room::Ticket>,
-    mut request: Request,
+    mut arrived: Arrived,
 ) -> Response {
-    let identity = match authenticate(&api, &headers, &mut request, route, "").await {
+    let identity = match authenticate(&api, &headers, &mut arrived, route, "").await {
         Ok(id) => id,
         Err(response) => return response,
     };
+    let Arrived {
+        mut request,
+        ticket,
+        ..
+    } = arrived;
     let place = crate::objects::elsewhere(&api.host, route, &headers, &mut request);
     let _visit = match place.await {
         Ok(visit) => visit,
@@ -630,24 +685,82 @@ fn creating_drive(request: &mut Request, id: &str) -> bool {
         _ => false,
     }
 }
+/// A request whose text is read.
+struct Arrived {
+    request: Request,
+    /// The caller, or the refusal, if somebody asked already.
+    identity: Option<Result<crate::Identity, Response>>,
+    /// The place of its values.
+    ticket: Option<room::Ticket>,
+}
+impl From<Request> for Arrived {
+    fn from(request: Request) -> Self {
+        Self {
+            request,
+            identity: None,
+            ticket: None,
+        }
+    }
+}
+/// Read a POST request. A server that needs to know its callers reads no body
+/// before it knows this one.
+async fn arrive(
+    api: &Api,
+    route: &str,
+    suffix: &str,
+    client: &Client,
+    mut request: axum::extract::Request,
+) -> Result<Arrived, Response> {
+    let identity = match admission(api, request.headers(), route, suffix).await {
+        Err(refusal) if api.host.requires_identity() => {
+            if !request.headers().contains_key(header::EXPECT) {
+                let rest = drain(request.into_body().into_data_stream());
+                let _ = ph_rt::time::timeout(room::REST, rest).await;
+            }
+            return Err(refusal);
+        }
+        // A mistake in the body comes before a wrong token.
+        known => known,
+    };
+    // With a ticket, a layer around the server counted the body already.
+    let mut ticket = request.extensions().get::<room::Ticket>().cloned();
+    let mut place = room::Place::default();
+    let room = api.host.room().filter(|_| ticket.is_none());
+    let caller = client.caller(identity.as_ref().ok());
+    if let Some(room) = room {
+        let headers = request.headers().clone();
+        let text = Bytes::from_request(request, api).await;
+        let text = text.map_err(IntoResponse::into_response)?;
+        let found = room.enter(&caller, &text).await;
+        place = found.map_err(room::Full::answer)?;
+        request = large::whole(&headers, text);
+    }
+    let request = parsed(request).await?;
+    if let Some(room) = room {
+        let weight = crate::text::weight(&request.query);
+        let more = room.add(&caller, &mut place, weight);
+        more.map_err(room::Full::answer)?;
+        if !place.is_empty() {
+            ticket = Some(room::Ticket::holding(room.clone(), place));
+        }
+    }
+    Ok(Arrived {
+        request,
+        identity: Some(identity),
+        ticket,
+    })
+}
 /// The body of a POST request. A mistake in it has the answer of Apollo
 /// Server, not the plain text of axum.
-struct Asked(Request);
-impl<S: Send + Sync> axum::extract::FromRequest<S> for Asked {
-    type Rejection = Response;
-    async fn from_request(request: axum::extract::Request, state: &S) -> Result<Self, Response> {
-        use axum::extract::rejection::JsonRejection;
-        match Json::<Request>::from_request(request, state).await {
-            // The parser of the query answers a hash.
-            Ok(Json(request)) if request.query.is_empty() && !has_only_hash(&request) => {
-                Err(no_query())
-            }
-            Ok(Json(request)) => Ok(Self(request)),
-            Err(JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_)) => {
-                Err(no_query())
-            }
-            Err(other) => Err(other.into_response()),
+async fn parsed(request: axum::extract::Request) -> Result<Request, Response> {
+    use axum::extract::rejection::JsonRejection;
+    match Json::<Request>::from_request(request, &()).await {
+        // The parser of the query answers a hash.
+        Ok(Json(request)) if !request.query.is_empty() || has_only_hash(&request) => Ok(request),
+        Ok(_) | Err(JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_)) => {
+            Err(no_query())
         }
+        Err(other) => Err(other.into_response()),
     }
 }
 fn no_query() -> Response {
@@ -681,9 +794,8 @@ async fn ask(
 }
 async fn asked(api: Api, route: &str, client: Client, request: axum::extract::Request) -> Response {
     let headers = request.headers().clone();
-    let ticket = request.extensions().get().cloned();
-    match Asked::from_request(request, &api).await {
-        Ok(Asked(request)) => execute(api, route, client, headers, ticket, request).await,
+    match arrive(&api, route, "", &client, request).await {
+        Ok(arrived) => execute(api, route, client, headers, arrived).await,
         Err(refusal) => refusal,
     }
 }
