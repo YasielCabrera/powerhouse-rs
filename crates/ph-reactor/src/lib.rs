@@ -47,6 +47,7 @@ mod slugs;
 mod states;
 mod structure;
 pub use scheduler::{Detached, WorkerStats};
+pub use states::StateReader;
 pub use structure::Looked;
 pub mod keyframes;
 mod links;
@@ -184,7 +185,8 @@ pub struct Config {
     pub projection_worker: bool,
     pub read_timeout: Duration,
     /// The most bytes of the states that wait in memory for processors. Zero
-    /// keeps none, and then each operation costs a keyframe and a replay.
+    /// keeps none, and then each operation costs a keyframe and a replay. With a
+    /// store that other processes write to, see [`Reactor::keep_states`].
     pub state_cache: usize,
     pub withhold_uninitialized: bool,
     /// How many documents keep their parents and permissions in memory. The
@@ -444,6 +446,7 @@ impl Builder {
             "expected 1..256 executor workers"
         );
         let store = self.store.clone();
+        let shared = store.shared().is_some();
         let reactor = Reactor(
             Arc::new(Inner {
                 ahead: self.store.ahead(),
@@ -453,7 +456,7 @@ impl Builder {
                 reads: Default::default(),
                 loads: Default::default(),
                 waiting: Default::default(),
-                states: states::States::new(self.config.state_cache),
+                states: states::States::new(self.config.state_cache, shared),
                 checked: checked::Checked::default(),
                 store: self.store,
                 registry: std::sync::RwLock::new(Arc::new(self.registry)),

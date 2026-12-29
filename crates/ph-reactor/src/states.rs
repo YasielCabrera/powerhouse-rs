@@ -2,7 +2,12 @@
 //! has the state that its operations made, and a processor that is behind needs
 //! the state of one operation after the other. Both stay here for a moment, up
 //! to a size. Nothing is kept until a processor asks for the first time.
-use crate::{Document, DocumentKey, Targets, execution::Head, links::Linked};
+//!
+//! Another process that shares the store tells nobody here when it erases a
+//! document. So with such a store, states stay only while a processor catches
+//! up, and the writers leave none. The state after an operation is the same in
+//! every process, so the operations of the others need no check.
+use crate::{Document, DocumentKey, Reactor, Targets, execution::Head, links::Linked};
 use ph_history::{Checkpoint, Contents, SubjectBindings};
 use serde_json::Value;
 use std::{
@@ -67,6 +72,8 @@ struct Entry {
 struct Shelf {
     /// A processor asked, so the writers keep their states too.
     followed: bool,
+    /// How many processors catch up now.
+    readers: usize,
     /// Goes up when states are dropped. One that was read before must not come
     /// back, because it can show what a purge erased.
     generation: u64,
@@ -94,12 +101,15 @@ impl Shelf {
 
 pub(crate) struct States {
     limit: usize,
+    /// Whether other processes write to the store too.
+    shared: bool,
     shelf: Mutex<Shelf>,
 }
 impl States {
-    pub fn new(limit: usize) -> Self {
+    pub fn new(limit: usize, shared: bool) -> Self {
         Self {
             limit,
+            shared,
             shelf: Mutex::default(),
         }
     }
@@ -109,7 +119,7 @@ impl States {
     /// A processor reads. Give the result to `keep`.
     pub fn follow(&self) -> u64 {
         let mut shelf = self.shelf();
-        shelf.followed = self.limit > 0;
+        shelf.followed = self.limit > 0 && !self.shared;
         shelf.generation
     }
     /// The same for a writer, or `None` if nobody would read its states.
@@ -133,7 +143,8 @@ impl States {
     pub fn keep(&self, generation: u64, ordinal: u64, kept: &Arc<Kept>) {
         let bytes = kept.bytes();
         let mut shelf = self.shelf();
-        if bytes > self.limit || shelf.generation != generation {
+        let unread = self.shared && shelf.readers == 0;
+        if unread || bytes > self.limit || shelf.generation != generation {
             return;
         }
         let place = (kept.document.key().storage_key(), ordinal);
@@ -150,6 +161,13 @@ impl States {
         let kept = kept.clone();
         shelf.entries.insert(place, Entry { kept, bytes, used });
     }
+    fn end_reader(&self) {
+        let mut shelf = self.shelf();
+        shelf.readers -= 1;
+        if self.shared && shelf.readers == 0 {
+            shelf.drop_all(|_| true);
+        }
+    }
     /// The content of an erased document must not stay, on any branch.
     pub fn forget(&self, id: &str) {
         self.shelf().drop_all(|name| {
@@ -159,6 +177,23 @@ impl States {
     /// Another model or a rebuild can give other states.
     pub fn clear(&self) {
         self.shelf().drop_all(|_| true);
+    }
+}
+
+/// A processor that catches up. See [`Reactor::keep_states`].
+pub struct StateReader(Reactor);
+impl Drop for StateReader {
+    fn drop(&mut self) {
+        self.0.0.states.end_reader();
+    }
+}
+impl Reactor {
+    /// Keep the states that processors ask for until this is dropped, so that
+    /// the next one costs only the operations in between. A store that only
+    /// this process writes to does not need it.
+    pub fn keep_states(&self) -> StateReader {
+        self.0.states.shelf().readers += 1;
+        StateReader(self.clone())
     }
 }
 
@@ -176,7 +211,7 @@ mod tests {
         let mut kept = Kept::new(reactor.head(&key).await?.1.unwrap());
         kept.document.state["global"]["goal"] = json!("x".repeat(10_000));
         let kept = Arc::new(kept);
-        let states = States::new(3 * kept.bytes());
+        let states = States::new(3 * kept.bytes(), false);
         assert_eq!(states.followed(), None);
         let generation = states.follow();
         for ordinal in 1..=9 {

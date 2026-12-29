@@ -24,3 +24,5 @@ mod startup;
 #[allow(dead_code, reason = "the other tests use the rest")]
 #[path = "../../ph-store-pg/tests/support/mod.rs"]
 mod support;
+#[path = "../../ph-store/tests/common/watched.rs"]
+mod watched;

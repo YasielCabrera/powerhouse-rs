@@ -1,14 +1,19 @@
 //! A server on a host without a disk: its parts are a store, a key and a
 //! credential, and `Runtime::assemble` makes the rest.
+use crate::watched::Watched;
 use anyhow::{Context, Result};
 use ph_identity::Wallet;
 use ph_runtime::{
-    AppKey, Builder, Config, Handover, OtherKey, Parts, Registry, Runtime, SigningKeys, Writer, now,
+    AppKey, Builder, Config, Handover, Instances, OtherKey, Parts, Registry, Runtime, SigningKeys,
+    Writer, now,
 };
 use ph_sdk::{Action, Admission, DocumentKey, Grant, Principal};
 use ph_store::{MemoryStore, Store};
 use serde_json::{Value, json};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, atomic::Ordering::SeqCst},
+};
 
 /// Settings that name a folder which does not exist.
 fn settings(folder: &Path) -> Result<Config> {
@@ -301,5 +306,40 @@ async fn a_document_that_refuses_the_new_key_does_not_stop_the_change() -> Resul
     let (server, _) = start_with(&store, secrets.0, secrets.1, None, &settings).await?;
     assert_eq!(server.key.did(), new.did());
     server.client.rename(&ids[1], "By the new key").await?;
+    server.close().await
+}
+
+/// A processor that catches up in one of several servers.
+#[tokio::test]
+async fn one_of_several_servers_reads_each_operation_once() -> Result<()> {
+    const COUNT: usize = 1_000;
+    let folder = tempfile::tempdir()?;
+    let mut settings = settings(folder.path())?;
+    settings.instances = Instances::Many;
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    store.shares.store(true, SeqCst);
+    let (key, registry) = (AppKey::generate(), Registry::new());
+    let parts = Parts::in_store(store.clone(), key, None, registry, settings);
+    let server = Runtime::assemble(parts.await?).await?;
+    let doc = server
+        .client
+        .create_named("lab/sprint", "Plan")
+        .await?
+        .key();
+    let first = store.head().await? + 1;
+    let goal = |n: usize| Action::new("SET_GOAL", json!({"goal":n.to_string()}));
+    let reactor = server.reactor();
+    let job = reactor.execute(&doc, (0..COUNT).map(goal).collect());
+    job.await?.ensure_applied()?;
+    let view = reactor.local().unrestricted();
+    let _states = reactor.keep_states();
+    store.take();
+    for (n, ordinal) in (first..).take(COUNT).enumerate() {
+        let state = view.processor_state(&doc, Some(ordinal)).await?;
+        let state = state.context("no state")?.state;
+        assert_eq!(state["global"]["goal"], n.to_string());
+    }
+    let read = store.take().read;
+    assert!(read < COUNT * 5, "{read} rows for {COUNT} operations");
     server.close().await
 }

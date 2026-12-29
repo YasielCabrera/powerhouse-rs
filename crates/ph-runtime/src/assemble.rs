@@ -2,8 +2,8 @@
 //! program does the rest before it, in `Builder::open`.
 use crate::{
     AppKey, Aside, CancellationToken, Catalog, Claims, Client, Config, Credentials, DriveReport,
-    IdentityStore, Instances, Reactor, Registry, Runtime, Store, authority,
-    management::PackageManager, registry, writer::Writing,
+    IdentityStore, Reactor, Registry, Runtime, Store, authority, management::PackageManager,
+    registry, writer::Writing,
 };
 use anyhow::Result;
 use futures::future::join_all;
@@ -206,11 +206,7 @@ impl Config {
         }
         self.limits.apply(&mut settings);
         settings.settings = self.place;
-        // A state in memory says nothing about the commits of other servers.
-        settings.state_cache = match self.instances {
-            Instances::One => (self.state_cache_mb as usize).saturating_mul(1024 * 1024),
-            Instances::Many => 0,
-        };
+        settings.state_cache = (self.state_cache_mb as usize).saturating_mul(1024 * 1024);
         settings.job_retention = (self.job_retention_days > 0)
             .then(|| Duration::from_secs(u64::from(self.job_retention_days) * 24 * 60 * 60));
         settings.withhold_uninitialized |= self.withhold_uninitialized;

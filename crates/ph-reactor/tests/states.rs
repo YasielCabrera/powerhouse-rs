@@ -5,7 +5,7 @@ use ph_reactor::{Action, Config, Creation, DocumentKey, Reactor, Subject};
 use ph_store::MemoryStore;
 use ph_wire::{millis_iso, parse_millis};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering::SeqCst};
 use watched::{Watched, Work};
 
 fn open(state_cache: usize) -> Result<(Arc<Watched>, Reactor)> {
@@ -108,6 +108,48 @@ async fn a_live_operation_gets_the_state_of_its_writer() -> Result<()> {
         let cost = store.take();
         assert!(cost.read <= 4, "{cost:?} at {ordinal}");
         same_as_replay(&follower, &key, ordinal).await?;
+    }
+    Ok(())
+}
+
+/// With other writers, the states stay only as long as somebody catches up.
+#[tokio::test]
+async fn a_shared_store_keeps_states_for_one_who_catches_up() -> Result<()> {
+    const COUNT: usize = 2_000;
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    store.shares.store(true, SeqCst);
+    let builder = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let r = builder.build()?;
+    let key = sprint(&r).await?;
+    let view = r.view(Subject::default()).unrestricted();
+    let first = r.store().head().await? + 1;
+    let actions = (0..COUNT).map(goal).collect();
+    r.execute(&key, actions).await?.ensure_applied()?;
+    let head = r.store().head().await?;
+    let cost = async |ordinal| -> Result<usize> {
+        store.take();
+        let state = view.processor_state(&key, Some(ordinal)).await?;
+        assert!(state.is_some());
+        Ok(store.take().read)
+    };
+
+    let reader = r.keep_states();
+    let mut all = 0;
+    for ordinal in first..=head {
+        all += cost(ordinal).await?;
+        if ordinal % 400 == 0 {
+            same_as_replay(&r, &key, ordinal).await?;
+        }
+    }
+    assert!(all < COUNT * 5, "{all} rows for {COUNT} operations");
+    assert!(cost(head).await? < 5);
+    // Another one can still be behind.
+    let other = r.keep_states();
+    drop(reader);
+    assert!(cost(head).await? < 5);
+    drop(other);
+    for _ in 0..2 {
+        assert!(cost(head - 1).await? > COUNT / 2);
     }
     Ok(())
 }

@@ -11,11 +11,12 @@ use ph_extensions::{
 };
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials};
 use ph_processors::{CancellationToken, Priority, stored_processors};
+use ph_rt::duty::{self, Budget};
 use ph_sdk::{Action, Client, Document, Propagation, Reactor, system_models};
 use ph_store::{MemoryStore, Store};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering::SeqCst},
     time::Duration,
 };
 
@@ -848,4 +849,28 @@ async fn an_empty_processor_keeps_up_with_a_growing_document_drive() -> Result<(
     // processor that falls behind reads a fixed amount more, up to 120 operations,
     // so the average is steady only with many new documents.
     stay_close_while_a_drive_grows(system_models::document_drive::ID, 900).await
+}
+
+/// Other servers share the store, so nobody keeps the states of a writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_commit_costs_each_operation_once_with_several_servers() -> Result<()> {
+    const COUNT: usize = 2_000;
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    store.shares.store(true, SeqCst);
+    let b = Bench::on(Place::Node, store.clone())?;
+    let (drive, file) = b.drive("One").await?;
+    let (runner, node) = b.open().await?;
+    let settle = async || duty::settle(&runner, Budget::unlimited).await;
+    settle().await?;
+    let goals: Vec<_> = (0..COUNT).map(|n| n.to_string()).collect();
+    let action = |goal: &String| Action::new("SET_GOAL", json!({"goal":goal}));
+    let (key, actions) = (file.key(), goals.iter().map(action).collect());
+    b.reactor.execute(&key, actions).await?.ensure_applied()?;
+    store.take();
+    settle().await?;
+    let read = store.take().read;
+    assert_eq!(b.goals(&drive, "all"), goals);
+    // The feed, the state and a few records for each of them.
+    assert!(read < COUNT * 10, "{read} rows for {COUNT} operations");
+    node.close().await
 }
