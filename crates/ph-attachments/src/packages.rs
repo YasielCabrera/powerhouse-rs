@@ -9,11 +9,21 @@ use ph_rt::{JoinHandle, time::timeout};
 use ph_sdk::DocumentKey;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Weak,
     time::Duration,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
 const BLOCK: usize = 256 * 1024;
+/// So many uploads are open at the same time, and so many of one account.
+const PLACES: usize = 32;
+const PLACES_OF_ONE: usize = 4;
+/// How long another upload waits for a place.
+const WAIT: Duration = Duration::from_secs(30);
+/// An upload gets this time for each [`LEAST`] bytes, as a client that reads an
+/// answer does.
+const PATIENCE: Duration = Duration::from_secs(60);
+const LEAST: usize = 250_000;
 struct Sink {
     subject: Subject,
     sender: mpsc::Sender<Option<Bytes>>,
@@ -27,7 +37,7 @@ impl PackageAttachments {
     pub fn new(routes: Routes) -> Self {
         Self {
             routes,
-            streams: Default::default(),
+            streams: Streams::of_accounts(),
         }
     }
     async fn read(&self, ctx: &RequestContext, method: &str, input: &Value) -> Result<Value> {
@@ -120,31 +130,81 @@ impl PackageService for PackageAttachments {
 /// Bounded, per-host uploads shared by the native webview and package workers.
 /// The host supplies an authenticated subject and controls allowed methods.
 /// Dropping the session closes the writers without committing partial data.
-#[derive(Default)]
 pub struct Streams {
     active: Mutex<BTreeMap<String, Sink>>,
+    places: Arc<Semaphore>,
+    /// The places of each account with an open upload.
+    accounts: Mutex<BTreeMap<String, Weak<Semaphore>>>,
+    each: usize,
+}
+/// One person can use all places.
+impl Default for Streams {
+    fn default() -> Self {
+        Self {
+            active: Default::default(),
+            places: Arc::new(Semaphore::new(PLACES)),
+            accounts: Default::default(),
+            each: PLACES,
+        }
+    }
 }
 impl Streams {
+    /// For many people: each account gets only some of the places.
+    pub fn of_accounts() -> Self {
+        Self {
+            each: PLACES_OF_ONE,
+            ..Self::default()
+        }
+    }
+    /// A place of the account, and one of all. On a server that is open for
+    /// everybody, those without an account are no single person.
+    async fn place(&self, subject: &Subject) -> Result<[OwnedSemaphorePermit; 2]> {
+        let own = {
+            let mut accounts = self.accounts.lock().await;
+            accounts.retain(|_, places| places.strong_count() > 0);
+            let places = accounts.entry(claims::account(subject)).or_default();
+            places.upgrade().unwrap_or_else(|| {
+                let known = subject.address.is_some() || subject.key.is_some();
+                let each = if known { self.each } else { PLACES };
+                let own = Arc::new(Semaphore::new(each));
+                *places = Arc::downgrade(&own);
+                own
+            })
+        };
+        let places = async {
+            let own = own.acquire_owned().await?;
+            anyhow::Ok([own, self.places.clone().acquire_owned().await?])
+        };
+        let places = timeout(WAIT, places).await;
+        places.context("attachment transfer busy")?
+    }
     async fn begin(&self, service: &Service, subject: &Subject, id: &str) -> Result<()> {
         let service = service.clone();
         service.reservation(subject, id).await?;
+        let places = self.place(subject).await?;
         let mut active = self.active.lock().await;
         active.retain(|_, s| !s.result.is_finished());
-        ensure!(
-            !active.contains_key(id) && active.len() < 32,
-            "attachment transfer busy"
-        );
+        ensure!(!active.contains_key(id), "attachment transfer busy");
         let (sender, rx) = mpsc::channel::<Option<Bytes>>(2);
         let owner = subject.clone();
         let reservation = id.to_string();
         let result = ph_rt::spawn(async move {
             // Only an explicit finish can commit bytes. Losing the worker,
             // cancelling or stalling never turns a prefix into a valid file.
-            let stream = futures::stream::unfold(rx, |mut rx| async move {
-                match timeout(Duration::from_secs(30), rx.recv()).await {
-                    Ok(Some(Some(block))) => Some((Ok(block), rx)),
+            let _places = places;
+            let stream = futures::stream::unfold((rx, PATIENCE), |(mut rx, left)| async move {
+                let since = Instant::now();
+                match timeout(left, rx.recv()).await {
+                    Ok(Some(Some(block))) => {
+                        let more = PATIENCE.mul_f64(block.len() as f64 / LEAST as f64);
+                        let left = left.saturating_sub(since.elapsed()) + more;
+                        Some((Ok(block), (rx, left.min(PATIENCE))))
+                    }
                     Ok(Some(None)) => None,
-                    _ => Some((Err(anyhow::anyhow!("attachment transfer interrupted")), rx)),
+                    _ => {
+                        let error = anyhow::anyhow!("attachment transfer interrupted");
+                        Some((Err(error), (rx, left)))
+                    }
                 }
             });
             service.upload(&owner, &reservation, stream).await

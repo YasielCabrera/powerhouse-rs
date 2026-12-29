@@ -2009,6 +2009,8 @@ The defaults of this server differ from the TypeScript Switchboard:
 
 **A slow upload can take any time.** The server ends an upload when no byte arrives for `server.requestSeconds`, and it extends the reservation while bytes arrive. It cannot see an upload that goes directly to S3, so such an upload must finish before its reservation ends.
 
+**An upload by the code of a package has a pace.** The package gets 60 seconds for each 250 KB, and then the upload ends without a file. At most 32 of these uploads are open at a time, and 4 of one account. On an `OPEN` server, callers without an account have no such number. The next one waits up to 30 seconds for a place.
+
 A transfer between two servers ends when nothing moves for 60 seconds. If it takes longer than one exchange of operations, it continues while the operations keep syncing. The desktop app and a single `ph-rs` sync start a file again with each exchange, so a file must arrive within the time of one exchange there. For the browser see [Connect](connect.md).
 
 **With direct S3 uploads the byte limits are less exact.** The server counts the announced sizes of the open uploads of an account. It sees the bytes only after the upload, so an upload can succeed and the server can still remove the file, when other uploads used the last bytes meanwhile.

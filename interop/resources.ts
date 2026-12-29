@@ -107,6 +107,23 @@ export class Resources extends Subgraph {
           return uploaded.ref;
         },
       }),
+      s.mutation("attachMany", {
+        type: ph.Int({ required: true }),
+        resolve: async ({ subgraph, request }) => {
+          const attachments = subgraph.attachmentsFor(request);
+          // More than one account can have open at a time, and each one larger
+          // than what the server takes before the upload begins.
+          const uploads = Array.from({ length: 9 }, (_, n) =>
+            attachments.upload({
+              file: new Blob([new Uint8Array(1_200_000).fill(n)], {
+                type: "application/octet-stream",
+              }),
+              fileName: `part-${n}.bin`,
+            }),
+          );
+          return new Set((await Promise.all(uploads)).map((u) => u.ref)).size;
+        },
+      }),
       s.mutation("abortReport", {
         type: ph.String({ required: true }),
         resolve: async ({ request, subgraph }) => {

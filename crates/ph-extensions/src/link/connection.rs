@@ -9,6 +9,7 @@ use crate::{
     calls::{Services, has_caller},
     clients::pieces::ReactorError,
 };
+use futures::stream::{FuturesUnordered, StreamExt};
 use ph_model_js::Secrets;
 use ph_processors::HandlerFailed;
 use ph_rt::time::Instant;
@@ -38,6 +39,11 @@ const STREAM_METHODS: [&str; 7] = [
     // One at a time, and nobody would send it again.
     "changed",
 ];
+/// Whether this call can wait for the end of another upload. The calls of a
+/// request run one after another, and that end can be behind this one.
+fn waits_for_others(method: &str, args: &Value) -> bool {
+    method == "resource" && args["name"] == "attachments" && args["method"] == "begin"
+}
 /// Other calls that one part of a package runs at once.
 const MAX_CALLS: usize = 128;
 /// The ended operations that one request names. The next one names the others,
@@ -533,9 +539,14 @@ impl Connection {
         let mut oversized = false;
         let mut upload = transfer.as_deref_mut().and_then(|t| t.upload.take());
         let mut read_call: Option<u64> = None;
+        let mut waiting = FuturesUnordered::new();
         loop {
             let packet = tokio::select! {
                 packet=reply.rx.recv()=>packet,
+                Some(sent)=waiting.next()=>{
+                    let _: bool = sent?;
+                    continue
+                }
                 value=async{upload.as_mut().expect("checked upload").next().await},if read_call.is_some()=>{
                     if let Some(ctx)=context{ctx.valid()?}
                     let call = read_call.take().context("no HTTP read is active")?;
@@ -543,7 +554,7 @@ impl Connection {
                     continue
                 }
             };
-            let (mut result, _budget) = match packet {
+            let (mut result, budget) = match packet {
                 Some(Packet::Call(call, budget)) => (call, Some(budget)),
                 Some(Packet::Answer(answer)) => (answer, None),
                 Some(Packet::Overflow(_)) => {
@@ -577,6 +588,16 @@ impl Connection {
                     if calls > 4096 * rows {
                         let message = "too many service calls from one resolver";
                         return Err(HandlerFailed(message.into()).into());
+                    }
+                    if waits_for_others(&method, &result["args"]) {
+                        let services = &services;
+                        waiting.push(async move {
+                            let _budget = budget;
+                            let args = &mut result["args"];
+                            let value = services.serve(self.package(), &method, args).await;
+                            self.respond(id, call, &method, value, None).await
+                        });
+                        continue;
                     }
                     let value = services
                         .serve(self.package(), &method, &mut result["args"])
