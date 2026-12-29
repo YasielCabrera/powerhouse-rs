@@ -2,7 +2,8 @@
 //! follows every copy of a fragment when it checks its own limits, so a
 //! short query can ask for 2^30 visits. Measure each fragment once instead.
 use crate::{
-    http::large::Handover,
+    http::{large::Handover, room::Answer},
+    paths::Copies,
     scalars::{Checks, Found, Literals, Parsed, Uses},
     text::parse,
 };
@@ -13,7 +14,7 @@ use async_graphql::{
         Extension, ExtensionContext, ExtensionFactory, NextExecute, NextParseQuery,
         NextPrepareRequest, NextValidation,
     },
-    registry::{MetaField, Registry},
+    registry::{MetaField, MetaType, Registry},
 };
 use async_graphql_parser::types::{
     ExecutableDocument, Field, OperationDefinition, OperationType, Selection, SelectionSet,
@@ -96,9 +97,12 @@ impl Extension for Admission {
             .and_then(|h| h.downcast_ref::<Arc<Handover>>())
             .cloned();
         let doc = parse(&mut request)?;
+        let mut copies = HashMap::new();
+        let mutation =
+            operation(doc, name.as_deref()).is_ok_and(|o| o.ty == OperationType::Mutation);
         aside(|| {
             let registry = &ctx.schema_env.registry;
-            let result = check(doc, registry, &variables, self.max_cost);
+            let result = check(doc, registry, &variables, self.max_cost, &mut copies);
             let _ = self.unusable.set(match operation(doc, name.as_deref()) {
                 Ok(operation) => {
                     let mut literals = Literals {
@@ -133,6 +137,16 @@ impl Extension for Admission {
             result
         })?;
         request.variables = variables;
+        request = request.data(Copies {
+            fields: Arc::new(copies),
+            mutation,
+        });
+        let answer = request.data.get(&TypeId::of::<Answer>());
+        if let Some(answer) = answer.and_then(|answer| answer.downcast_ref::<Answer>())
+            && crate::discovery::introspects(&request.query)
+        {
+            answer.expect(described(&ctx.schema_env.registry));
+        }
         if self
             .scalars
             .get()
@@ -295,14 +309,32 @@ pub(crate) fn refusal(message: impl Into<String>, code: &str, pos: Option<Pos>) 
     error
 }
 
+/// About what a complete introspection of this schema weighs.
+fn described(registry: &Registry) -> usize {
+    /// A field with its type, which can be in a list and required.
+    const ENTRY: usize = 5 * ph_wire::Weight::OBJECT;
+    let entries = registry.types.values().map(|ty| match ty {
+        MetaType::Object { fields, .. } | MetaType::Interface { fields, .. } => {
+            1 + fields.values().map(|f| 1 + f.args.len()).sum::<usize>()
+        }
+        MetaType::InputObject { input_fields, .. } => 1 + input_fields.len(),
+        MetaType::Enum { enum_values, .. } => 1 + enum_values.len(),
+        MetaType::Union { possible_types, .. } => 1 + possible_types.len(),
+        MetaType::Scalar { .. } => 1,
+    });
+    entries.sum::<usize>() * ENTRY
+}
+
 fn check(
     doc: &ExecutableDocument,
     registry: &Registry,
     variables: &Variables,
     max_cost: u64,
+    copies: &mut HashMap<Pos, usize>,
 ) -> ServerResult<()> {
     let mut scale = Scale {
         doc,
+        copies,
         registry,
         variables,
         defaults: HashMap::new(),
@@ -390,6 +422,8 @@ struct Weight {
     cost: u64,
     /// Bytes of its arguments, with variables filled in.
     values: u64,
+    /// The fields of the same object, with those of fragments.
+    fields: usize,
 }
 /// Roughly the memory of one value.
 const NODE: u64 = 32;
@@ -415,6 +449,8 @@ fn defaults(operation: &OperationDefinition) -> HashMap<&str, Value> {
 }
 struct Scale<'a> {
     doc: &'a ExecutableDocument,
+    /// The fields in the selection of each field.
+    copies: &'a mut HashMap<Pos, usize>,
     registry: &'a Registry,
     variables: &'a Variables,
     defaults: HashMap<&'a str, Value>,
@@ -443,10 +479,22 @@ impl<'a> Scale<'a> {
                     let nested = (!set.items.is_empty())
                         .then(|| self.nested(child, set, depth, item.pos))
                         .transpose()?;
+                    if let Some(nested) = nested {
+                        // Two fields can have one position, because a single
+                        // `\r` begins no line there.
+                        let most = self.copies.entry(field.node.name.pos).or_default();
+                        *most = nested.fields.max(*most);
+                    }
                     let below = nested.map_or(0, |n| n.cost);
                     let price = self.price(parent, definition, &field.node, below);
                     weight.cost = weight.cost.saturating_add(price);
-                    nested.map(|n| Weight { cost: 0, ..n })
+                    weight.fields += 1;
+                    let own = |n| Weight {
+                        cost: 0,
+                        fields: 0,
+                        ..n
+                    };
+                    nested.map(own)
                 }
                 Selection::InlineFragment(fragment) => {
                     let condition = fragment.node.type_condition.as_ref();
@@ -483,6 +531,7 @@ impl<'a> Scale<'a> {
                 weight.height = weight.height.max(nested.height + 1);
                 weight.cost = weight.cost.saturating_add(nested.cost);
                 weight.values = weight.values.saturating_add(nested.values);
+                weight.fields = weight.fields.saturating_add(nested.fields);
             }
         }
         Ok(weight)

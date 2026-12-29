@@ -517,10 +517,13 @@ impl Host {
         let own = || crate::Room::with_callers(self.limits.parsed());
         self.large.is_none().then(|| self.room.get_or_init(own))
     }
-    /// The place of one more answer, on a host with little memory.
-    pub(crate) fn answer(&self) -> Option<crate::Answer> {
-        let large = self.large.as_ref()?;
-        Some(crate::Answer::new(large.room.clone()))
+    /// The place of one more answer.
+    pub(crate) fn answer(&self) -> crate::Answer {
+        match &self.large {
+            Some(large) => crate::Answer::new(large.room.clone()),
+            // As much as one request of a caller can have.
+            None => crate::Answer::alone(self.limits.parsed() / 2),
+        }
     }
     pub fn open(reactor: Reactor) -> Self {
         Self::new(

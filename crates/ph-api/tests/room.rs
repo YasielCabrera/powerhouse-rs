@@ -1,4 +1,4 @@
-//! A host with little memory counts what it answers.
+//! A host counts what it answers, and one with little memory counts it together.
 use crate::common;
 use anyhow::{Context, Result};
 use axum::{
@@ -14,11 +14,18 @@ use ph_api::{
 };
 use ph_sdk::{Action, Client};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
 use tower::ServiceExt;
 
-/// Each answer has a text of 3 MiB.
-struct Texts;
+/// Each answer has a text of 3 MiB. It counts the texts that are written.
+#[derive(Default)]
+struct Texts(Arc<AtomicUsize>);
 const SIZE: usize = 3 << 20;
 #[async_trait]
 impl Subgraph for Texts {
@@ -26,12 +33,32 @@ impl Subgraph for Texts {
         "texts"
     }
     fn sdl(&self) -> &str {
-        "type Text { id: String! text: String! next: Text }
-         type Query { text: Text! many: [Text!]! }
-         type Mutation { write: Text! }
+        "type Text { id: String! text: String! next: Text slow: Text }
+         type Query { text: Text! many: [Text!]! lists: Many! }
+         enum Mark { LONG }
+         type Many { numbers: [Int!]! marks: [Mark!]! }
+         type Text_Mutations { write(text: String): Text! }
+         type Mutation { write: Text! Text: Text_Mutations! }
          type Subscription { texts: Text! }"
     }
+    fn custom_field(&self, parent: &str, field: &str) -> bool {
+        field == "slow" || parent == "Text_Mutations"
+    }
     async fn resolve(&self, _: &RequestContext, field: FieldRequest) -> Result<Value> {
+        if field.field == "slow" {
+            // All rows wait at the same time.
+            tokio::task::yield_now().await;
+            return Ok(json!({"id": "3"}));
+        }
+        if field.field == "lists" {
+            return Ok(json!({"numbers": vec![1; 50_000], "marks": vec!["LONG"; 50_000]}));
+        }
+        if field.field == "Text" {
+            return Ok(json!({}));
+        }
+        if field.field == "write" {
+            self.0.fetch_add(1, SeqCst);
+        }
         if field.field == "many" {
             return Ok(json!(vec![
                 json!({"id": "1", "text": "", "next": {"id": "2"}});
@@ -53,6 +80,9 @@ impl Bodies for NoBodies {
     }
 }
 fn open(small: bool) -> Result<Router> {
+    with(small, Texts::default())
+}
+fn with(small: bool, texts: Texts) -> Result<Router> {
     let mut host = Host::open(common::memory(ph_examples::registry()?)?);
     let room = Room::default();
     if small {
@@ -60,7 +90,7 @@ fn open(small: bool) -> Result<Router> {
         large.room = room.clone();
         host.large = Some(large);
     }
-    let router = router(ApiBuilder::new(host).graph(Texts)?.build()?);
+    let router = router(ApiBuilder::new(host).graph(texts)?.build()?);
     if !small {
         return Ok(router);
     }
@@ -111,9 +141,91 @@ async fn an_answer_can_have_only_so_much() -> Result<()> {
         "{message}"
     );
 
-    // A host with much memory has no such limit.
+    // On a host with much memory, what the resolvers return has more room.
     let answer = body(ask(&open(false)?, "/graphql", query(8)).await?).await?;
     assert_eq!(answer["errors"], Value::Null);
+    // But not its copies.
+    let copies = aliases("{ text", "text", 9) + " }";
+    let answer = body(ask(&open(false)?, "/graphql", copies).await?).await?;
+    assert_eq!(code(&answer), "ANSWER_TOO_LARGE");
+    Ok(())
+}
+
+/// A change is not left out because of the answer to it or to another one.
+#[tokio::test]
+async fn a_change_always_runs() -> Result<()> {
+    for small in [true, false] {
+        let texts = Texts::default();
+        let done = texts.0.clone();
+        let router = with(small, texts)?;
+        let copies = aliases("first: write", "text", 9);
+        let query = format!("mutation {{ {copies} second: write {{ id }} }}");
+        let answer = body(ask(&router, "/graphql", query).await?).await?;
+        assert_eq!(code(&answer), "ANSWER_TOO_LARGE");
+        assert_eq!(done.load(SeqCst), 2);
+
+        // A model has its changes below the root.
+        let copies = aliases("first: write", "text", 9);
+        let query = format!("mutation {{ Text {{ {copies} second: write {{ id }} }} }}");
+        let answer = body(ask(&router, "/graphql", query).await?).await?;
+        assert_eq!(code(&answer), "ANSWER_TOO_LARGE");
+        assert_eq!(done.load(SeqCst), 4);
+    }
+    // The text of a change does not count for its answer.
+    let text = "x".repeat(ph_api::MOST_ANSWER + 1);
+    let query = format!(r#"mutation {{ Text {{ write(text: "{text}") {{ id }} }} }}"#);
+    let answer = body(ask(&open(false)?, "/graphql", query).await?).await?;
+    assert_eq!(answer["data"]["Text"]["write"]["id"], "1", "{answer:.300}");
+    Ok(())
+}
+
+/// The items of a list need memory too, also if they have almost no text.
+#[tokio::test]
+async fn an_answer_counts_the_items_of_its_lists() -> Result<()> {
+    for router in [open(true)?, open(false)?] {
+        for field in ["numbers", "marks"] {
+            let ask_for = |count| {
+                let query = aliases("{ lists", field, count) + " }";
+                ask(&router, "/graphql", query)
+            };
+            let answer = body(ask_for(1).await?).await?;
+            assert_eq!(answer["errors"], Value::Null, "{field}");
+            let answer = body(ask_for(40).await?).await?;
+            assert_eq!(code(&answer), "ANSWER_TOO_LARGE", "{field}");
+        }
+    }
+    Ok(())
+}
+
+/// Each row holds all of its fields while one of them waits.
+#[tokio::test]
+async fn a_field_counts_each_time_that_it_runs() -> Result<()> {
+    let rows = |more: String| format!("many {{ slow {{ id }} {more} }}");
+    let read = async |router: &Router, path: &str, query: String| -> Result<String> {
+        let answer = ask(router, path, query).await?;
+        let answer = to_bytes(answer.into_body(), usize::MAX).await?;
+        Ok(String::from_utf8_lossy(&answer).into_owned())
+    };
+    for router in [open(true)?, open(false)?] {
+        for path in ["", "/texts", "/stream", "/texts/stream"] {
+            let path = format!("/graphql{path}");
+            let query = format!("{{ {} }}", rows("id ".repeat(400)));
+            let answer = read(&router, &path, query).await?;
+            assert!(answer.contains("ANSWER_TOO_LARGE"), "{path} {answer:.300}");
+            // The parser gives both lists the same position.
+            let many = rows("id ".repeat(400)).replacen("many", "\ra: many", 1);
+            let query = format!("{{ {many} \rb: many {{ id }} }}");
+            let answer = read(&router, &path, query).await?;
+            assert!(answer.contains("ANSWER_TOO_LARGE"), "{path} {answer:.300}");
+            let query = format!("{{ {} }}", rows("id text".into()));
+            let answer = read(&router, &path, query).await?;
+            assert!(!answer.contains("errors"), "{path} {answer:.300}");
+        }
+        // The same for one event.
+        let query = aliases("subscription { texts", "text", 9) + " }";
+        let answer = read(&router, "/graphql/stream", query).await?;
+        assert!(answer.contains("ANSWER_TOO_LARGE"), "{answer:.300}");
+    }
     Ok(())
 }
 

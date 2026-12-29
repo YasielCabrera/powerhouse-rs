@@ -448,7 +448,7 @@ async fn only_a_peer_of_the_drive_and_an_administrator_read_its_agreement() -> R
             parent_type: "Query".into(),
             field: "peerAgreement".into(),
             arguments: json!({"collectionId": collection}),
-            parent: json!(null),
+            parent: Default::default(),
             selection: json!([]),
             ..Default::default()
         };

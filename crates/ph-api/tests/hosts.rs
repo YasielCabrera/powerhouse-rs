@@ -43,7 +43,7 @@ impl Subgraph for Table {
         }
         let answer = async move {
             match field.field.as_str() {
-                "same" => field.parent,
+                "same" => (*field.parent).clone(),
                 _ => field.parent["id"].clone(),
             }
         };

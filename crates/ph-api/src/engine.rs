@@ -7,6 +7,7 @@ use crate::{
     arguments::Inputs,
     codes::SERVER_CODES,
     info::{self, Types},
+    paths::{Copies, changes},
     scalars::{Checks, Owners},
     unconfirmed,
 };
@@ -34,6 +35,7 @@ use ph_store::StoreError;
 use ph_wire::{Fault, Weight};
 use serde_json::{Value, json};
 use std::{
+    any::TypeId,
     collections::{BTreeMap, BTreeSet},
     pin::Pin,
     sync::{Arc, Mutex, OnceLock, RwLock, Weak},
@@ -48,10 +50,44 @@ pub struct FieldRequest {
     pub parent_type: String,
     pub field: String,
     pub arguments: Value,
-    pub parent: Value,
+    pub parent: Parent,
     pub selection: Value,
     /// More about the field and its types, see [`Subgraph::needs_info`].
     pub info: Value,
+}
+/// The object that a field belongs to, as a [`Value`]. All fields of an object
+/// share it. A query can have many of them, and the object can be large.
+#[derive(Clone, Default)]
+pub struct Parent(Option<Shared>);
+#[derive(Clone)]
+enum Shared {
+    Value(Arc<Value>),
+    Item(Item),
+}
+impl std::ops::Deref for Parent {
+    type Target = Value;
+    fn deref(&self) -> &Value {
+        match &self.0 {
+            Some(Shared::Value(value)) => value,
+            Some(Shared::Item(item)) => item.value(),
+            None => &Value::Null,
+        }
+    }
+}
+impl From<Value> for Parent {
+    fn from(value: Value) -> Self {
+        Self(Some(Shared::Value(Arc::new(value))))
+    }
+}
+impl std::fmt::Debug for Parent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+impl serde::Serialize for Parent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(serializer)
+    }
 }
 pub type Events = Pin<Box<dyn Stream<Item = Result<Value>> + Send + 'static>>;
 
@@ -417,7 +453,10 @@ impl Api {
     ) -> Result<Response> {
         let mut ctx = self.host.request(identity).one_request();
         ctx.origin = origin;
-        let request = request.data(ctx.clone());
+        let mut request = request.data(ctx.clone());
+        if !request.data.contains_key(&TypeId::of::<Answer>()) {
+            request = request.data(self.host.answer());
+        }
         let mut response = self.ready(route).await?.execute(request).await;
         ctx.name_accepted(&mut response);
         Ok(response)
@@ -788,11 +827,9 @@ fn context(
             parent_type: field.parent.clone(),
             field: field.name.clone(),
             arguments: Value::Object(arguments),
-            parent: ctx
-                .parent_value
-                .downcast_ref::<Item>()
-                .map(|item| item.value().clone())
-                .unwrap_or_default(),
+            parent: Parent(
+                (ctx.parent_value.downcast_ref::<Item>()).map(|item| Shared::Item(item.clone())),
+            ),
             selection,
             info,
         },
@@ -1237,10 +1274,14 @@ impl Item {
         item
     }
 }
-/// Count this value for the answer.
-fn hold(answer: Option<&Answer>, value: &Value) -> async_graphql::Result<Option<Held>> {
+/// Count a value in the answer.
+fn hold(
+    answer: Option<&Answer>,
+    value: &Value,
+    count: impl FnOnce(&Answer, &Value) -> Result<Held, NoAnswer>,
+) -> async_graphql::Result<Option<Held>> {
     let answer = answer.filter(|_| !value.is_null());
-    let held = answer.map(|answer| answer.hold(value)).transpose();
+    let held = answer.map(|answer| count(answer, value)).transpose();
     held.map_err(no_place)
 }
 fn no_place(full: NoAnswer) -> Error {
@@ -1269,8 +1310,26 @@ impl<'a> Below<'a> {
         Self { answer, weight }
     }
     fn count(&self) -> async_graphql::Result<()> {
-        let added = self.answer.map(|answer| answer.add(self.weight));
+        self.add(self.weight)
+    }
+    fn add(&self, weight: usize) -> async_graphql::Result<()> {
+        let added = self.answer.map(|answer| answer.add(weight));
         added.transpose().map(drop).map_err(no_place)
+    }
+    /// Count a part that goes into the answer. The whole value can go too.
+    fn leaf(&self, item: &Item) -> async_graphql::Result<()> {
+        // Each item of a list is a value of its own.
+        if matches!(item.path.last(), Some(Step::Entry(_))) {
+            self.add(Weight::VALUE)?;
+        }
+        match &item.source.held {
+            Some(held) if item.path.is_empty() => held.keep(),
+            _ => {
+                let held = hold(self.answer, item.value(), Answer::hold)?;
+                held.iter().for_each(Held::keep);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1324,14 +1383,11 @@ impl Catalog {
                 let text = value
                     .as_str()
                     .ok_or_else(|| Error::new("expected enum name"))?;
+                below.leaf(&item)?;
                 Ok(FieldValue::value(ConstValue::Enum(Name::new(text))))
             }
             _ => {
-                // This part goes into the answer. The whole value can go too.
-                match &item.source.held {
-                    Some(held) if item.path.is_empty() => held.keep(),
-                    _ => hold(below.answer, value)?.iter().for_each(Held::keep),
-                }
+                below.leaf(&item)?;
                 Ok(FieldValue::value(ConstValue::from_json(value.clone())?))
             }
         }
@@ -1408,6 +1464,16 @@ fn field(
                     let Resolved { parent, name, .. } = &*resolved;
                     let (session, request) = context(&ctx, &resolved, &catalog, owner)?;
                     let mutation = request.operation == OperationKind::Mutation;
+                    // Each row of a list can have a copy of these at the same
+                    // time. Those of a root field are a part of the request.
+                    let _asked = match root || changes(mutation, ctx.path_node.as_ref()) {
+                        true => None,
+                        false => Some((
+                            hold(answer, &request.arguments, Answer::hold)?,
+                            hold(answer, &request.selection, Answer::hold)?,
+                            hold(answer, &request.info, Answer::hold)?,
+                        )),
+                    };
                     // Before it does anything outside of the store.
                     if parent == "Mutation"
                         && let Some(to) = session.host.reactor.store().moved_to()
@@ -1447,11 +1513,18 @@ fn field(
                     {
                         ticket.ease();
                     }
-                    let held = match hold(ctx.data_opt(), &value) {
+                    let held = match hold(ctx.data_opt(), &value, Answer::returned) {
                         // The parts that the client asked for can be small.
                         Err(_) if parent == "Mutation" => None,
                         held => held?,
                     };
+                    // Nothing refused this field before it ran.
+                    if let Some(answer) = answer
+                        && changes(mutation, ctx.path_node.as_ref())
+                        && let Some(fields) = Copies::of(ctx.data_opt(), &ctx.item.node)
+                    {
+                        answer.runs(fields).map_err(no_place)?;
+                    }
                     let graph = graph.clone();
                     let source = Arc::new(Source { value, graph, held });
                     Ok(Item {
@@ -1572,7 +1645,7 @@ fn subscription(
             Ok(stream.map(move |result| {
                 session.valid().map_err(graphql_error)?;
                 let value = result.map_err(&failed)?;
-                let held = hold(answer.as_ref(), &value)?;
+                let held = hold(answer.as_ref(), &value, Answer::returned)?;
                 let graph = graph.clone();
                 let source = Arc::new(Source { value, graph, held });
                 let item = Item {
