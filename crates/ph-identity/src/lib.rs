@@ -36,6 +36,7 @@ mod wallet;
 pub use wallet::{Profile, Wallet, share_credential};
 mod records;
 mod renown;
+mod signed;
 mod stored;
 
 pub use authorization::{

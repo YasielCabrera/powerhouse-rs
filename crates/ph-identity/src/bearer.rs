@@ -1,4 +1,8 @@
-use crate::{AppKey, IdentityError, Result, key::verifying_key};
+use crate::{
+    AppKey, IdentityError, Result,
+    key::verifying_key,
+    signed::{name, signed},
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::DateTime;
 use jwt_compact::{AlgorithmExt, Claims as JwtClaims, Header, UntrustedToken, alg::Es256};
@@ -136,12 +140,8 @@ struct Issuer {
     iss: String,
 }
 
-/// The untrusted issuer selects only a local public key. No URI or issuer
-/// supplied by a request can cause an outgoing network call.
-pub(crate) fn verify_jws<T: DeserializeOwned>(
-    token: &str,
-    expected_type: &str,
-) -> Result<JwtClaims<T>> {
+/// The parts of a token with a header that we accept. Nothing proves them yet.
+fn parse_jws<'a>(token: &'a str, expected_type: &str) -> Result<UntrustedToken<'a>> {
     if token.len() > MAX_JWS_BYTES
         || !token
             .bytes()
@@ -158,7 +158,16 @@ pub(crate) fn verify_jws<T: DeserializeOwned>(
     if protected.typ != expected_type || protected.alg != "ES256" {
         return Err(IdentityError::Carrier);
     }
-    let token = UntrustedToken::new(token).map_err(|_| IdentityError::Carrier)?;
+    UntrustedToken::new(token).map_err(|_| IdentityError::Carrier)
+}
+
+/// The untrusted issuer selects only a local public key. No URI or issuer
+/// supplied by a request can cause an outgoing network call.
+pub(crate) fn verify_jws<T: DeserializeOwned>(
+    token: &str,
+    expected_type: &str,
+) -> Result<JwtClaims<T>> {
+    let token = parse_jws(token, expected_type)?;
     let issuer = token
         .deserialize_claims_unchecked::<Issuer>()
         .map_err(|_| IdentityError::Carrier)?;
@@ -291,6 +300,7 @@ impl Default for TokenRules {
 
 /// Verify the Renown VC-JWT header, signature, clock bounds and app DID.
 /// This authenticates the carrier only. The VC subject is still a claim.
+/// The signature of the same token is checked once, and the rest each time.
 pub fn verify_bearer(authorization: &str, now_seconds: i64, rules: &TokenRules) -> Result<Claims> {
     let (scheme, token) = authorization
         .split_once(' ')
@@ -298,7 +308,14 @@ pub fn verify_bearer(authorization: &str, now_seconds: i64, rules: &TokenRules) 
     if !scheme.eq_ignore_ascii_case("Bearer") {
         return Err(IdentityError::Carrier);
     }
-    let claims = verify_jws::<Carrier>(token, JWT_TYPE)?;
+    let name = name(token);
+    let known = signed().has(&name, now_seconds);
+    let claims = match known {
+        true => parse_jws(token, JWT_TYPE)?
+            .deserialize_claims_unchecked::<Carrier>()
+            .map_err(|_| IdentityError::Carrier)?,
+        false => verify_jws(token, JWT_TYPE)?,
+    };
     let end = claims
         .expiration
         .ok_or(IdentityError::Unlimited)?
@@ -325,6 +342,9 @@ pub fn verify_bearer(authorization: &str, now_seconds: i64, rules: &TokenRules) 
     }
     let account = carrier.vc.credential_subject;
     account.validate()?;
+    if !known {
+        signed().add(name, end, now_seconds);
+    }
     Ok(Claims {
         address: account.address,
         chain_id: account.chain_id,
@@ -332,4 +352,46 @@ pub fn verify_bearer(authorization: &str, now_seconds: i64, rules: &TokenRules) 
         app_key: carrier.iss,
         expires_at: Some(end),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_signature_of_a_known_token_is_not_checked_again() {
+        const NOW: i64 = 1_800_000_000;
+        let rules = TokenRules::audience("host");
+        let bearer = |key: &AppKey| {
+            let header = key.bearer("0x1", "eip155", 1, NOW, 60, Some("host"));
+            header.unwrap()
+        };
+        let token = |header: &str| header.trim_start_matches("Bearer ").to_owned();
+        let header = bearer(&AppKey::generate());
+        assert!(!signed().has(&name(&token(&header)), NOW));
+        let claims = verify_bearer(&header, NOW, &rules).unwrap();
+        assert!(signed().has(&name(&token(&header)), NOW));
+        assert_eq!(verify_bearer(&header, NOW, &rules).unwrap(), claims);
+        let refused = |now, rules| verify_bearer(&header, now, rules).unwrap_err();
+        assert!(matches!(refused(NOW + 60, &rules), IdentityError::Time));
+        let other = TokenRules::audience("other");
+        assert!(matches!(refused(NOW, &other), IdentityError::Audience));
+
+        // Each byte belongs to the name, also those of the signature.
+        let place = header.len() - 10;
+        let byte = if header.as_bytes()[place] == b'A' {
+            "B"
+        } else {
+            "A"
+        };
+        let mut changed = header.clone();
+        changed.replace_range(place..=place, byte);
+        for _ in 0..2 {
+            let answer = verify_bearer(&changed, NOW, &rules);
+            assert!(matches!(answer, Err(IdentityError::Signature)));
+        }
+        // The memory answers in place of the check.
+        signed().add(name(&token(&changed)), NOW + 60, NOW);
+        assert!(verify_bearer(&changed, NOW, &rules).is_ok());
+    }
 }
