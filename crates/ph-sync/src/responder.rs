@@ -281,23 +281,24 @@ impl SyncManager {
         // The group of a document can open again without a trace in the log.
         let mut closed = false;
         for (place, letter) in ch.dead_letters.iter().enumerate() {
+            // The client sent this marker itself, and could read the document
+            // then. Without the letter, the erasure would count as confirmed.
+            let own = letter.error_type == MARKER_REFUSED;
             if ch.is_local_report(letter)
                 // A later poll shows it if nobody can decide now.
-                || !self.access.read(&ch.owner, &letter.document_id).unwrap_or(false)
+                || !own && !self.access.read(&ch.owner, &letter.document_id).unwrap_or(false)
                 || ch.is_stale(letter)
             {
                 continue;
             }
             // The client itself sent a document that does not exist here.
             let (id, branch) = (&letter.document_id, &letter.branch);
-            let visible = letter.error_type == MARKER_REFUSED
-                || store.document(id, branch, 0, 1).await?.is_empty()
-                || {
-                    let key = ph_wire::DocumentKey::new(id, branch);
-                    let scopes = ph_reactor::unless_closed(view.access(&key).await)?;
-                    closed |= scopes.is_none();
-                    scopes.is_some_and(|scopes| !scopes.is_empty())
-                };
+            let visible = own || store.document(id, branch, 0, 1).await?.is_empty() || {
+                let key = ph_wire::DocumentKey::new(id, branch);
+                let scopes = ph_reactor::unless_closed(view.access(&key).await)?;
+                closed |= scopes.is_none();
+                scopes.is_some_and(|scopes| !scopes.is_empty())
+            };
             if visible {
                 places.push(place);
             }

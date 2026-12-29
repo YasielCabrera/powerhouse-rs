@@ -342,6 +342,7 @@ impl SyncManager {
             ch.last_exchange_at = None;
             ch.progress = crate::Progress {
                 signature_refusals: ch.progress.signature_refusals,
+                unlisted_refusals: ch.progress.unlisted_refusals,
                 ..Default::default()
             };
             ch.take_back_markers();
@@ -611,7 +612,10 @@ impl SyncManager {
             let unknown = |ch: &Channel, l: &DeadLetter| {
                 l.error_type == MARKER_REFUSED && !ch.marker_refusals.contains(&l.document_id)
             };
+            // The letter can be older than the last answer of the server. It
+            // decides again when it gets the marker again.
             let markers = letters.iter().filter(|l| unknown(&ch, l));
+            let markers = markers.filter(|l| !ch.will_send_marker(&l.document_id));
             let markers = markers.map(|l| l.document_id.clone()).collect();
             self.note_refusals(&mut ch, markers).await?;
             for letter in letters {

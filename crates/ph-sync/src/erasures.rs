@@ -69,6 +69,11 @@ impl Channel {
     fn has_marker(&self, id: &str) -> bool {
         self.outbox.iter().any(|p| p.marker && p.id == id)
     }
+    /// Whether the peer did not get the marker since this side offers it again.
+    pub(crate) fn will_send_marker(&self, id: &str) -> bool {
+        let queued = |p: &Pointer| p.marker && !p.sent && p.id == id;
+        self.owed.contains(id) || self.outbox.iter().any(queued)
+    }
     /// Whether the peer confirmed this erasure or did not have to hear of it.
     pub(crate) fn knows(&self, record: &Erased) -> bool {
         let id = &*record.id;

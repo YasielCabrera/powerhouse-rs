@@ -1022,8 +1022,19 @@ impl SyncManager {
         rows: &[Row],
         error: &anyhow::Error,
     ) -> Result<()> {
-        self.reject_letter(ch, letter(rows, error)?, Cause::Refused, false)
-            .await
+        let letter = letter(rows, error)?;
+        if rows.iter().any(|r| r.operation.action.kind == ph_reactor::PURGE_ACTION) {
+            // A confirmation of later rows must not count for the marker.
+            ch.add_marker_refusal(letter.document_id.clone())?;
+            let error_type = MARKER_REFUSED.into();
+            ch.dead_letters.retain(|d| d.job_id != letter.job_id);
+            ch.add_letter(DeadLetter {
+                error_type,
+                ..letter
+            });
+            return self.save(ch, Commit::default()).await;
+        }
+        self.reject_letter(ch, letter, Cause::Refused, false).await
     }
     pub(crate) async fn reject_letter(
         &self,
