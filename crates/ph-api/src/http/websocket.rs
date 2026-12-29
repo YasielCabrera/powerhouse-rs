@@ -20,7 +20,7 @@ use futures::{
     future::{BoxFuture, OptionFuture},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::poll_fn,
     pin::pin,
     task::Poll,
@@ -72,11 +72,6 @@ impl Awaited {
         })
         .await
     }
-}
-
-fn refusal(full: Full) -> Close {
-    let code = if full == Full::Busy { TRY_AGAIN } else { 1009 };
-    Close::new(code, full.to_string())
 }
 
 /// `name` is the selected protocol as the client wrote it.
@@ -154,7 +149,7 @@ async fn serve(socket: WebSocket, connection: Connection) {
                         place = found;
                         session.receive(&text)
                     }
-                    Err(full) => vec![Output::Close(Some(refusal(full)))],
+                    Err(full) => session.decline(&text, full),
                 }
             }
             // The client repeats what nobody read before the end.
@@ -192,7 +187,8 @@ async fn serve(socket: WebSocket, connection: Connection) {
         };
         let mut close = None;
         let mut started = false;
-        for item in outputs {
+        let mut outputs = VecDeque::from(outputs);
+        while let Some(item) = outputs.pop_front() {
             match item {
                 Output::Text(text) if text == PONG && !awaited.starting.is_empty() => {
                     awaited.pongs = PONGS.min(awaited.pongs + 1);
@@ -204,16 +200,20 @@ async fn serve(socket: WebSocket, connection: Connection) {
                 }
                 Output::Open { key, mut request } => {
                     if let Some(identity) = &identity {
-                        if let Err(full) = connection.widen(identity, &mut place, &request.query) {
-                            close = Some(Some(refusal(full)));
+                        let mut place = std::mem::take(&mut place);
+                        let mut fits = connection.widen(identity, &mut place, &request.query);
+                        let lasts = fits.is_ok() && subscribes(&mut request);
+                        if lasts {
+                            fits = connection.keep(identity, &mut place);
+                        }
+                        if let Err(full) = fits {
+                            outputs.extend(session.refuse(key, full.to_string(), full.code()));
                             continue;
                         }
-                        // A subscription keeps its variables until it ends.
                         if let Some(room) = connection.host().room() {
-                            let place = std::mem::take(&mut place);
                             *request = request.data(Ticket::holding(room.clone(), place));
                         }
-                        if subscribes(&mut request) {
+                        if lasts {
                             let listening = Listening::default();
                             *request = request.data(listening.clone());
                             awaited.starting.insert(key, listening);

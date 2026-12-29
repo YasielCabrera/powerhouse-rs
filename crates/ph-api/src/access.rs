@@ -514,7 +514,7 @@ impl Host {
     /// The room for the values of all requests. On a small host it counts them
     /// before they arrive here.
     pub(crate) fn room(&self) -> Option<&crate::Room> {
-        let own = || crate::Room::new(self.limits.parsed());
+        let own = || crate::Room::with_callers(self.limits.parsed());
         self.large.is_none().then(|| self.room.get_or_init(own))
     }
     /// The place of one more answer, on a host with little memory.

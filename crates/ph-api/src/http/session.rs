@@ -301,6 +301,33 @@ impl Session {
         let answer = self.event(key, Some(refused));
         answer.into_iter().chain(self.event(key, None)).collect()
     }
+    /// The host has no memory for this message. If it starts an operation, only
+    /// that one is refused, and the others go on.
+    #[cfg(feature = "native")]
+    pub(super) fn decline(&mut self, message: &[u8], full: super::room::Full) -> Vec<Output> {
+        /// The rest is skipped without a value in the memory.
+        #[derive(serde::Deserialize)]
+        struct Start {
+            id: String,
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let start = serde_json::from_slice::<Start>(message).ok();
+        let start = start.filter(|start| ["start", "subscribe"].contains(&&*start.kind));
+        let Some(Start { id, .. }) = start else {
+            let code = if full == super::room::Full::Busy {
+                1013
+            } else {
+                1009
+            };
+            return vec![close(code, full.to_string())];
+        };
+        let mut outputs = Vec::from_iter(self.end(&id));
+        let refused = refusal(full.to_string(), full.code(), None);
+        outputs.push(self.answer(&id, Response::from_errors(vec![refused])));
+        outputs.push(text(&Reply::Complete { id: &id }));
+        outputs
+    }
     /// The connection is open for this long. A client that has not signed in
     /// after [`INIT_TIME`] has to go.
     pub fn waited(&self, open: Duration) -> Option<Output> {

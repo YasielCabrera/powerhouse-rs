@@ -320,52 +320,109 @@ async fn a_message_before_the_sign_in_is_small() -> Result<()> {
     server.stop().await
 }
 
-/// The values of a message need more memory than its text.
-#[tokio::test]
-async fn a_message_with_too_many_values_ends_the_connection() -> Result<()> {
-    let (server, _) = slow(ph_api::Limits {
-        max_parsed_bytes: Some(1024 * 1024),
+fn with_room(bytes: usize) -> ph_api::Limits {
+    ph_api::Limits {
+        max_parsed_bytes: Some(bytes),
         ..Default::default()
-    })
-    .await?;
-    let variables = json!({"list": vec![0; 50_000]});
-    let query = json!({"id":"1","type":"subscribe",
-        "payload":{"query":"{__typename}","variables":variables}});
-    let say = [INIT, &query.to_string()];
-    let heard = talk(server.address, &["graphql-transport-ws"], &say).await?;
-    ensure!(heard[2].starts_with("1009 The request needs too much memory"));
+    }
+}
+fn large(id: &str, query: &str, bytes: usize) -> String {
+    let payload = json!({"query":query,"variables":{"text":"x".repeat(bytes)}});
+    json!({"id":id,"type":"subscribe","payload":payload}).to_string()
+}
+/// Expect the error with this code for an operation, and its end.
+async fn refused(socket: &mut Socket, id: &str, code: &str) -> Result<()> {
+    let error = hear(socket).await?;
+    let parsed: Value = serde_json::from_str(&error)?;
+    ensure!(parsed["id"] == id, "{error}");
+    let found = &parsed["payload"]["errors"][0]["extensions"]["code"];
+    ensure!(found == code, "{error}");
+    let end: Value = serde_json::from_str(&hear(socket).await?)?;
+    assert_eq!(end, json!({"id":id,"type":"complete"}));
+    Ok(())
+}
+
+/// The values of a message can need more memory than its text. The other
+/// operations of the socket go on, because a client sends a mutation without an
+/// answer again.
+#[tokio::test]
+async fn an_operation_with_too_many_values_ends_alone() -> Result<()> {
+    let (server, gate) = slow(with_room(1024 * 1024)).await?;
+    let start = |query: &str| {
+        let variables = json!({"list": vec![0; 50_000]});
+        let payload = json!({"query":query,"variables":variables});
+        json!({"id":"l","type":"subscribe","payload":payload}).to_string()
+    };
+    let (mut socket, _) = open(server.address, &["graphql-transport-ws"]).await?;
+    say(&mut socket, &[INIT, QUERY, &start("{__typename}")]).await?;
+    ensure!(hear(&mut socket).await?.contains("connection_ack"));
+    refused(&mut socket, "l", "PAYLOAD_TOO_LARGE").await?;
+    // The same for a query whose text needs much memory.
+    let long = json!({"id":"t","type":"subscribe",
+        "payload":{"query":format!("{{a(b:[{}])}}", "0 ".repeat(20_000))}});
+    say(&mut socket, &[&long.to_string()]).await?;
+    refused(&mut socket, "t", "PAYLOAD_TOO_LARGE").await?;
+    gate.add_permits(1);
+    ensure!(hear(&mut socket).await?.contains(r#""slow":1"#));
+    ensure!(hear(&mut socket).await?.contains("complete"));
+    // Nobody waits for the answer to another message.
+    let ping = json!({"type":"ping","payload":{"list": vec![0; 50_000]}});
+    say(&mut socket, &[&ping.to_string()]).await?;
+    let end = hear(&mut socket).await?;
+    ensure!(end.starts_with("1009 The request needs too much memory"));
     server.stop().await
 }
 
-/// A subscription keeps its variables, so it also keeps their place. A message
-/// that waits for a place does not hold up the other operations.
+/// The other operations go on while a message waits for its place.
 #[tokio::test]
-async fn a_message_waits_for_the_place_of_a_subscription() -> Result<()> {
-    let (server, gate) = slow(ph_api::Limits {
-        max_parsed_bytes: Some(1024 * 1024),
-        ..Default::default()
-    })
-    .await?;
-    let large = |id: &str, query: &str| {
-        let payload = json!({"query":query,"variables":{"text":"x".repeat(400 * 1024)}});
-        json!({"id":id,"type":"subscribe","payload":payload}).to_string()
-    };
+async fn a_message_waits_for_the_place_of_another_one() -> Result<()> {
+    let (server, gate) = slow(with_room(1024 * 1024)).await?;
     let transport = &["graphql-transport-ws"];
     let (mut first, _) = open(server.address, transport).await?;
-    let feed = large("f", "subscription{slowFeed}");
-    say(&mut first, &[INIT, &feed, PING]).await?;
+    say(&mut first, &[INIT, &large("a", "{slow}", 400 * 1024), PING]).await?;
     ensure!(hear(&mut first).await?.contains("connection_ack"));
-    gate.add_permits(1);
     assert_eq!(hear(&mut first).await?, PONG);
-
     let (mut second, _) = open(server.address, transport).await?;
-    let waits = large("w", "{__typename}");
-    say(&mut second, &[INIT, QUERY, &waits]).await?;
+    let waits = large("w", "{__typename}", 400 * 1024);
+    say(&mut second, &[INIT, FEED, PING, &waits]).await?;
     ensure!(hear(&mut second).await?.contains("connection_ack"));
-    gate.add_permits(1);
-    ensure!(hear(&mut second).await?.contains(r#""slow":1"#));
-    ensure!(hear(&mut second).await?.contains("complete"));
-    say(&mut first, &[r#"{"id":"f","type":"complete"}"#]).await?;
+    // The first one ends, or the feed begins. Both waited for the gate.
+    gate.add_permits(2);
+    ensure!(hear(&mut first).await?.contains(r#""slow":1"#));
+    assert_eq!(hear(&mut second).await?, PONG);
     ensure!(hear(&mut second).await?.contains(r#""id":"w""#));
+    server.stop().await
+}
+
+/// A subscription can stay open for days, so its variables take no place from
+/// the requests. They have a limit of their own.
+#[tokio::test]
+async fn the_subscriptions_of_one_caller_have_a_limit() -> Result<()> {
+    let (server, _) = slow(with_room(1024 * 1024)).await?;
+    let transport = &["graphql-transport-ws"];
+    let feed = |id: &str| large(id, "subscription{slowFeed}", 300 * 1024);
+    let (mut first, _) = open(server.address, transport).await?;
+    let query = large("q", "{__typename}", 400 * 1024);
+    say(&mut first, &[INIT, &feed("a"), &query]).await?;
+    ensure!(hear(&mut first).await?.contains("connection_ack"));
+    ensure!(hear(&mut first).await?.contains("__typename"));
+    ensure!(hear(&mut first).await?.contains("complete"));
+    // Over all connections of the caller, and also for event streams.
+    let (mut second, _) = open(server.address, transport).await?;
+    say(&mut second, &[INIT, &feed("b")]).await?;
+    ensure!(hear(&mut second).await?.contains("connection_ack"));
+    refused(&mut second, "b", "PAYLOAD_TOO_LARGE").await?;
+    let body: Value = serde_json::from_str(&feed("s"))?;
+    let stream = reqwest::Client::new()
+        .post(format!("http://{}/graphql/stream", server.address))
+        .header("accept", "text/event-stream")
+        .json(&body["payload"]);
+    let answer = stream.try_clone().context("no copy")?.send().await?;
+    assert_eq!(answer.status(), 413);
+    let text = answer.text().await?;
+    ensure!(text.contains("open subscriptions of one caller"), "{text}");
+    say(&mut first, &[r#"{"id":"a","type":"complete"}"#]).await?;
+    ensure!(hear(&mut first).await?.contains("complete"));
+    assert_eq!(stream.send().await?.status(), 200);
     server.stop().await
 }
