@@ -24,6 +24,8 @@ mod identity;
 pub use handover::{Handover, KEY_ENV, Moved, NEXT_KEY_ENV, OtherKey, SigningKeys};
 pub use identity::IdentityStore;
 mod limits;
+#[cfg(feature = "native")]
+mod lock;
 pub use limits::Limits;
 mod instances;
 pub use instances::{Instances, Role};

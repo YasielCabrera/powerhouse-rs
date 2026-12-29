@@ -24,6 +24,7 @@
 **/credentials.json.lock
 **/secrets.key
 **/secrets.key.lock
+**/reactor.lock
 **/reactor.sqlite3*
 .env
 .env.local

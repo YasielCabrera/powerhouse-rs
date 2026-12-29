@@ -51,6 +51,7 @@ examples = ["dep:ph-examples"]
 native = [
     "dep:ph-store-hypercore",
     "dep:ph-store-sqlite",
+    "dep:rustix",
     "dep:thiserror",
     "ph-attachments/native",
     "ph-identity/wallet",
@@ -62,8 +63,11 @@ native = [
 postgres = ["native", "dep:ph-store-pg"]
 quickjs = ["ph-packages/quickjs"]
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_RemoteDesktop"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_RemoteDesktop"] }
 
 [dev-dependencies]
 ph-store-pg = { path = "../ph-store-pg" }

@@ -108,6 +108,47 @@ async fn one_start_succeeds_after_a_writer_that_crashed() -> Result<()> {
     Ok(())
 }
 
+/// A writer signs the lock beside the database, and the system drops the lock
+/// when it ends. These are the file systems that the tests run on.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn a_start_takes_only_the_lease_of_a_dead_writer_and_needs_its_lock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = Config::at(dir.path());
+    let store = config.database().await?;
+    store.acquire_lease(WRITER, "crashed", 600_000).await?;
+    // Its handler, or a program that this one started, can still run.
+    let handler = "processor/mail";
+    store.acquire_lease(handler, "a pass", 600_000).await?;
+    let path = dir.path().join("reactor.lock");
+    let refused = async || {
+        let error = Runtime::open(config.clone()).await.err().unwrap();
+        assert!(error.to_string().contains("crashed has it"), "{error}");
+    };
+    // An earlier version or another computer has no lock.
+    refused().await;
+    fs::write(&path, "another writer")?;
+    refused().await;
+    assert_eq!(fs::read_to_string(&path)?, "another writer");
+    // It still runs, however long it does not answer.
+    fs::write(&path, "crashed")?;
+    let running = fs::File::open(&path)?;
+    running.lock()?;
+    refused().await;
+
+    // Another test can start a program now, which has a copy of the file until
+    // it runs.
+    running.unlock()?;
+    let node = Runtime::open(config.clone()).await?;
+    let writer = store.lease(WRITER).await?.unwrap().owner;
+    assert_eq!(fs::read_to_string(&path)?, writer);
+    let left = store.lease(handler).await?.unwrap();
+    assert!(left.expires_at_ms > store.now_ms().await?);
+    node.close().await?;
+    assert_eq!(fs::read_to_string(&path)?, "");
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_waiting_start_continues_when_the_other_writer_stops() -> Result<()> {
     let dir = tempfile::tempdir()?;

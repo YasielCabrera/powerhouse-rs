@@ -1,7 +1,7 @@
 //! Find out what a data directory or a database holds before this port writes
 //! to it. A TypeScript server uses the same settings and other formats, so a
 //! moved server would otherwise start empty beside its own documents.
-use crate::{Config, Runtime, StoreInUse, attachments::Service};
+use crate::{Config, Runtime, StoreInUse, attachments::Service, owner::Place};
 use anyhow::{Context, Result, bail, ensure};
 use ph_identity::private;
 use ph_store::Store;
@@ -127,6 +127,13 @@ impl Config {
         }
         format!("the store {}", self.sqlite().display())
     }
+    pub(crate) fn place(&self) -> Place {
+        let lock = self.sqlite_file();
+        Place {
+            name: self.store_name(),
+            lock: lock.map(|file| file.with_file_name("reactor.lock")),
+        }
+    }
     /// Refuse to create a store for a command that needs the one of a server.
     pub(crate) fn existing_store(&self) -> Result<()> {
         let local = match &self.hypercore {
@@ -218,8 +225,8 @@ impl Config {
         let old = self.open_sqlite().await?;
         let store: Arc<dyn Store> = Arc::new(old.clone());
         let wait = crate::owner::Wait::default();
-        let (name, sharing) = (self.store_name(), crate::owner::Sharing::One);
-        let owner = crate::owner::Owner::acquire(store, name, self.lease_ms, 0, wait, sharing);
+        let (place, sharing) = (self.place(), crate::owner::Sharing::One);
+        let owner = crate::owner::Owner::acquire(store, place, self.lease_ms, 0, wait, sharing);
         let owner = owner.await?;
         let mut batch = ph_store::Commit::default();
         let packages = old.get(STATE, KEY).await?.value;

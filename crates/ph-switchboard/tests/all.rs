@@ -6,6 +6,8 @@ mod attachments;
 mod changes;
 #[path = "support/cloud.rs"]
 mod cloud;
+#[cfg(unix)]
+mod crash;
 mod drives;
 mod error_reports;
 #[path = "../../ph-processors/tests/common/every.rs"]
