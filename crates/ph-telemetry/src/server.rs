@@ -56,6 +56,14 @@ impl<T: Traces> Record<T> {
             .get("traceparent")
             .and_then(|value| parent(value.to_str().ok().filter(|text| text.len() <= 256)?));
         let parent = parent.map_or_else(Context::new, |parent| {
+            let sampled = self.callers.samples(parent.is_sampled());
+            let parent = SpanContext::new(
+                parent.trace_id(),
+                parent.span_id(),
+                TraceFlags::default().with_sampled(sampled),
+                true,
+                TraceState::default(),
+            );
             Context::new().with_remote_span_context(parent)
         });
         let span = self

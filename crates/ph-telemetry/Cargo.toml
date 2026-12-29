@@ -14,11 +14,11 @@ native = [
 ]
 # The exporters of a host without threads. They send the JSON form of both
 # protocols and are small enough for a Worker.
-json = ["record", "dep:getrandom", "dep:serde_json", "dep:uuid"]
+json = ["record", "dep:serde_json", "dep:uuid"]
 # What both observe. Without it there are only the settings.
 record = [
-    "dep:http", "dep:opentelemetry", "dep:ph-extensions", "dep:ph-http", "dep:ph-reactor",
-    "dep:ph-rt", "dep:ph-store", "dep:ph-sync", "dep:ph-workflow", "dep:tracing",
+    "dep:getrandom", "dep:http", "dep:opentelemetry", "dep:ph-extensions", "dep:ph-http",
+    "dep:ph-reactor", "dep:ph-rt", "dep:ph-store", "dep:ph-sync", "dep:ph-workflow", "dep:tracing",
 ]
 
 [dependencies]

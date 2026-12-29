@@ -585,6 +585,7 @@ Send metrics and traces to an OpenTelemetry collector. It is off without this ob
 | `telemetry.intervalMs` | number | `5000` | Works | The time between two exports of metrics. |
 | `telemetry.timeoutMs` | number | `3000` | Works | The time for one export. |
 | `telemetry.sampleRatio` | number | `1.0` | Works | The part of the traces to send, from 0 to 1. |
+| `telemetry.trustCallers` | `true` or `false` | `false` | Works | Whether the caller of a request decides if its trace is sent, with the flag of its `traceparent`. Set it only if every request comes through a proxy of yours that sets this header. Without it, `sampleRatio` decides. |
 | `telemetry.attributes` | text by name |  | Works | Describe this server in all exported data, such as `tenant.id`. |
 
 ### `errorReports`

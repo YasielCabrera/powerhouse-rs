@@ -276,6 +276,51 @@ async fn the_caller_decides_about_its_trace() {
 }
 
 #[tokio::test]
+async fn only_a_trusted_caller_decides_whether_its_request_is_recorded() {
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let ask = async |exporter: &Exporter, flag| {
+        let headers = [(
+            http::HeaderName::from_static("traceparent"),
+            format!("00-{trace}-00f067aa0ba902b7-{flag}")
+                .parse()
+                .unwrap(),
+        )];
+        let headers = headers.into_iter().collect();
+        let answer = async { http::Response::new(()) };
+        let record = exporter.record();
+        record.request(&http::Method::GET, &headers, answer).await;
+    };
+    for (ratio, trusted, flag, recorded) in [
+        (0., false, "01", false),
+        (1., false, "00", true),
+        (0., true, "01", true),
+        (1., true, "00", false),
+    ] {
+        let (exporter, service) = exporter(|options| {
+            options.sample_ratio = ratio;
+            options.trust_callers = trusted;
+        })
+        .await;
+        ask(&exporter, flag).await;
+        let found = exporter.spans.has_news();
+        assert_eq!(found, recorded, "{ratio} {trusted} {flag}");
+        if recorded {
+            exporter.export().await;
+            let got = service.json(TRACES);
+            let span = &got[0]["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+            assert_eq!(span["traceId"], trace);
+        }
+    }
+    // The caller cannot choose a trace that is always in the part.
+    let (exporter, _) = exporter(|options| options.sample_ratio = 0.5).await;
+    for _ in 0..200 {
+        ask(&exporter, "01").await;
+    }
+    let recorded = exporter.spans.take().len();
+    assert!((50..150).contains(&recorded), "{recorded}");
+}
+
+#[tokio::test]
 async fn an_event_has_the_place_and_never_the_message() {
     let (service, address) = Service::start().await;
     let reporter = Reporter::open(ErrorReports {

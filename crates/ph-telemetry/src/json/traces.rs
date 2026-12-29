@@ -92,8 +92,8 @@ impl Data {
     }
 }
 
-/// Follows the decision of the caller. Without a caller it takes this part of
-/// the traces, and every server with the same part takes the same traces.
+/// Follows the decision of the parent. Without one it takes this part of the
+/// traces, and every server with the same part takes the same traces.
 pub struct Tracer {
     spans: Arc<Spans>,
     ratio: f64,
@@ -105,7 +105,7 @@ impl Tracer {
     fn samples(&self, trace: TraceId) -> bool {
         // The last 64 bits, as in the libraries of OpenTelemetry.
         let last = u128::from_be_bytes(trace.to_bytes()) as u64;
-        self.ratio >= 1. || (last >> 1) < (self.ratio * (1u64 << 63) as f64) as u64
+        crate::record::takes(last, self.ratio)
     }
 }
 fn random<const N: usize>() -> [u8; N] {

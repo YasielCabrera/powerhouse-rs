@@ -9,7 +9,7 @@ mod metrics;
 #[cfg(test)]
 mod tests;
 mod traces;
-use crate::{Options, Record};
+use crate::{Options, Record, record::Callers};
 use anyhow::Result;
 pub use errors::Reporter;
 use metrics::Metrics;
@@ -78,7 +78,7 @@ impl Exporter {
         };
         let timeout = Duration::from_millis(options.timeout_ms);
         Ok(Self {
-            record: Arc::new(Record::new(meter, tracer)),
+            record: Arc::new(Record::new(meter, tracer, Callers::new(options))),
             client: ph_http::open(ph_http::Options::within(timeout))?,
             traces_to,
             metrics_to: metrics_to.transpose()?,
