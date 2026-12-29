@@ -38,6 +38,8 @@ pub enum Observation<'a> {
         operations: usize,
     },
     DeadLetter {
+        /// The name of the remote here, or `client` for a channel that a client
+        /// opened.
         remote: &'a str,
     },
     Processor {
