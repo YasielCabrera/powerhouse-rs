@@ -57,6 +57,7 @@ const profiles = {
     slow: 0,
     "token-seconds": 3600,
     "restart-at": 0,
+    "quiet-seconds": 60,
     "max-memory-mb": 2048,
     "max-client-memory-mb": 1024,
   },
@@ -81,6 +82,7 @@ const profiles = {
     slow: 1,
     "token-seconds": 60,
     "restart-at": 3,
+    "quiet-seconds": 60,
     "max-memory-mb": 700,
     "max-client-memory-mb": 700,
   },
@@ -102,6 +104,7 @@ const profiles = {
     slow: 0,
     "token-seconds": 3600,
     "restart-at": 0,
+    "quiet-seconds": 300,
     "max-memory-mb": 2048,
     "max-client-memory-mb": 2048,
   },
@@ -132,6 +135,8 @@ const help = `Usage: npm run load -- [options]
   --slow N                More subscribers, which are slower than the edits
   --token-seconds N       How long a token is valid. The clients renew it
   --restart-at N          Start the server again after N minutes (0 is never)
+  --quiet-seconds N       Rest after the load, until the memory of an idle server
+                          is measured
   --seed N                Repeats the same choices (1)
   --max-memory-mb N       Stop when the server uses more
   --max-client-memory-mb N
@@ -663,6 +668,7 @@ try {
         files: now[name].files,
         threads: now[name].threads,
       };
+    if (requests?.used) line.clients.usedMb = round(requests.used / MB);
     last = now;
     appendFileSync(series, JSON.stringify(line) + "\n");
     return line;
@@ -747,7 +753,7 @@ try {
       progress(
         `${line.at} s of the run, ${line.operations} operations, server ` +
           `${line.server.memoryMb} MB with ${line.usedMb} in use and ${line.server.processors} processors, ` +
-          `clients ${line.clients.memoryMb} MB, ` +
+          `clients ${line.clients.memoryMb} MB with ${line.clients.usedMb} in use, ` +
           `store ${line.storeMb} MB, flush ${line.diskFlushMs} ms, edit p95 ${edit?.p95} ms, ${errors} errors`,
       );
     });
@@ -761,6 +767,9 @@ try {
     renewal: size["token-seconds"] < size.minutes * 60,
     slow: size.slow > 0,
     restart: size["restart-at"] > 0,
+    // Other systems have another allocator and count the pages of files too. An
+    // older server can have another one and does not tell what it uses.
+    idle: platform() === "linux" && !values.server,
   };
   result.samples = thin(samples, 120);
   const flushes = samples.map((line) => line.diskFlushMs).sort((a, b) => a - b);
@@ -770,11 +779,11 @@ try {
     most: flushes.at(-1),
   };
   result.memory = {
-    // The allocator keeps free blocks after a busy moment, up to 50 MB. Only
-    // this number has the memory of SQLite and other C code.
+    // The allocator keeps free blocks after a busy moment. Only this number has
+    // the memory of SQLite and other C code.
     server: growth(
       samples.map((line) => [line.at, line.server.memoryMb]),
-      samples.at(-1)?.usedMb ? 64 : undefined,
+      samples.at(-1)?.usedMb ? 32 : undefined,
     ),
     // What the Rust code of the server has in use. It keeps the permissions of
     // each document, and the load creates new ones in the second half.
@@ -795,6 +804,31 @@ try {
   // Errors after the last edit count too.
   for (const name of ["errors", "messages", "ends"])
     result.run[name] = result.check[name];
+
+  // The memory that both keep when nobody asks for anything.
+  progress(`rests for ${size["quiet-seconds"]} seconds`);
+  const rested = Date.now() + size["quiet-seconds"] * 1000;
+  while (!stopped && Date.now() < rested) await delay(500);
+  if (!stopped) {
+    const at = (samples.at(-1)?.at ?? 0) + size["quiet-seconds"];
+    const line = await sample({ at, ...(await ask({ op: "memory" })) });
+    result.idle = {
+      // Each connection to SQLite can keep 2 MB of pages. A store has four.
+      server: {
+        usedMb: line.usedMb,
+        memoryMb: line.server.memoryMb,
+        threads: line.server.threads,
+        pagesMb: pg ? 0 : 8,
+      },
+      clients: {
+        usedMb: line.clients.usedMb,
+        memoryMb: line.clients.memoryMb,
+        pagesMb: 8 * size.replicas,
+      },
+    };
+    for (const [name, { memoryMb, usedMb }] of Object.entries(result.idle))
+      progress(`the idle ${name}: ${memoryMb} MB with ${usedMb} in use`);
+  }
 
   // Requests of one client on a quiet server.
   result.quiet = {};

@@ -260,7 +260,8 @@ The run fails when one of these is true:
 - An accepted edit is missing on the server, also after a restart.
 - A replica differs from the server, or a subscriber did not hear of the last edit of a document.
 - The server logs an error.
-- The memory still grows in the second half of the run. For the server, the test looks at the memory [in use](operations.md#what-holds-memory), which may add about 6 MB in the soak, or 350 bytes for each edit. Its process may add about 80 MB, because the allocator keeps free blocks.
+- The memory still grows in the second half of the run. For the server, the test looks at the memory [in use](operations.md#what-holds-memory), which may add about 6 MB in the soak, or 350 bytes for each edit. Its process may add about 40 MB, because the allocator keeps free blocks.
+- After the load and a rest of one minute, or five minutes for the profiles `long` and `day`, the server or the clients keep more than twice the memory that they have in use, plus 24 MB for the program itself and 8 MB for each SQLite store that is open. Only Linux judges this, and only the server that the script built.
 - The process of the server or the clients have more memory than `--max-memory-mb` or `--max-client-memory-mb`.
 - No token was renewed, no subscriber fell behind or the server did not start again, although the options ask for it.
 

@@ -13,7 +13,7 @@ struct Args {
 }
 
 fn main() -> Result<()> {
-    // SAFETY: the runtime below starts the first threads.
+    // SAFETY: the runtime below starts the first threads that read variables.
     unsafe { ph_switchboard::dotenv::load(std::path::Path::new("."))? };
     ph_switchboard::log("warn");
     serve(Args::parse())

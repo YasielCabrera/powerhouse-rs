@@ -30,7 +30,8 @@ default-members = ["."]
 [features]
 default = ["client"]
 client = ["dep:anyhow", "dep:ph-sdk", "dep:ph-runtime", "dep:tokio"]
-server = ["client", "dep:clap", "dep:ph-api", "dep:ph-switchboard"]
+# On Linux, `jemalloc` keeps the memory of a server small. See `ph_switchboard::Memory`.
+server = ["client", "dep:clap", "dep:ph-api", "dep:ph-switchboard", "ph-switchboard/jemalloc"]
 desktop = ["client", "dep:ph-desktop", "ph-desktop/embedded", "dep:ph-api", "dep:ph-switchboard"]
 
 [dependencies]
@@ -42,7 +43,7 @@ ph-runtime = { path = "@SDK@/ph-runtime", optional = true }
 ph-sdk = { path = "@SDK@/ph-sdk", optional = true }
 ph-desktop = { path = "@SDK@/ph-desktop", optional = true, default-features = false }
 ph-api = { path = "@SDK@/ph-api", optional = true }
-ph-switchboard = { path = "@SDK@/ph-switchboard", optional = true }
+ph-switchboard = { path = "@SDK@/ph-switchboard", optional = true, default-features = false, features = ["native", "s3"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"], optional = true }
 
 [[bin]]

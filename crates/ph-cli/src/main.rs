@@ -663,7 +663,7 @@ fn main() -> Result<()> {
     let read = || Options::read(std::env::args_os()).unwrap_or_else(|e| e.exit());
     let mut options = read();
     if let Some(folder) = options.server_folder().map(Path::to_owned) {
-        // SAFETY: the runtime below starts the first threads.
+        // SAFETY: the runtime below starts the first threads that read variables.
         let names = unsafe { ph_switchboard::dotenv::load(&folder)? };
         // Options such as PH_DATA_DIR can come from the file.
         let data_dir = options.shared.data_dir.take();
