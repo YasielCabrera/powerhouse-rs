@@ -27,12 +27,13 @@ impl Reactor {
     pub async fn resolve(&self, key: &DocumentKey) -> Result<DocumentKey> {
         key.validate()?;
         let name = key.storage_key();
-        let (head, slug) = futures::try_join!(self.latest(HEAD, &name), self.latest(SLUG, &name))?;
+        let slug = self.latest(SLUG, &name).await?;
         let id: Option<String> = slug.value.map(serde_json::from_value).transpose()?;
         let Some(id) = id.filter(|id| *id != key.document_id) else {
             return Ok(key.clone());
         };
-        if let Some(head) = head.value {
+        // Only a slug needs the state, because most callers have an ID.
+        if let Some(head) = self.latest(HEAD, &name).await?.value {
             let head: Head = serde_json::from_value(head)?;
             ensure!(
                 head.document.deleted() || !head.document.ready(),

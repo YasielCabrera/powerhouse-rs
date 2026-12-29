@@ -1,12 +1,13 @@
+use crate::watched::Watched;
 use anyhow::Result;
 use ph_reactor::{
     Action, Admission, Creation, DocumentKey, Event, JobStatus, OperationFilter, Outcome, Plan,
-    Reactor, Row, Subject,
+    Reactor, Row, Store, Subject,
 };
 use ph_signing::Identity;
 use ph_store_sqlite::SqliteStore;
 use ph_wire::{AUTH, DOCUMENT, Fault, GLOBAL, Page};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -277,6 +278,85 @@ async fn revocation_takes_effect_while_projections_are_paused() -> Result<()> {
     r.execute(&k, vec![grant]).await?.ensure_applied()?;
     assert!(external.get(&k).await?.is_none());
     assert!(r.local().get(&k).await?.is_some());
+    Ok(())
+}
+
+/// The small record of the permissions decides, and a rule that looks at the
+/// state gets the state of the last commit.
+#[tokio::test]
+async fn a_reader_loses_a_document_with_the_commit_that_says_so() -> Result<()> {
+    let store = Watched::new(Arc::new(ph_reactor::MemoryStore::default()));
+    let r = Reactor::builder(ph_examples::registry()?)
+        .store(store.clone())
+        .build()?;
+    let guest = Subject {
+        address: Some("0xabc".into()),
+        key: None,
+    };
+    let grant = |id: &str, can: &str, principal: Value, when: Value| {
+        let mut grant = json!({"id":id,"effect":"allow","description":"",
+            "capability":{"can":can,"scope":"*"},"principal":principal});
+        if !when.is_null() {
+            grant["where"] = when;
+        }
+        grant
+    };
+    let open = json!({"eq":[{"attr":"doc.global.goal"},{"lit":"open"}]});
+    for (when, end) in [
+        (
+            Value::Null,
+            Action::scoped(AUTH, "REMOVE_GRANT", json!({"id":"guest"})),
+        ),
+        (open, goal("closed")),
+    ] {
+        let by_state = !when.is_null();
+        let key = sprint(&r).await?;
+        let owner = json!({"address":r.identity().user().address});
+        let guests = json!({"address":guest.address});
+        let grants = [
+            grant("owner", "execute", owner, Value::Null),
+            grant("guest", "read", guests, when),
+        ];
+        let rules = json!({"version":1,"grants":grants});
+        let init = Action::scoped(AUTH, "INITIALIZE_AUTH", rules);
+        for action in [goal("open"), init] {
+            r.execute(&key, vec![action]).await?.ensure_applied()?;
+        }
+        let reader = r.view(guest.clone());
+        store.take_documents();
+        store.take_heads();
+        assert_eq!(reader.require(&key).await?.state[GLOBAL]["goal"], "open");
+        assert_eq!(store.take_documents().len(), 1);
+        assert_eq!(store.take_heads().len(), usize::from(by_state));
+
+        // The view stays the one before the commit.
+        r.pause_projections();
+        let end = r.submit(&key, vec![end]).await?;
+        end.written().await?.ensure_applied()?;
+        assert!(r.local().get(&key).await?.is_some());
+        assert_eq!(reader.get(&key).await?, None);
+        assert_eq!(reader.get_bare(&key).await?, None);
+        assert_eq!(reader.outline(&key, true).await?, None);
+        assert_eq!(reader.processor_document(&key, None).await?, None);
+        assert_eq!(reader.access(&key).await?, Default::default());
+        assert!(reader.job(&end.id).await?.is_none());
+        assert!(
+            reader
+                .operations(&key, &Default::default())
+                .await?
+                .is_empty()
+        );
+        r.resume_projections().await?;
+        end.readable().await?;
+        assert_eq!(reader.get(&key).await?, None);
+
+        // A store of an earlier version has no such record.
+        let mut batch = ph_store::Commit::default();
+        batch.delete("reactor.access", key.storage_key());
+        store.commit(batch).await?;
+        assert_eq!(reader.get(&key).await?, None);
+        assert!(r.local().get(&key).await?.is_some());
+    }
     Ok(())
 }
 

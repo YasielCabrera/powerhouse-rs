@@ -702,3 +702,37 @@ async fn a_list_of_candidates_has_a_limit() -> Result<()> {
     assert!(error.contains("node.limits.maxActions is 4096"), "{error}");
     Ok(())
 }
+
+/// The text of a state can have megabytes, so a request must not read it more
+/// often than it needs to.
+#[tokio::test]
+async fn one_request_reads_the_state_only_a_few_times() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let reactor = common::builder(ph_examples::registry()?).store(store.clone());
+    let api = Api::new(Host::open(reactor.build()?))?;
+    let made = api
+        .host
+        .reactor
+        .create(ph_examples::SPRINT, Creation::default());
+    let id = made.await?.document().await?.header.id;
+    let read = || store.take_documents().len() + store.take_heads().len();
+    read();
+    for goal in ["a", "b"] {
+        let edit = "mutation($id:String!,$actions:[JSONObject!]!){
+            mutateDocument(documentIdentifier:$id,actions:$actions){state}}";
+        let action = Action::new("SET_GOAL", json!({"goal":goal}));
+        let answer = graphql(&api, edit, json!({"id":id,"actions":[action]})).await?;
+        assert_eq!(answer["mutateDocument"]["state"]["global"]["goal"], goal);
+        let times = read();
+        assert!(times <= 4, "an edit reads the state {times} times");
+
+        let query = "query($id:String!){document(identifier:$id){document{state}}}";
+        let answer = graphql(&api, query, json!({"id":id})).await?;
+        assert_eq!(
+            answer["document"]["document"]["state"]["global"]["goal"],
+            goal
+        );
+        assert_eq!(read(), 1);
+    }
+    Ok(())
+}

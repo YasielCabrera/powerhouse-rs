@@ -19,7 +19,9 @@ export class Outages extends BaseSubgraph {
       } catch (error) {
         if (strict) throw error;
       }
-      return Response.json((await read.get(documentId)).header.id);
+      // The server can have the document in memory. The list is in the store.
+      await read.find({ type: "lab/sprint" });
+      return Response.json(documentId);
     });
   }
 }
