@@ -1910,6 +1910,8 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 | `maxRetries` | 3 | 0 to 10 | New attempts of a job after a [temporary failure](#temporary-failures) |
 | `readSeconds` | 30 | 1 to 3,600 | How long a request waits for its job, or for a write that it wants to read |
 
+**Jobs with more than 100 actions use at most half of the executors at once.** Such a job can run for many seconds, and the edits of other documents go on beside it. A server with one executor has no free one, so the edits wait there. The jobs of one document keep their order in all cases. Many small jobs give the other clients more turns than one job with thousands of actions.
+
 `node.modelLimits` bounds the code of model packages. TypeScript runs this code inside the server and has no such limits:
 
 | `node.modelLimits` | Variable | Default | Range | Applies to |

@@ -172,6 +172,8 @@ A checkpoint remembers the revision of each group that it used. It is still good
 
 A batch is a dependency graph of individual jobs. A job can touch several targets, for example creating a document and linking it to a parent. Do not assume that every sibling in a batch rolls back with a failed job. Check all receipts, including blocked descendants. The [scheduler tests](../crates/ph-reactor/tests/scheduler.rs) and [cross-target tests](../crates/ph-reactor/tests/targets.rs) exercise these cases.
 
+Jobs with more than 100 actions share `Scheduler::large`, which has places for half of the executors. A job waits for a place without an executor, and never the other way round, so two jobs cannot hold each other up. A recovery does not wait for a place. It goes on with the other documents, and the large job runs after it.
+
 ## Follow a synchronization round
 
 ```mermaid
