@@ -702,6 +702,17 @@ impl From<Request> for Arrived {
         }
     }
 }
+/// Add the syntax tree of a long query to the place of its request.
+fn with_query(
+    room: &room::Room,
+    caller: &str,
+    mut place: room::Place,
+    query: &str,
+) -> Result<room::Ticket, Response> {
+    let more = room.add(caller, &mut place, crate::text::weight(query));
+    more.map_err(room::Full::answer)?;
+    Ok(room::Ticket::holding(room.clone(), place))
+}
 /// Read a POST request. A server that needs to know its callers reads no body
 /// before it knows this one.
 async fn arrive(
@@ -737,10 +748,7 @@ async fn arrive(
     }
     let request = parsed(request).await?;
     if let Some(room) = room {
-        let weight = crate::text::weight(&request.query);
-        let more = room.add(&caller, &mut place, weight);
-        more.map_err(room::Full::answer)?;
-        ticket = Some(room::Ticket::holding(room.clone(), place));
+        ticket = Some(with_query(room, &caller, place, &request.query)?);
     }
     Ok(Arrived {
         request,

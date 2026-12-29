@@ -39,8 +39,14 @@ const FREE: usize = 64 * 1024;
 /// An eighth of a room with callers is only for requests that need at most this,
 /// so that they do not wait behind a large one.
 const SMALL: usize = 1024 * 1024;
-/// What the open subscriptions of one caller can weigh together.
+/// What the open subscriptions of one caller can weigh together. Callers behind
+/// a proxy can share one name, so [`LIGHT`] of each subscription is free.
 const KEPT: usize = 8 * 1024 * 1024;
+/// More than a usual subscription weighs.
+const LIGHT: usize = 4 * 1024;
+/// The same for all callers. Only those that weigh more than [`FREE`] count, so
+/// that a small one never fails because of others.
+const ALL_KEPT: usize = 8 * KEPT;
 /// The first one in the line looks for its room so often.
 const AGAIN: Duration = Duration::from_millis(20);
 /// How long a request can wait for room.
@@ -63,14 +69,14 @@ pub enum Full {
 impl fmt::Display for Full {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Busy => f.write_str("The server works at other large requests. Try again later."),
+            Self::Busy => f.write_str("Other large requests and subscriptions have the memory of the server now. Try again later."),
             Self::Never { weight, limit } => write!(
                 f,
                 "The request needs too much memory. Its bytes, with 32 more for each value and 320 for each object, are {weight}, and the limit is {limit}."
             ),
             Self::Kept { limit } => write!(
                 f,
-                "The open subscriptions of one caller can have {limit} bytes, with 32 more for each value and 320 for each object."
+                "The open subscriptions of one caller can have {limit} bytes, with 32 more for each value and 320 for each object. The first {LIGHT} of each do not count."
             ),
         }
     }
@@ -188,6 +194,8 @@ pub struct Room {
     /// What the subscriptions of each caller keep. It is no part of the room,
     /// because they have no end.
     kept: Callers,
+    /// What the large ones of all callers can keep.
+    all_kept: Arc<Semaphore>,
 }
 impl Default for Room {
     fn default() -> Self {
@@ -209,6 +217,7 @@ impl Room {
             large: Part::new(size - small, size / 2),
             small: Part::new(small, small / 2),
             kept: Callers::default(),
+            all_kept: Arc::new(Semaphore::new(ALL_KEPT.min(size))),
         }
     }
     /// The place for this text of a caller, after others left if they have to.
@@ -274,12 +283,16 @@ impl Room {
     /// others would find no place.
     pub(super) fn keep(&self, caller: &str, place: &mut Place) -> Result<(), Full> {
         let limit = KEPT.min(self.large.share);
-        let needs = u32::try_from(place.weight).unwrap_or(u32::MAX);
+        let needs = |weight| u32::try_from(weight).unwrap_or(u32::MAX);
         let line = self.kept.line(caller, limit);
-        let own = line.try_acquire_many_owned(needs);
+        let own = line.try_acquire_many_owned(needs(place.weight.saturating_sub(LIGHT)));
         let own = own.map_err(|_| Full::Kept { limit })?;
+        let all = (place.weight > FREE).then(|| {
+            let all = self.all_kept.clone();
+            all.try_acquire_many_owned(needs(place.weight))
+        });
         *place = Place {
-            all: None,
+            all: all.transpose().map_err(|_| Full::Busy)?,
             own: Some(own),
             weight: place.weight,
         };
@@ -751,9 +764,15 @@ mod tests {
         let mut first = room.enter("a", &text).await.unwrap();
         room.keep("a", &mut first).unwrap();
         assert_eq!(free(), all);
-        // Small ones count too.
+        // Smaller ones count too, but not the usual ones.
         let mut second = room.enter("a", &text[..FREE]).await.unwrap();
         room.keep("a", &mut second).unwrap();
+        let mut usual = vec![];
+        for _ in 0..KEPT / LIGHT + 1 {
+            let mut place = room.enter("a", &text[..LIGHT]).await.unwrap();
+            room.keep("a", &mut place).unwrap();
+            usual.push(place);
+        }
         let mut third = room.enter("a", &text).await.unwrap();
         let full = Full::Kept { limit: KEPT };
         assert_eq!(room.keep("a", &mut third), Err(full));
@@ -761,6 +780,24 @@ mod tests {
         drop(first);
         let mut third = room.enter("a", &text).await.unwrap();
         room.keep("a", &mut third).unwrap();
+        // All callers together have a limit too, which counts only large ones.
+        let mut others = vec![];
+        let refused = loop {
+            let caller = others.len().to_string();
+            let mut place = room.enter(&caller, &text).await.unwrap();
+            match room.keep(&caller, &mut place) {
+                Ok(()) => others.push(place),
+                Err(full) => break full,
+            }
+        };
+        assert_eq!(refused, Full::Busy);
+        assert_eq!(others.len(), ALL_KEPT / text.len() - 2);
+        let mut small = room.enter("new", &text[..FREE]).await.unwrap();
+        room.keep("new", &mut small).unwrap();
+        others.pop();
+        let mut place = room.enter("new", &text).await.unwrap();
+        room.keep("new", &mut place).unwrap();
+        assert_eq!(free(), all);
     }
 
     #[test]

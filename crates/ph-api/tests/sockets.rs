@@ -421,6 +421,17 @@ async fn the_subscriptions_of_one_caller_have_a_limit() -> Result<()> {
     assert_eq!(answer.status(), 413);
     let text = answer.text().await?;
     ensure!(text.contains("open subscriptions of one caller"), "{text}");
+    // The address of a GET request has its text.
+    for (count, status) in [(7_000, 413), (1, 200)] {
+        let numbers = json!({"n": vec![1; count]}).to_string();
+        let answer = reqwest::Client::new()
+            .get(format!("http://{}/graphql/stream", server.address))
+            .header("accept", "text/event-stream")
+            .query(&[("query", "subscription{slowFeed}"), ("variables", &numbers)])
+            .send()
+            .await?;
+        assert_eq!(answer.status(), status);
+    }
     say(&mut first, &[r#"{"id":"a","type":"complete"}"#]).await?;
     ensure!(hear(&mut first).await?.contains("complete"));
     assert_eq!(stream.send().await?.status(), 200);
