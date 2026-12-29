@@ -4,6 +4,7 @@
 //! connection pool and a dialect. There is no process-wide driver registry.
 
 mod group;
+mod places;
 
 pub use crate::engine::{
     Dialect, Migration, SEGMENTS, SQLITE_MIGRATIONS, lowest_reader, no_segments,
@@ -12,18 +13,21 @@ use crate::{
     Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
     StoreError, Stream, TextVisitor, Visitor,
     engine::{self, Param, Reading, Session, Statement},
+    share::Share,
     transfer::{Checks, Line, Page},
     validation,
 };
 use async_trait::async_trait;
 pub use group::Writers;
 use group::{in_turn, write_waiting};
+use places::{Place, Places};
 use sqlx::{
     AssertSqlSafe, ColumnIndex, Connection, Database, Decode, Encode, Executor, IntoArguments,
     Pool, Row, SqlSafeStr, Transaction, Type, pool::PoolConnection, query, raw_sql,
 };
 use std::{
     borrow::Cow,
+    ops::{Deref, DerefMut},
     sync::{
         Arc, RwLock, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -32,6 +36,8 @@ use std::{
 
 #[derive(Debug, Default)]
 pub struct PoolMonitor {
+    /// Who gets the next connection.
+    places: Arc<Places>,
     waiting: AtomicUsize,
     observer: RwLock<Option<Weak<dyn crate::PoolObserver>>>,
 }
@@ -41,38 +47,121 @@ impl Drop for Waiting<'_> {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
-/// A connection of the pool is not checked before its use, because each read
-/// would then wait twice. So its first statement can find that it ended.
-async fn acquire<B: Backend>(backend: &B) -> Result<PoolConnection<B::Db>> {
-    let Some(m) = backend.monitor() else {
-        return Ok(backend.pool().acquire().await?);
-    };
-    let observer = m
+/// A connection of the pool with its place, or the transaction that is open on
+/// it. The place comes back when the database is ready for others.
+struct Taken<DB: Database> {
+    held: Option<Held<DB>>,
+    place: Option<Place>,
+    /// A statement has no answer yet.
+    running: bool,
+}
+enum Held<DB: Database> {
+    Connection(PoolConnection<DB>),
+    Transaction(Transaction<'static, DB>),
+}
+/// Only `begin`, `commit`, `rollback` and the end take the connection out.
+const TAKEN: &str = "a connection that is in use";
+impl<DB: Database> Deref for Taken<DB> {
+    type Target = DB::Connection;
+    fn deref(&self) -> &Self::Target {
+        match self.held.as_ref().expect(TAKEN) {
+            Held::Connection(connection) => connection,
+            Held::Transaction(transaction) => transaction,
+        }
+    }
+}
+impl<DB: Database> DerefMut for Taken<DB> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self.held.as_mut().expect(TAKEN) {
+            Held::Connection(connection) => connection,
+            Held::Transaction(transaction) => transaction,
+        }
+    }
+}
+impl<DB: Database> Taken<DB> {
+    async fn commit(mut self) -> sqlx::Result<()> {
+        let place = self.place.take();
+        if let Some(Held::Transaction(transaction)) = self.held.take() {
+            transaction.commit().await?;
+        }
+        drop(place);
+        Ok(())
+    }
+    async fn rollback(mut self) -> sqlx::Result<()> {
+        let place = self.place.take();
+        if let Some(Held::Transaction(transaction)) = self.held.take() {
+            transaction.rollback().await?;
+        }
+        drop(place);
+        Ok(())
+    }
+}
+impl<DB: Database> Drop for Taken<DB> {
+    /// A caller can go away in the middle of a statement, and the database
+    /// still works on it.
+    fn drop(&mut self) {
+        let (held, place) = (self.held.take(), self.place.take());
+        let busy = self.running || matches!(held, Some(Held::Transaction(_)));
+        let Some(held) = held.filter(|_| busy) else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = match held {
+                    Held::Connection(mut connection) => connection.ping().await,
+                    Held::Transaction(transaction) => transaction.rollback().await,
+                };
+                drop(place);
+            });
+        }
+    }
+}
+
+/// Wait for a place and a connection, in the order of the share. A connection
+/// of the pool is not checked before its use, because each read would then wait
+/// twice. So its first statement can find that it ended.
+async fn acquire<B: Backend>(backend: &B, share: Share) -> Result<Taken<B::Db>> {
+    let (pool, monitor) = (backend.pool(), backend.monitor());
+    let observer = monitor
         .observer
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(Weak::upgrade);
-    m.waiting.fetch_add(1, Ordering::Relaxed);
-    let waiting = Waiting(&m.waiting);
+    monitor.waiting.fetch_add(1, Ordering::Relaxed);
+    let waiting = Waiting(&monitor.waiting);
     let start = std::time::Instant::now();
-    let connection = backend.pool().acquire().await?;
+    let options = pool.options();
+    let found = async {
+        let place = monitor.places.enter(options.get_max_connections(), share);
+        let place = place.await;
+        Ok((place, pool.acquire().await?))
+    };
+    let found = tokio::time::timeout(options.get_acquire_timeout(), found).await;
+    let (place, connection) = found.unwrap_or(Err(sqlx::Error::PoolTimedOut))?;
     drop(waiting);
     if let Some(observer) = observer {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             observer.acquired(start.elapsed())
         }));
     }
-    Ok(connection)
+    Ok(Taken {
+        held: Some(Held::Connection(connection)),
+        place: Some(place),
+        running: false,
+    })
 }
 /// After one connection ended, the others of the pool often ended too. The pool
-/// drops each one that fails here.
-async fn acquire_checked<B: Backend>(backend: &B) -> Result<PoolConnection<B::Db>> {
-    let options = backend.pool().options();
+/// drops each one that fails here. The new one has the place of the old one.
+async fn replace<B: Backend>(backend: &B, taken: &mut Taken<B::Db>) -> Result<()> {
+    taken.held = None;
+    taken.running = false;
+    let pool = backend.pool();
+    let options = pool.options();
     let mut left = options.get_max_connections();
     let checked = async {
         loop {
-            let mut connection = acquire(backend).await?;
+            let mut connection = pool.acquire().await?;
             match connection.ping().await {
                 Err(error) if is_broken(&error) && left > 0 => left -= 1,
                 answer => {
@@ -83,9 +172,21 @@ async fn acquire_checked<B: Backend>(backend: &B) -> Result<PoolConnection<B::Db
         }
     };
     // A connection can also end without a word.
-    let limit = options.get_acquire_timeout();
-    let checked = tokio::time::timeout(limit, checked).await;
-    checked.unwrap_or_else(|_| Err(sqlx::Error::PoolTimedOut.into()))
+    let checked = tokio::time::timeout(options.get_acquire_timeout(), checked).await;
+    let connection = checked.unwrap_or(Err(sqlx::Error::PoolTimedOut))?;
+    taken.held = Some(Held::Connection(connection));
+    Ok(())
+}
+/// A connection for work that only runs while there is room for it. Hold both
+/// until its end.
+pub async fn spare<B: Backend>(backend: &B) -> Result<Option<(PoolConnection<B::Db>, Place)>> {
+    let (pool, places) = (backend.pool(), &backend.monitor().places);
+    let size = pool.options().get_max_connections();
+    let Some(place) = places.try_enter(size, &Share::long()) else {
+        return Ok(None);
+    };
+    // Its last user can still be about to give it back.
+    Ok(Some((pool.acquire().await?, place)))
 }
 
 impl Dialect {
@@ -121,7 +222,7 @@ pub struct Schema {
 }
 
 /// The transaction of a writer and the present head.
-type Writer<DB> = (Transaction<'static, DB>, engine::Head);
+type Writer<DB> = (Taken<DB>, engine::Head);
 
 pub trait Backend: Send + Sync {
     type Db: Database;
@@ -129,9 +230,7 @@ pub trait Backend: Send + Sync {
     /// Append-only, one script per schema revision starting with version 1.
     const MIGRATIONS: &'static [Migration];
     fn pool(&self) -> &Pool<Self::Db>;
-    fn monitor(&self) -> Option<&Arc<PoolMonitor>> {
-        None
-    }
+    fn monitor(&self) -> &PoolMonitor;
     fn writers(&self) -> &Writers;
     /// Whether a connection keeps nothing between two transactions, because a
     /// pooler gives each one to another connection of the server. A statement
@@ -278,35 +377,22 @@ fn is_broken(error: &sqlx::Error) -> bool {
 }
 
 /// Takes a connection of the pool for its first statement, so that a request
-/// that is not valid never waits for one.
-struct Pooled<'a, B: Backend>(&'a B, Option<Held<B::Db>>);
-enum Held<DB: Database> {
-    Connection(PoolConnection<DB>),
-    /// It only reads, so its end is a rollback.
-    Transaction(Transaction<'static, DB>),
-}
+/// that is not valid never waits for one. A transaction here only reads, so its
+/// end is a rollback.
+struct Pooled<'a, B: Backend>(&'a B, Option<Taken<B::Db>>);
 
 impl<'a, B: Backend> Pooled<'a, B> {
     fn new(backend: &'a B) -> Self {
         Self(backend, None)
     }
-    /// `checked` asks a new connection first whether it works.
-    async fn connection(&mut self, checked: bool) -> Result<Connected<'_, B>> {
-        let held = match &mut self.1 {
-            Some(held) => held,
-            empty if self.0.pooled() => empty.insert(Held::Transaction(snapshot(self.0).await?)),
-            empty => {
-                let connection = match checked {
-                    true => acquire_checked(self.0).await?,
-                    false => acquire(self.0).await?,
-                };
-                empty.insert(Held::Connection(connection))
-            }
-        };
-        Ok(Connected(match held {
-            Held::Connection(connection) => &mut **connection,
-            Held::Transaction(transaction) => &mut **transaction,
-        }))
+    async fn taken(&mut self) -> Result<&mut Taken<B::Db>> {
+        Ok(match &mut self.1 {
+            Some(taken) => taken,
+            empty => empty.insert(match self.0.pooled() {
+                true => snapshot(self.0, Share::now()).await?,
+                false => acquire(self.0, Share::now()).await?,
+            }),
+        })
     }
 }
 impl<B: Backend<Db = DB>, DB: Database> Session for Pooled<'_, B>
@@ -324,17 +410,26 @@ where
     const MIGRATIONS: &'static [Migration] = B::MIGRATIONS;
 
     async fn rows(&mut self, s: Statement<'_>) -> Result<Vec<Self::Row>> {
-        match self.connection(false).await?.fetch(&s).await {
-            // It only reads, so it can run again on another connection.
-            Err(error) if is_broken(&error) => {
-                self.1 = None;
-                Ok(self.connection(true).await?.fetch(&s).await?)
+        let taken = self.taken().await?;
+        taken.running = true;
+        let mut rows = Connected::<B>(taken).fetch(&s).await;
+        // It only reads, so it can run again on another connection.
+        if rows.as_ref().is_err_and(is_broken) {
+            let mut taken = self.1.take().expect(TAKEN);
+            replace(self.0, &mut taken).await?;
+            if self.0.pooled() {
+                taken = begin(taken, B::DIALECT.snapshot()).await?;
             }
-            rows => Ok(rows?),
+            taken.running = true;
+            rows = Connected::<B>(self.1.insert(taken)).fetch(&s).await;
         }
+        if let Some(taken) = &mut self.1 {
+            taken.running = false;
+        }
+        Ok(rows?)
     }
     async fn script(&mut self, text: &'static str) -> Result<()> {
-        self.connection(false).await?.script(text).await
+        Connected::<B>(self.taken().await?).script(text).await
     }
     async fn now_ms(&mut self) -> Result<u64> {
         now(self).await
@@ -397,15 +492,26 @@ where
     })
 }
 
-/// Nothing happened yet when this fails, so another connection can begin.
+async fn begin<DB: Database>(mut taken: Taken<DB>, begin: &'static str) -> sqlx::Result<Taken<DB>> {
+    if let Some(Held::Connection(connection)) = taken.held.take() {
+        let transaction = Transaction::begin(connection, Some(begin.into_sql_str())).await?;
+        taken.held = Some(Held::Transaction(transaction));
+    }
+    Ok(taken)
+}
+/// Nothing happened yet when the first one fails, so another connection can
+/// begin.
 async fn begin_with<B: Backend>(
     adapter: &B,
-    begin: sqlx::SqlStr,
-) -> Result<Transaction<'static, B::Db>> {
-    match Transaction::begin(acquire(adapter).await?, Some(begin.clone())).await {
+    script: &'static str,
+    share: Share,
+) -> Result<Taken<B::Db>> {
+    let taken = acquire(adapter, share.clone()).await?;
+    match begin(taken, script).await {
         Err(error) if is_broken(&error) => {
-            let connection = acquire_checked(adapter).await?;
-            Ok(Transaction::begin(connection, Some(begin)).await?)
+            let mut taken = acquire(adapter, share).await?;
+            replace(adapter, &mut taken).await?;
+            Ok(begin(taken, script).await?)
         }
         begun => Ok(begun?),
     }
@@ -422,8 +528,7 @@ where
     for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
-    let begin = B::DIALECT.write().into_sql_str();
-    let mut tx = begin_with(adapter, begin).await?;
+    let mut tx = begin_with(adapter, B::DIALECT.write(), Share::first()).await?;
     let head = engine::locked_head(&mut Connected::<B>(&mut tx)).await?;
     Ok((tx, head))
 }
@@ -444,9 +549,8 @@ fn is_refused(error: &sqlx::Error) -> bool {
     })
 }
 /// A transaction in which every read shows the same commit.
-async fn snapshot<B: Backend>(adapter: &B) -> Result<Transaction<'static, B::Db>> {
-    let begin = B::DIALECT.snapshot().into_sql_str();
-    begin_with(adapter, begin).await
+async fn snapshot<B: Backend>(adapter: &B, share: Share) -> Result<Taken<B::Db>> {
+    begin_with(adapter, B::DIALECT.snapshot(), share).await
 }
 
 #[async_trait]
@@ -470,15 +574,12 @@ where
         Some(crate::PoolStats {
             size: self.pool().size(),
             idle: self.pool().num_idle(),
-            waiting: self
-                .monitor()
-                .map_or(0, |m| m.waiting.load(Ordering::Relaxed)),
+            waiting: self.monitor().waiting.load(Ordering::Relaxed),
         })
     }
     fn observe_pool(&self, observer: Weak<dyn crate::PoolObserver>) {
-        if let Some(monitor) = self.monitor() {
-            *monitor.observer.write().unwrap_or_else(|e| e.into_inner()) = Some(observer);
-        }
+        let known = &self.monitor().observer;
+        *known.write().unwrap_or_else(|e| e.into_inner()) = Some(observer);
     }
     async fn reclaim(&self, budget_ms: u64) -> Result<crate::Reclaim> {
         self.compact(budget_ms).await
@@ -506,7 +607,7 @@ where
     }
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
         validation::ranges(ranges)?;
-        let mut tx = snapshot(self).await?;
+        let mut tx = snapshot(self, Share::now()).await?;
         engine::visit(&mut Connected::<B>(&mut tx), ranges, each).await?;
         tx.commit().await?;
         Ok(())
@@ -582,7 +683,7 @@ where
     }
 
     async fn begin_export(&self) -> Result<Box<dyn Export + '_>> {
-        let mut tx = snapshot(self).await?;
+        let mut tx = snapshot(self, Share::long()).await?;
         if matches!(B::DIALECT, Dialect::Postgres) {
             // Somebody can take the pages slowly, so the limit of the database
             // is too short. Without any, a process that hangs would keep the
@@ -622,7 +723,7 @@ where
 /// All pages come from one transaction.
 struct Exporting<'a, B: Backend> {
     backend: &'a B,
-    tx: Option<Transaction<'static, B::Db>>,
+    tx: Option<Taken<B::Db>>,
     at: Reading,
 }
 #[async_trait]
@@ -657,7 +758,7 @@ where
 }
 /// Without its end, the transaction leaves an empty store.
 struct Importing<'a, B: Backend> {
-    tx: Transaction<'static, B::Db>,
+    tx: Taken<B::Db>,
     _turn: tokio::sync::MutexGuard<'a, ()>,
     checks: Checks,
 }

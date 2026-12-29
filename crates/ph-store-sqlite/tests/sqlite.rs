@@ -1,6 +1,7 @@
 use crate::common;
 use crate::groups::{self, Watched};
 use crate::migration;
+use crate::places;
 use ph_store::{Commit, Result, Store, StoreError, sql::Backend};
 use ph_store_sqlite::SqliteStore;
 use serde_json::json;
@@ -348,4 +349,25 @@ async fn commits_that_wait_share_a_flush() -> anyhow::Result<()> {
         cause: "the disk is full",
     };
     groups::contract(Watched::new(a), Watched::new(b), faults).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+async fn the_reads_of_a_caller_leave_room_for_edits_and_leases() -> anyhow::Result<()> {
+    let dir = scratch();
+    let store = SqliteStore::open(dir.path().join("a.sqlite")).await?;
+    places::many_reads_of_a_caller_leave_room(Arc::new(store.clone())).await?;
+    store.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_kinds_of_work_end_with_many_connections_and_with_one() -> anyhow::Result<()> {
+    let dir = scratch();
+    let many = SqliteStore::open(dir.path().join("a.sqlite")).await?;
+    let one = SqliteStore::memory().await?;
+    let work = |store: &SqliteStore| places::everybody_gets_a_place(Arc::new(store.clone()));
+    tokio::try_join!(work(&many), work(&one))?;
+    many.close().await;
+    one.close().await;
+    Ok(())
 }

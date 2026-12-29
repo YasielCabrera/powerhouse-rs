@@ -30,7 +30,7 @@ const COUNT: usize = 6;
 
 /// The program after the present one, with a quick and a slow change.
 #[derive(Clone)]
-struct Later(SqlitePool, Arc<Writers>);
+struct Later(SqlitePool, Arc<Writers>, Arc<sql::PoolMonitor>);
 impl Backend for Later {
     type Db = Sqlite;
     const DIALECT: Dialect = SqliteStore::DIALECT;
@@ -47,6 +47,9 @@ impl Backend for Later {
     };
     fn pool(&self) -> &SqlitePool {
         &self.0
+    }
+    fn monitor(&self) -> &sql::PoolMonitor {
+        &self.2
     }
     fn writers(&self) -> &Writers {
         &self.1
@@ -197,7 +200,11 @@ async fn a_store_changes_its_form_in_passes() -> Result<()> {
 
     // The new one answers while the change is in the middle, and then the
     // process ends.
-    let next = Arc::new(Later(pool(&file).await?, Arc::default()));
+    let next = Arc::new(Later(
+        pool(&file).await?,
+        Arc::default(),
+        Default::default(),
+    ));
     sql::migrate(next.as_ref()).await?;
     let second = Program::start(next.clone(), Some("item 3")).await?;
     let texts: Vec<_> = (0..COUNT).map(|n| format!("text {n}")).collect();
@@ -231,7 +238,11 @@ async fn a_store_changes_its_form_in_passes() -> Result<()> {
     next.0.close().await;
 
     // The work goes on at its position. The last step did not finish.
-    let next = Arc::new(Later(pool(&file).await?, Arc::default()));
+    let next = Arc::new(Later(
+        pool(&file).await?,
+        Arc::default(),
+        Default::default(),
+    ));
     sql::migrate(next.as_ref()).await?;
     let third = Program::start(next.clone(), None).await?;
     third.work().await?;

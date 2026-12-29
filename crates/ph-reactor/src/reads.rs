@@ -7,44 +7,65 @@
 //! whose client reads slowly, holds up nobody.
 use futures::{
     FutureExt,
-    future::{BoxFuture, Shared},
+    future::{BoxFuture, Either, Shared, WeakShared, select},
 };
-use ph_store::{Record, Result};
+use ph_store::{Record, Result, Share};
 use std::{
     collections::HashMap,
+    pin::pin,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
+    time::Duration,
 };
 
-type Key = (&'static str, String);
+/// How long a caller waits for the read of another one. That one can have many
+/// reads, and then this one is the last of them.
+const PATIENCE: Duration = Duration::from_millis(100);
 
-#[derive(Clone)]
+/// The third part is for the callers that do not wait behind the reads of others.
+type Key = (&'static str, String, bool);
+
+/// Shared, because the state of a document can be large.
+type Reading = BoxFuture<'static, Result<Arc<Record>>>;
+type Answer = Shared<Reading>;
+
 struct Read {
+    share: Share,
+    /// Whether it comes after a read of another caller.
+    mixed: bool,
     started: Arc<AtomicBool>,
-    /// Shared, because the state of a document can be large.
-    answer: Shared<BoxFuture<'static, Result<Arc<Record>>>>,
+    /// Only the callers that wait for it keep it. A read without them has to
+    /// give its connection back, or its place in the line for one.
+    answer: WeakShared<Reading>,
 }
 impl Read {
     /// A read that starts when the one before it has ended.
     fn after(
-        before: Option<Read>,
+        before: Option<(Answer, Read)>,
         read: impl Future<Output = Result<Record>> + Send + 'static,
-    ) -> Self {
+    ) -> (Answer, Self) {
+        let share = Share::now();
+        let mixed = before.as_ref();
+        let mixed = mixed.is_some_and(|(_, b)| b.mixed || b.share != share);
         let started = Arc::new(AtomicBool::new(false));
         let starts = started.clone();
         let answer = async move {
-            if let Some(before) = before {
-                let _ = before.answer.await;
+            if let Some((before, _)) = before {
+                let _ = before.await;
             }
             starts.store(true, SeqCst);
             read.await.map(Arc::new)
         };
-        Self {
+        let answer = answer.boxed().shared();
+        let read = Self {
+            share,
+            mixed,
             started,
-            answer: answer.boxed().shared(),
-        }
+            answer: answer.downgrade().expect("it has not ended"),
+        };
+        (answer, read)
     }
 }
 /// The callers that wait for a record, and the last read of it.
@@ -75,26 +96,40 @@ impl Reads {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// `read` reads the record. It does not run if the caller joins another.
-    pub async fn get(
+    pub async fn get<F: Future<Output = Result<Record>> + Send + 'static>(
         &self,
         ns: &'static str,
         key: &str,
-        read: impl Future<Output = Result<Record>> + Send + 'static,
+        read: impl Fn() -> F,
     ) -> Result<Record> {
-        let key = (ns, key.to_owned());
-        let (seat, answer) = {
+        let share = Share::now();
+        let key = (ns, key.to_owned(), share.is_before_reads());
+        let (seat, mut answer, of_others) = {
             let mut slots = self.slots();
             let slot = slots.entry(key.clone()).or_default();
             slot.callers += 1;
-            let last = match slot.last.take() {
-                Some(last) if !last.started.load(SeqCst) => last,
-                before => Read::after(before, read),
+            let last = slot.last.take();
+            let last = last.and_then(|last| Some((last.answer.upgrade()?, last)));
+            let (answer, last) = match last {
+                Some((answer, last)) if !last.started.load(SeqCst) => (answer, last),
+                before => Read::after(before, read()),
             };
-            let answer = last.answer.clone();
+            let of_others = last.mixed || last.share != share;
             slot.last = Some(last);
-            (Seat(self, key), answer)
+            (Seat(self, key), answer, of_others)
         };
-        let record = answer.await?;
+        let record = match of_others {
+            true => match ph_rt::time::timeout(PATIENCE, &mut answer).await {
+                Ok(record) => record?,
+                // The first read goes on too. It can have a connection, or be
+                // the next one to get it, and this read waits for that.
+                Err(_) => match select(answer, pin!(read())).await {
+                    Either::Left((record, _)) => record?,
+                    Either::Right((record, _)) => return record,
+                },
+            },
+            false => answer.await?,
+        };
         // The last caller gets the record itself, and the others a copy.
         drop(seat);
         Ok(Arc::try_unwrap(record).unwrap_or_else(|record| Record::clone(&record)))
@@ -117,7 +152,7 @@ mod tests {
         started: AtomicU64,
         gate: Semaphore,
     }
-    type Answer = Pin<Box<dyn Future<Output = Result<Record>>>>;
+    type Asked = Pin<Box<dyn Future<Output = Result<Record>>>>;
     impl Slow {
         fn new(revision: u64) -> Arc<Self> {
             Arc::new(Self {
@@ -128,22 +163,25 @@ mod tests {
             })
         }
         /// Callers that all asked once and now wait.
-        async fn ask(self: &Arc<Self>, callers: usize) -> Vec<Answer> {
+        async fn ask(self: &Arc<Self>, callers: usize) -> Vec<Asked> {
             let mut all = vec![];
             for _ in 0..callers {
                 let slow = self.clone();
-                let mut answer: Answer = Box::pin(async move {
+                let mut answer: Asked = Box::pin(async move {
                     let store = slow.clone();
-                    let read = async move {
-                        store.started.fetch_add(1, SeqCst);
-                        let revision = store.revision.load(SeqCst);
-                        store.gate.acquire().await.unwrap().forget();
-                        let failed = || StoreError::Backend("the connection broke".into());
-                        let record = Record {
-                            revision,
-                            value: None,
-                        };
-                        (revision > 0).then_some(record).ok_or_else(failed)
+                    let read = move || {
+                        let store = store.clone();
+                        async move {
+                            store.started.fetch_add(1, SeqCst);
+                            let revision = store.revision.load(SeqCst);
+                            store.gate.acquire().await.unwrap().forget();
+                            let failed = || StoreError::Backend("the connection broke".into());
+                            let record = Record {
+                                revision,
+                                value: None,
+                            };
+                            (revision > 0).then_some(record).ok_or_else(failed)
+                        }
                     };
                     slow.reads.get("test", "a", read).await
                 });
@@ -174,6 +212,22 @@ mod tests {
         Ok(())
     }
 
+    /// The first caller has many reads, and this one is behind them.
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_does_not_wait_for_all_reads_of_another() -> Result<()> {
+        let slow = Slow::new(1);
+        let first = Share::reads("a").hold(slow.ask(1)).await;
+        let mut other = Share::reads("b").hold(slow.ask(1)).await.remove(0);
+        let early = tokio::time::timeout(PATIENCE * 2, &mut other).await;
+        assert!(early.is_err());
+        assert_eq!(slow.started.load(SeqCst), 2);
+        slow.gate.add_permits(2);
+        assert_eq!(other.await?.revision, 1);
+        drop(first);
+        slow.finish();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_caller_that_stops_holds_up_nobody() -> Result<()> {
         let slow = Slow::new(1);
@@ -191,6 +245,38 @@ mod tests {
         slow.gate.add_permits(100);
         other.await?;
         slow.finish();
+        Ok(())
+    }
+
+    /// The read that a caller stops to wait for can be the first one in the line
+    /// for a connection.
+    #[tokio::test]
+    async fn a_read_that_a_caller_left_keeps_no_connection() -> Result<()> {
+        use ph_store::Store;
+        let store = Arc::new(ph_store_sqlite::SqliteStore::memory().await?);
+        let (reads, asked) = (Reads::default(), AtomicU64::new(0));
+        let get = || {
+            reads.get("test", "a", || {
+                asked.fetch_add(1, SeqCst);
+                let store = store.clone();
+                async move { store.get("test", "a").await }
+            })
+        };
+        // It has the only connection.
+        let export = store.begin_export().await?;
+        let mut first = Box::pin(Share::reads("a").hold(get()));
+        assert!(poll!(&mut first).is_pending());
+        let mut other = Box::pin(Share::reads("b").hold(get()));
+        assert!(poll!(&mut other).is_pending());
+        drop(first);
+        while asked.load(SeqCst) < 3 {
+            let step = Duration::from_millis(10);
+            assert!(tokio::time::timeout(step, &mut other).await.is_err());
+        }
+        drop(export);
+        let answer = tokio::time::timeout(Duration::from_secs(10), other).await;
+        answer.expect("nobody moves the first read on")?;
+        assert!(reads.slots().is_empty());
         Ok(())
     }
 

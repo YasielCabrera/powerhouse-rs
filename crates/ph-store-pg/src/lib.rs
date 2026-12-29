@@ -129,8 +129,8 @@ impl Backend for PgStore {
     fn writers(&self) -> &sql::Writers {
         &self.writers
     }
-    fn monitor(&self) -> Option<&std::sync::Arc<sql::PoolMonitor>> {
-        Some(&self.monitor)
+    fn monitor(&self) -> &sql::PoolMonitor {
+        &self.monitor
     }
     fn takes_many(&self) -> bool {
         true
@@ -149,7 +149,7 @@ impl Backend for PgStore {
         if budget_ms < 500 {
             return Ok(Reclaim::Busy);
         }
-        let Some(connection) = self.pool.try_acquire() else {
+        let Some((connection, _place)) = sql::spare(self).await? else {
             return Ok(Reclaim::Busy);
         };
         // A separate, disposable connection prevents session settings from

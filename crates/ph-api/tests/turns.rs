@@ -1,14 +1,17 @@
-//! A long query lets other requests run in between.
+//! What one request leaves for the others: time, and connections to the store.
 use crate::common;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use axum::http;
 use ph_api::{
     Api, ApiBuilder, FieldRequest, Host, Identity, Request, RequestContext, Subgraph, Value,
     async_trait, json,
 };
+use ph_store::Share;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicUsize, Ordering::SeqCst},
 };
+use tower::ServiceExt;
 
 const ROWS: usize = 40_000;
 struct Table;
@@ -69,5 +72,51 @@ async fn a_stopped_clock_does_not_stop_the_others() -> Result<()> {
         large >= short + 2,
         "{large} turns for four large values, {short} for one field"
     );
+    Ok(())
+}
+
+/// It notes for whom each field reads the store.
+#[derive(Clone, Default)]
+struct Shares(Arc<Mutex<Vec<Share>>>);
+#[async_trait]
+impl Subgraph for Shares {
+    fn name(&self) -> &str {
+        "shares"
+    }
+    fn sdl(&self) -> &str {
+        "type Query { find: Int } type Mutation { change: Int }"
+    }
+    async fn resolve(&self, _: &RequestContext, _: FieldRequest) -> Result<Value> {
+        self.0.lock().unwrap().push(Share::now());
+        Ok(json!(1))
+    }
+}
+
+/// The store keeps some connections for edits, so it must know what is one.
+#[tokio::test]
+async fn only_a_mutation_reads_the_store_as_an_edit() -> Result<()> {
+    let shares = Shares::default();
+    let host = Host::open(common::memory(ph_examples::registry()?)?);
+    let api = ApiBuilder::new(host).graph(shares.clone())?.build()?;
+    let router = ph_api::router(api);
+    let both = "query A { find } mutation B { change }";
+    for (body, edit) in [
+        (json!({"query": "{ find }"}), false),
+        (json!({"query": "mutation { change }"}), true),
+        (json!({"query": both, "operationName": "A"}), false),
+        (json!({"query": both, "operationName": "B"}), true),
+        (json!({"query": "query { find } # mutation"}), false),
+    ] {
+        let request = http::Request::post("/graphql/shares")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))?;
+        let answer = router.clone().oneshot(request).await?;
+        assert_eq!(answer.status(), 200, "{body}");
+        let share = shares.0.lock().unwrap().pop();
+        let share = share.context("no field ran")?;
+        assert_eq!(share.is_before_reads(), edit, "{body}");
+        // It has a name, so the requests of this caller count together.
+        assert!(![Share::default(), Share::needed()].contains(&share));
+    }
     Ok(())
 }

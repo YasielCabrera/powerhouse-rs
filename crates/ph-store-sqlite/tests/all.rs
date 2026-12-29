@@ -7,5 +7,7 @@ mod explore;
 mod groups;
 #[path = "../../ph-store/tests/common/migration.rs"]
 mod migration;
+#[path = "../../ph-store/tests/common/places.rs"]
+mod places;
 mod process;
 mod sqlite;

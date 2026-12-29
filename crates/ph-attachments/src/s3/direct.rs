@@ -405,7 +405,9 @@ impl Service {
             }
             settled
         };
-        ph_rt::spawn(work).await.context("the check stopped")?
+        ph_rt::spawn(ph_store::Share::now().hold(work))
+            .await
+            .context("the check stopped")?
     }
     /// The file after the check of somebody else, or `None` if that takes long
     /// or did not find the announced file.

@@ -13,7 +13,8 @@ impl Pump {
     fn new(work: impl Future<Output = Result<()>> + Send + 'static) -> Self {
         let stop = CancellationToken::new();
         let stopped = stop.clone();
-        let task = ph_rt::spawn(async move { stopped.run_until_cancelled(work).await });
+        let work = async move { stopped.run_until_cancelled(work).await };
+        let task = ph_rt::spawn(ph_store::Share::now().hold(work));
         Self(task, stop)
     }
     async fn finish(&mut self) -> Result<()> {

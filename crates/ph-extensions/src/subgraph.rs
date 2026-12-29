@@ -10,7 +10,7 @@ use ph_rt::{
     duty::{Budget, Changes, Duty, Next},
     time::{SystemTime, UNIX_EPOCH},
 };
-use ph_store::{Commit, Store};
+use ph_store::{Commit, Share, Store};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -128,7 +128,7 @@ impl Subgraph for NodeGraph {
             let answer = worker.request(request, Some(&ctx), write);
             ended.run_until_cancelled(answer).await
         };
-        let answer = ph_rt::spawn(call.in_current_span()).await?;
+        let answer = ph_rt::spawn(Share::now().hold(call).in_current_span()).await?;
         answer.context("the call stopped")?.map_err(shown)
     }
     async fn subscribe(&self, ctx: RequestContext, field: FieldRequest) -> Result<Events> {

@@ -4,7 +4,7 @@ use super::common::append;
 use futures::{FutureExt, future::join_all};
 use ph_store::{
     Commit, Moved, Receipt, Result, Store, StoreError,
-    sql::{Backend, Dialect, Migration, Writers},
+    sql::{Backend, Dialect, Migration, PoolMonitor, Writers},
 };
 use serde_json::json;
 use std::{
@@ -80,6 +80,9 @@ impl<B: Backend> Backend for Watched<B> {
     }
     fn writers(&self) -> &Writers {
         self.inner.writers()
+    }
+    fn monitor(&self) -> &PoolMonitor {
+        self.inner.monitor()
     }
     fn observe_commit(&self, committed: bool) {
         if committed {

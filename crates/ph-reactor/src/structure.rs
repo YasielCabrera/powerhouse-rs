@@ -4,7 +4,7 @@
 use crate::{Changed, HEAD, Reactor};
 use anyhow::Result;
 use ph_policy::{GROUP_DOCUMENT_TYPE, reads_on_state};
-use ph_store::Event;
+use ph_store::{Event, Share};
 use ph_wire::{AUTH, DocumentKey, GLOBAL, LOCAL};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -125,7 +125,7 @@ impl Reactor {
         let look = async move { reactor.look(epoch, head).await };
         // A caller can stop in the middle, such as a poll over a slow
         // connection. It must not stop with the lock.
-        ph_rt::spawn(look).await?
+        ph_rt::spawn(Share::needed().hold(look)).await?
     }
     /// Whether an event after this look can change who reads one of these
     /// documents or what belongs to it. It knows the events up to the last look.

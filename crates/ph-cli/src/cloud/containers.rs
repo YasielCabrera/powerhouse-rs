@@ -344,8 +344,9 @@ pub fn init(init: &files::Init) -> Result<Value> {
         node["instances"] = json!("many");
         node["identityStore"] = json!("store");
         node["postgresEnv"] = json!(DATABASE);
-        // Each copy has its own, and there can be many.
-        node["postgresConnections"] = json!(2);
+        // Each copy has its own, and there can be many. With fewer, only one
+        // request at a time could read.
+        node["postgresConnections"] = json!(4);
         let server = &mut settings["server"];
         if let Some(address) = &options.sync_url {
             server["syncUrl"] = json!(address.trim_end_matches('/'));

@@ -13,6 +13,10 @@ The SQL stores share one source for their statements, their guards and the order
 
 The native adapters use Tokio and run migrations when they open. Give the application its own database or PostgreSQL schema. Use `sslmode=verify-full` with trusted roots for remote PostgreSQL connections.
 
+Their connections are divided, so that the reads of one caller leave room for others. `Share::reads(caller).hold(work)` and `Share::edits(caller).hold(work)` say for whom a future reads, and edits come first. Hand the share to a task that you spawn, with `Share::now()`. Work without a share counts as the reads of one more caller, and commits and renewals always come first. The rules are in [places.rs](src/sql/places.rs). One call of the store has one connection until it returns, so a call never waits for a second one while it has the first.
+
+Keep polling a future that is in a call of the store. It has a connection, or a place in the line for one, and gives it to nobody while it stands still. So do not wait for other work in the body of a `select!` while such a future waits for its next turn, and do not leave one inside a stream whose reader can be slow. Poll both together, or give the call a task of its own.
+
 ## Commit a job
 
 ```rust

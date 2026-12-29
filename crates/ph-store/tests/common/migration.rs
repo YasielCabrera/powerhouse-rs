@@ -24,6 +24,9 @@ impl<B: Backend> Backend for BrokenUpgrade<'_, B> {
     fn pool(&self) -> &sqlx::Pool<Self::Db> {
         self.0.pool()
     }
+    fn monitor(&self) -> &ph_store::sql::PoolMonitor {
+        self.0.monitor()
+    }
     fn writers(&self) -> &Writers {
         self.0.writers()
     }

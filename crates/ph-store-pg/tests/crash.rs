@@ -54,6 +54,9 @@ impl<T: Backend> Backend for Observed<T> {
     fn pool(&self) -> &Pool<Self::Db> {
         self.inner.pool()
     }
+    fn monitor(&self) -> &ph_store::sql::PoolMonitor {
+        self.inner.monitor()
+    }
     fn writers(&self) -> &Writers {
         self.inner.writers()
     }

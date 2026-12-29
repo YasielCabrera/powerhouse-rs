@@ -17,6 +17,7 @@ mod lease;
 mod memory;
 mod moved;
 pub mod segments;
+mod share;
 #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
 pub mod sql;
 pub mod transfer;
@@ -29,6 +30,7 @@ pub use memory::MemoryStore;
 pub use moved::{Moved, Moves};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use share::Share;
 use std::{
     pin::pin,
     sync::Arc,
@@ -750,12 +752,15 @@ pub trait Store: Send + Sync {
         lease::acquire(self, name, owner, ttl_ms).await
     }
     async fn renew_lease(&self, lease: &Lease, ttl_ms: u64) -> Result<Lease> {
-        lease::renew(self, lease, ttl_ms).await
+        // Its end can stop the whole server.
+        Share::first().hold(lease::renew(self, lease, ttl_ms)).await
     }
     /// Take a lease again that ended without a release. It fails with a
     /// conflict if anybody had the lease since then, or if it has not ended.
     async fn resume_lease(&self, lease: &Lease, ttl_ms: u64) -> Result<Lease> {
-        lease::resume(self, lease, ttl_ms).await
+        Share::first()
+            .hold(lease::resume(self, lease, ttl_ms))
+            .await
     }
     async fn release_lease(&self, lease: &Lease) -> Result<()> {
         lease::release(self, lease).await

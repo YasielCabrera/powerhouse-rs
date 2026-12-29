@@ -1184,6 +1184,15 @@ The numbers for the memory of the server in this section are from versions with 
 
 **Commits that wait at the same time share a flush**, up to 64 in one, with SQLite and with PostgreSQL. A group takes no more commits after a quarter of a second. A server that has only one commit at a time gains nothing from this. An executor waits for the flush of its edit, so `REACTOR_WORKERS` limits how many edits share one: 8 at most without the setting. A higher number helps when many documents change at once and the disk is slow. In PostgreSQL, one commit after the other has the lock that keeps the operations in order, until its flush ends. So two servers with one database never share a flush, and each commit waits for the groups of the other servers. A database far away makes this longer: a commit waits for four answers while it has the lock, so with 1 ms between the server and its database no other server writes for 4 ms and a flush. A statement that is new to its connection needs one answer more. Through a transaction pooler this is always so, which makes seven. In a group, each commit needs four answers of its own. The limit of a quarter of a second keeps the time with the lock short, so that the other servers can renew their leases, but it also means that a group is small when the database is far away. Put the database near its servers.
 
+**Searches leave connections for the edits.** A server has 8 connections to PostgreSQL, or the number in `node.postgresConnections`, and for a SQLite file 2 more than the processors, from 6 to 12. Work gets them in this order:
+
+1. The renewal of the lease and the commits. One connection is only for them.
+2. What an edit reads: the document, the rights of the caller and the relationships.
+3. Searches and other reads, processors, sync and the background work. They leave 2 connections free.
+4. Backups and other long reads, with a quarter of the connections at most, but always one. That is half of them with 2 connections, and a third with 3.
+
+One caller can have about three quarters of the connections in the second and the third row, and the caller with the fewest is next. It is the same caller as in [the request limits](#request-limits). After four edits that went first, a waiting search has its turn. With one connection only the order is left, and with two, all reads share the second one. A request that waits longer than `node.postgresAcquireTimeoutMs`, or 30 seconds with SQLite, fails as before. The server opens a connection only when it needs one.
+
 **Compared with the TypeScript server.** The npm packages `6.3.0-dev.30` ran only with a small load: 200 documents, 10 drives, 8 clients, 4 edits, 8 reads and 4 lists per second, three times for 50 seconds. Both servers kept their data in memory and allowed everything to everyone. TypeScript used its built-in PGlite and Rust SQLite. The TypeScript test server had no subscriptions and did not check tokens, but the Rust server did both.
 
 | Request, p50 / p95 in ms | TypeScript | Rust |

@@ -8,7 +8,7 @@ use super::{
 };
 use anyhow::Result;
 use ph_reactor::{Audience, CREATED, Guardian, PERMISSIONS, WeakReactor};
-use ph_store::{Commit, Receipt, Store, changes};
+use ph_store::{Commit, Receipt, Share, Store, changes};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -152,7 +152,8 @@ impl Guardian for Follower {
         let _lock = self.lock.lock().await;
         let known = *self.known();
         if known.is_none_or(|known| known < revision) {
-            self.read(&host, known, revision).await?;
+            let read = self.read(&host, known, revision);
+            Share::needed().hold(read).await?;
             *self.known() = Some(revision);
         }
         Ok(())
