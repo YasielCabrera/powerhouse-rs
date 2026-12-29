@@ -5,7 +5,8 @@
 //! with their number. Whether an erasure concerns the peer is decided once, when
 //! the channel sees it for the first time.
 use crate::{
-    CREATED, Channel, DeadLetter, Hold, Role, SyncManager, queue::Pointer, visible::LOOKUP,
+    CREATED, Channel, DeadLetter, Hold, Role, SyncManager, quarantine::MARKER_REFUSED,
+    queue::Pointer, visible::LOOKUP,
 };
 use anyhow::{Result, ensure};
 use ph_reactor::{Erased, Erasures, Looked};
@@ -214,7 +215,7 @@ impl Channel {
     /// Whether the letter says that the peer refused a marker from here. It
     /// stays, because the peer still has the document.
     fn is_peer_refusal(&self, letter: &DeadLetter) -> bool {
-        letter.error_type == "MARKER_REFUSED"
+        letter.error_type == MARKER_REFUSED
             && self.role == Role::Request
             && self.marker_refusals.contains(&letter.document_id)
     }

@@ -20,6 +20,8 @@ const UNREQUESTED: &str = "OUTSIDE_FILTER";
 /// The type of a dead letter for a row that was dropped, because its signature
 /// does not verify. It stays until the row arrives with a valid one.
 pub(crate) const SIGNATURE: &str = "SIGNATURE_INVALID";
+/// The receiver does not take the erasure of a document.
+pub(crate) const MARKER_REFUSED: &str = "MARKER_REFUSED";
 /// A peer wrote a document of a protocol that it does not announce.
 pub(crate) const PEER_UNSUPPORTED: &str = "PEER_PROTOCOL_UNSUPPORTED";
 /// This side cannot run the protocol of the document.
@@ -29,8 +31,12 @@ pub(crate) const UNSUPPORTED: &str = "UNSUPPORTED_PROTOCOL";
 pub(crate) const UNCLASSIFIED: &str = "UNCLASSIFIED";
 /// The most dead letters of a channel, as in TypeScript. More documents can
 /// wait. A reset of the channel reports the next ones. The letters about an
-/// outage of the sign-in service have the same limit for themselves.
+/// outage of the sign-in service have the same limit for themselves, and so do
+/// the erasures that a server refused.
 const MAX_LETTERS: usize = 100;
+/// The most bytes of the error in a letter of the peer, and of each of its names.
+const ERROR_BYTES: usize = 4096;
+const NAME_BYTES: usize = 512;
 /// Newer rows join the last part up to this size, except for the first part,
 /// which holds the rows of the dead letter.
 const PART_ROWS: usize = 256;
@@ -190,7 +196,7 @@ fn cause(letter: &DeadLetter) -> Option<Cause> {
         return None;
     }
     match letter.error_type.as_str() {
-        "DOCUMENT_PURGED" | "PURGE_PRECONDITION" | "MARKER_REFUSED" => None,
+        "DOCUMENT_PURGED" | "PURGE_PRECONDITION" | MARKER_REFUSED => None,
         kind if repairable(kind) => Some(Cause::Repairable),
         _ => Some(Cause::Refused),
     }
@@ -220,6 +226,36 @@ pub(crate) fn temporary(error: &anyhow::Error) -> bool {
         ]
         .iter()
         .any(|fault| fault.caused(error))
+}
+
+/// The dead letters in an answer of the peer, with short texts. At most so many
+/// as a channel has count, and all refusals of markers besides them, because
+/// nothing else tells that the peer still has the document.
+pub(crate) fn received(letters: Vec<serde_json::Value>) -> Result<Vec<DeadLetter>> {
+    let is_marker = |letter: &serde_json::Value| letter["errorType"] == MARKER_REFUSED;
+    let (mut taken, others): (Vec<_>, Vec<_>) = letters.into_iter().partition(is_marker);
+    if others.len() > MAX_LETTERS {
+        let reported = others.len();
+        tracing::warn!(reported, "only the first {MAX_LETTERS} dead letters count");
+    }
+    taken.extend(others.into_iter().take(MAX_LETTERS));
+    let cut = |text: &mut String, most| text.truncate(text.floor_char_boundary(most));
+    let letters = taken.into_iter().map(|letter| {
+        let mut letter: DeadLetter = serde_json::from_value(letter)?;
+        cut(&mut letter.error, ERROR_BYTES);
+        letter.scopes.truncate(MAX_LETTERS);
+        let names = [
+            &mut letter.document_id,
+            &mut letter.error_type,
+            &mut letter.job_id,
+            &mut letter.branch,
+        ];
+        for name in names.into_iter().chain(&mut letter.scopes) {
+            cut(name, NAME_BYTES);
+        }
+        Ok(letter)
+    });
+    letters.collect()
 }
 
 pub(crate) fn letter(rows: &[Row], error: &anyhow::Error) -> Result<DeadLetter> {
@@ -272,14 +308,19 @@ impl Channel {
         self.forget_letters(&letter.document_id);
         self.add_letter(letter);
     }
-    pub(crate) fn add_letter(&mut self, letter: DeadLetter) {
-        // An outage must not hide what needs a person.
-        let unchecked = is_unchecked(&letter);
-        let bounded =
-            |d: &&DeadLetter| d.error_type != HASH_MISMATCH && is_unchecked(d) == unchecked;
+    /// Whether there was room for it.
+    pub(crate) fn add_letter(&mut self, letter: DeadLetter) -> bool {
+        // An outage must not hide what needs a person, and neither must the
+        // erasures that the peer refuses.
+        let group = |d: &DeadLetter| match d.error_type == MARKER_REFUSED {
+            true => (true, false),
+            false => (false, is_unchecked(d)),
+        };
+        let own = group(&letter);
+        let bounded = |d: &&DeadLetter| d.error_type != HASH_MISMATCH && group(d) == own;
         if self.dead_letters.iter().filter(bounded).count() >= MAX_LETTERS {
-            if unchecked {
-                return;
+            if own != (false, false) {
+                return false;
             }
             // A report about a dropped row makes place for a newer one.
             let waiting = |d: &DeadLetter| {
@@ -290,11 +331,12 @@ impl Channel {
                 matches!(d.error_type.as_str(), SIGNATURE | UNREQUESTED) && !waiting(d)
             };
             let Some(oldest) = self.dead_letters.iter().position(dropped) else {
-                return;
+                return false;
             };
             self.dead_letters.remove(oldest);
         }
         self.dead_letters.push(letter);
+        true
     }
     /// Tell the operator about a row that was dropped.
     pub(crate) fn report_signature(&mut self, row: &Row, error: &anyhow::Error) {
@@ -612,14 +654,25 @@ impl SyncManager {
         self.reject_letter(ch, letter(rows, error)?, Cause::Refused, false)
             .await
     }
-    /// The peer stopped these documents. Stop them here too, as a TypeScript
-    /// client does. The peer never confirms the operations that failed.
-    pub(crate) async fn reject_reported(
+    pub(crate) async fn reject_letter(
         &self,
         ch: &mut Channel,
-        reported: &[DeadLetter],
+        letter: DeadLetter,
+        cause: Cause,
+        reported: bool,
     ) -> Result<()> {
-        for (id, rejection) in &mut ch.rejected {
+        ch.reject(letter, cause, reported)?;
+        self.save(ch, Commit::default()).await
+    }
+}
+
+impl Channel {
+    /// The peer stopped these documents. Stop them here too, as a TypeScript
+    /// client does. The peer never confirms the operations that failed.
+    /// The end of the exchange saves the channel. Until then the peer reports
+    /// them again.
+    pub(crate) fn reject_reported(&mut self, reported: &[DeadLetter]) -> Result<()> {
+        for (id, rejection) in &mut self.rejected {
             let mut causes = reported
                 .iter()
                 .filter(|d| d.document_id == *id)
@@ -636,7 +689,7 @@ impl SyncManager {
         }
         for letter in reported {
             let Some(cause) = cause(letter) else { continue };
-            ch.drop_failed(letter);
+            self.drop_failed(letter);
             let id = &letter.document_id;
             let known = |r: &Rejection| {
                 let refused = r.cause == Cause::Refused;
@@ -644,31 +697,26 @@ impl SyncManager {
                 // The peer can also refuse the calls for this document.
                 !r.open && (same || refused && cause == Cause::Repairable)
             };
-            if ch.rejected.get(id).is_some_and(known) {
+            if self.rejected.get(id).is_some_and(known) {
                 continue;
             }
             if cause == Cause::Refused {
-                ch.leave(u64::MAX, Some(id));
+                self.leave(u64::MAX, Some(id));
             }
-            self.reject_letter(ch, letter.clone(), cause, true).await?;
+            self.reject(letter.clone(), cause, true)?;
         }
         Ok(())
     }
-    pub(crate) async fn reject_letter(
-        &self,
-        ch: &mut Channel,
-        letter: DeadLetter,
-        cause: Cause,
-        reported: bool,
-    ) -> Result<()> {
+    /// Stop the document of the letter. The caller saves the channel.
+    fn reject(&mut self, letter: DeadLetter, cause: Cause, reported: bool) -> Result<()> {
         tracing::error!(
-            channel = ch.name,
+            channel = self.name,
             document = letter.document_id,
             "the peer does not accept a document: {}",
             ph_wire::redact(&letter.error)
         );
         let id = letter.document_id.clone();
-        let previous = ch.rejected.get(&id).cloned();
+        let previous = self.rejected.get(&id).cloned();
         let attempts = previous.as_ref().map_or(0, |r| r.attempts) + 1;
         // Soon at first, then after 4, 8 and at most 600 seconds.
         let seconds = if attempts == 1 {
@@ -684,22 +732,19 @@ impl SyncManager {
             cause,
             reported,
             scopes: (cause == Cause::Unconfirmed)
-                .then(|| ch.visible.get(&id).cloned())
+                .then(|| self.visible.get(&id).cloned())
                 .flatten(),
         };
         if let Some(previous) = previous {
-            ch.dead_letters
+            self.dead_letters
                 .retain(|d| d.document_id != id || d.job_id != previous.job);
         }
-        ch.dead_letters
+        self.dead_letters
             .retain(|d| d.document_id != id || d.job_id != letter.job_id);
-        ch.rejected.insert(id, rejection);
-        ch.add_letter(letter);
-        self.save(ch, Commit::default()).await
+        self.rejected.insert(id, rejection);
+        self.add_letter(letter);
+        Ok(())
     }
-}
-
-impl Channel {
     /// Send the whole history of a refused document again. The peer skips what
     /// it has. The positions of its rows can already be acknowledged.
     fn send_again(&mut self, id: &str) {
@@ -834,6 +879,21 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_markers_count_besides_the_other_letters() {
+        let letter = |id: usize, kind: &str| {
+            serde_json::json!({"documentId":id.to_string(),"branch":"main","scopes":[],
+                "errorType":kind,"error":"","jobId":"","operationCount":1})
+        };
+        let more = 2 * MAX_LETTERS;
+        let letters = (0..more).map(|n| letter(n, UNCLASSIFIED));
+        let markers = (0..more).map(|n| letter(n, MARKER_REFUSED));
+        let letters = received(letters.chain(markers).collect()).unwrap();
+        let markers = letters.iter().filter(|l| l.error_type == MARKER_REFUSED);
+        assert_eq!((markers.count(), letters.len()), (more, more + MAX_LETTERS));
+    }
+
     /// The names of the errors as TypeScript reads them in `classifyJobFailure`.
     #[test]
     fn a_dead_letter_has_the_type_of_typescript() {
