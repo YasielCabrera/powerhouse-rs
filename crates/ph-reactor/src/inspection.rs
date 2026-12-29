@@ -15,7 +15,10 @@ use ph_store::{Commit, Store};
 use ph_wire::{Fault, GLOBAL, LOCAL, Weight};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// A page of all documents with their permissions, and the place of each one
 /// for the next page. A deleted document has none.
@@ -404,31 +407,35 @@ impl Reactor {
         .await
     }
     /// Refuse a file whose document would have another state here. The last
-    /// row of a scope carries the hash of the state after every row.
+    /// row of a scope carries the hash of the state after every row. The result
+    /// has the same rows, because a copy of a long history needs much memory.
     pub async fn check_hashes(
         &self,
         key: &DocumentKey,
-        rows: impl IntoIterator<Item = Operation>,
-    ) -> Result<()> {
-        let mut rows: Vec<_> = rows.into_iter().collect();
+        mut rows: Vec<Operation>,
+    ) -> Result<Vec<Operation>> {
         rows.sort_by_key(|row| row.index);
-        let history = History::from_rows(rows);
+        if let Err(error) = is_complete(&rows) {
+            tracing::warn!(document = key.document_id, %error, "file is not compared");
+            return Ok(rows);
+        }
+        let history = Arc::new(History::from_rows(rows)?);
+        self.check_history(key, history.clone()).await?;
+        let history = Arc::try_unwrap(history).unwrap_or_else(|shared| (*shared).clone());
+        Ok(history.streams.into_values().flatten().collect())
+    }
+    async fn check_history(&self, key: &DocumentKey, history: Arc<History>) -> Result<()> {
         let (key, registry, options) = (key.clone(), self.registry(), self.config().replay);
         let earlier = self.with_earlier_groups().registry();
-        let document_type = history.as_ref().ok().and_then(History::document_type);
-        let document_type = document_type.map(str::to_owned);
+        let document_type = history.document_type().map(str::to_owned);
         self.compute_for(document_type.as_deref(), move || {
             let replay = Replay {
                 registry: &registry,
                 options,
             };
-            let result = history.as_ref().map_err(|error| anyhow::anyhow!("{error:#}")).and_then(|history| {
-                let result = replay.derive(&key, history, &Evidence::default())?;
-                Ok((history, result))
-            });
-            let (history, result) = match result {
+            let result = match replay.derive(&key, &history, &Evidence::default()) {
                 // Only the import itself has the evidence to allow these rows.
-                Ok((_, result)) if result.rows.iter().any(|r| r.denied_reason.is_some()) => {
+                Ok(result) if result.rows.iter().any(|r| r.denied_reason.is_some()) => {
                     tracing::warn!(document = key.document_id, "protected file is not compared");
                     return Ok(());
                 }
@@ -450,7 +457,7 @@ impl Reactor {
                     if result.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE {
                         let registry = &earlier;
                         let replay = Replay { registry, options };
-                        let result = replay.derive(&key, history, &Evidence::default())?;
+                        let result = replay.derive(&key, &history, &Evidence::default())?;
                         if differs(scope, &result.document).is_none() {
                             continue;
                         }
@@ -468,6 +475,21 @@ impl Reactor {
         })
         .await
     }
+}
+
+/// Whether each scope has all its rows, in the order of their index.
+fn is_complete(rows: &[Operation]) -> Result<()> {
+    let mut next = BTreeMap::<&str, u32>::new();
+    for row in rows {
+        let next = next.entry(&row.action.scope).or_default();
+        ensure!(
+            row.index == *next && row.skip <= row.index,
+            "broken physical stream at {}",
+            row.index
+        );
+        *next += 1;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

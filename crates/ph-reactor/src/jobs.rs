@@ -350,15 +350,15 @@ pub(crate) struct Begun<'a> {
 }
 
 /// A job that ended and is still the first of its queues.
-struct Finished<'a> {
-    id: &'a str,
+pub(crate) struct Finished<'a> {
+    pub id: &'a str,
     /// The stored job that this result replaces. Zero for a job that is in no
     /// queue.
-    revision: u64,
+    pub revision: u64,
     /// The queue of the worker.
-    key: &'a DocumentKey,
-    queues: &'a BTreeMap<String, DocumentKey>,
-    seen: &'a [Guard],
+    pub key: &'a DocumentKey,
+    pub queues: &'a BTreeMap<String, DocumentKey>,
+    pub seen: &'a [Guard],
 }
 /// The namespace and the key of a record, and its revision.
 type Guard = (String, String, u64);
@@ -603,7 +603,7 @@ impl std::error::Error for Unanswered {}
 
 /// Wait before one more try if other servers were faster several times. The
 /// time is random, so that two of them do not meet again.
-async fn give_way(refused: usize) {
+pub(crate) async fn give_way(refused: usize) {
     if refused >= 3 {
         let (_, random) = Uuid::now_v7().as_u64_pair();
         wait(1 + (random % 20) as u32).await;
@@ -1605,7 +1605,7 @@ impl Reactor {
     /// Store a job that ended, and take it out of its queues. The result has
     /// the other queues whose next job can run now, and the places of the
     /// operations in the log.
-    async fn store_finished(
+    pub(crate) async fn store_finished(
         &self,
         finished: &Finished<'_>,
         job: &Job,

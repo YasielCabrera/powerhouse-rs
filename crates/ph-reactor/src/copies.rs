@@ -200,6 +200,7 @@ impl Reactor {
             submitter: None,
             arrived: None,
             head: None,
+            import: false,
         };
         let handle = self.enqueue(vec![input], None).await?.pop();
         self.start(key);

@@ -89,6 +89,10 @@ pub(crate) struct Input {
     /// error has no such guard, see `has_old_head`.
     #[serde(skip)]
     pub head: Seen,
+    /// Only [`Reactor::import_history`] sets this. Such an input is never in a
+    /// queue.
+    #[serde(skip)]
+    pub import: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,8 +193,19 @@ pub(crate) struct Checks<'a> {
     /// The only answers that such a caller wants to use.
     answers: Option<&'a Answers>,
     stored: Option<Stored>,
+    /// See [`Input::import`].
+    import: bool,
     /// The time that failed attempts and the pauses after them took.
     lost: std::time::Duration,
+}
+impl Checks<'_> {
+    /// See [`Input::import`].
+    pub fn of_an_import() -> Self {
+        Self {
+            import: true,
+            ..Self::default()
+        }
+    }
 }
 const FIRST_TRUST_PAUSE: u32 = 100;
 
@@ -788,7 +803,7 @@ impl Reactor {
         );
         let most = self.config().max_actions;
         ensure!(
-            actions.len() <= most,
+            checks.import || actions.len() <= most,
             self.exceeded(
                 format!("invalid action count: a job has {} actions", actions.len()),
                 "maxActions",
@@ -803,7 +818,7 @@ impl Reactor {
             self.config().max_job_bytes,
         );
         ensure!(
-            size <= most,
+            checks.import || size <= most,
             self.exceeded(format!("a job has {size} bytes"), "maxJobBytes", most)
         );
         ensure!(
@@ -948,6 +963,7 @@ impl Reactor {
             submitter,
             arrived: None,
             head: None,
+            import: checks.import,
         };
         Ok((input, stored))
     }

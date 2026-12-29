@@ -772,3 +772,60 @@ fn a_protected_document_survives_the_key_that_created_it() {
     let lost = result["rotated"]["abandonedDocuments"].as_array().unwrap();
     assert_eq!(lost.len(), 1);
 }
+
+/// One commit has the whole document, so a crash in the middle leaves nothing.
+#[tokio::test]
+async fn an_import_that_ends_in_the_middle_stores_nothing() -> anyhow::Result<()> {
+    use ph_sdk::{Action, Client, Reactor};
+    // Long texts, because the time goes into the database then.
+    let source = Client::new(Reactor::memory(ph_examples::registry()?)?);
+    let plan = source.create_named(ph_examples::SPRINT, "Plan").await?;
+    let goal = |n: usize| {
+        Action::new(
+            "SET_GOAL",
+            json!({"goal": format!("{n} {}", "x".repeat(20_000))}),
+        )
+    };
+    let goals: Vec<_> = (0..400).map(goal).collect();
+    let id = plan.header.id.as_str();
+    source.reactor().execute(&plan.key(), goals).await?;
+    let state = source.read().require(&plan.key()).await?.state;
+    let root = tempfile::tempdir()?;
+    let file = root.path().join("plan.phd");
+    fs::write(&file, source.export(&plan.key()).await?.encode()?)?;
+    let import = ["document", "import", file.to_str().unwrap()];
+
+    let db = root.path().join("data");
+    ph(&db, &["document", "create", "lab/sprint", "Other"]);
+    let before = ph(&db, &["doctor"]);
+    let log = db.join("reactor.sqlite3-wal");
+    let is_there = || invoke(&db, &["document", "get", id]).status.success();
+    let mut early = false;
+    // The kill can come too late on a busy computer.
+    for _ in 0..5 {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ph-rs"))
+            .args(["--data-dir", db.to_str().unwrap()])
+            .args(import)
+            .stdout(Stdio::null())
+            .spawn()?;
+        // The database gets the first rows, and most of them are still to come.
+        while fs::metadata(&log).map_or(0, |log| log.len()) < 2 << 20 {
+            assert!(child.try_wait()?.is_none(), "the import ended early");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        child.kill()?;
+        child.wait()?;
+        early = !is_there();
+        if early {
+            break;
+        }
+        let end = ["document", "delete", id];
+        ph(&db, &end);
+    }
+    assert!(early, "each kill came after the commit");
+    assert_eq!(ph(&db, &["doctor"]), before);
+    let imported = ph(&db, &import);
+    assert_eq!(imported["header"]["id"], id);
+    assert_eq!(imported["state"]["global"], state["global"]);
+    Ok(())
+}

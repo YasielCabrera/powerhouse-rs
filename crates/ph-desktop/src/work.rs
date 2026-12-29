@@ -211,7 +211,8 @@ async fn import(
     crate::start::open::known(&path, &ARCHIVES)?;
     crate::start::open::fits(&path)?;
     let bytes = tokio::fs::read(&path).await?;
-    let read = move || ph_sdk::Archive::decode(&bytes);
+    let reader = client.clone();
+    let read = move || reader.read_archive(&bytes);
     let archive = tokio::task::spawn_blocking(read).await?;
     let archive = archive.with_context(|| {
         let name = file_name(&path);
