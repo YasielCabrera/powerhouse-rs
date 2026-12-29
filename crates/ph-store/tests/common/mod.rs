@@ -170,6 +170,12 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     assert_eq!(live[0].key, "alpha");
     assert_eq!(live[0].value, Value::Null);
     assert_eq!(live[0].revision, 2);
+    let mut texts = vec![];
+    let mut each = |key: &str, revision: u64, text: &str| {
+        texts.push((key.to_owned(), revision, text.to_owned()));
+    };
+    b.lookup_text("jobs", &selected, &mut each).await?;
+    assert_eq!(texts, [("alpha".to_owned(), 2, "null".to_owned())]);
     assert!(b.lookup("jobs", &[]).await?.is_empty());
     assert!(b.lookup("jobs", &[""]).await.is_err());
     assert_eq!(

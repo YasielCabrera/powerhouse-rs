@@ -1,4 +1,6 @@
 use crate::execution::Head;
+mod thin;
+
 use crate::index::{ACCESS, Access};
 use crate::links::{Linked, Published, is_child};
 use crate::{
@@ -191,6 +193,13 @@ pub fn unless_closed<T>(result: Result<T>) -> Result<Option<T>> {
         Err(error) if Fault::GROUP_CLOSED.caused(&error) => Ok(None),
         result => result.map(Some),
     }
+}
+fn checked(head: Head, key: &str) -> Result<Head> {
+    ensure!(
+        head.document.key().storage_key() == key,
+        "head key mismatch"
+    );
+    Ok(head)
 }
 fn every_scope() -> BTreeSet<String> {
     [GLOBAL, LOCAL, DOCUMENT, AUTH, ph_wire::HEADER]
@@ -426,11 +435,15 @@ impl View {
     }
     /// Whether the small record cannot decide who reads the document.
     fn looks_at_state(&self, access: &Access) -> bool {
+        self.needs_state(&access.auth)
+    }
+    /// Whether these permissions depend on the content of their document.
+    fn needs_state(&self, auth: &Value) -> bool {
         let replay = &self.reactor.config().replay;
         !self.unrestricted
             && replay.auth_enforcement
             && replay.auth_conditions
-            && reads_on_state(&access.auth)
+            && reads_on_state(auth)
     }
     /// The same out of the head. Also the links of the document at this moment.
     async fn access_now(&self, key: &DocumentKey) -> Result<(BTreeSet<String>, Linked)> {
@@ -543,25 +556,33 @@ impl View {
         Ok(result)
     }
 
+    /// The heads for the exchange with a peer. They have no content, unless the
+    /// permissions of the document depend on it.
+    async fn thin_heads(&self, keys: &[DocumentKey]) -> Result<Vec<Head>> {
+        let keys = self.permitted_keys(keys);
+        let refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
+        self.reactor.verify_profile().await?;
+        let mut heads = Vec::with_capacity(refs.len());
+        let mut each = |key: &str, _: u64, text: &str| {
+            let head = thin::parse(text, |auth| self.needs_state(auth));
+            heads.push(head.and_then(|head| checked(head, key)));
+        };
+        let store = self.reactor.store();
+        store.lookup_text(crate::HEAD, &refs, &mut each).await?;
+        heads.into_iter().collect()
+    }
+    fn permitted_keys(&self, keys: &[DocumentKey]) -> Vec<String> {
+        let keys = keys.iter().filter(|key| self.permitted(&key.document_id));
+        keys.map(DocumentKey::storage_key).collect()
+    }
     async fn heads(&self, keys: &[DocumentKey]) -> Result<Vec<Head>> {
-        let keys = keys
-            .iter()
-            .filter(|key| self.permitted(&key.document_id))
-            .map(DocumentKey::storage_key)
-            .collect::<Vec<_>>();
+        let keys = self.permitted_keys(keys);
         let refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
         self.reactor.verify_profile().await?;
         let result = self.reactor.store().lookup(crate::HEAD, &refs).await?;
         result
             .into_iter()
-            .map(|entry| {
-                let head: Head = serde_json::from_value(entry.value)?;
-                ensure!(
-                    head.document.key().storage_key() == entry.key,
-                    "head key mismatch"
-                );
-                Ok(head)
-            })
+            .map(|entry| checked(serde_json::from_value(entry.value)?, &entry.key))
             .collect()
     }
 
@@ -574,7 +595,7 @@ impl View {
     ) -> Result<Vec<(DocumentKey, ReplicationBasis)>> {
         let mut result = Vec::new();
         for chunk in keys.chunks(64) {
-            for mut head in self.heads(chunk).await? {
+            for mut head in self.thin_heads(chunk).await? {
                 let key = head.document.key();
                 if !self.permitted(&key.document_id) {
                     continue;

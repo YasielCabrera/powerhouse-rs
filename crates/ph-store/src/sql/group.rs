@@ -187,7 +187,7 @@ where
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     let writers = backend.writers();
@@ -237,7 +237,7 @@ where
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
-    for<'a> &'a str: Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
     for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
 {
     let mut group = Group::new();
