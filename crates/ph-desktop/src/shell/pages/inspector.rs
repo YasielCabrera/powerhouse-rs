@@ -1,9 +1,6 @@
 //! The local database and the state of the sync, from Settings > About.
 use super::*;
-use ph_sdk::{Action, Client, Reactor};
-use ph_sync::{Envelope, Remote, Role as Side, SyncManager};
-
-const NAME: &str = "team server";
+use crate::session::tests::{SERVER as NAME, waiting};
 
 fn open(window: &mut Window, tab: &str) -> Result<()> {
     window.click("Settings")?;
@@ -108,39 +105,15 @@ fn another_store_has_no_explorer() -> Result<()> {
     window.close()
 }
 
-/// Two documents of a server that arrived while their model was missing.
-async fn two_letters(ws: &mut Workspace) -> Result<()> {
-    let host: Client = Reactor::memory(ph_examples::registry()?)?.into();
-    let mut registry = ph_sdk::Registry::new();
-    registry.register(ph_examples::drive()?)?;
-    let store = ws.runtime.client.reactor().store().clone();
-    let reactor = Reactor::builder(registry).store(store).build()?;
-    let sync = SyncManager::new(reactor);
-    let mut keys = vec![];
-    for name in ["First plan", "Second plan"] {
-        let doc = host.create_named(ph_examples::SPRINT, name).await?;
-        let task = Action::new("ADD_TASK", json!({"id":"a","title":"a"}));
-        host.apply(&doc.key(), task).await?;
-        keys.push(doc.key());
-    }
-    let ids = keys.iter().map(|key| key.document_id.clone()).collect();
-    let remote = Remote::drive(NAME, "hub").only(ids);
-    sync.register(&remote, None).await?;
-    for key in keys {
-        let rows = host.read().operations(&key, &Default::default()).await?;
-        let id = key.document_id.clone();
-        let page = [Envelope::operations(NAME, id, vec![], rows)];
-        sync.receive(Side::Request, NAME, &page).await?;
-    }
-    let letters = sync.load(Side::Request, NAME).await?.dead_letters;
-    assert_eq!(letters.len(), 2, "{letters:?}");
-    Ok(())
-}
-
 #[test]
 fn a_dead_letter_can_be_read_tried_again_and_discarded() -> Result<()> {
-    let mut window = Window::open(vec2(1200., 1100.), two_letters)?;
-    open(&mut window, "Remotes")?;
+    let mut window = Window::open(vec2(1200., 1100.), async |_| Ok(()))?;
+    open(&mut window, "Database")?;
+    // The start is over, so nothing applies them without a person.
+    let store = window.shell.session.client.reactor().store().clone();
+    let plans = waiting(store, &["First plan", "Second plan"]);
+    window.runtime.block_on(plans)?;
+    window.click("Remotes")?;
     let page = wait_for(&mut window, "Showing 1 remote(s)")?;
     assert!(page.contains("Not yet heard (baseline)"), "{page}");
     assert!(page.contains("2 doc(s)"), "{page}");

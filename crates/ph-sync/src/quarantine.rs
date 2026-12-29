@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result};
 use ph_reactor::{Answers, UnknownSigner};
 use ph_store::{Commit, Entry, Space};
-use ph_wire::{Fault, Refusal, parse_millis, timestamp};
+use ph_wire::{Action, Fault, Refusal, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -26,6 +26,8 @@ pub(crate) const MARKER_REFUSED: &str = "MARKER_REFUSED";
 pub(crate) const PEER_UNSUPPORTED: &str = "PEER_PROTOCOL_UNSUPPORTED";
 /// This side cannot run the protocol of the document.
 pub(crate) const UNSUPPORTED: &str = "UNSUPPORTED_PROTOCOL";
+/// This side has no model of the document.
+const NO_MODEL: &str = "MODEL_UNAVAILABLE";
 /// Letters of an earlier version have `SYNC_OPERATION_FAILED` here. Nothing
 /// decides with either of the two.
 pub(crate) const UNCLASSIFIED: &str = "UNCLASSIFIED";
@@ -41,6 +43,8 @@ const NAME_BYTES: usize = 512;
 /// which holds the rows of the dead letter.
 const PART_ROWS: usize = 256;
 const PART_BYTES: usize = 256 * 1024;
+/// A start applies this many documents before others can use the channel.
+const GROUP: usize = 8;
 
 /// The waiting rows of one document are in numbered parts of the store.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -147,7 +151,7 @@ fn is_signature(message: &str) -> bool {
 /// `classifyJobFailure` in TypeScript, besides the first two and `Forbidden`.
 pub(crate) fn classify(message: &str) -> &'static str {
     const TYPES: [(&str, &str); 18] = [
-        ("ModelUnavailable", "MODEL_UNAVAILABLE"),
+        ("ModelUnavailable", NO_MODEL),
         ("missing genesis", "MISSING_OPERATIONS"),
         ("AuthTimestampNotMonotonic", "AUTH_TIMESTAMP_NOT_MONOTONIC"),
         ("DocumentNotFound", "MISSING_OPERATIONS"),
@@ -258,6 +262,24 @@ pub(crate) fn received(letters: Vec<serde_json::Value>) -> Result<Vec<DeadLetter
     letters.collect()
 }
 
+/// The letters with a limit for themselves. An outage must not hide what needs a
+/// person, and neither must the erasures that the peer refuses.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Erasure,
+    Unchecked,
+    Other,
+}
+impl Kind {
+    fn of(letter: &DeadLetter) -> Self {
+        match letter.error_type == MARKER_REFUSED {
+            true => Self::Erasure,
+            false if is_unchecked(letter) => Self::Unchecked,
+            false => Self::Other,
+        }
+    }
+}
+
 pub(crate) fn letter(rows: &[Row], error: &anyhow::Error) -> Result<DeadLetter> {
     let first = rows.first().context("empty dead letter")?;
     let error = format!("{error:#}");
@@ -308,29 +330,26 @@ impl Channel {
         self.forget_letters(&letter.document_id);
         self.add_letter(letter);
     }
+    fn is_full(&self, kind: Kind) -> bool {
+        let bounded = |d: &&DeadLetter| d.error_type != HASH_MISMATCH && Kind::of(d) == kind;
+        self.dead_letters.iter().filter(bounded).count() >= MAX_LETTERS
+    }
+    /// A report about a dropped row makes place for a newer one.
+    fn oldest_dropped(&self) -> Option<usize> {
+        self.dead_letters.iter().position(|d| {
+            let waiting = self.quarantined.get(&d.document_id);
+            matches!(d.error_type.as_str(), SIGNATURE | UNREQUESTED)
+                && waiting.is_none_or(|entry| entry.job != d.job_id)
+        })
+    }
     /// Whether there was room for it.
     pub(crate) fn add_letter(&mut self, letter: DeadLetter) -> bool {
-        // An outage must not hide what needs a person, and neither must the
-        // erasures that the peer refuses.
-        let group = |d: &DeadLetter| match d.error_type == MARKER_REFUSED {
-            true => (true, false),
-            false => (false, is_unchecked(d)),
-        };
-        let own = group(&letter);
-        let bounded = |d: &&DeadLetter| d.error_type != HASH_MISMATCH && group(d) == own;
-        if self.dead_letters.iter().filter(bounded).count() >= MAX_LETTERS {
-            if own != (false, false) {
+        let kind = Kind::of(&letter);
+        if self.is_full(kind) {
+            if kind != Kind::Other {
                 return false;
             }
-            // A report about a dropped row makes place for a newer one.
-            let waiting = |d: &DeadLetter| {
-                let job = self.quarantined.get(&d.document_id).map(|q| &q.job);
-                job == Some(&d.job_id)
-            };
-            let dropped = |d: &DeadLetter| {
-                matches!(d.error_type.as_str(), SIGNATURE | UNREQUESTED) && !waiting(d)
-            };
-            let Some(oldest) = self.dead_letters.iter().position(dropped) else {
+            let Some(oldest) = self.oldest_dropped() else {
                 return false;
             };
             self.dead_letters.remove(oldest);
@@ -571,33 +590,98 @@ impl SyncManager {
     /// Give each waiting document one more attempt, in both directions.
     pub(crate) async fn retry_documents(&self, ch: &mut Channel) -> Result<usize> {
         ch.forget_attempts();
-        self.retry_where(ch, |_| true).await
-    }
-    /// The same at a start. Many documents can wait for room, and without room
-    /// each start would try all of them for nothing.
-    pub(crate) async fn retry_at_start(&self, ch: &mut Channel) -> Result<usize> {
-        let space = self.reactor.store().space();
-        let full = space.is_some_and(|space| space.is_over(Space::FULL));
-        self.retry_where(ch, |entry| !(full && entry.full)).await
-    }
-    async fn retry_where(
-        &self,
-        ch: &mut Channel,
-        wanted: impl Fn(&Quarantine) -> bool,
-    ) -> Result<usize> {
-        ch.offer_again();
-        // The questions about signers can take long, so they come later.
-        ch.ask_soon()?;
+        self.prepare_retry(ch)?;
         let mut count = 0;
-        let wanted = |entry: &Quarantine| entry.unchecked.is_none() && wanted(entry);
-        let waiting = ch.quarantined.iter().filter(|(_, entry)| wanted(entry));
-        let waiting: Vec<_> = waiting.map(|(id, _)| id.clone()).collect();
-        for id in waiting {
+        for id in ch.retried() {
             let done = self.release(ch, &id, None, &mut Default::default()).await?;
             count += usize::from(done);
         }
         self.save(ch, Commit::default()).await?;
         Ok(count)
+    }
+    /// The same at a start, for the next group of documents after `last`, or
+    /// until it is `stopped`. Returns how many were applied, and whether there
+    /// can be more. Many documents can wait for room or for a model. While that
+    /// is missing, each start would try all of them for nothing, and write the
+    /// channel for each one.
+    pub(crate) async fn retry_at_start(
+        &self,
+        ch: &mut Channel,
+        last: &mut Option<String>,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(usize, bool)> {
+        if last.is_none() {
+            let before = ch.state();
+            self.prepare_retry(ch)?;
+            if ch.state() != before {
+                self.save(ch, Commit::default()).await?;
+            }
+        }
+        let space = self.reactor.store().space();
+        let full = space.is_some_and(|space| space.is_over(Space::FULL));
+        let (mut count, mut tried) = (0, 0);
+        let mut waiting = ch.retried();
+        waiting.retain(|id| last.as_ref().is_none_or(|last| id > last));
+        for id in waiting {
+            if tried == GROUP || stopped() {
+                return Ok((count, !stopped()));
+            }
+            let entry = ch.quarantined.get(&id);
+            let vain = full && entry.is_some_and(|entry| entry.full);
+            if !vain && !self.is_vain(ch, &id).await? {
+                let done = self.release(ch, &id, None, &mut Default::default()).await?;
+                count += usize::from(done);
+                tried += 1;
+            }
+            *last = Some(id);
+        }
+        Ok((count, false))
+    }
+    fn prepare_retry(&self, ch: &mut Channel) -> Result<()> {
+        ch.offer_again();
+        // The questions about signers can take long, so they come later.
+        ch.ask_soon()
+    }
+    /// Whether another attempt can only end as the last one: this version still
+    /// lacks the protocol or the model of the first waiting rows, and the channel
+    /// says so already or has no place for a report. A document that waits for
+    /// the version of a later upgrade has an attempt at each start.
+    async fn is_vain(&self, ch: &Channel, id: &str) -> Result<bool> {
+        let Some(entry) = ch.quarantined.get(id) else {
+            return Ok(false);
+        };
+        let protocols = entry.protocols.as_ref();
+        let reason = if protocols.is_some_and(|p| ph_wire::check_protocol(p).is_err()) {
+            UNSUPPORTED
+        } else if self.needs_model(ch, id).await? {
+            NO_MODEL
+        } else {
+            return Ok(false);
+        };
+        let mut letters = ch.dead_letters.iter();
+        let letter = letters.find(|d| d.document_id == id && d.job_id == entry.job);
+        Ok(match letter {
+            Some(letter) => letter.error_type == reason,
+            None => ch.is_full(Kind::Other) && ch.oldest_dropped().is_none(),
+        })
+    }
+    async fn needs_model(&self, ch: &Channel, id: &str) -> Result<bool> {
+        let prefix = ch.quarantine_prefix(Some(id));
+        let store = self.reactor.store();
+        let Some(part) = store.scan(QUARANTINE, &prefix, None, 1).await?.pop() else {
+            return Ok(false);
+        };
+        let rows: Vec<Row> = unpack(part.value)?;
+        let Some(first) = rows.first() else {
+            return Ok(false);
+        };
+        // A later upgrade can be a refused one, whose version nobody needs.
+        let is_later = |a: &Action| a.kind == "UPGRADE_DOCUMENT" && a.input["fromVersion"] != 0;
+        let actions = rows.iter().map(|row| &row.operation.action);
+        let actions: Vec<_> = actions.filter(|action| !is_later(action)).collect();
+        self.reactor
+            .needs_model(&first.context.key(), &actions)
+            .await
     }
     /// Give up the rows of the dead letter and continue after them.
     pub(crate) async fn skip(&self, ch: &mut Channel, id: &str) -> Result<()> {
@@ -744,6 +828,12 @@ impl Channel {
         self.rejected.insert(id, rejection);
         self.add_letter(letter);
         Ok(())
+    }
+    /// The waiting documents without an open question about a signer.
+    fn retried(&self) -> Vec<String> {
+        let waiting = self.quarantined.iter();
+        let waiting = waiting.filter(|(_, entry)| entry.unchecked.is_none());
+        waiting.map(|(id, _)| id.clone()).collect()
     }
     /// Send the whole history of a refused document again. The peer skips what
     /// it has. The positions of its rows can already be acknowledged.

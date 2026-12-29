@@ -352,7 +352,7 @@ impl Workspace {
     }
     async fn read(runtime: &Runtime) -> Result<(SyncManager, Service, Preferences, u64)> {
         let (sync, attachments) = Self::services(runtime)?;
-        sync.recover().await?;
+        sync.recover_reactor().await?;
         let record = runtime.store().get(UI, "active").await?;
         let mut prefs: Preferences = record
             .value

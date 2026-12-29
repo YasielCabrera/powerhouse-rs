@@ -35,6 +35,7 @@ mod visible;
 use anyhow::{Result, ensure};
 pub use inbox::{HASH_MISMATCH, ProgressReceipt, ordered};
 use ph_reactor::{Reactor, Subject};
+use ph_rt::{duty::CancellationToken, time::Duration};
 use ph_store::transfer::Line;
 use ph_store::{Commit, StoreError};
 pub use ph_wire::{Envelope, EnvelopeType, Filter, Manifest, Page, Poll, Row, Touch, Touched};
@@ -168,6 +169,15 @@ const PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// what is around them.
 fn page_within(message: usize) -> usize {
     (message - message / 8).min(PAGE_BYTES)
+}
+
+/// What a pass over the channels did.
+#[derive(Debug, Default)]
+pub struct Recovered {
+    /// The resumed pages and documents.
+    pub count: usize,
+    /// A channel stopped at a failure that can go away.
+    pub busy: bool,
 }
 
 impl SyncManager {
@@ -365,25 +375,66 @@ impl SyncManager {
         mutex.lock_owned().await
     }
     pub async fn recover(&self) -> Result<usize> {
+        self.recover_reactor().await?;
+        self.recover_channels().await
+    }
+    /// The part of [`Self::recover`] that ends before anybody reads or writes a
+    /// document. An app is ready after it and does the rest in the background.
+    pub async fn recover_reactor(&self) -> Result<()> {
         self.reactor.recover().await?;
         if self.follows {
             // An app has no background work that ends an interrupted erasure.
             self.reactor.finish_purges().await?;
         }
-        self.recover_channels().await
+        Ok(())
     }
     /// Resume durable inboxes after the embedding host has recovered its
     /// Reactor and installed the current authorization state. Then retry each
-    /// document that waits, because its model or access can be back. A failure
+    /// document that waits, because its access or model can be back. One whose
+    /// model is still missing waits for the next start without a write. A failure
     /// concerns one document, or one channel when its page cannot be read.
     /// Returns the number of resumed pages and documents. A channel where nothing
     /// waits costs no write, because most belong to clients that are gone.
     pub async fn recover_channels(&self) -> Result<usize> {
-        let (mut count, mut after) = (0, None);
-        while let Some(resumed) = self.recover_channels_page(&mut after, 512).await? {
-            count += resumed;
+        Ok(self.recover_channels_until(|| false).await?.count)
+    }
+    /// The same, but no other document begins after `stopped` is true.
+    pub async fn recover_channels_until(
+        &self,
+        stopped: impl Fn() -> bool + Sync,
+    ) -> Result<Recovered> {
+        let (mut all, mut after) = (Recovered::default(), None);
+        while !stopped() {
+            match self.recover_page(&mut after, 512, &stopped).await? {
+                Some(page) => {
+                    all.count += page.count;
+                    all.busy |= page.busy;
+                }
+                None => break,
+            }
         }
-        Ok(count)
+        Ok(all)
+    }
+    /// The same for an app, whose window or page is open meanwhile. After a
+    /// failure that can go away it begins again, with pauses that grow, because
+    /// nothing else tries these documents before the next start.
+    pub async fn resume_channels(&self, stop: &CancellationToken) -> Result<()> {
+        let mut failures = 0;
+        while !stop.is_cancelled() {
+            match self.recover_channels_until(|| stop.is_cancelled()).await {
+                Ok(Recovered { busy: false, .. }) => break,
+                Ok(Recovered { count: 0, .. }) => {}
+                Ok(_) => failures = 0,
+                Err(error) if quarantine::temporary(&error) => {
+                    tracing::warn!("received operations wait for the next attempt: {error:#}");
+                }
+                Err(error) => return Err(error),
+            }
+            let pause = Duration::from_secs(1 << failures.min(8));
+            failures += 1;
+            let _ = stop.run_until_cancelled(ph_rt::time::sleep(pause)).await;
+        }
+        Ok(())
     }
     /// The same for the next `limit` channels, or `None` after the last one.
     /// Until then a channel goes on with its page at its next use, but not with
@@ -393,6 +444,15 @@ impl SyncManager {
         after: &mut Option<String>,
         limit: u32,
     ) -> Result<Option<usize>> {
+        let page = self.recover_page(after, limit, &|| false).await?;
+        Ok(page.map(|page| page.count))
+    }
+    async fn recover_page(
+        &self,
+        after: &mut Option<String>,
+        limit: u32,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Recovered>> {
         let mut next = after.clone();
         if next.is_none() {
             self.drives_are_complete(false);
@@ -416,33 +476,61 @@ impl SyncManager {
             .iter()
             .filter(|(key, .., waits)| *waits || pages.contains(key));
         let waiting = waiting.map(|(key, role, id, _)| (key, *role, id));
-        let mut count = 0;
+        let mut all = Recovered::default();
         for (key, role, id) in waiting {
-            let _guard = self.lock(key).await;
-            let mut state = self.load(role, id).await?;
-            self.timers.note(&state);
-            let result = match self.settle(&mut state, false).await {
-                Ok(resumed) => self
-                    .retry_at_start(&mut state)
-                    .await
-                    .map(|documents| usize::from(resumed) + documents),
-                Err(error) => Err(error),
-            };
-            match result {
-                Ok(resumed) => count += resumed,
-                // Another server works at this channel.
-                Err(error) if self.lost_race(&error) => {}
-                Err(error) if ph_reactor::is_outage(&error) => return Err(error),
-                Err(error) => tracing::error!(
-                    channel = %state.name,
-                    id = %state.id,
-                    role = ?state.role,
-                    "the channel waits, because its stored operations cannot be applied: {}",
-                    ph_wire::reason(&error)
-                ),
-            }
+            self.recover_channel(key, role, id, &mut all, stopped)
+                .await?;
         }
         *after = next;
-        Ok(Some(count))
+        Ok(Some(all))
+    }
+    /// The lock is free between small groups of documents. So neither an
+    /// exchange nor the removal of the channel waits for all of them.
+    async fn recover_channel(
+        &self,
+        key: &str,
+        role: Role,
+        id: &str,
+        all: &mut Recovered,
+        stopped: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        let mut last = None;
+        while !stopped() {
+            let _guard = self.lock(key).await;
+            // Somebody can have removed it since the list was read.
+            let Some(mut state) = self.maybe(role, id).await?.1 else {
+                break;
+            };
+            self.timers.note(&state);
+            let group = async {
+                if last.is_none() {
+                    all.count += usize::from(self.settle(&mut state, false).await?);
+                }
+                self.retry_at_start(&mut state, &mut last, stopped).await
+            };
+            match group.await {
+                Ok((applied, more)) => {
+                    all.count += applied;
+                    if !more {
+                        break;
+                    }
+                }
+                // Another server works at this channel.
+                Err(error) if self.lost_race(&error) => break,
+                Err(error) if ph_reactor::is_outage(&error) => return Err(error),
+                Err(error) => {
+                    all.busy |= quarantine::temporary(&error);
+                    tracing::error!(
+                        channel = %state.name,
+                        id = %state.id,
+                        role = ?state.role,
+                        "the channel waits, because its stored operations cannot be applied: {}",
+                        ph_wire::reason(&error)
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 }

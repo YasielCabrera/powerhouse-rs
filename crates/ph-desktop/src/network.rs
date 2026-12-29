@@ -4,6 +4,8 @@ use crate::Workspace;
 use anyhow::Result;
 use ph_attachments::Service;
 use ph_runtime::{Peer, PeerSession, SyncReport};
+use ph_sdk::CancellationToken;
+use ph_sync::SyncManager;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, UdpSocket},
@@ -14,6 +16,7 @@ use tokio::{
     sync::{Notify, mpsc},
     task::{JoinHandle, JoinSet},
 };
+use tokio_util::sync::DropGuard;
 
 /// The time between two exchanges with a peer that names none.
 const INTERVAL: Duration = Duration::from_secs(3);
@@ -117,6 +120,31 @@ pub(crate) struct Finished {
     pub news: bool,
     /// The documents can have changed.
     pub changed: bool,
+}
+/// Goes on with what servers sent before: a page that arrived, and the
+/// documents that wait for a model or an access. Many can wait, so the window
+/// does not wait for them.
+#[derive(Default)]
+pub(crate) struct Resumed(Option<(DropGuard, JoinHandle<()>)>);
+impl Resumed {
+    pub async fn start(&mut self, sync: &SyncManager) {
+        self.stop().await;
+        let (sync, stop) = (sync.clone(), CancellationToken::new());
+        let stopped = stop.clone();
+        let task = tokio::spawn(async move {
+            if let Err(error) = sync.resume_channels(&stopped).await {
+                tracing::error!("received operations wait for the next start: {error:#}");
+            }
+        });
+        self.0 = Some((stop.drop_guard(), task));
+    }
+    /// The document that it applies at the moment ends first.
+    pub async fn stop(&mut self) {
+        if let Some((stop, task)) = self.0.take() {
+            drop(stop);
+            let _ = task.await;
+        }
+    }
 }
 pub(crate) struct Servers {
     running: BTreeMap<String, Server>,

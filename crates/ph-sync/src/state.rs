@@ -437,7 +437,7 @@ impl Channel {
         state.pack();
         state
     }
-    fn state(&mut self) -> Value {
+    pub(crate) fn state(&mut self) -> Value {
         let mut state = json!(self.packed());
         if let Some(fields) = state.as_object_mut() {
             fields.remove("visible");

@@ -779,6 +779,65 @@ try {
   console.log(
     "PASS removed model leaves its documents read only · edited description and optional field keep the profile",
   );
+  // Documents of a server arrive before their model. They go on by themselves
+  // when it comes with a start, or while the page is open.
+  const team = [remote.id];
+  for (let n = 0; n < 5; n++) {
+    const created = await fetch(remote.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        query: `mutation($drive:String!){createEmptyDocument(
+          documentType:"lab/sprint",parentIdOrSlug:$drive){id}}`,
+        variables: { drive: remote.drive },
+      }),
+    });
+    const { data, errors } = await created.json();
+    assert(!errors, JSON.stringify(errors));
+    team.push(data.createEmptyDocument.id);
+  }
+  const has = (page) =>
+    page.evaluate(async (ids) => {
+      const { results } = await client.read.find({ type: "lab/sprint" });
+      const found = new Set(results.map(({ header }) => header.id));
+      return ids.filter((id) => found.has(id)).length;
+    }, team);
+  const arrive = async (page) => {
+    while ((await has(page)) < team.length) await delay(50);
+  };
+  for (const install of ["closed", "open"]) {
+    const profile = "waiting-" + randomUUID();
+    const visit = async (packages) => {
+      const page = await tab();
+      const load = page.evaluate(
+        ([profile, packages]) => boot(profile, true, 4, packages),
+        [profile, packages],
+      );
+      await deadline(load, "a start with waiting documents");
+      return page;
+    };
+    let page = await visit("");
+    await deadline(
+      page.evaluate(async ({ name, url, collection }) => {
+        const filter = { branch: "main", documentId: [], scope: [] };
+        const channel = { type: "graphql", parameters: { url } };
+        await session.sync("add", name, collection, channel, filter);
+        await session.sync("exchange", name);
+      }, config),
+      "documents without a model",
+    );
+    assert.equal(await has(page), 0);
+    // The server does not send them again, because they were confirmed.
+    if (install === "closed") {
+      await stop(page);
+      page = await visit("sprint");
+    } else await page.evaluate(() => session.packages(["sprint"]));
+    await deadline(arrive(page), "the waiting documents");
+    await stop(page);
+  }
+  console.log(
+    "PASS documents that wait for a model appear with it, after a start and in an open page",
+  );
   const neighbours = await tab();
   const files = await deadline(
     neighbours.evaluate((ns) => shareFiles(ns), "broker-" + randomUUID()),

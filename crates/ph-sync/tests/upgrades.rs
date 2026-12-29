@@ -1,13 +1,14 @@
 //! Two people upgrade the same document before their peers sync.
 //! `fixtures/two-upgrades.json` was written by the version that stopped such a
 //! document.
+use crate::watched::Watched;
 use anyhow::Result;
 use ph_sdk::{
     Action, Client, DOCUMENT, DocumentKey, GLOBAL, Reactor, Registry, Subject,
     model::{Model, Transition},
 };
 use ph_store::{MemoryStore, Snapshot, Store};
-use ph_sync::{Remote, Role, SyncManager};
+use ph_sync::{Envelope, Remote, Role, SyncManager};
 use serde::Deserialize;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
@@ -192,5 +193,108 @@ async fn a_document_that_waits_for_a_second_upgrade_recovers_at_the_start() -> R
     assert_eq!(peers.dead_letters().await?, 0);
     let tasks = vec!["host".to_owned(), "client".to_owned()];
     assert_eq!(peers.state().await?, ("ship!!".to_owned(), tasks));
+    Ok(())
+}
+
+/// The operations of a sprint that one person deletes and that another one
+/// upgrades to the second version later.
+async fn upgraded_after_deletion() -> Result<(DocumentKey, Vec<ph_sync::Row>)> {
+    let (host, server) = open(MemoryStore::default())?;
+    let first = Default::default();
+    let sprint = host
+        .reactor()
+        .create_at(ph_examples::SPRINT, Some(1), first);
+    let key = sprint.await?.document().await?.key();
+    let filter = Default::default();
+    let rows = host.read().operations(&key, &filter).await?;
+    let (other, sync) = open(MemoryStore::default())?;
+    arrive(&sync, &key, rows).await?;
+    host.delete(&key, ph_sdk::Propagation::Orphan).await?;
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    other.upgrade(&key, 2).await?;
+    let rows = other.read().operations(&key, &filter).await?;
+    arrive(&server, &key, rows).await?;
+    Ok((key.clone(), host.read().operations(&key, &filter).await?))
+}
+async fn arrive(sync: &SyncManager, key: &DocumentKey, rows: Vec<ph_sync::Row>) -> Result<()> {
+    let id = key.document_id.clone();
+    let remote = Remote::drive(NAME, "hub").only(vec![id.clone()]);
+    sync.register(&remote, None).await?;
+    let page = Envelope::operations(NAME, id, vec![], rows);
+    sync.receive(Role::Request, NAME, &[page]).await?;
+    Ok(())
+}
+/// An app with this model, or with none.
+fn app(store: &Arc<dyn Store>, sprint: Option<Model>) -> Result<(Client, SyncManager)> {
+    let mut registry = Registry::new();
+    registry.register(ph_examples::drive()?)?;
+    if let Some(sprint) = sprint {
+        registry.register(sprint)?;
+    }
+    let reactor = Reactor::builder(registry).store(store.clone()).build()?;
+    Ok((reactor.clone().into(), SyncManager::new(reactor)))
+}
+
+/// The history keeps a refused upgrade, but nobody needs its version.
+#[tokio::test]
+async fn a_refused_upgrade_does_not_hold_a_document_at_a_start() -> Result<()> {
+    let (key, rows) = upgraded_after_deletion().await?;
+    let last = rows.last().unwrap();
+    assert_eq!(last.operation.action.kind, "UPGRADE_DOCUMENT");
+    assert!(last.operation.denied_reason.is_some());
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let (_, none) = app(&store, None)?;
+    arrive(&none, &key, rows).await?;
+    assert_eq!(none.recover().await?, 0);
+    let (client, first) = app(&store, Some(ph_examples::sprint()?))?;
+    assert_eq!(first.recover().await?, 1);
+    assert_eq!(first.load(Role::Request, NAME).await?.dead_letters, []);
+    assert_eq!(client.reactor().history(&key).await?.effective().len(), 4);
+    Ok(())
+}
+
+/// Somebody else writes to the document before each commit for a while.
+#[tokio::test]
+async fn the_retry_of_an_app_goes_on_after_a_busy_time() -> Result<()> {
+    let watched = Watched::new(Arc::new(MemoryStore::default()));
+    let store: Arc<dyn Store> = watched.clone();
+    // The app has the document, and its upgrade waits for the new version.
+    let (client, first) = app(&store, Some(ph_examples::sprint()?))?;
+    let made = client.create_named(ph_examples::SPRINT, "Sprint").await?;
+    let key = made.key();
+    let filter = Default::default();
+    let rows = client.read().operations(&key, &filter).await?;
+    let (other, sync) = open(MemoryStore::default())?;
+    arrive(&sync, &key, rows).await?;
+    other.upgrade(&key, 2).await?;
+    let rows = other.read().operations(&key, &filter).await?;
+    arrive(&first, &key, rows).await?;
+    let letters = first.load(Role::Request, NAME).await?.dead_letters;
+    assert_eq!(letters[0].error_type, "MODEL_UNAVAILABLE");
+
+    let mut registry = Registry::new();
+    registry.register_all([ph_examples::drive()?, ph_examples::sprint()?, sprint()?])?;
+    let config = ph_reactor::Config {
+        read_timeout: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let reactor = Reactor::builder(registry).store(store).config(config);
+    let reactor = reactor.build()?;
+    let (client, sync) = (Client::from(reactor.clone()), SyncManager::new(reactor));
+    let head = ("reactor.head".to_owned(), key.storage_key());
+    // The first attempt reaches the time limit of its job.
+    let rival = async {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(500) {
+            *watched.rival.lock().unwrap() = Some(head.clone());
+            tokio::task::yield_now().await;
+        }
+        *watched.rival.lock().unwrap() = None;
+    };
+    let stop = Default::default();
+    tokio::join!(sync.resume_channels(&stop), rival).0?;
+    assert_eq!(client.read().require(&key).await?.version(), 2);
+    let letters = sync.load(Role::Request, NAME).await?.dead_letters;
+    assert_eq!(letters, []);
     Ok(())
 }
