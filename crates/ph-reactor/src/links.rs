@@ -128,6 +128,12 @@ pub(crate) fn serialize<S: Serializer>(document: &Document, to: S) -> Result<S::
 /// so the changes keep their order also if they arrive together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Arrival(pub(crate) i64);
+impl Arrival {
+    /// Without anything else, the time of the author is the best one.
+    pub(crate) fn written(document: &Document) -> Self {
+        Self(modified(document))
+    }
+}
 #[derive(Debug, Default)]
 pub(crate) struct Clock(AtomicI64);
 impl Clock {
@@ -206,7 +212,7 @@ impl Published {
 }
 /// The time of the author in a stored view, if it is not in the header.
 const WRITTEN: &str = "writtenAtUtcIso";
-pub(crate) fn modified(document: &Document) -> i64 {
+fn modified(document: &Document) -> i64 {
     parse_millis(&document.header.last_modified_at_utc_iso).unwrap_or_default()
 }
 

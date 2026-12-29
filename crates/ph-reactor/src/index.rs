@@ -7,7 +7,7 @@ use crate::{
     check::{ACCESS_LABEL, PAGES},
     conflict,
     execution::Head,
-    links::{Arrival, Linked, Published, modified},
+    links::{Arrival, Linked, Published},
     over_limit,
     protocol::SETTINGS,
 };
@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ph_drive::{About, Child, Kind, Node, Step, Turn, document_drive::NodeChange};
 use ph_history::{DriveLayout, Edge, EdgeChange, Link, declared_node, record};
-use ph_store::{Commit, StoreError};
+use ph_store::{Commit, Entry, StoreError};
 use ph_wire::{AUTH, GLOBAL, validate_name};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -363,6 +363,11 @@ pub(crate) fn recent_prefix(branch: &str, document_type: Option<&str>) -> String
 pub(crate) fn recent_id(key: &str) -> Option<&str> {
     let place = key.splitn(3, ':').nth(2)?;
     placed(place).map(|(_, id)| id)
+}
+/// The time in a key.
+fn entered(key: &str) -> Option<Arrival> {
+    let (time, _) = placed(key.splitn(3, ':').nth(2)?)?;
+    Some(Arrival(!time))
 }
 /// The document in a key.
 fn recent_owner(key: &str) -> DocumentKey {
@@ -1197,59 +1202,47 @@ impl Reactor {
         };
         Ok((!right).then_some((owner, PAGES)))
     }
-    /// The time in the entry of a document whose view is lost. If the view is
-    /// there and its entry has another time, the view gets that one. Only then
-    /// does this look for the entry, because its key begins with the time.
-    pub(crate) async fn listed(
-        &self,
-        view: Option<&mut Published>,
-        document: &Document,
-    ) -> Result<Option<Arrival>> {
-        let store = self.store();
-        if let Some(view) = &view {
-            let Some((key, _)) = recent(view) else {
-                return Ok(None);
-            };
-            if store.get(RECENT, &key).await?.value.is_some() {
-                return Ok(None);
-            }
-        }
+    /// The time in the entry of a document whose view is lost. This looks at all
+    /// documents of the type, because a key begins with the time.
+    pub(crate) async fn listed(&self, document: &Document) -> Result<Option<Arrival>> {
         let header = &document.header;
         let prefix = recent_prefix(&header.branch, Some(&header.document_type));
         let mut after = None;
-        let time = loop {
-            let rows = store.scan(RECENT, &prefix, after.as_deref(), 512).await?;
-            let mut places = rows
-                .iter()
-                .filter_map(|row| placed(row.key.strip_prefix(&prefix)?));
-            if let Some((time, _)) = places.find(|(_, id)| *id == header.id) {
-                break Some(!time);
+        loop {
+            let rows = self.store().scan(RECENT, &prefix, after.as_deref(), 512);
+            let rows = rows.await?;
+            let own = |row: &&Entry| recent_id(&row.key) == Some(&header.id);
+            if let Some(row) = rows.iter().find(own) {
+                return Ok(entered(&row.key));
             }
             match rows.last() {
                 Some(last) => after = Some(last.key.clone()),
-                None => break None,
+                None => return Ok(None),
             }
-        };
-        if let Some(view) = view {
-            view.changed = time.unwrap_or(view.changed);
-            return Ok(None);
         }
-        // Without both, only the time of the author is left.
-        Ok(Some(Arrival(time.unwrap_or_else(|| modified(document)))))
     }
-    /// Remove an entry of the last changes that its document does not have.
-    pub(crate) async fn forget_stray(&self, key: &str) -> Result<()> {
-        let name = recent_owner(key).storage_key();
+    /// Remove an entry of the last changes that its document does not have. If
+    /// the document only has no view, give the document and the time of the
+    /// entry, which the view had too.
+    pub(crate) async fn settle_entry(&self, key: &str) -> Result<Option<(DocumentKey, Arrival)>> {
+        let owner = recent_owner(key);
+        let name = owner.storage_key();
         for _ in 0..MAX_TRIES {
-            let revision = self.store().get(VIEW, &name).await?.revision;
+            let view = self.store().get(VIEW, &name).await?;
+            if view.value.is_none()
+                && self.head(&owner).await?.1.is_some()
+                && let Some(time) = entered(key)
+            {
+                return Ok(Some((owner, time)));
+            }
             if self.stray_page(RECENT, key, &Value::Null).await?.is_none() {
-                return Ok(());
+                return Ok(None);
             }
             let mut batch = Commit::default();
-            batch.guard(VIEW, &name, revision).forget(RECENT, key);
+            batch.guard(VIEW, &name, view.revision).forget(RECENT, key);
             match self.store().commit(batch).await {
                 Err(e) if e.is_conflict() => {}
-                done => return Ok(done.map(drop)?),
+                done => return Ok(done.map(|_| None)?),
             }
         }
         Err(over_limit())

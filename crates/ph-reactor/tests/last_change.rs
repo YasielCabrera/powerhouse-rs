@@ -252,7 +252,7 @@ fn damage(image: &mut Snapshot, key: &DocumentKey, change: impl Fn(&mut Option<V
 }
 
 /// The entry in the index has the time of the arrival too. So a document keeps
-/// its place, and has one entry.
+/// its place, and has one entry in the end.
 #[tokio::test]
 async fn a_rebuild_repairs_a_lost_or_wrong_view() -> Result<()> {
     let store = Arc::new(MemoryStore::default());
@@ -268,21 +268,32 @@ async fn a_rebuild_repairs_a_lost_or_wrong_view() -> Result<()> {
         view["header"]["lastModifiedAtUtcIso"] = json!("2020-01-01T00:00:00.000Z");
     };
     let lost = |view: &mut Option<Value>| *view = None;
-    for is_lost in [true, false] {
+    // A lost view gets the time back, also if only this document is rebuilt.
+    for all in [false, true] {
         let mut image = image.clone();
-        match is_lost {
-            true => damage(&mut image, &keys[1], lost),
-            false => damage(&mut image, &keys[1], wrong),
-        }
+        damage(&mut image, &keys[1], lost);
         let store = Arc::new(MemoryStore::resume(image)?);
         let r = open(store.clone())?;
         assert!(r.check().await?.passed().is_err());
         pause().await;
-        r.rebuild(&keys[1]).await?;
+        match all {
+            true => assert_eq!(r.rebuild_all().await?, 4),
+            false => drop(r.rebuild(&keys[1]).await?),
+        }
         r.check().await?.passed()?;
         assert_eq!(order(&r).await?, expected);
         assert_eq!(stored(&store.export().await?)?.1.len(), 4);
     }
+    // The time of a view counts more than the one of its entry.
+    let mut other = image.clone();
+    damage(&mut other, &keys[1], wrong);
+    let store = Arc::new(MemoryStore::resume(other)?);
+    let r = open(store.clone())?;
+    assert!(r.check().await?.passed().is_err());
+    r.rebuild_all().await?;
+    r.check().await?.passed()?;
+    assert_eq!(order(&r).await?, pick(&keys, &[3, 2, 0, 1]));
+    assert_eq!(stored(&store.export().await?)?.1.len(), 4);
 
     // Without the entry too, only the time of the author is left.
     let mut lone = image.clone();
