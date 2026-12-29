@@ -33,25 +33,27 @@ export const largest = (page, namespace) =>
     namespace,
   );
 
-/** Whether a release before the files had parts can open the profile. */
-export const opensInEarlierRelease = (page, namespace) =>
+/** The version of the profile. It tells which releases can open it. */
+export const version = (page, namespace) =>
   run(
     page,
     async (request, name) => {
-      const db = await request(indexedDB.open(name, 21)).catch((error) => {
-        if (error.name !== "VersionError") throw error;
-      });
-      db?.close();
-      return Boolean(db);
+      const db = await request(indexedDB.open(name));
+      db.close();
+      return db.version;
     },
     namespace,
   );
 
-/** Store the profile as an earlier release did, with one value for each file. */
-export const asEarlierRelease = (page, namespace) =>
-  run(
-    page,
-    async (request, name) => {
+/** The versions of the earlier releases. */
+export const WHOLE_FILES = 21;
+export const PARTS_OF_1_MIB = 22;
+
+/** Store the profile as the release with this version did. */
+export const asEarlierRelease = (page, namespace, version = WHOLE_FILES) =>
+  page.evaluate(
+    `(${async (request, name, version, large) => {
+      const MIB = 1024 * 1024;
       const db = await request(indexedDB.open(name));
       const files = db.transaction("FILE_DATA").objectStore("FILE_DATA");
       const [keys, values] = await Promise.all([
@@ -77,7 +79,7 @@ export const asEarlierRelease = (page, namespace) =>
         }
       });
       await request(indexedDB.deleteDatabase(name));
-      const opening = indexedDB.open(name, 21);
+      const opening = indexedDB.open(name, version);
       opening.onupgradeneeded = () =>
         opening.result
           .createObjectStore("FILE_DATA")
@@ -85,14 +87,26 @@ export const asEarlierRelease = (page, namespace) =>
       const old = await request(opening);
       const writing = old.transaction("FILE_DATA", "readwrite");
       const store = writing.objectStore("FILE_DATA");
-      for (const [path, { end, ...entry }] of whole) store.put(entry, path);
+      for (const [path, { end, ...entry }] of whole) {
+        const { contents, ...rest } = entry;
+        const size = contents?.byteLength ?? 0;
+        if (version < large || size <= 2 * MIB) {
+          store.put(entry, path);
+          continue;
+        }
+        store.put({ ...rest, size }, path);
+        for (let i = 0; i * MIB < size; i++)
+          store.put(
+            contents.slice(i * MIB, (i + 1) * MIB),
+            path + "\n" + String(i).padStart(6, "0"),
+          );
+      }
       await new Promise((resolve, reject) => {
         writing.oncomplete = resolve;
         writing.onabort = () => reject(writing.error);
       });
       old.close();
-    },
-    namespace,
+    }})(${request}, ${JSON.stringify(name(namespace))}, ${version}, ${PARTS_OF_1_MIB})`,
   );
 
 /** The hashes of the attached files whose bytes are here, if any are. */

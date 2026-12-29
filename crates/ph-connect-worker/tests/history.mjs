@@ -1,6 +1,6 @@
 // A history that is larger than one stored value can be. The profile of an
-// earlier release, with one value for each file, opens and changes to parts,
-// also when the page closes in the middle.
+// earlier release, with one value for each file or with parts of 1 MiB, opens
+// and changes to small parts, also when the page closes in the middle.
 //
 //   node history.mjs          # a few large edits
 //   node history.mjs --small  # 300,000 small edits, for about ten minutes
@@ -15,10 +15,13 @@ import { serveFixtures } from "./fixtures.mjs";
 import {
   asEarlierRelease,
   largest,
-  opensInEarlierRelease,
+  PARTS_OF_1_MIB,
+  version,
+  WHOLE_FILES,
 } from "./storage.mjs";
 
 const MIB = 1024 * 1024;
+const SMALL_PARTS = 23;
 const server = createServer(serveFixtures);
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
@@ -117,38 +120,44 @@ try {
         (await client.createEmpty("lab/sprint", { name: "Plan" })).header.id,
     );
     await edit(page, id, "First");
-    assert(await opensInEarlierRelease(page, "history"));
+    // No earlier release can open the profile now. It would not find the parts.
+    assert.equal(await version(page, "history"), SMALL_PARTS);
     // A megabyte of text for each edit. The store keeps each operation once.
     const edits = 32;
     for (let n = 0; n < edits; n++) await edit(page, id, "Large", 256);
     await edit(page, id, "Last");
     let revision = edits + 2;
-    assert((await largest(page, "history")).value <= 16 * MIB);
-    assert.equal(await opensInEarlierRelease(page, "history"), false);
+    assert((await largest(page, "history")).value <= MIB / 2);
 
-    const earlier = async () => {
+    let kept = "Last";
+    const earlier = async (release) => {
       page = await visit();
-      await asEarlierRelease(page, "history");
+      await asEarlierRelease(page, "history", release);
+      const { value, file } = await largest(page, "history");
+      if (release === WHOLE_FILES)
+        assert(value > 30 * MIB, `The history has only ${value} bytes`);
+      return file;
     };
-    await earlier();
-    const { value } = await largest(page, "history");
-    assert(value > 30 * MIB, `The history has only ${value} bytes`);
-    assert(await opensInEarlierRelease(page, "history"));
-    page = await open();
-    assert.deepEqual(await read(page, id), [revision, "Last"]);
-    await edit(page, id, "Upgraded", 256);
-    revision++;
-    assert((await largest(page, "history")).value <= 16 * MIB);
-    page = await open();
-    assert.deepEqual(await read(page, id), [revision, "Upgraded"]);
-    console.log(
-      `PASS a history file of ${Math.round(value / MIB)} MiB opens and changes to parts`,
-    );
+    for (const release of [WHOLE_FILES, PARTS_OF_1_MIB]) {
+      const size = await earlier(release);
+      page = await open();
+      assert.deepEqual(await read(page, id), [revision, kept]);
+      kept = "Upgraded from " + release;
+      await edit(page, id, kept, 256);
+      revision++;
+      assert.equal(await version(page, "history"), SMALL_PARTS);
+      // The parts of 1 MiB that no edit changes stay as they are.
+      assert((await largest(page, "history")).value <= MIB);
+      page = await open();
+      assert.deepEqual(await read(page, id), [revision, kept]);
+      console.log(
+        `PASS a history file of ${Math.round(size / MIB)} MiB in version ${release} opens and changes to small parts`,
+      );
+    }
 
-    let kept = "Upgraded";
     const saved = [];
-    for (const wait of [0, 20, 50, 100, 200]) {
-      await earlier();
+    for (const [i, wait] of [0, 20, 50, 100, 200].entries()) {
+      await earlier(i % 2 ? PARTS_OF_1_MIB : WHOLE_FILES);
       page = await open();
       const goal = "Closed after " + wait;
       void edit(page, id, goal, 256).catch(() => {});
@@ -172,8 +181,13 @@ try {
 
     // The browser never finishes the change to parts. The database writes to its
     // large file when it opens with edits in its log, or after some more edits.
-    for (const parts of [0, 20]) {
-      await earlier();
+    for (const [release, parts] of [
+      [WHOLE_FILES, 0],
+      [WHOLE_FILES, 20],
+      [PARTS_OF_1_MIB, 0],
+      [PARTS_OF_1_MIB, 20],
+    ]) {
+      await earlier(release);
       page = await visit();
       await page.evaluate((parts) => {
         globalThis.held = new Promise((resolve) => {
@@ -197,7 +211,8 @@ try {
         }
       }
       page = await visit();
-      assert((await largest(page, "history")).value > 30 * MIB);
+      const { value } = await largest(page, "history");
+      assert(value >= (release === WHOLE_FILES ? 30 : 1) * MIB);
       page = await open();
       const [after, found] = await read(page, id);
       // Nobody confirmed the last edit, but it can be there.
