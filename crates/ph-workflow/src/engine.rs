@@ -558,9 +558,12 @@ impl Engine {
             Some(run) => self.recorded_bytes(run).await?,
             None => 0,
         };
+        let mut late = false;
         if job.entry.run.status == Status::Running {
-            job = match self.open(job, &share, before, lease, stop).await? {
-                Opened::Whole(job) | Opened::Cancelled(job) => *job,
+            let opened = self.open(job, &share, before, lease, stop).await?;
+            late = matches!(opened, Opened::Late(_));
+            job = match opened {
+                Opened::Whole(job) | Opened::Cancelled(job) | Opened::Late(job) => *job,
                 Opened::Stopped(status) => return Ok(status),
             };
         }
@@ -583,7 +586,7 @@ impl Engine {
         // A run in the middle of its steps can be over by now. The loop below
         // looks at that first.
         let overdue = job.entry.run.overdue(now);
-        if overdue && job.entry.run.status != Status::Running {
+        if late || overdue && job.entry.run.status != Status::Running {
             return self.stop_run(job, lease, DEADLINE, OVERDUE).await;
         }
         if let Some(wait) = &job.entry.run.waiting {
@@ -646,6 +649,7 @@ impl Engine {
                     .finish(*job, lease, Status::Cancelled, cancelled())
                     .await;
             }
+            Opened::Late(job) => return self.stop_run(*job, lease, DEADLINE, OVERDUE).await,
             Opened::Stopped(status) => return Ok(status),
         };
         self.reveal(&mut job).await?;
@@ -673,6 +677,8 @@ impl Engine {
                 .finish(job, lease, Status::Failed, Some(error.to_string()))
                 .await;
         }
+        // This does not change until the run pauses.
+        let fixed = job.entry.run.fixed_bytes()?;
         let mut before = Before::new(&job.entry.run, before);
         job.entry.run.status = Status::Running;
         self.phase("journal.start", self.save(&mut job, lease))
@@ -685,7 +691,7 @@ impl Engine {
             job.entry.started = true;
         }
         loop {
-            let bytes = job.entry.held() + before.bytes;
+            let bytes = job.entry.held() + fixed + before.bytes;
             let wanted = (bytes, self.limits.output_bytes);
             let deadline = job.entry.run.deadline;
             self.make_room(id, &share, wanted, deadline, lease, stop)
@@ -755,7 +761,9 @@ impl Engine {
         let id = job.entry.run.id.clone();
         let own = self.resting.bytes(&id).unwrap_or(job.saved.bytes);
         if !job.complete && own + before > 0 {
-            self.make_room(&id, share, (0, own + before), None, lease, stop)
+            let deadline = job.entry.run.deadline.filter(|_| !job.entry.run.paused());
+            let fits = self
+                .make_room(&id, share, (0, own + before), deadline, lease, stop)
                 .await?;
             if stop.is_cancelled() {
                 return Ok(Opened::Stopped(job.entry.run.status));
@@ -763,6 +771,10 @@ impl Engine {
             if self.cancelled(&id).await? {
                 let job = self.complete_to_end(job).await?;
                 return Ok(Opened::Cancelled(job.into()));
+            }
+            if !fits {
+                let job = self.complete_to_end(job).await?;
+                return Ok(Opened::Late(job.into()));
             }
         }
         Ok(Opened::Whole(self.complete(job).await?.into()))
@@ -1213,6 +1225,8 @@ enum Opened {
     Whole(Box<Job>),
     /// Somebody cancelled it. The job has only what its end needs.
     Cancelled(Box<Job>),
+    /// Its deadline passed. The same.
+    Late(Box<Job>),
     /// The server stops, and the next one goes on.
     Stopped(Status),
 }

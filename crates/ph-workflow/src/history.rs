@@ -114,12 +114,14 @@ impl Steps {
         Ok(())
     }
     /// The same for a run that comes from the store. One that this server kept
-    /// has no such values any more.
+    /// has no such values any more. The next save still has to write those that
+    /// changed, which are all for a run of an earlier version in one row.
     pub(crate) fn release_all(&mut self) -> Result<()> {
-        match self.released.bytes {
-            0 => self.release(0..self.list.len()),
-            _ => Ok(()),
+        if self.released.bytes > 0 {
+            return Ok(());
         }
+        let stored = (0..self.list.len()).filter(|index| !self.changed.contains(index));
+        self.release(stored.collect::<Vec<_>>())
     }
     pub(crate) fn documents(&self) -> &[String] {
         &self.released.documents

@@ -5,7 +5,8 @@
 //! decides: after a restart, or if anybody else changed the run, the records
 //! come from there.
 use crate::{
-    Engine, Result, Waitpoint, history::size, journal::Job, redact::is_marked, sealed::withhold_all,
+    Engine, Result, Run, Waitpoint, history::size, journal::Job, redact::is_marked,
+    sealed::withhold_all,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -131,6 +132,17 @@ impl Resting {
         }
     }
 }
+impl Run {
+    /// The size of the payload and of what the run answered at its waits.
+    pub(crate) fn fixed_bytes(&self) -> Result<usize> {
+        // The steps read another copy of it, and the store has a redacted one.
+        let mut bytes = 3 * size(&self.trigger)?;
+        for response in self.waitpoints.iter().filter_map(|w| w.response.as_ref()) {
+            bytes += size(response)?;
+        }
+        Ok(bytes)
+    }
+}
 impl Engine {
     /// Keep the history of a run that waits, if it is worth it.
     pub(crate) async fn rest(&self, job: Job) -> Result<()> {
@@ -140,14 +152,7 @@ impl Engine {
         if !looping || !job.real || !entry.sealed || entry.run.steps.len() < RECORDS {
             return Ok(());
         }
-        let mut bytes = entry.held();
-        // The steps read another copy of it, and the store has a redacted one.
-        bytes += 3 * size(&entry.run.trigger)?;
-        for wait in &entry.run.waitpoints {
-            if let Some(response) = &wait.response {
-                bytes += size(response)?;
-            }
-        }
+        let bytes = entry.held() + entry.run.fixed_bytes()?;
         let id = entry.run.id.clone();
         self.resting.keep(Rest { job, bytes });
         // The data of an erased document must not stay here.
