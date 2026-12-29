@@ -168,6 +168,40 @@ fn the_models_of_interop_agree() {
     }
 }
 
+/// A union with a scalar of the package takes the next member that fits, as in
+/// TypeScript. `ph-model-wasm/js/model.test.mjs` has the same hashes for the
+/// model in TypeScript itself, and for the same one in Rust.
+#[test]
+fn a_union_takes_a_value_that_the_package_refuses_for_one_member() {
+    let file = "./tests/fixtures/marks.ts";
+    let state = |value: Value| json!({"item":{"value":value}, "marks":[]});
+    let models = both(file, "Marks");
+    for model in models.iter().chain(&both(file, "Plainly")) {
+        model.validate("global", &state(json!("wrong"))).unwrap();
+        model.validate("global", &state(json!("right"))).unwrap();
+        for refused in [
+            state(json!(7)),
+            json!({"item":{"value":"wrong"}, "marks":[{"value":"wrong"}]}),
+            json!({"item":{"value":"right"}, "marks":[{"value":"wrong"}]}),
+        ] {
+            let error = model.validate("global", &refused).unwrap_err();
+            assert!(matches!(error, ModelError::Invalid(_)), "{error}");
+        }
+    }
+    let set = |value: &str| ("SET_ITEM", json!({"value":value}));
+    let states = compare(&models, "global", &["wrong", "right"].map(set));
+    let hashes = states
+        .iter()
+        .map(|state| ph_wire::state_hash(state).unwrap());
+    assert_eq!(
+        hashes.collect::<Vec<_>>(),
+        [
+            "/TGpN4BEtvpl9N9Ku1NKrMn+PF0=",
+            "um92PnzvxH6oEYEkUAFJXcO2qlk="
+        ]
+    );
+}
+
 const HEADER: &str = r#"
 import crypto, { createHash, hash } from "node:crypto";
 import { defineDocumentModel, materialize, ph } from "document-model";
