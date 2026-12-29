@@ -15,8 +15,8 @@ use tokio::sync::oneshot;
 /// The host copies so much at once.
 pub const PIECE: usize = 64 * 1024;
 /// A client that does not take [`LEAST`] bytes in this time gets no more.
-const STALLED: Duration = Duration::from_secs(60);
-const LEAST: usize = 1_000_000;
+pub(super) const STALLED: Duration = Duration::from_secs(60);
+pub(super) const LEAST: usize = 1_000_000;
 
 enum State {
     Open(Box<Sending>),
