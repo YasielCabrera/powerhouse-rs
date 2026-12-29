@@ -242,6 +242,20 @@ async fn many_listings_are_refused_before_any_runs() -> Result<()> {
     };
     refused(&run(format!("mutation{{{writes}}}"), json!({})).await?);
     refused(&run(format!("{{{}}}", listings(1_000, "")), json!({})).await?);
+    // Each one looks at the channels of the peers.
+    for field in [
+        "syncHolds{documentId}",
+        "peerAgreement(collectionId:\"drive.main.none\"){collectionId}",
+    ] {
+        let fields = |count| {
+            (0..count)
+                .map(|n| format!("a{n}:{field} "))
+                .collect::<String>()
+        };
+        refused(&run(format!("{{{}}}", fields(1_000)), json!({})).await?);
+        let few = run(format!("{{{}}}", fields(10)), json!({})).await?;
+        assert_eq!(few["errors"], Value::Null, "{few}");
+    }
     // The page size counts, as a literal, a variable or a default value.
     let page = |size: &str| listings(50, &format!(",paging:{size}"));
     refused(&run(format!("{{{}}}", page("{limit:10000}")), json!({})).await?);

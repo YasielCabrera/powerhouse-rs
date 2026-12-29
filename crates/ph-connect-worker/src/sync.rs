@@ -245,7 +245,11 @@ impl Service {
                 let ids: Vec<String> = serde_json::from_value(config.clone())?;
                 json!(self.sync.statuses(&ids).await?)
             }
-            "agreement" => self.sync.agreement(text(config)?).await?,
+            "agreement" => {
+                let collection = text(config)?;
+                let channels = self.sync.states_in(collection).await?;
+                self.sync.agreement(collection, &channels)
+            }
             "basis" => self.sync.agreement_basis(),
             "setPeerManifest" => {
                 self.sync

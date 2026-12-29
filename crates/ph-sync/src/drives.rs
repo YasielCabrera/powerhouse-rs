@@ -53,10 +53,40 @@ impl SyncManager {
         drive: &str,
         is: impl Fn(&Channel) -> bool,
     ) -> Result<bool> {
-        let is = |channel: &Channel| channel.drive == drive && is(channel);
+        let mut any = false;
+        let look = |channel: Channel| {
+            any = is(&channel);
+            !any
+        };
+        self.each_of_drive(drive, look).await?;
+        Ok(any)
+    }
+    /// The states of the channels for this collection, without a look at those
+    /// of other drives.
+    pub async fn states_in(&self, collection: &str) -> Result<Vec<Channel>> {
+        let (drive, _) = ph_drive::parse_collection(collection)?;
+        let mut found = vec![];
+        let look = |channel: Channel| {
+            if channel.collection_id == collection {
+                found.push(channel);
+            }
+            true
+        };
+        self.each_of_drive(drive, look).await?;
+        self.recall_exchanges(&mut found);
+        Ok(found)
+    }
+    /// Look at the channels of this drive until one gives false.
+    async fn each_of_drive(
+        &self,
+        drive: &str,
+        mut look: impl FnMut(Channel) -> bool,
+    ) -> Result<()> {
         if !self.drives_are_complete().await? {
             // A start did not see all channels yet.
-            return Ok(!self.states_where(is).await?.is_empty());
+            let all = self.states_where(|channel| channel.drive == drive).await?;
+            all.into_iter().all(look);
+            return Ok(());
         }
         let store = self.reactor.store();
         let prefix = format!("{drive}\n");
@@ -64,7 +94,7 @@ impl SyncManager {
         loop {
             let page = store.scan(DRIVES, &prefix, after.as_deref(), PAGE).await?;
             let Some(last) = page.last() else {
-                return Ok(false);
+                return Ok(());
             };
             after = Some(last.key.clone());
             let keys: Vec<_> = page
@@ -72,8 +102,9 @@ impl SyncManager {
                 .filter_map(|entry| entry.key.strip_prefix(&prefix))
                 .collect();
             for entry in store.lookup(STATE, &keys).await? {
-                if is(&Channel::stored(entry)?) {
-                    return Ok(true);
+                let channel = Channel::stored(entry)?;
+                if channel.drive == drive && !look(channel) {
+                    return Ok(());
                 }
             }
         }

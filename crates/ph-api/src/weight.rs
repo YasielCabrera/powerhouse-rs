@@ -38,6 +38,11 @@ const MAX_REPEATED: u64 = 64 * 1024 * 1024;
 const RESOLVER: u64 = 100;
 /// Cost of finding the rows of a list, before the rows themselves.
 const LISTING: u64 = 2_000;
+/// Cost of a field that looks at the channels of all peers, or of all peers of
+/// a drive.
+const CHANNELS: u64 = 20_000;
+/// The fields of a query that do so.
+const OF_CHANNELS: [&str; 2] = ["peerAgreement", "syncHolds"];
 /// Rows to expect from a list without a page size.
 const PAGE: u64 = 100;
 /// The largest page that a resolver returns.
@@ -550,6 +555,9 @@ impl<'a> Scale<'a> {
         .any(|name| name == parent);
         if !root && field.args.is_empty() {
             return below.saturating_add(1);
+        }
+        if root && OF_CHANNELS.contains(&field.name.as_str()) {
+            return CHANNELS.saturating_add(below);
         }
         let paged = ["paging", "limit", "first"]
             .into_iter()

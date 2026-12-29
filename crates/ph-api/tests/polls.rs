@@ -584,3 +584,47 @@ async fn the_version_of_the_permissions_moves_with_each_change() -> Result<()> {
     moved("a parent");
     Ok(())
 }
+
+/// The channels of other drives are many, and nobody asked for them.
+#[tokio::test]
+async fn the_agreement_of_a_drive_reads_only_its_own_channels() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let rules = AuthorizationPolicy::DocumentPermissions;
+    let peers = Peers::open(store.clone(), rules).await?;
+    peers.poll().await?;
+    let collection = Remote::drive("open", &peers.drive.document_id).collection_id;
+    let cost = async |address: &str| {
+        let address = Some(address.to_owned());
+        let ctx = peers.host.acting_for(Subject { address, key: None });
+        let request = FieldRequest {
+            parent_type: "Query".into(),
+            field: "peerAgreement".into(),
+            arguments: json!({"collectionId": collection}),
+            ..Default::default()
+        };
+        store.take();
+        let answer = ReactorGraph.resolve(&ctx, request).await;
+        let members = answer
+            .map(|found| found["members"].as_array().map(Vec::len))
+            .map_err(|error| Refusal::of(&error).code().to_owned());
+        (members, store.take().read)
+    };
+    const STRANGER: &str = "0x000000000000000000000000000000000000cccc";
+    // The first question looks whether the index of the drives is complete.
+    cost(BOB).await.0.expect("an agreement");
+    let (own, stranger) = (cost(BOB).await, cost(STRANGER).await);
+    assert_eq!(own.0, Ok(Some(1)));
+    assert_eq!(stranger.0, Err("FORBIDDEN".into()));
+    let admin = Subject {
+        address: Some(ADMIN.into()),
+        key: None,
+    };
+    for n in 0..200 {
+        let other = Remote::drive(&format!("other-{n}"), &format!("drive-{n}"));
+        let touch = other.touch(&peers.peer);
+        peers.host.sync.touch(&admin, touch).await?;
+    }
+    assert_eq!(cost(BOB).await, own);
+    assert_eq!(cost(STRANGER).await, stranger);
+    Ok(())
+}
