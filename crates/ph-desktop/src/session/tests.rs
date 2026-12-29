@@ -215,6 +215,75 @@ fn titles(data: &Snapshot) -> Vec<&str> {
     documents.map(|item| item.title.as_str()).collect()
 }
 
+/// Another program, or a server, takes away what the person looks at.
+#[test]
+fn a_person_reads_why_an_open_page_closed() -> Result<()> {
+    let window = Window::open(Config::in_memory(), async |_| Ok(()))?;
+    let client = window.session.client.clone();
+    let delete = |key| {
+        let deleted = client.delete(key, ph_sdk::Propagation::Orphan);
+        window.runtime.block_on(deleted)
+    };
+    let told = || {
+        window.until("the reason", |update| match update {
+            Update::Told(Notice::Plain, message) => Some(message),
+            _ => None,
+        })
+    };
+    let create = |model: &str| {
+        let doc = client.create_named(model, "Plan");
+        anyhow::Ok(window.runtime.block_on(doc)?.key())
+    };
+    let plan = create(ph_examples::SPRINT)?;
+    window.send(Command::Select(plan.clone()));
+    window.snapshot("the document", |data| data.selected.is_some())?;
+    delete(&plan)?;
+    assert_eq!(told()?, "The document you were editing has been deleted");
+    let data = window.snapshot("no document", |data| data.selected.is_none())?;
+    assert!(data.prefs.selected.is_none());
+
+    let drive = create(ph_drive::DRIVE)?;
+    window.send(Command::Location {
+        drive: Some(drive.clone()),
+        folder: None,
+    });
+    window.snapshot("the drive", |data| data.prefs.drive.is_some())?;
+    delete(&drive)?;
+    assert_eq!(told()?, "The drive you were viewing has been deleted");
+
+    // The person knows what they delete here.
+    let own = create(ph_examples::SPRINT)?;
+    window.send(Command::Select(own.clone()));
+    window.snapshot("the document", |data| data.selected.is_some())?;
+    window.send(Command::Delete(own));
+    window.until("no document", |update| match update {
+        Update::Told(Notice::Plain, message) => panic!("{message}"),
+        Update::Snapshot(data) => data.selected.is_none().then_some(()),
+        _ => None,
+    })?;
+    window.close().map(drop)
+}
+
+#[tokio::test]
+async fn an_erased_document_has_its_own_reason() -> Result<()> {
+    let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+    let client = ws.runtime.client.clone();
+    let doc = client.create_named(ph_examples::SPRINT, "Plan").await?;
+    let key = doc.key();
+    ws.apply(Command::Select(key.clone())).await?;
+    assert_eq!(ws.gone(&ws.snapshot().await?).await?, None);
+    client.delete(&key, ph_sdk::Propagation::Orphan).await?;
+    client.reactor().purge(&key.document_id).await?;
+    let snapshot = ws.snapshot().await?;
+    let reason = ws.gone(&snapshot).await?;
+    let words = "The document you were editing has been erased";
+    assert_eq!(reason.as_deref(), Some(words));
+    // The window says it once.
+    ws.stay(&snapshot);
+    assert_eq!(ws.gone(&snapshot).await?, None);
+    ws.close().await
+}
+
 /// A window can send a command before it shows that the account is another one.
 #[test]
 fn a_command_for_the_documents_of_another_account_does_nothing() -> Result<()> {

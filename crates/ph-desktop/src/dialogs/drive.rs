@@ -532,22 +532,50 @@ impl Card for DeleteDrive {
     }
 }
 
-/// The server does not permit the drive to this account.
+/// The message about a drive that the server does not permit to this account:
+/// `drive-auth-gate.tsx`. The answer tells if the person closed it, and if
+/// they want to change the account.
+pub(crate) fn no_access(ui: &mut Ui, signed: bool) -> (bool, bool) {
+    let (title, words) = if signed {
+        (
+            "You don't have access to this drive",
+            "The account you're signed in with isn't authorized to view or edit this drive. Only its owner has access.",
+        )
+    } else {
+        (
+            "Log in to access this drive",
+            "This drive requires you to sign in with Renown to view or edit it.",
+        )
+    };
+    let t = Tokens::of(ui);
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let corner = ui.max_rect().right_top() + vec2(4., -4.);
+    let place = Rect::from_center_size(corner, vec2(24., 24.));
+    let close = ui.interact(place, ui.scope_id().with("close"), Sense::click());
+    close.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close"));
+    icon_at(ui, corner, icon::XMARK_LIGHT, 18., t.muted_foreground);
+    focus(ui, &close, place, 6.);
+    let mut clicked = false;
+    ui.vertical_centered(|ui| {
+        write(ui, title, Line::new(20., 600., t.foreground), 28.);
+        ui.add_space(16.);
+        write(ui, words, Line::new(14., 400., t.muted_foreground), 20.);
+        ui.add_space(16. + 8.);
+        let button = if signed {
+            outlined_action(ui, "Log out")
+        } else {
+            renown_action(ui)
+        };
+        clicked = button.clicked();
+    });
+    (close.clicked(), clicked)
+}
+
+/// The same message in front of the window, for a drive that the person adds.
 pub(super) struct NoAccess;
 impl Card for NoAccess {
     fn show(&mut self, ctx: &Context, around: &mut Around) -> Next {
         let signed = around.data.account.signed_in();
-        let (title, words) = if signed {
-            (
-                "You don't have access to this drive",
-                "The account you're signed in with isn't authorized to view or edit this drive. Only its owner has access.",
-            )
-        } else {
-            (
-                "Log in to access this drive",
-                "This drive requires you to sign in with Renown to view or edit it.",
-            )
-        };
         let t = Tokens::in_mode(ctx.theme() == Theme::Dark);
         let sheet = Sheet {
             margin: 32,
@@ -555,29 +583,8 @@ impl Card for NoAccess {
             lifted: true,
             ..Sheet::new(448.)
         };
-        let shown = sheet.show(ctx, Id::unique("workspace-dialog"), |ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            let corner = ui.max_rect().right_top() + vec2(4., -4.);
-            let place = Rect::from_center_size(corner, vec2(24., 24.));
-            let close = ui.interact(place, ui.scope_id().with("close"), Sense::click());
-            close.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Close"));
-            icon_at(ui, corner, icon::XMARK_LIGHT, 18., t.muted_foreground);
-            focus(ui, &close, place, 6.);
-            let mut clicked = false;
-            ui.vertical_centered(|ui| {
-                write(ui, title, Line::new(20., 600., t.foreground), 28.);
-                ui.add_space(16.);
-                write(ui, words, Line::new(14., 400., t.muted_foreground), 20.);
-                ui.add_space(16. + 8.);
-                let button = if signed {
-                    outlined_action(ui, "Log out")
-                } else {
-                    renown_action(ui)
-                };
-                clicked = button.clicked();
-            });
-            (close.clicked(), clicked)
-        });
+        let id = Id::unique("workspace-dialog");
+        let shown = sheet.show(ctx, id, |ui| no_access(ui, signed));
         let (close, clicked) = shown.inner;
         if clicked && signed {
             let logout = crate::account::Change::Logout;

@@ -194,7 +194,8 @@ async fn an_erasure_at_the_server_closes_the_document_and_removes_its_file() -> 
     ws.apply(Command::Offline(false)).await?;
     ws.exchange().await?;
     assert!(ws.runtime.store().is_purged(&gone.document_id).await?);
-    assert!(ws.snapshot().await?.selected.is_none());
+    let snapshot = ws.snapshot().await?;
+    assert!(snapshot.selected.is_none() && snapshot.prefs.selected.is_none());
     assert!(ws.runtime.client.read().get(&gone).await?.is_none());
     assert!(ws.runtime.client.read().get(&kept).await?.is_some());
     assert_eq!(copies(data.path(), "only here")?, 0);

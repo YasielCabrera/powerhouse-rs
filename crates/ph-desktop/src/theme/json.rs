@@ -3,7 +3,16 @@
 use super::{Tokens, focus, icon_at};
 use crate::{egui::*, icons as icon};
 use serde_json::Value;
-use std::{cell::Cell, collections::BTreeSet, ops::Range, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::BTreeSet,
+    ops::Range,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// How long the button of a copied value is green.
+const COPIED: Duration = Duration::from_secs(3);
 
 /// How a view looks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -555,7 +564,15 @@ impl Tree {
             );
             let copy = ui.interact(place, id.with("copy"), Sense::click());
             copy.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Copy {label}")));
-            icon_at(ui, place.center(), icon::COPY, 12., c.name);
+            let copied = ui.data(|data| data.get_temp::<Instant>(copy.id));
+            let rest = copied.and_then(|copied| COPIED.checked_sub(copied.elapsed()));
+            let color = if let Some(rest) = rest {
+                ui.ctx().request_repaint_after(rest);
+                Tokens::of(ui).success
+            } else {
+                Tokens::of(ui).foreground
+            };
+            icon_at(ui, place.center(), icon::FILES_EARMARK, 16., color);
             focus(ui, &copy, place, 2.);
             let copy = copy.on_hover_cursor(CursorIcon::PointingHand);
             if copy.clicked() {
@@ -565,6 +582,7 @@ impl Tree {
                     None => row.value.clone(),
                 };
                 ui.ctx().copy_text(text);
+                ui.data_mut(|data| data.insert_temp(copy.id, Instant::now()));
                 return false;
             }
         }

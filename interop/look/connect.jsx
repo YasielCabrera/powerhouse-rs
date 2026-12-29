@@ -9,6 +9,7 @@ import {
   DocumentStateViewer,
   DocumentTimeline,
   DocumentToolbar,
+  DriveAuthGate,
   FormInput,
   ModalButton,
   PackageManager,
@@ -213,6 +214,8 @@ function Shape({ name, size }) {
       </svg>
     );
   }
+  // A part of another icon, and one that is only in the page of the drives.
+  if (name === "RENOWN_STAR" || name === "EXTERNAL_LINK") return null;
   const [shape, transform] = turned[name] ?? [name];
   return (
     <div style={{ transform }}>
@@ -478,13 +481,36 @@ const Stopped = () => (
     </h3>
   </div>
 );
+/** The page of `content.tsx` for a drive that its server refuses. */
+const NoAccess = ({ mode }) => (
+  <div className="fixed inset-0 bg-background" style={{ left: 58 }}>
+    <div className="flex h-full items-center justify-center p-4">
+      <DriveAuthGate
+        mode={mode}
+        onLogin={nothing}
+        onLogout={nothing}
+        onClose={nothing}
+      />
+    </div>
+  </div>
+);
+/** The message of `deleted-selection.ts`. */
+function Erased() {
+  useEffect(() => {
+    toast("The document you were editing has been erased", {
+      autoClose: false,
+    });
+  }, []);
+  return <ToastContainer position="bottom-right" />;
+}
 /** The tab of the packages, which gets them from a registry. */
-function Packages({ status }) {
+function Packages({ status, latest }) {
   const all = Object.entries(packages).map(
     ([name, [version, description, category]]) => {
       const publisher = { name: "Example", url: "https://example.com" };
       const manifest = { name, description, category, publisher };
-      return { name, path: name, documentTypes: [], version, manifest, status };
+      const facts = { name, path: name, documentTypes: [], version, manifest };
+      return { ...facts, status, latestVersion: latest };
     },
   );
   const installed = status !== "available";
@@ -633,6 +659,10 @@ const Screen = {
   "inspector-integrity": Inspected("Integrity"),
   packages: () => <Packages status="local-install" />,
   available: () => <Packages status="available" />,
+  "newer-package": () => <Packages status="registry-install" latest="3.0.0" />,
+  "refused-guest": () => <NoAccess mode="login" />,
+  "refused-person": () => <NoAccess mode="unauthorized" />,
+  erased: Erased,
   dialog: Dialog,
   icons: Icons,
   controls: Controls,

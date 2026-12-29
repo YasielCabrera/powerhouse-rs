@@ -63,6 +63,8 @@ impl Shell {
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
         Popup::from_toggle_button_response(&response)
             .align(RectAlign::TOP_START)
+            // At the edge of a window it moves, and does not change its side.
+            .align_alternatives(&[])
             .gap(4.)
             .frame(Frame::NONE)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)

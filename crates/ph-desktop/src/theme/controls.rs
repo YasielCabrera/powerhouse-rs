@@ -853,7 +853,8 @@ impl<'a> Field<'a> {
             t.border
         };
         let width = ui.available_width().min(self.width);
-        let (rect, _) = ui.allocate_exact_size(vec2(width, line + pad.y * 2. + 2.), Sense::hover());
+        let size_of = vec2(width, line + pad.y * 2. + 2.);
+        let (rect, frame) = ui.allocate_exact_size(size_of, Sense::CLICK);
         let edge = Stroke::new(1., border.gamma_multiply(fade));
         let fill = t.background.gamma_multiply(fade);
         ui.painter()
@@ -893,6 +894,10 @@ impl<'a> Field<'a> {
         // The field draws its hint in this color, not in the one of the text.
         place.visuals_mut().weak_text_color = Some(hint);
         let response = place.add(edit);
+        // The edge and the icon belong to the field too.
+        if frame.on_hover_cursor(CursorIcon::Text).clicked() {
+            response.request_focus();
+        }
         if response.has_focus() && self.error.is_none() {
             let line = Stroke::new(1., t.ring);
             ui.painter()
@@ -1308,6 +1313,27 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, items: &[(T, &str)]
     changed
 }
 
+/// The place of a short text about a control. It opens while the pointer
+/// rests on the control. It also opens when the keyboard comes to it, and it
+/// closes when the person uses the control.
+pub(crate) fn tooltip(response: &Response) -> Tooltip<'_> {
+    let mut tip = Tooltip::for_enabled(response);
+    let id = response.id.with("used");
+    // The context answers these questions only outside of `data_mut`.
+    let (clicked, focused) = (response.clicked(), response.has_focus());
+    let used = response.ctx.data_mut(|data| {
+        if clicked {
+            data.insert_temp(id, true);
+        } else if !focused {
+            data.remove_temp::<bool>(id);
+        }
+        data.get_temp::<bool>(id).is_some()
+    });
+    if focused && !used {
+        tip.popup = tip.popup.open(true);
+    }
+    tip
+}
 /// Show a short text about a control while the pointer rests on it.
 pub fn hint(response: Response, value: impl Into<String>) -> Response {
     if !response.hovered() && !response.has_focus() {
@@ -1315,7 +1341,7 @@ pub fn hint(response: Response, value: impl Into<String>) -> Response {
     }
     let dark = response.ctx.theme() == Theme::Dark;
     let t = Tokens::in_mode(dark);
-    let mut tip = Tooltip::for_enabled(&response);
+    let mut tip = tooltip(&response);
     tip.popup = tip.popup.align(RectAlign::TOP).gap(5.).frame(Frame::NONE);
     tip.show(|ui| tip_body(ui, t, &value.into()));
     response
@@ -1388,17 +1414,21 @@ pub fn menu_body(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 /// One entry of a menu. A click on it closes the menu.
 pub fn menu_item(ui: &mut Ui, glyph: Option<&str>, name: &str) -> Response {
     let color = Tokens::of(ui).muted_foreground;
-    entry(ui, glyph, name, color)
+    entry(ui, glyph, name, color, 16.)
 }
 /// An entry that removes something.
 pub fn menu_danger(ui: &mut Ui, glyph: Option<&str>, name: &str) -> Response {
     let color = Tokens::of(ui).destructive;
-    entry(ui, glyph, name, color)
+    entry(ui, glyph, name, color, 16.)
 }
-fn entry(ui: &mut Ui, glyph: Option<&str>, name: &str, color: Color32) -> Response {
+/// An entry with the large icon of the package menu.
+pub(crate) fn menu_large(ui: &mut Ui, glyph: &str, name: &str, color: Color32) -> Response {
+    entry(ui, Some(glyph), name, color, 24.)
+}
+fn entry(ui: &mut Ui, glyph: Option<&str>, name: &str, color: Color32, icon: f32) -> Response {
     let t = Tokens::of(ui);
     let line = Line {
-        icon: 16.,
+        icon,
         ..Line::new(14., 500., color)
     };
     let value = glyph.map_or_else(|| name.to_owned(), |glyph| format!("{glyph} {name}"));
@@ -1411,7 +1441,8 @@ fn entry(ui: &mut Ui, glyph: Option<&str>, name: &str, color: Color32) -> Respon
         ui.data_mut(|d| d.insert_temp(id, wanted));
         ui.ctx().request_discard("a menu got wider");
     }
-    let (rect, response) = ui.allocate_exact_size(vec2(wanted, 36.), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(wanted, icon.max(20.) + 16.), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::MenuItem, ui.is_enabled(), name));
     let color = if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, 0., lit(t.popover, t.hover));
@@ -1466,31 +1497,35 @@ impl Sheet {
     ) -> ModalResponse<R> {
         let t = Tokens::in_mode(ctx.theme() == Theme::Dark);
         let window = ctx.content_rect().size();
-        let width = self.width.min((window.x - 32.).max(200.));
         let mut area = Modal::default_area(id);
         if let Some(part) = self.above {
             area = area.anchor(Align2::CENTER_TOP, vec2(0., part * window.y));
         }
         let behind = t.background.gamma_multiply(0.5);
-        let (shadow, edge) = match (self.lifted, ctx.theme()) {
-            (false, _) => (t.modal, None),
-            (true, Theme::Dark) => (DEEP, Some(Color32::from_white_alpha(26))),
-            (true, Theme::Light) => (DEEP, Some(Color32::from_black_alpha(13))),
-        };
         Modal::new(id)
             .area(area)
             .frame(Frame::NONE)
             .backdrop_color(self.behind.unwrap_or(behind))
-            .show(ctx, |ui| {
-                raised(ui, t.background, edge, self.radius, shadow, |ui| {
-                    let frame = Frame::new().inner_margin(self.margin);
-                    let inner = frame.show(ui, |ui| {
-                        ui.set_width(width - 2. * f32::from(self.margin));
-                        add(ui)
-                    });
-                    inner.inner
-                })
-            })
+            .show(ctx, |ui| self.body(ui, add))
+    }
+    /// The box alone, for a page.
+    pub fn body<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+        let t = Tokens::of(ui);
+        let window = ui.ctx().content_rect().width();
+        let width = self.width.min((window - 32.).max(200.));
+        let (shadow, edge) = match (self.lifted, ui.ctx().theme()) {
+            (false, _) => (t.modal, None),
+            (true, Theme::Dark) => (DEEP, Some(Color32::from_white_alpha(26))),
+            (true, Theme::Light) => (DEEP, Some(Color32::from_black_alpha(13))),
+        };
+        raised(ui, t.background, edge, self.radius, shadow, |ui| {
+            let frame = Frame::new().inner_margin(self.margin);
+            let inner = frame.show(ui, |ui| {
+                ui.set_width(width - 2. * f32::from(self.margin));
+                add(ui)
+            });
+            inner.inner
+        })
     }
 }
 /// A dialog in front of the window. `width` includes its margin.
@@ -1537,6 +1572,8 @@ pub fn modal_buttons(ui: &mut Ui, cancel: &str, confirm: &str, valid: bool) -> O
 /// What a message in the corner is about.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Notice {
+    /// A message without an icon.
+    Plain,
     Success,
     Warning,
     Deleted,
@@ -1576,6 +1613,7 @@ pub(crate) fn message(
 ) -> Option<bool> {
     let t = Tokens::of(ui);
     let (glyph, color) = match notice {
+        Notice::Plain => ("", t.foreground),
         Notice::Success => (icon::CHECK_CIRCLE_FILL, t.success),
         Notice::Warning => (icon::WARNING_FILL, t.warning),
         Notice::Deleted => (icon::TRASH_FILL, t.destructive),
@@ -1595,7 +1633,8 @@ pub(crate) fn message(
             format.coords = coords(14., 500.);
         }
         job.append(value, 0., format);
-        job.wrap.max_width = wrap_at(14., 236.);
+        let left = if glyph.is_empty() { 14. } else { 44. };
+        job.wrap.max_width = wrap_at(14., 280. - left);
         let galley = ui.painter().layout_job(job);
         let below = if link.is_some() { 21. } else { 0. };
         let size = vec2(312., (galley.size().y + below + 28.).max(64.));
@@ -1603,7 +1642,7 @@ pub(crate) fn message(
         let middle = rect.center().y;
         icon_at(ui, pos2(rect.left() + 24., middle), glyph, 20., color);
         let at = pos2(
-            rect.left() + 44.,
+            rect.left() + left,
             middle - below / 2. - galley.rect.center().y,
         );
         let bottom = at.y + galley.rect.bottom();

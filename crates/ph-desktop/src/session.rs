@@ -167,6 +167,8 @@ pub enum Update {
     SyncError {
         channel: String,
         error: String,
+        /// The server does not permit the drive to this account.
+        refused: bool,
     },
     /// Whether the app can still write to its store.
     Writer(Writer),
@@ -582,7 +584,11 @@ async fn actor(
                     let channel = end.server;
                     ui.send(match end.result {
                         Ok(report) => Update::Synced { channel, report },
-                        Err(error) => Update::SyncError { channel, error: error.to_string() },
+                        Err(error) => Update::SyncError {
+                            channel,
+                            error: error.to_string(),
+                            refused: crate::online::is_forbidden(&error),
+                        },
                     });
                 }
                 if !end.changed {
@@ -600,6 +606,11 @@ async fn actor(
         };
         match snapshot.await {
             Ok(snapshot) => {
+                match ws.gone(&snapshot).await {
+                    Ok(Some(message)) => ui.send(Update::Told(Notice::Plain, message)),
+                    Ok(None) => (),
+                    Err(error) => ui.send(Update::Error(error.to_string())),
+                }
                 ws.stay(&snapshot);
                 ui.send(Update::Snapshot(Arc::new(snapshot)));
             }

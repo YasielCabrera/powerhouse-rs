@@ -12,7 +12,8 @@ const SIDE: f32 = 26.;
 const PATH: f32 = 48.;
 /// The width of a text field in a browser.
 const FIELD: f32 = 187.;
-const NOTHING: &str = "No documents or files 📄";
+const NOTHING: &str = "No documents or files";
+const SHEET: char = '📄';
 
 /// What the person does on the page. The session does not know it.
 #[derive(Default)]
@@ -141,7 +142,15 @@ impl Shell {
             words(ui, pos2(left, y), value);
         };
         let nothing = |ui: &mut Ui, y: f32| {
-            let value = text(NOTHING, 14., t.muted_foreground).line_height(Some(20.));
+            // This is no letter of Inter. Without it the text has no box for a
+            // missing one until the fonts of the computer are there.
+            let sheet = FontId::proportional(14.);
+            let value = if ui.fonts_mut(|fonts| fonts.has_glyph(&sheet, SHEET)) {
+                format!("{NOTHING} {SHEET}")
+            } else {
+                NOTHING.into()
+            };
+            let value = text(value, 14., t.muted_foreground).line_height(Some(20.));
             words(ui, pos2(left, y), value);
             20. + 32.
         };

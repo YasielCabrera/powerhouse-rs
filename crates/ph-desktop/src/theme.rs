@@ -133,7 +133,8 @@ fn style(theme: Theme, mut style: Style) -> Style {
     v.popup_shadow = shadow(LARGE[0]);
     v.override_text_color = Some(t.foreground);
     v.weak_text_color = Some(t.muted_foreground);
-    v.selection.bg_fill = t.info.gamma_multiply(0.3);
+    // The one of a browser, in both themes.
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(128, 188, 255, 153);
     v.selection.stroke = Stroke::new(1., t.foreground);
     v.extreme_bg_color = t.background;
     v.text_edit_bg_color = Some(t.background);

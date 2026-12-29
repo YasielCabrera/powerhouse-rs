@@ -122,7 +122,7 @@ impl Shell {
     fn items(&mut self, ui: &mut Ui, size: Vec2) {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let data = self.data.clone();
-        for drive in self.data.drives.clone().iter() {
+        for drive in self.drives().iter() {
             let place = Rect::from_min_size(ui.cursor().min, size);
             let mark = self.mark(ui, drive, place);
             let active = data.prefs.drive.as_ref() == Some(&drive.key)
@@ -190,7 +190,7 @@ fn item(ui: &mut Ui, size: Vec2, mark: &Mark, name: &str, active: bool) -> Respo
         mark.draw(ui, rect.center(), color, |color| color);
         focus(ui, &response, rect.shrink(3.), 6.);
     }
-    let mut tip = Tooltip::for_enabled(&response);
+    let mut tip = tooltip(&response);
     let place = tip.popup.align(RectAlign::RIGHT).gap(12.);
     tip.popup = place.frame(Frame::NONE);
     tip.show(|ui| rail_tip(ui, name));

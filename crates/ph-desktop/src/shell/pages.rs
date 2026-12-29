@@ -17,6 +17,7 @@ mod account;
 mod connection;
 mod dialogs;
 mod document;
+mod gate;
 mod inspector;
 mod settings;
 
@@ -278,9 +279,10 @@ const WIDE: Vec2 = vec2(1200., 780.);
 
 async fn two_drives(ws: &mut Workspace) -> Result<()> {
     let client = ws.runtime.client.clone();
-    // The order is not the one of the names.
-    for name in ["Studio", "Archive"] {
+    // The newest drive is the first one, and this is not the order of the names.
+    for name in ["Archive", "Studio"] {
         client.create_named(ph_drive::DRIVE, name).await?;
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     let loose = client.create_named(ph_examples::SPRINT, "Loose plan");
     loose.await.map(drop)
@@ -306,6 +308,40 @@ fn the_start_screen_works_with_the_keyboard_and_has_names() -> Result<()> {
 
 /// The search and the documents outside of a drive had a place in the wide
 /// sidebar of earlier versions.
+#[test]
+fn a_tooltip_opens_at_the_keyboard_focus_until_the_person_uses_the_control() -> Result<()> {
+    let mut window = Window::open(WIDE, two_drives)?;
+    let tip = |window: &mut Window| words(window).matches("Studio").count();
+    let before = tip(&mut window);
+    let focused = |widgets: &[Widget]| widgets.iter().any(|w| w.focused && w.name == "Studio");
+    while !focused(&window.press(Key::Tab)) {}
+    assert_eq!(tip(&mut window), before + 1);
+    window.press(Key::Enter);
+    window.until("the drive", |shell| shell.page() == Page::Drive)?;
+    assert_eq!(tip(&mut window), 1, "only the path has the name");
+    window.close()
+}
+#[test]
+fn a_click_on_the_edge_of_a_field_starts_to_write() -> Result<()> {
+    let mut window = Window::open(WIDE, two_drives)?;
+    window.click("Create New Drive")?;
+    let widgets = window.frame(vec![]);
+    let field = widgets.iter().find(|w| w.name == "Drive name");
+    let field = field.context("no field")?;
+    // The text of the field starts after an edge of 16 pixels.
+    let edge = pos2(field.rect.x0 as f32 - 8., field.center().y);
+    window.point(pos2(600., 700.), None);
+    let writes = |widgets: &[Widget]| {
+        let mut fields = widgets.iter().filter(|w| w.name == "Drive name");
+        fields.any(|w| w.focused)
+    };
+    assert!(!writes(&window.press(Key::Tab)));
+    window.point(edge, None);
+    window.point(edge, Some(true));
+    window.point(edge, Some(false));
+    assert!(writes(&window.frame(vec![])));
+    window.close()
+}
 #[test]
 fn the_settings_have_all_documents_and_the_theme() -> Result<()> {
     let mut window = Window::open(WIDE, two_drives)?;

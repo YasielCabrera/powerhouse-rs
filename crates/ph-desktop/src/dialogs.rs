@@ -17,6 +17,7 @@ mod drive;
 mod files;
 mod inspector;
 mod parts;
+pub(crate) use drive::no_access;
 use parts::Confirmation;
 
 pub(crate) enum Dialog {

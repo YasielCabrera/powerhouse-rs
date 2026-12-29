@@ -71,7 +71,8 @@ fn a_new_drive_needs_a_name_and_opens() -> Result<()> {
     window.until("the drive without the dialog", |shell| {
         shell.page() == Page::Drive && shell.dialog.is_none()
     })?;
-    assert_eq!(window.shell.data.drives.last().unwrap().title, "Garden");
+    // It is the first one, as in Connect.
+    assert_eq!(window.shell.data.drives[0].title, "Garden");
     wait_for(&mut window, "New drive successfully added")?;
     // A click outside and Escape leave the dialog without a drive.
     window.choose("Home")?;
@@ -389,10 +390,11 @@ fn documents_of_the_system_ask_for_their_drive() -> Result<()> {
     std::fs::write(&notes, "Not a document")?;
     let mut window = Window::open(WIDE, async |ws| {
         let client = ws.runtime.client.clone();
-        for name in ["Studio", "Archive"] {
+        for name in ["Archive", "Studio"] {
             let drive = client.create_named(ph_drive::DRIVE, name).await?;
             let space = client.drive(&drive.key());
             space.create(ph_examples::SPRINT, "Budget", None).await?;
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         Ok(())
     })?;
