@@ -169,6 +169,10 @@ fn storage(e: impl std::fmt::Display) -> StoreError {
 }
 #[async_trait]
 impl Journal for Bee {
+    fn most_bytes(&self) -> Option<u64> {
+        // The message has a few more names around the delta.
+        Some(MAX_FRAME - 1024)
+    }
     async fn close(&self) -> ph_store::Result<()> {
         timeout(DEADLINE, self.0.lock().await.close())
             .await

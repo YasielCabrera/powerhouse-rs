@@ -171,9 +171,35 @@ pub trait Journal: Send + Sync + 'static {
     fn groups(&self) -> bool {
         false
     }
+    /// The most bytes that a [`Delta`] can have as JSON. The store refuses a
+    /// larger commit and goes on.
+    fn most_bytes(&self) -> Option<u64> {
+        None
+    }
     /// Compare and advance the generation, fence and write all rows in a
     /// single transaction. Return the new position only after commit.
     async fn persist(&self, expected: &str, changes: Delta) -> Result<String>;
+}
+/// Refuse a commit that the journal cannot take. An attempt would fail there,
+/// and nobody could use the store after it.
+fn fits(change: &Change, most: u64) -> Result<()> {
+    let records = change.records.iter();
+    let values = records.filter_map(|(.., cell)| cell.value.as_ref());
+    let texts = values.chain(change.events.iter().map(|row| &row.payload));
+    let rows = change.records.len() + change.events.len();
+    // Each row is a text in the JSON of the delta, which can double its length.
+    let about = rows * 1024 + texts.map(|text| text.get().len() * 2).sum::<usize>();
+    if about as u64 <= most {
+        return Ok(());
+    }
+    let delta = Delta::from_changes(std::slice::from_ref(change))?;
+    let size = serde_json::to_vec(&delta).map_err(backend)?.len() as u64;
+    if size <= most {
+        return Ok(());
+    }
+    Err(StoreError::Invalid(format!(
+        "one commit to this store can have {most} bytes, a fixed limit, and this one has {size}"
+    )))
 }
 /// `StoredRecord` without a copy of its value.
 #[derive(Serialize)]
@@ -227,7 +253,9 @@ impl Shared {
         if progress.importing {
             return Err(StoreError::Conflict("an import fills this store".into()));
         }
-        let (receipt, change) = self.ahead.decide(batch)?;
+        let most = self.journal.most_bytes();
+        let check = |change: &Change| most.map_or(Ok(()), |most| fits(change, most));
+        let (receipt, change) = self.ahead.decide(batch, check)?;
         progress.waiting.push(change);
         progress.decided += 1;
         Ok(receipt)

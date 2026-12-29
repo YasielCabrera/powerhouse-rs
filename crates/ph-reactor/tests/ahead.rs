@@ -23,6 +23,8 @@ struct Tape {
     /// One permit for each write that may end.
     writes: Semaphore,
     fail: AtomicBool,
+    groups: bool,
+    most: Option<u64>,
 }
 impl Default for Tape {
     fn default() -> Self {
@@ -34,13 +36,18 @@ impl Default for Tape {
             data: Mutex::new((0, empty)),
             writes: Semaphore::new(Semaphore::MAX_PERMITS),
             fail: AtomicBool::new(false),
+            groups: true,
+            most: None,
         }
     }
 }
 #[async_trait]
 impl Journal for Tape {
     fn groups(&self) -> bool {
-        true
+        self.groups
+    }
+    fn most_bytes(&self) -> Option<u64> {
+        self.most
     }
     async fn load(&self) -> ph_store::Result<Loaded> {
         let tape = self.data.lock().unwrap();
@@ -159,6 +166,36 @@ async fn a_burst_shares_writes_and_every_report_is_in_the_journal() -> Result<()
         tasks(&open(&tape).await?.local().require(&key).await?),
         EDITS
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_import_that_the_journal_cannot_take_leaves_the_store_open() -> Result<()> {
+    let source = open(&Arc::default()).await?;
+    let from = sprint(&source).await?;
+    source
+        .execute(&from, (0..200).flat_map(task).collect())
+        .await?;
+    let rows = source.store().feed(0, 500).await?;
+    let rows: Result<Vec<_>> = rows.iter().map(ph_reactor::event_row).collect();
+    let actions = rows?.into_iter().map(|row| row.operation.action).collect();
+
+    let tape = Arc::new(Tape {
+        groups: false,
+        most: Some(100_000),
+        ..Default::default()
+    });
+    let r = open(&tape).await?;
+    let key = sprint(&r).await?;
+    let kind = ph_examples::SPRINT.to_owned();
+    let error = r.import_history(&from, kind, actions).await.err().unwrap();
+    let error = format!("{error:#}");
+    assert!(error.contains("WriteRefusedError"), "{error}");
+    assert!(error.contains("can have 100000 bytes"), "{error}");
+    r.submit(&key, task(0)).await?.readable().await?;
+    let next = open(&tape).await?;
+    assert_eq!(tasks(&next.local().require(&key).await?), 1);
+    assert!(next.local().get(&from).await?.is_none());
     Ok(())
 }
 
