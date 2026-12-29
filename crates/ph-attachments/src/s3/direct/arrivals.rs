@@ -273,7 +273,9 @@ async fn a_bucket_that_ignores_the_condition_publishes_no_other_bytes() -> Resul
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+/// The clock runs, because a paused one jumps to the end of a request while the
+/// answer is on its way.
+#[tokio::test]
 async fn a_busy_bucket_gets_another_request() -> Result<()> {
     let setup = Setup::new(true).await?;
     setup.send(FILE).await?;
