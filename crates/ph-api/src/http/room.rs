@@ -47,6 +47,12 @@ const LIGHT: usize = 4 * 1024;
 /// The same for all callers. Only those that weigh more than [`FREE`] count, so
 /// that a small one never fails because of others.
 const ALL_KEPT: usize = 8 * KEPT;
+/// The same for what every one of them weighs above [`LIGHT`].
+const ALL_ABOVE: usize = 32 * KEPT;
+/// How many subscriptions one caller can have open, also if they are small.
+const MANY: usize = 16 * 1024;
+/// The same for all callers.
+const ALL_MANY: usize = 4 * MANY;
 /// The first one in the line looks for its room so often.
 const AGAIN: Duration = Duration::from_millis(20);
 /// How long a request can wait for room.
@@ -65,6 +71,8 @@ pub enum Full {
     Never { weight: usize, limit: usize },
     /// The open subscriptions of this caller have too much already.
     Kept { limit: usize },
+    /// This caller has so many open subscriptions already.
+    Many { limit: usize },
 }
 impl fmt::Display for Full {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -78,6 +86,7 @@ impl fmt::Display for Full {
                 f,
                 "The open subscriptions of one caller can have {limit} bytes, with 32 more for each value and 320 for each object. The first {LIGHT} of each do not count."
             ),
+            Self::Many { limit } => write!(f, "One caller can have {limit} open subscriptions."),
         }
     }
 }
@@ -85,14 +94,14 @@ impl Full {
     pub(super) fn code(self) -> &'static str {
         match self {
             Self::Busy => Fault::SERVER_BUSY.name(),
-            Self::Never { .. } | Self::Kept { .. } => "PAYLOAD_TOO_LARGE",
+            Self::Never { .. } | Self::Kept { .. } | Self::Many { .. } => "PAYLOAD_TOO_LARGE",
         }
     }
     pub(super) fn answer(self) -> Response {
         let (code, text) = (self.code(), self.to_string());
         match self {
             Self::Busy => later(failure(StatusCode::SERVICE_UNAVAILABLE, code, &text)),
-            Self::Never { .. } | Self::Kept { .. } => {
+            Self::Never { .. } | Self::Kept { .. } | Self::Many { .. } => {
                 let mut answer = failure(StatusCode::PAYLOAD_TOO_LARGE, code, &text);
                 answer.extensions_mut().insert(self);
                 answer
@@ -107,6 +116,9 @@ pub struct Place {
     all: Option<OwnedSemaphorePermit>,
     /// The same of the part that one caller can have.
     own: Option<OwnedSemaphorePermit>,
+    /// Of a subscription: of the number for this caller, of the number for all
+    /// and of what all can weigh.
+    _open: Option<[OwnedSemaphorePermit; 3]>,
     /// Of the whole request, if a caller entered with it.
     weight: usize,
 }
@@ -171,7 +183,7 @@ impl Part {
         Some(Place {
             all: Some(all),
             own: Some(own),
-            weight: 0,
+            ..Place::default()
         })
     }
     /// A place, after those who came before.
@@ -180,7 +192,7 @@ impl Part {
         Place {
             own: wait_for(self.lines.line(caller, 1), &own, needs).await,
             all: wait_for(self.line.clone(), &self.free, needs).await,
-            weight: 0,
+            ..Place::default()
         }
     }
 }
@@ -196,6 +208,11 @@ pub struct Room {
     kept: Callers,
     /// What the large ones of all callers can keep.
     all_kept: Arc<Semaphore>,
+    /// What all of them can keep above the free part of each.
+    all_above: Arc<Semaphore>,
+    /// How many each caller and all of them can still open.
+    open: Callers,
+    all_open: Arc<Semaphore>,
 }
 impl Default for Room {
     fn default() -> Self {
@@ -218,6 +235,9 @@ impl Room {
             small: Part::new(small, small / 2),
             kept: Callers::default(),
             all_kept: Arc::new(Semaphore::new(ALL_KEPT.min(size))),
+            all_above: Arc::new(Semaphore::new(ALL_ABOVE.min(size))),
+            open: Callers::default(),
+            all_open: Arc::new(Semaphore::new(ALL_MANY)),
         }
     }
     /// The place for this text of a caller, after others left if they have to.
@@ -282,11 +302,18 @@ impl Room {
     /// Move a subscription out of the room. It can stay open for days, and then
     /// others would find no place.
     pub(super) fn keep(&self, caller: &str, place: &mut Place) -> Result<(), Full> {
+        let one = self.open.line(caller, MANY).try_acquire_owned();
+        let one = one.map_err(|_| Full::Many { limit: MANY })?;
+        let every = self.all_open.clone().try_acquire_owned();
+        let every = every.map_err(|_| Full::Busy)?;
         let limit = KEPT.min(self.large.share);
         let needs = |weight| u32::try_from(weight).unwrap_or(u32::MAX);
         let line = self.kept.line(caller, limit);
-        let own = line.try_acquire_many_owned(needs(place.weight.saturating_sub(LIGHT)));
+        let above = needs(place.weight.saturating_sub(LIGHT));
+        let own = line.try_acquire_many_owned(above);
         let own = own.map_err(|_| Full::Kept { limit })?;
+        let part = self.all_above.clone().try_acquire_many_owned(above);
+        let part = part.map_err(|_| Full::Busy)?;
         let all = (place.weight > FREE).then(|| {
             let all = self.all_kept.clone();
             all.try_acquire_many_owned(needs(place.weight))
@@ -294,6 +321,7 @@ impl Room {
         *place = Place {
             all: all.transpose().map_err(|_| Full::Busy)?,
             own: Some(own),
+            _open: Some([one, every, part]),
             weight: place.weight,
         };
         Ok(())
@@ -427,7 +455,7 @@ impl fmt::Display for NoAnswer {
             Full::Busy => f.write_str(
                 "The server works at other large requests, and has no memory for this answer.",
             )?,
-            Full::Never { .. } | Full::Kept { .. } => write!(
+            Full::Never { .. } | Full::Kept { .. } | Full::Many { .. } => write!(
                 f,
                 "The answer needs too much memory. Ask for less at once. Its values can have {MOST_ANSWER} bytes as JSON, with 32 more for each value and 320 for each object."
             )?,
@@ -798,6 +826,51 @@ mod tests {
         let mut place = room.enter("new", &text).await.unwrap();
         room.keep("new", &mut place).unwrap();
         assert_eq!(free(), all);
+    }
+
+    #[tokio::test]
+    async fn small_subscriptions_have_a_common_limit_too() {
+        let room = Room::with_callers(2 * ALL_ABOVE);
+        let text = vec![b'x'; FREE];
+        let open = async |caller: usize| {
+            let caller = caller.to_string();
+            let mut place = room.enter(&caller, &text).await.unwrap();
+            room.keep(&caller, &mut place).map(|()| place)
+        };
+        // As many as each caller can have.
+        let one = KEPT / (FREE - LIGHT);
+        let all = ALL_ABOVE / (FREE - LIGHT);
+        let mut places = vec![];
+        for n in 0..all {
+            places.push(open(n / one).await.unwrap());
+        }
+        assert_eq!(open(all).await.unwrap_err(), Full::Busy);
+        // The usual ones need nothing of it.
+        let mut usual = room.enter("new", &text[..LIGHT]).await.unwrap();
+        room.keep("new", &mut usual).unwrap();
+        places.pop();
+        open(all).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_number_of_subscriptions_has_a_limit() {
+        let room = Room::with_callers(64 * 1024 * 1024);
+        let open = async |caller: &str| {
+            let mut place = room.enter(caller, b"{}").await.unwrap();
+            room.keep(caller, &mut place).map(|()| place)
+        };
+        let mut places = vec![];
+        for caller in 0..ALL_MANY / MANY {
+            let caller = caller.to_string();
+            for _ in 0..MANY {
+                places.push(open(&caller).await.unwrap());
+            }
+            let full = Full::Many { limit: MANY };
+            assert_eq!(open(&caller).await.unwrap_err(), full);
+        }
+        assert_eq!(open("new").await.unwrap_err(), Full::Busy);
+        places.pop();
+        open("new").await.unwrap();
     }
 
     #[test]

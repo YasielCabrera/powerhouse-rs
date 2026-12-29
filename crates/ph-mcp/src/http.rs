@@ -120,7 +120,7 @@ impl Endpoint {
                 let status = StatusCode::SERVICE_UNAVAILABLE;
                 ph_api::later(rpc_failure(status, "SERVER_BUSY", &full.to_string()))
             }
-            Full::Never { .. } | Full::Kept { .. } => {
+            Full::Never { .. } | Full::Kept { .. } | Full::Many { .. } => {
                 refuse(StatusCode::PAYLOAD_TOO_LARGE, &full.to_string())
             }
         })?;
