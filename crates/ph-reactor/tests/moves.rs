@@ -2,7 +2,8 @@
 //! operations stay as they were, and everything else follows from them.
 use anyhow::{Context, Result};
 use ph_reactor::{
-    Action, Creation, DocumentKey, MemoryStore, NewNames, Reactor, Reserve, Sent, Store, Taken,
+    Action, Creation, DocumentKey, Filter, MemoryStore, NewNames, Reactor, Reserve, Sent, Store,
+    Taken, Window,
 };
 use ph_store::{Commit, Event};
 use ph_store_sqlite::SqliteStore;
@@ -111,6 +112,8 @@ async fn a_drive_moves_there_and_back() -> Result<()> {
         send(&here, &file, rename("late", 60_000)?).await?;
         files.push(file);
     }
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    send(&here, &files[0], rename("later", 60_000)?).await?;
     let (gone, apart) = (files[1].clone(), create(&here, FILE, "apart").await?);
     link(&here, &drive, &gone.document_id, "REMOVE").await?;
     let deleted = Action::scoped(
@@ -136,6 +139,22 @@ async fn a_drive_moves_there_and_back() -> Result<()> {
         documents.push(read(&here, key).await?);
     }
 
+    // The last change of the first file has an old time.
+    let order = async |r: &Reactor| {
+        let filter = Filter {
+            document_type: Some(FILE.into()),
+            ..Filter::default()
+        };
+        let visible = |id: &str| id != apart.document_id;
+        let window = Window {
+            offset: 0,
+            limit: 10,
+            visible: &visible,
+        };
+        anyhow::Ok(r.local().find_ids(&filter, &window).await?.0)
+    };
+    let expected = [&files[0], &files[2]].map(|key| key.document_id.clone());
+    assert_eq!(order(&here).await?, expected);
     here.close_documents(&ids).await;
     let refused = send(&here, &drive, rename("no", 0)?).await.unwrap_err();
     assert!(refused.to_string().contains("DRIVE_MOVING"), "{refused}");
@@ -153,6 +172,7 @@ async fn a_drive_moves_there_and_back() -> Result<()> {
             assert!(log(from, key).await?.is_empty());
             assert!(!from.is_document_id_taken(&key.document_id).await?);
         }
+        assert_eq!(order(to).await?, expected);
         from.check().await?.passed()?;
         to.check().await?.passed()?;
         let slug = to.resolve(&DocumentKey::main("file-0")).await?;

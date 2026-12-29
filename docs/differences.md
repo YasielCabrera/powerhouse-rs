@@ -141,7 +141,7 @@ These rows are about a site with the Rust worker. The Connect of TypeScript also
 | The worker keeps the complete history of a profile in its memory, next to the database. TypeScript has only the database in memory | A profile with many edits needs more memory | [See how much](qualification.md#long-histories-in-a-browser) |
 | A drive lists its documents in a window of any width. TypeScript shows none below 420 pixels, as on most phones | A drive looks empty on a phone in TypeScript, although it has documents | None |
 | A page is as high as the visible part of the window. In TypeScript the toolbar of Safari on a phone covers half of the bar with the drives | The bar at the bottom is easier to use | None |
-| `find` of the Rust client lists the oldest document first. TypeScript lists the one with the last change first, or follows the order of the IDs. GraphQL and the browser client give the order of TypeScript | A script that takes the first result gets another document | Search the result by ID or by name |
+| `find` of the Rust client lists the oldest document first. TypeScript lists the one with the last change first, or follows the order of the IDs. GraphQL and the browser client give [the order of TypeScript](#the-order-of-a-search) | A script that takes the first result gets another document | Search the result by ID or by name |
 | `find` in the code of a package without a search criterion lists all documents, in no special order. The cursor of a page is not a number then. TypeScript refuses it with `No search criteria provided`, and so does the browser client | A package that only ran here fails in TypeScript | Search by type |
 | A page of `find` in the code of a package with `ids` or `slugs` has only documents that the caller can read, and is full if more follow. It has at most 1,000 documents, also without a `limit`. TypeScript counts the missing ones too, and without a `limit` it has all of them | A page of TypeScript can be shorter, or longer than 1,000 | Go on with `next` for a list of more than 1,000 |
 | A site stores its files for offline use, and looks for a new release, when its page is quiet, at the latest after ten seconds. TypeScript does it at once | A person who leaves before that has no offline copy yet. WebKit can lose a worker that starts too early | [Read the reason](connect.md#name-icons-and-installed-app) |
@@ -367,6 +367,18 @@ For invalid requests, reads of missing documents and errors that a model declare
 | A request with the hash of a persisted query instead of its text | `PERSISTED_QUERY_NOT_FOUND`, and the client sends the text once | `PERSISTED_QUERY_NOT_SUPPORTED` | Rust does not store queries. The client then sends the text of every query by itself, so you do not have to change its settings. |
 
 The text of a syntax or validation error comes from the GraphQL library, so its words differ. Other texts can differ in their words too, and a Rust text has no prefix such as `Failed to fetch document:`, except in `execute`, `executeAsync` and `findDocuments`.
+
+### The order of a search
+
+A search for a type in GraphQL and in the browser client lists the document that changed last in this store first, as in TypeScript. The time when the change arrived here decides, not the time that its author wrote. If two changes arrive in the same millisecond, the ID of the document decides.
+
+For example, a server got the documents A, B and C at 10:00, 11:00 and 12:00. At 13:00, a laptop that was offline sends an edit of A from 10:30. The server now lists A, C, B, and `lastModifiedAtUtcIso` of A is 10:30.
+
+- The cursor is a number of rows, as in TypeScript. If a document of a later page changes before you read that page, it moves to the front. You then get the last document of the page before again, and see the changed one only when you start again.
+- A document that a version before this rule changed last has the time of the author until its next change.
+- A new calculation without a new operation moves no document, for example `ph-rs rebuild`, the restore of a backup or a drive that moves to another object. TypeScript sets all times again when it makes its index again, in the order in which the operations were written. So the order stays the same there too.
+
+[A live test](../interop/search-order.mjs) compares both.
 
 ### Analytics that differ
 

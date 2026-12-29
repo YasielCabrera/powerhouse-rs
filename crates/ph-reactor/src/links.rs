@@ -8,13 +8,14 @@ use crate::{
     conflict,
     contents::visible,
     execution::Head,
+    jobs::now_ms,
     over_limit,
     protocol::SETTINGS,
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::{EdgeChange, Link};
 use ph_store::{Commit, Entry};
-use ph_wire::{DOCUMENT, Fault, Relationship};
+use ph_wire::{DOCUMENT, Fault, Relationship, millis_iso, parse_millis};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -128,21 +129,58 @@ pub(crate) fn serialize<S: Serializer>(document: &Document, to: S) -> Result<S::
 pub(crate) struct Published {
     pub document: Document,
     pub links: Linked,
+    /// When this store got the last operation of the document, in milliseconds.
+    /// The author of an operation can have written an earlier or a later time.
+    pub changed: i64,
 }
 impl Published {
-    pub fn parse(mut value: Value) -> Result<Self> {
-        let links =
-            serde_json::from_value(value.get_mut("links").map(Value::take).unwrap_or_default())?;
-        Ok(Self {
-            document: serde_json::from_value(value)?,
+    /// The view after `previous`.
+    pub fn after(previous: Option<&Self>, document: Document, links: Linked) -> Self {
+        // A new calculation without an operation, for example after the change
+        // of a group, moves the document in no list.
+        let same = previous.filter(|old| old.document.revisions == document.revisions);
+        Self {
+            changed: same.map_or_else(now_ms, |old| old.changed),
+            document,
             links,
-        })
+        }
     }
-    pub fn value(document: &Document, links: Linked) -> Result<Value> {
-        let mut value = bare(document)?;
-        value["links"] = json!(links);
+    /// The view of a version that only knew the time of the author.
+    pub fn earlier(document: Document, links: Linked) -> Self {
+        Self {
+            changed: modified(&document),
+            document,
+            links,
+        }
+    }
+    pub fn parse(mut value: Value) -> Result<Self> {
+        let mut take = |name| value.get_mut(name).map(Value::take).unwrap_or_default();
+        let links = serde_json::from_value(take("links"))?;
+        let written: Option<String> = serde_json::from_value(take(WRITTEN))?;
+        let mut view = Self::earlier(serde_json::from_value(value)?, links);
+        if let Some(written) = written {
+            view.document.header.last_modified_at_utc_iso = written;
+        }
+        Ok(view)
+    }
+    /// An earlier version finds the entry of the document in the index of the
+    /// last changes by the time in the header. So this is the time of this
+    /// store, and the one of the author is beside the document. Servers of
+    /// both versions can then use one store, and a store can go back.
+    pub fn value(&self) -> Result<Value> {
+        let mut value = bare(&self.document)?;
+        value["links"] = json!(self.links);
+        if modified(&self.document) != self.changed {
+            value[WRITTEN] = json!(self.document.header.last_modified_at_utc_iso);
+            value["header"]["lastModifiedAtUtcIso"] = json!(millis_iso(self.changed)?);
+        }
         Ok(value)
     }
+}
+/// The time of the author in a stored view, if it is not in the header.
+const WRITTEN: &str = "writtenAtUtcIso";
+fn modified(document: &Document) -> i64 {
+    parse_millis(&document.header.last_modified_at_utc_iso).unwrap_or_default()
 }
 
 fn hash(value: &Value) -> String {
@@ -997,10 +1035,10 @@ impl Reactor {
             if view.value.is_some() {
                 // A pending job can still be ahead of it. Its publication then
                 // finds nothing left to change.
-                let document = Published::value(&head.document, head.links)?;
+                let document = Published::earlier(head.document.clone(), head.links);
                 batch
                     .guard(VIEW, &row.key, view.revision)
-                    .put(VIEW, &row.key, document);
+                    .put(VIEW, &row.key, document.value()?);
             }
             batch
                 .guard(HEAD, &row.key, row.revision)

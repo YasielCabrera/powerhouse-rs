@@ -16,6 +16,7 @@ mod host;
 mod idle;
 mod imports;
 mod keyframes;
+mod last_change;
 mod late;
 mod links;
 mod moves;

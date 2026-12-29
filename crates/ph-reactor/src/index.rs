@@ -15,7 +15,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ph_drive::{About, Child, Kind, Node, Step, Turn, document_drive::NodeChange};
 use ph_history::{DriveLayout, Edge, EdgeChange, Link, declared_node, record};
 use ph_store::{Commit, StoreError};
-use ph_wire::{AUTH, GLOBAL, parse_millis, validate_name};
+use ph_wire::{AUTH, GLOBAL, validate_name};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -25,8 +25,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const ACCESS: &str = "reactor.access";
 /// `<document>`, what a listing shows of it, from the read view.
 pub(crate) const CARD: &str = "reactor.card";
-/// `<branch>:<hash of the type>:<time>:<id>`, the newest change first. Its value
-/// is the summary of the document.
+/// `<branch>:<hash of the type>:<time>:<id>`, the newest change first. The time
+/// is the one of this store, see [`Published::changed`]. The value is the
+/// summary of the document.
 pub(crate) const RECENT: &str = "reactor.recent";
 /// `<drive>`, how far the entries of its nodes are.
 pub(crate) const DRIVE: &str = "reactor.drive";
@@ -362,20 +363,15 @@ pub(crate) fn recent_id(key: &str) -> Option<&str> {
     let place = key.splitn(3, ':').nth(2)?;
     placed(place).map(|(_, id)| id)
 }
-/// The place of a document in a list of its type, for `View::find_after`.
-pub fn place_of(document: &Document) -> String {
-    let header = &document.header;
-    let changed = parse_millis(&header.last_modified_at_utc_iso).unwrap_or_default();
-    place(!changed, &header.id)
-}
 /// `None` for a document that a search never finds.
-fn recent(document: &Document) -> Option<(String, Value)> {
+fn recent(view: &Published) -> Option<(String, Value)> {
+    let document = &view.document;
     if !document.ready() || document.deleted() {
         return None;
     }
     let header = &document.header;
     let prefix = recent_prefix(&header.branch, Some(&header.document_type));
-    let key = format!("{prefix}{}", place_of(document));
+    let key = format!("{prefix}{}", place(!view.changed, &header.id));
     Some((key, json!(Summary::of(document))))
 }
 /// Whether nodes of this model have entries.
@@ -446,13 +442,12 @@ impl<'a> Index<'a> {
     /// also replace entries that do not follow from them.
     pub async fn publish(
         &mut self,
-        previous: Option<&Document>,
-        document: &Document,
-        links: Linked,
+        previous: Option<&Published>,
+        view: &Published,
         repair: Option<&[Link]>,
         batch: &mut Commit,
     ) -> Result<()> {
-        let (old, new) = (previous.and_then(recent), recent(document));
+        let (old, new) = (previous.and_then(recent), recent(view));
         if let Some((old, _)) = &old
             && new.as_ref().is_none_or(|(new, _)| new != old)
         {
@@ -468,8 +463,9 @@ impl<'a> Index<'a> {
                 batch.put(RECENT, key, summary);
             }
         }
-        self.card(document).await?;
-        self.place(previous, document, links, repair, u32::MAX)
+        let previous = previous.map(|view| &view.document);
+        self.card(&view.document).await?;
+        self.place(previous, &view.document, view.links, repair, u32::MAX)
             .await
             .map(drop)
     }
@@ -818,7 +814,7 @@ impl<'a> Index<'a> {
         let name = key.storage_key();
         batch.delete(ACCESS, &name);
         if let (_, Some(view)) = self.reactor.published(&name).await?
-            && let Some((recent, _)) = recent(&view.document)
+            && let Some((recent, _)) = recent(&view)
         {
             batch.forget(RECENT, recent);
         }
@@ -1091,11 +1087,14 @@ impl Reactor {
             let Some(value) = view.value else {
                 return Ok(true);
             };
-            let Published { document, links } = Published::parse(value)?;
+            let published = Published::parse(value)?;
             batch.guard(VIEW, &name, view.revision);
-            if let Some((key, summary)) = recent(&document) {
+            if let Some((key, summary)) = recent(&published) {
                 batch.put(RECENT, key, summary);
             }
+            let Published {
+                document, links, ..
+            } = published;
             let mut index = Index::new(self);
             index.card(&document).await?;
             let complete = index.place(None, &document, links, None, CHUNK).await?;
@@ -1136,7 +1135,7 @@ impl Reactor {
             return Ok(found);
         };
         let document = &view.document;
-        let missing = match recent(document) {
+        let missing = match recent(&view) {
             Some((key, summary)) => store.get(RECENT, &key).await?.value != Some(summary),
             None => false,
         };
@@ -1187,7 +1186,7 @@ impl Reactor {
         let right = match document {
             None => false,
             Some(view) if namespace == RECENT => match Published::parse(view) {
-                Ok(view) => recent(&view.document).is_some_and(|(own, _)| own == key),
+                Ok(view) => recent(&view).is_some_and(|(own, _)| own == key),
                 // The check of the document says what is wrong.
                 Err(_) => true,
             },

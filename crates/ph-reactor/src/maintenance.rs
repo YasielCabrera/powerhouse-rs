@@ -152,18 +152,18 @@ impl Reactor {
             let edges = edges.await?.ok_or_else(|| {
                 StoreError::Conflict("the links changed during their publication".into())
             })?;
+            let view = Published::after(previous.as_ref(), document, links);
             batch
                 .guard(HEAD, &slot, head_rev)
                 .guard(VIEW, &slot, view_rev)
-                .put(VIEW, &slot, Published::value(&document, links)?);
+                .put(VIEW, &slot, view.value()?);
             self.forget_replaced(&slot, before, links, &mut batch);
-            let old = previous.as_ref().map(|view| &view.document);
             index
-                .publish(old, &document, links, None, &mut batch)
+                .publish(previous.as_ref(), &view, None, &mut batch)
                 .await?;
             changes.push(Publication {
                 previous: previous.map(|view| view.document),
-                document,
+                document: view.document,
                 edges,
             });
         }
@@ -196,7 +196,7 @@ impl Reactor {
         let [(_, head)] = made else {
             return Ok(None);
         };
-        let document = &head.document.without_links();
+        let document = &head.document;
         if !self.projections_enabled()
             || self.config().projection_worker
             || document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
@@ -209,21 +209,19 @@ impl Reactor {
         if before.unwrap_or_default() != head.links {
             return Ok(None);
         }
+        let view = Published::after(previous.as_ref(), document.without_links(), head.links);
         let mut batch = Commit::default();
-        batch.guard(VIEW, &slot, revision).put(
-            VIEW,
-            &slot,
-            Published::value(document, head.links)?,
-        );
-        let previous = previous.map(|view| view.document);
+        batch
+            .guard(VIEW, &slot, revision)
+            .put(VIEW, &slot, view.value()?);
         let mut index = Index::new(self);
         index
-            .publish(previous.as_ref(), document, head.links, None, &mut batch)
+            .publish(previous.as_ref(), &view, None, &mut batch)
             .await?;
         index.finish(&mut batch).await?;
         let change = Publication {
-            previous,
-            document: document.clone(),
+            previous: previous.map(|view| view.document),
+            document: view.document,
             edges: ChangedEdges::new(),
         };
         Ok(Some((change, batch)))
@@ -298,10 +296,11 @@ impl Reactor {
                 rebuilt_through(through.as_ref()).min(self.store().head().await?)
             };
             let slot = key.storage_key();
-            let (view_rev, previous) = self.published(&slot).await?;
-            let mut previous = previous.map(|view| (view.document, view.links));
+            let (view_rev, mut previous) = self.published(&slot).await?;
             let edges = match &mut previous {
-                Some((document, links)) => {
+                Some(Published {
+                    document, links, ..
+                }) => {
                     // Without its links a damaged view says nothing about them.
                     if self.link(document, *links).await? {
                         let edges = difference(&document.relationships, &p.document.relationships);
@@ -321,23 +320,23 @@ impl Reactor {
                 .guard(VIEW, &slot, view_rev)
                 .guard(SETTINGS, REBUILDS, marked)
                 .put(HEAD, &slot, json!(head))
-                .put(VIEW, &slot, Published::value(&head.document, head.links)?)
                 .put(SETTINGS, REBUILDS, json!(through));
             Self::index_access(None, &head, &mut batch);
-            let old = previous.as_ref().map(|(document, _)| document);
+            let view = Published::after(previous.as_ref(), head.document, head.links);
+            batch.put(VIEW, &slot, view.value()?);
             let mut index = Index::new(self);
             index
-                .publish(old, &head.document, head.links, Some(&links), &mut batch)
+                .publish(previous.as_ref(), &view, Some(&links), &mut batch)
                 .await?;
             index.finish(&mut batch).await?;
-            let regrouped = head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+            let regrouped = view.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
                 && key.branch == "main"
                 && self
                     .write_members(&key.document_id, &p.membership, false, &mut batch)
                     .await?;
             let change = Publication {
-                previous: previous.map(|(document, _)| document),
-                document: head.document,
+                previous: previous.map(|view| view.document),
+                document: view.document,
                 edges,
             };
             let told = change.told();
