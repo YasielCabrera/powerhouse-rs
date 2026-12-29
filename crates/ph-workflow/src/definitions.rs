@@ -50,6 +50,7 @@ impl Engine {
         let id = &run.id;
         let expiry = run.waiting.as_ref().and_then(|wait| wait.expires_at);
         for _ in 0..32 {
+            let _turn = self.pool_turn().await;
             let (revision, mut pool) = self.pool().await?;
             let mut batch = Commit::default();
             let before = pool.counts();

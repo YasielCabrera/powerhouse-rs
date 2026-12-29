@@ -2036,3 +2036,34 @@ async fn an_order_of_a_person_is_kept_if_the_run_changes_at_that_moment() -> Res
     assert_eq!(settled.steps[0].status, StepStatus::Failed);
     Ok(())
 }
+
+/// Each start and each end of a run changes the same row of the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_starts_at_once_succeed_on_a_busy_computer() -> Result<()> {
+    const STARTS: usize = 50;
+    let folder = tempfile::tempdir()?;
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open(folder.path().join("db")).await?);
+    let flow = support::flow("flow", Value::Null, vec![step("one", "work", json!({}))])?;
+    let builder = Builder::new(store).action("example", "1", "work", Probe::default())?;
+    let (engine, server) = support::serve(builder.workflow(flow)?).await?;
+    let done = Arc::new(AtomicBool::new(false));
+    for _ in 0..std::thread::available_parallelism()?.get() {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        });
+    }
+    let starts = (0..STARTS).map(|n| {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.fire("flow", &n.to_string(), json!({})).await })
+    });
+    let started = futures::future::join_all(starts.collect::<Vec<_>>()).await;
+    done.store(true, Ordering::Relaxed);
+    for run in started {
+        let run = run??;
+        assert_eq!(ended(&engine, &run.id).await?.status, Status::Succeeded);
+    }
+    server.stop().await
+}

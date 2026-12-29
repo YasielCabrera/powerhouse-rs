@@ -164,6 +164,7 @@ impl Engine {
         let ids: Vec<_> = runs.iter().collect();
         for ids in ids.chunks(64) {
             let mut batch = Commit::default();
+            let _turn = self.pool_turn().await;
             let (revision, mut pool) = self.pool().await?;
             for id in ids {
                 let row = self.store.get(RUNS, id).await?;
