@@ -86,6 +86,7 @@ impl Engine {
     pub(crate) async fn tidy(&self) -> Result<()> {
         self.follow().await?;
         self.sweep_values().await?;
+        self.tidy_refused().await?;
         for _ in 0..8 {
             // Every admission changes the pool, so no run can start to need a
             // definition between this read and the commit.

@@ -4,7 +4,7 @@ use crate::{
     Workflow, automatic,
     definitions::DEFINITIONS,
     digest,
-    history::{Kept, Listed},
+    history::{Kept, Listed, lost_payload},
     index::{Feed, List, Place},
     json,
     links::{CALLBACKS, LINKS, StoredLink, failure_callback},
@@ -329,6 +329,10 @@ impl Engine {
             prev.error_name.as_deref() != Some(TOO_LARGE),
             "Trigger payload of run \"{prior}\" was too large to keep and cannot be replayed; fire the workflow again instead of rerunning it"
         );
+        ensure!(
+            !lost_payload(&prev),
+            "The workflow refused run \"{prior}\", and the history no longer has its payload; fire the workflow again instead of rerunning it"
+        );
         let mut steps = prev.steps.iter();
         let unknown = steps.find(|step| step.status == crate::StepStatus::Indeterminate);
         if let Some(step) = unknown.filter(|_| !repeat) {
@@ -413,7 +417,8 @@ impl Engine {
                         let mut stored = self.read(claimed).await?.entry.run;
                         // The limit for an item can have changed since.
                         let lost = given.too_large.is_some()
-                            || stored.error_name.as_deref() == Some(TOO_LARGE);
+                            || stored.error_name.as_deref() == Some(TOO_LARGE)
+                            || lost_payload(&stored);
                         ensure!(
                             (lost || given.started(&stored)) && stored.previous == previous,
                             "delivery reused with different input"
@@ -530,6 +535,9 @@ impl Engine {
                 if stored.value.is_none() {
                     b.put(DEFINITIONS, &version, serde_json::to_value(flow)?);
                 }
+            }
+            if refused.is_some() && given.too_large.is_none() {
+                self.count_refused(&run, &mut b).await?;
             }
             Self::note_documents(&mut b, &run_id, inherited.as_ref())?;
             if let Some((id, revision)) = source {

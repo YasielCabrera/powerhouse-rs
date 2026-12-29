@@ -2522,6 +2522,7 @@ The samples of tests with data of the document go too. A step that is at work fi
 | --- | --- | --- |
 | `PH_WORKFLOWS_RUNS_IN_FLIGHT` | `maxParallel` | 16 runs at the same time, over all workflows of the store |
 | `PH_WORKFLOWS_MAX_QUEUED_FIRINGS` | `maxQueuedPerWorkflow` | 100 |
+| None | `refusedBytes` | 64 MiB of payloads of [refused runs](#deliveries-that-start-a-workflow), for each workflow |
 | `PH_WORKFLOWS_PIECE_MAX_FILE_BYTES` | `fileBytes` | 8 MiB |
 | `PH_WORKFLOWS_POLL_INTERVAL_MS` | `pollIntervalMs` | 1 minute |
 | `PH_WORKFLOWS_WEBHOOK_RECONCILE_MS` | `webhookReconcileMs` | 15 minutes |
@@ -2584,6 +2585,8 @@ The workflow gets all headers with names in lower case, for example `{{trigger.p
 A JSON body that cannot be parsed arrives as text. The headers and the query count against `inputBytes` too. A delivery that is larger with them gets 413.
 
 An asynchronous webhook answers with its `responseStatus`, which is 202 by default, also when the policy `SINGLETON` or `maxQueuedPerWorkflow` refuses the run or the workflow is parked. The run is then `CANCELLED` with the reason. A synchronous webhook answers 409 with this run, or 429 for a full queue. A delivery to a parked workflow does not use up its ID, so the sender can repeat it after `unparkWorkflow`. If `maxQueued` runs of all workflows, 1,024 by default, are in the line and did not start yet, the answer is 503 and the sender can repeat the delivery. Runs that wait for an approval, a webhook, a delay or their next attempt do not count.
+
+The history has a line for each refused run until `retentionDays`, but it keeps only the latest payloads, up to `refusedBytes` for each workflow, 64 MiB by default. A payload below 1 KiB counts as 1 KiB. The oldest ones go first. A run without its payload has the size in place of the content, and no rerun.
 
 **The webhook of a piece** works in another way. The server stores a delivery, answers 200 and then runs the trigger of the piece, which makes zero, one or more items from it. Each item starts a run.
 
