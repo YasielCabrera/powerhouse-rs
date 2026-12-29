@@ -59,7 +59,7 @@ impl SyncManager {
             true
         };
         self.each_of_drive(drive, look).await?;
-        self.recall_exchanges(&mut found);
+        self.recall_polls(&mut found);
         Ok(found)
     }
     /// Look at the channels of this drive until one gives false.

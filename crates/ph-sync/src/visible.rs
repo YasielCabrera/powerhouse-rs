@@ -61,6 +61,9 @@ pub(crate) struct Memo {
     /// The erasures that the channel handled.
     pub markers: Option<Handled>,
     pub letters: Option<Shown>,
+    /// Those of its documents that the last walk found deleted. A closed group
+    /// can be deleted too.
+    pub deleted: Arc<BTreeSet<String>>,
 }
 /// The state of a channel after it handled a list of erasures. The same list
 /// changes nothing in the same state.
@@ -119,9 +122,21 @@ pub(crate) struct Known {
     memo: Memo,
     queue: Option<Derived>,
     last_exchange_at: Option<i64>,
+    /// What the client confirmed. The store can hear of it later.
+    acknowledged: u64,
     used: Instant,
 }
 impl Known {
+    /// Give a channel of this revision what the store does not have yet.
+    fn recall(&self, ch: &mut Channel) {
+        ch.last_exchange_at = ch.last_exchange_at.max(self.last_exchange_at);
+        // A store that lost its last commits can count to this revision again.
+        if self.acknowledged <= ch.progress.emitted {
+            let stored = ch.outbox.len();
+            ch.take_ack(self.acknowledged);
+            ch.unstored_acks = stored - ch.outbox.len();
+        }
+    }
     fn queued(&self) -> usize {
         self.queue.as_ref().map_or(0, Derived::len)
     }
@@ -238,13 +253,13 @@ impl SyncManager {
             if let Some(known) = known.channels.get(&key).filter(|known| known.set == set) {
                 ch.visible = known.visible.clone();
                 if known.revision == ch.revision {
+                    known.recall(ch);
                     ch.memo = known.memo.clone();
                     match &known.queue {
                         Some(queue) => ch.resume(queue),
                         // The erasures in it are gone too.
                         None => ch.memo.markers = None,
                     }
-                    ch.last_exchange_at = ch.last_exchange_at.max(known.last_exchange_at);
                 }
                 return Ok(true);
             }
@@ -304,18 +319,18 @@ impl SyncManager {
         }
         Ok(())
     }
-    /// Add the times that this process did not store yet.
-    pub(crate) fn recall_exchanges(&self, channels: &mut [Channel]) {
+    /// Add the times and the confirmations that this process did not store yet.
+    pub(crate) fn recall_polls(&self, channels: &mut [Channel]) {
         let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         for ch in channels {
             if let Some(known) = known.channels.get(&ch.storage_key())
                 && known.revision == ch.revision
             {
-                ch.last_exchange_at = ch.last_exchange_at.max(known.last_exchange_at);
+                known.recall(ch);
             }
         }
     }
-    /// The store has this state of the channel now.
+    /// The store has this state of the channel, or can get the rest later.
     pub(crate) fn remember(&self, ch: &Channel) {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(set) = &ch.set {
@@ -328,6 +343,7 @@ impl SyncManager {
                 memo: ch.memo.clone(),
                 queue: ch.derived(),
                 last_exchange_at: ch.last_exchange_at,
+                acknowledged: ch.progress.acknowledged,
                 used: now,
             };
             known.insert(ch.storage_key(), entry);
@@ -359,6 +375,7 @@ mod tests {
                 memo: Memo::default(),
                 queue: None,
                 last_exchange_at: None,
+                acknowledged: 0,
                 used: at,
             };
             memory.insert(format!("serve:{id}"), known);
@@ -374,6 +391,26 @@ mod tests {
             .collect();
         assert!(sizes.iter().all(|size| *size <= 22), "{sizes:?}");
         assert!(memory.channels.contains_key("serve:0"));
+    }
+
+    /// A store that lost its last commits can give the same revision to another
+    /// state. The channel stays usable, and so do the lists with it.
+    #[tokio::test]
+    async fn a_confirmation_of_a_lost_commit_is_forgotten() -> Result<()> {
+        let hub = SyncManager::new(Reactor::memory(ph_examples::registry()?)?);
+        let host = Client::new(hub.reactor.clone());
+        let drive = host.create_named(ph_examples::DRIVE, "Hub").await?.key();
+        let remote = Remote::drive("client", &drive.document_id);
+        let peer = hub.peer(Subject::default());
+        crate::Transport::touch(&peer, remote.touch(&hub)).await?;
+        let mut ch = hub.load(Role::Serve, "client").await?;
+        ch.progress.emitted += 5;
+        ch.progress.acknowledged += 5;
+        hub.remember(&ch);
+        let ch = hub.load(Role::Serve, "client").await?;
+        assert_eq!(ch.progress.acknowledged, 0);
+        assert_eq!(hub.states().await?.len(), 1);
+        Ok(())
     }
 
     /// Each channel has a part of the common room for the queues, and loses its

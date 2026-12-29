@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use ph_reactor::{MemoryStore, Store};
 use ph_sdk::{Action, Client, DocumentKey, Propagation, Reactor, Subject};
 use ph_store::Commit;
-use ph_sync::{LocalPeer, Page, Poll, Remote, Role, Silence, SyncManager, Touch, Transport};
+use ph_sync::{Envelope, LocalPeer, Page, Poll, Remote, Role, Silence, SyncManager, Touch, Transport};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -898,6 +898,218 @@ async fn an_earlier_version_can_run_between_two_starts() -> Result<()> {
         let records = store.scan(DRIVES, &drive.document_id, None, 10).await?;
         assert_eq!(records.len(), listed);
         next.recover_channels().await?;
+    }
+    Ok(())
+}
+
+/// A server with this store that counts its commits.
+async fn counted() -> Result<(Arc<Watched>, Client, SyncManager, DocumentKey, DocumentKey)> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let (host, server) = node(store.clone())?;
+    let server = server.with_purge_authorities([host.reactor().identity().did().into()])?;
+    let drive = host.create_named(ph_examples::DRIVE, "Drive").await?.key();
+    let file = add(&host, &drive, "File").await?;
+    Ok((store, host, server, drive, file))
+}
+
+#[tokio::test]
+async fn the_confirmation_of_an_edit_waits_for_the_next_commit() -> Result<()> {
+    let (watched, host, server, drive, file) = counted().await?;
+    let store: Arc<dyn Store> = watched.clone();
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    while laptop.poll(&server).await? {}
+    let revision = async || anyhow::Ok(store.get(CHANNEL, KEY).await?.revision);
+    let mut before = revision().await?;
+    for n in 0..3 {
+        edit(&host, &file, 1).await?;
+        assert!(laptop.poll(&server).await?);
+        assert_eq!(server.totals().await?.pending, 1);
+        assert!(!laptop.poll(&server).await?);
+        assert!(!laptop.poll(&server).await?);
+        assert_eq!(revision().await?, before + 1, "edit {n}");
+        before += 1;
+        // This process knows it, also after it read all channels again.
+        assert_eq!(server.totals().await?.pending, 0);
+        server.recount();
+        assert_eq!(server.totals().await?.pending, 0);
+        let state = server.load(Role::Serve, ID).await?.info();
+        assert_eq!(state.progress.acknowledged, laptop.ack);
+        assert_eq!(server.states().await?[0].info().pending, 0);
+    }
+    // Another one learns it from the client, and nothing comes twice.
+    let other = restart(&store, &server)?;
+    assert_eq!(other.totals().await?.pending, 1);
+    assert!(!laptop.poll(&other).await?);
+    assert_eq!(other.totals().await?.pending, 0);
+    assert_eq!(revision().await?, before);
+
+    // After a minute the store has it.
+    let record = store.get(CHANNEL, KEY).await?;
+    let mut old = record.value.context("no channel")?;
+    let last = old["lastExchangeAt"].as_i64().context("no time")?;
+    old["lastExchangeAt"] = json!(last - 60_000);
+    let mut batch = Commit::default();
+    batch.put(CHANNEL, KEY, old);
+    store.commit(batch).await?;
+    assert!(!laptop.poll(&other).await?);
+    let third = restart(&store, &server)?;
+    assert_eq!(third.totals().await?.pending, 0);
+    assert!(laptop.got.values().all(|times| *times == 1));
+    Ok(())
+}
+
+/// The next request can come to another server with the same store.
+#[tokio::test]
+async fn servers_that_take_turns_send_each_edit_once() -> Result<()> {
+    let (watched, host, server, drive, file) = counted().await?;
+    let store: Arc<dyn Store> = watched.clone();
+    watched.shares.store(true, SeqCst);
+    let servers = [restart(&store, &server)?, restart(&store, &server)?];
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    while laptop.poll(&server).await? {}
+    // The edit comes between any two of the requests.
+    for n in 0..24 {
+        if n % 3 == 0 || n % 4 == 0 {
+            edit(&host, &file, 1).await?;
+        }
+        if n % 5 == 0 {
+            // The answer does not arrive.
+            let peer = servers[(n + 1) % 2].peer(Subject::default());
+            laptop.page(&peer, &server).await?;
+        }
+        laptop.poll(&servers[n % 2]).await?;
+    }
+    while laptop.poll(&servers[0]).await? {}
+    let events = store.document(&file.document_id, "main", 0, 1000).await?;
+    for event in events {
+        assert_eq!(laptop.got.get(&event.operation_id), Some(&1), "{event:?}");
+    }
+    assert!(laptop.got.values().all(|times| *times == 1));
+    Ok(())
+}
+
+/// Another server ends the wait for a peer when the store has its answer.
+#[tokio::test]
+async fn the_confirmation_of_a_deletion_is_stored_at_once() -> Result<()> {
+    let (watched, host, server, drive, file) = counted().await?;
+    let store: Arc<dyn Store> = watched.clone();
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    while laptop.poll(&server).await? {}
+    let id = &file.document_id;
+    host.delete(&file, Propagation::Orphan).await?;
+    assert!(laptop.poll(&server).await?);
+    let waits = async || restart(&store, &server)?.delete_pending(id).await;
+    assert_eq!(waits().await?.len(), 1);
+    laptop.poll(&server).await?;
+    assert!(waits().await?.is_empty());
+
+    host.reactor().purge(id).await?;
+    assert!(laptop.poll(&server).await?);
+    let waits = async || restart(&store, &server)?.marker_pending(id).await;
+    assert_eq!(waits().await?.len(), 1);
+    laptop.poll(&server).await?;
+    assert!(waits().await?.is_empty());
+    Ok(())
+}
+
+/// So is that of an edit that comes after the deletion, from a client that did
+/// not know about it.
+#[tokio::test]
+async fn the_confirmation_of_a_late_edit_is_stored_at_once_too() -> Result<()> {
+    let (watched, host, server, drive, file) = counted().await?;
+    let store: Arc<dyn Store> = watched.clone();
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    let (tablet, sync) = node(Arc::new(MemoryStore::default()))?;
+    let remote = Remote::drive("tablet", &drive.document_id);
+    let peer = server.peer(Subject::default());
+    sync.sync(&remote, &peer, TIME).await?;
+    edit(&tablet, &file, 1).await?;
+    // The drive still has a link to it.
+    let id = json!({"documentId":file.document_id});
+    let delete = Action::scoped("document", "DELETE_DOCUMENT", id);
+    host.execute(&file, vec![delete]).await?.written().await?;
+    while laptop.poll(&server).await? {}
+    let known = laptop.got.len();
+    sync.sync(&remote, &peer, TIME).await?;
+    assert!(laptop.poll(&server).await?);
+    assert_eq!(laptop.got.len(), known + 1);
+    let waiting = async || {
+        let channel = restart(&store, &server)?.load(Role::Serve, ID).await?;
+        anyhow::Ok(channel.info().pending)
+    };
+    assert_eq!(waiting().await?, 1);
+    laptop.poll(&server).await?;
+    assert_eq!(waiting().await?, 0);
+    Ok(())
+}
+
+/// And so is that of an edit from before the deletion. The client made the
+/// deletion itself here, so it gets no other operation of the document.
+#[tokio::test]
+async fn the_confirmation_of_an_edit_before_the_deletion_is_stored_at_once() -> Result<()> {
+    for restarted in [false, true] {
+        let (watched, host, server, drive, file) = counted().await?;
+        let store: Arc<dyn Store> = watched.clone();
+        let mut laptop = Laptop::open(&server, &drive).await?;
+        while laptop.poll(&server).await? {}
+        let copy = MemoryStore::default();
+        copy.restore(store.export().await?).await?;
+        let (own, _) = node(Arc::new(copy))?;
+        let before = laptop.ack;
+        edit(&host, &file, 1).await?;
+        assert!(laptop.poll(&server).await?);
+
+        let id = json!({"documentId":file.document_id});
+        let delete = Action::scoped("document", "DELETE_DOCUMENT", id);
+        own.execute(&file, vec![delete]).await?.written().await?;
+        let mut rows = own.read().operations(&file, &Default::default()).await?;
+        rows.retain(|row| row.operation.action.kind == "DELETE_DOCUMENT");
+        assert_eq!(rows.len(), 1);
+        rows[0].context.ordinal = 1;
+        let push = Envelope::operations(ID, "a".into(), vec![], rows);
+        let peer = server.peer(Subject::default());
+        assert!(peer.push(&[push], None).await?);
+
+        // This poll finds the deletion. The client got the edit, but it did not
+        // store it yet.
+        let poll: Poll = serde_json::from_value(json!({
+            "channelId": ID, "outboxAck": before, "outboxLatest": laptop.ack,
+            "manifestRevision": server.manifest().revision,
+        }))?;
+        peer.poll(poll).await?;
+        let waits = async || {
+            let other = restart(&store, &server)?;
+            other.delete_pending(&file.document_id).await
+        };
+        assert_eq!(waits().await?.len(), 1);
+        let next = match restarted {
+            true => restart(&store, &server)?,
+            false => server.clone(),
+        };
+        laptop.poll(&next).await?;
+        assert!(waits().await?.is_empty(), "restarted: {restarted}");
+    }
+    Ok(())
+}
+
+/// A client can confirm one page in many steps.
+#[tokio::test]
+async fn the_store_never_lacks_many_confirmations() -> Result<()> {
+    let (watched, host, server, drive, file) = counted().await?;
+    let store: Arc<dyn Store> = watched.clone();
+    let mut laptop = Laptop::open(&server, &drive).await?;
+    while laptop.poll(&server).await? {}
+    edit(&host, &file, 12).await?;
+    let first = laptop.ack;
+    assert!(laptop.poll(&server).await?);
+    assert_eq!(laptop.ack, first + 12);
+    for (step, stored) in [(4, 12), (8, 12), (12, 0)] {
+        laptop.ack = first + step;
+        let peer = server.peer(Subject::default());
+        laptop.page(&peer, &server).await?;
+        let waiting = server.totals().await?.pending;
+        assert_eq!(waiting as u64, 12 - step);
+        assert_eq!(restart(&store, &server)?.totals().await?.pending, stored);
     }
     Ok(())
 }

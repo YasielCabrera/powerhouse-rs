@@ -126,7 +126,8 @@ impl Tally {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// The store has this state of the channel now.
+    /// The store has this state of the channel now, or what it lacks is in the
+    /// memory of this process.
     pub fn saved(&self, key: &str, channel: &Channel) {
         self.state().change(key, Some(Numbers::of(channel)));
     }
@@ -197,7 +198,7 @@ impl SyncManager {
             }
         }
         let mut channels: Vec<_> = keys.iter().filter_map(|key| found.remove(key)).collect();
-        self.recall_exchanges(&mut channels);
+        self.recall_polls(&mut channels);
         Ok(channels)
     }
     async fn count(&self) -> Result<()> {
@@ -212,7 +213,8 @@ impl SyncManager {
             state.begin();
         }
         let (mut found, mut after) = (BTreeMap::new(), None);
-        while let Some(page) = self.states_page(&mut after, PAGE).await? {
+        while let Some(mut page) = self.states_page(&mut after, PAGE).await? {
+            self.recall_polls(&mut page);
             found.extend(page.iter().map(|ch| (ch.storage_key(), Numbers::of(ch))));
         }
         self.tally.state().replace(found, Instant::now());

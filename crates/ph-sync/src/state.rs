@@ -21,6 +21,8 @@ use std::{
 
 /// How old the stored time of the last exchange can get in milliseconds.
 const QUIET_MS: i64 = 60_000;
+/// How many confirmed operations the store can still have in a channel.
+const FEW: usize = 8;
 
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -109,6 +111,9 @@ pub struct Channel {
     /// The time of the last exchange in the store.
     #[serde(skip)]
     pub(crate) saved_exchange_at: Option<i64>,
+    /// How many operations the peer confirmed that the store still has.
+    #[serde(skip)]
+    pub(crate) unstored_acks: usize,
     /// The last exchange that this side asked for and that moved an operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) changed_at: Option<i64>,
@@ -339,6 +344,7 @@ impl Channel {
             announced: None,
             last_exchange_at: None,
             saved_exchange_at: None,
+            unstored_acks: 0,
             changed_at: None,
             scanned_events: false,
             staged: 0,
@@ -460,6 +466,25 @@ impl Channel {
         self.progress.emitted = received;
         self.progress.allocated = received;
     }
+    /// Whether the store can hear later of this confirmation. The client
+    /// repeats it with each poll. Another server does not wait for it, unless
+    /// it is about an erased document or a deleted one, see
+    /// [`Self::names_deleted`]. Many of them make the record of the channel
+    /// small again, so that is worth a commit.
+    pub(crate) fn can_ack_later(&self, ordinal: u64) -> bool {
+        let sent = self.outbox.iter().filter(|p| p.sent);
+        let confirmed = || sent.clone().filter(|p| p.ordinal <= ordinal);
+        ordinal <= self.progress.emitted
+            && self.unstored_acks + confirmed().count() <= FEW
+            && confirmed().all(|p| !p.marker)
+    }
+    /// Whether an operation up to this position is of a document that the last
+    /// walk of `now` found deleted. An erasure waits until the store knows that
+    /// the peer has all of them, also those from before the deletion.
+    pub(crate) fn names_deleted(&self, ordinal: u64, now: &Self) -> bool {
+        let mut confirmed = self.outbox.iter().filter(|p| p.ordinal <= ordinal);
+        confirmed.any(|p| now.memo.deleted.contains(&p.id))
+    }
     pub(crate) fn ack(&mut self, ordinal: u64) -> Result<()> {
         ensure!(
             ordinal <= self.progress.emitted,
@@ -470,8 +495,12 @@ impl Channel {
             self.progress.allocated,
             self.progress.scanned
         );
+        self.take_ack(ordinal);
+        Ok(())
+    }
+    pub(crate) fn take_ack(&mut self, ordinal: u64) {
         if ordinal <= self.progress.acknowledged {
-            return Ok(());
+            return;
         }
         // A marker of an earlier version can still be after `erasures`.
         let old = |p: &&Pointer| p.marker && p.source == 0 && p.sent && p.ordinal <= ordinal;
@@ -482,7 +511,6 @@ impl Channel {
         self.outbox
             .retain(|item| !item.sent || item.ordinal > ordinal);
         self.progress.acknowledged = ordinal;
-        Ok(())
     }
 }
 impl SyncManager {
@@ -555,6 +583,7 @@ impl SyncManager {
             .context("missing channel revision")?;
         state.set_changed = false;
         state.saved_exchange_at = state.last_exchange_at;
+        state.unstored_acks = 0;
         state.scanned_events = false;
         self.remember(state);
         self.timers.note(state);
@@ -564,7 +593,8 @@ impl SyncManager {
     /// Save what a request of a peer changed since `before`. An idle peer asks
     /// every second and moves only the times and the scanned position, so those
     /// alone are stored once in a while. After a restart the channel scans the
-    /// same empty range again.
+    /// same empty range again. `before` can have what the client confirmed, and
+    /// then this waits too.
     pub(crate) async fn save_request(
         &self,
         ch: &mut Channel,
@@ -580,6 +610,7 @@ impl SyncManager {
             && before.is_some_and(|before| *before == ch.lasting())
         {
             self.remember(ch);
+            self.tally.saved(&ch.storage_key(), ch);
             return Ok(());
         }
         self.save(ch, Commit::default()).await
@@ -613,7 +644,7 @@ impl SyncManager {
             page.retain(&mut keep);
             result.append(&mut page);
         }
-        self.recall_exchanges(&mut result);
+        self.recall_polls(&mut result);
         Ok(result)
     }
     /// The next channels in the order of their keys, or `None` after the last.
