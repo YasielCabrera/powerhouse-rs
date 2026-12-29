@@ -116,8 +116,34 @@ struct Tries {
     /// When the next one is.
     next: Option<Instant>,
 }
+/// A try for this drive failed and took this long. If the other object hangs
+/// and has to forget several drives, they share its tries, because the other
+/// moves wait during each of them. With several such objects, each waits until
+/// all of them had one try, and then as long again.
+fn hold_back(orders: &mut BTreeMap<String, Order>, drive: &str, took: Duration, now: Instant) {
+    let Some(order) = orders.get_mut(drive) else {
+        return;
+    };
+    order.tries.count += 1;
+    let pause = Duration::from_millis(100 << order.tries.count.min(9));
+    order.tries.next = Some(now + pause);
+    if order.stage != Stage::Undoing {
+        return;
+    }
+    let object = order.to;
+    let undone = |order: &&mut Order| order.stage == Stage::Undoing;
+    let failing = orders.values_mut().filter(undone);
+    let failing = failing.filter(|order| order.tries.count > 0);
+    let objects: BTreeSet<_> = failing.map(|order| order.to).collect();
+    let next = now + took * objects.len() as u32;
+    for order in orders.values_mut().filter(undone) {
+        if order.to == object {
+            order.tries.next = order.tries.next.max(Some(next));
+        }
+    }
+}
 /// The order that has its turn now, or whose next try comes first.
-fn next_of(orders: &BTreeMap<String, Order>) -> Option<&Order> {
+fn next_of(orders: &BTreeMap<String, Order>, now: Instant) -> Option<&Order> {
     let undone = |order: &&Order| order.stage == Stage::Undoing;
     // One after the other, so that few drives wait at a time. A later one can
     // have a document that left an earlier one.
@@ -135,11 +161,10 @@ fn next_of(orders: &BTreeMap<String, Order>) -> Option<&Order> {
     }
     // A drive that stays is in use again, so the others pass it while it waits.
     // They can need the documents that the other object still has to forget.
-    let now = Instant::now();
     let all = first.into_iter().chain(orders.values().filter(undone));
     all.min_by_key(|order| {
         let pause = order.tries.next.filter(|next| *next > now);
-        (pause, !undone(order))
+        (pause, !undone(order), order.tries.count)
     })
 }
 /// What the new object knows about a drive on its way.
@@ -704,8 +729,14 @@ impl Moves {
         };
         match stage {
             Stage::Failed => {
-                self.remove(LEAVING, drive).await?;
-                self.orders().remove(drive);
+                // The drive can begin to move again at the same moment. Then
+                // this command came first.
+                let _one = self.0.starts.lock().await;
+                let order = self.order(drive);
+                if order.is_some_and(|order| order.stage == Stage::Failed) {
+                    self.remove(LEAVING, drive).await?;
+                    self.orders().remove(drive);
+                }
             }
             Stage::Undoing => {}
             Stage::Preparing | Stage::Copying => self.0.news.notify_one(),
@@ -1108,6 +1139,14 @@ impl Moves {
         let fenced = order.stage == Stage::Copying;
         order.stage = Stage::Undoing;
         order.named = Default::default();
+        let waits = |other: &&Order| other.stage == Stage::Undoing && other.to == order.to;
+        // The object that has to forget it can be one that hangs.
+        let next = {
+            let orders = self.orders();
+            let others = orders.values().filter(waits);
+            others.map(|other| other.tries.next).max()
+        };
+        order.tries.next = next.flatten();
         self.save(order).await?;
         if fenced {
             self.open_again(&order.drive, &ids(&order.documents));
@@ -1116,7 +1155,7 @@ impl Moves {
         Ok(())
     }
     fn next_order(&self) -> Option<Order> {
-        next_of(&self.orders()).cloned()
+        next_of(&self.orders(), Instant::now()).cloned()
     }
     async fn work(&self, mut order: Order) -> Result<()> {
         let drive = order.drive.clone();
@@ -1136,8 +1175,7 @@ impl Moves {
         let Some(mut order) = self.order(&drive) else {
             return Ok(());
         };
-        order.tries.count += 1;
-        let tries = order.tries.count;
+        let tries = order.tries.count + 1;
         // The clients wait only for a copy that goes on.
         let late = order.tries.since.get_or_insert(began).elapsed() >= FENCE;
         let late = late && order.stage == Stage::Copying;
@@ -1149,9 +1187,9 @@ impl Moves {
             order.tries = Tries::default();
             return self.undo(&mut order).await;
         }
-        let pause = Duration::from_millis(100 << tries.min(9));
-        order.tries.next = Some(Instant::now() + pause);
-        self.orders().insert(drive, order);
+        let mut orders = self.orders();
+        orders.insert(drive.clone(), order);
+        hold_back(&mut orders, &drive, began.elapsed(), Instant::now());
         Ok(())
     }
 }
@@ -1246,21 +1284,58 @@ impl Subgraph for Moves {
 mod tests {
     use super::*;
 
+    fn order(drive: &str, to: usize, turn: usize, stage: &str) -> (String, Order) {
+        let order = serde_json::from_value(json!({
+            "drive": drive, "to": to, "turn": turn, "stage": stage,
+            "documents": [], "done": 0, "places": [], "error": null,
+        }));
+        (drive.to_owned(), order.unwrap())
+    }
+
+    /// Drives that stay wait for objects that hang for the whole time of a try.
+    #[test]
+    fn objects_that_hang_leave_time_for_another_move() {
+        for (objects, drives) in [(1, 1), (1, 5), (2, 2), (2, 6), (4, 9)] {
+            let stay = (0..drives).map(|n| order(&format!("a{n}"), n % objects, n, "UNDOING"));
+            let moves = order("moves", 9, drives, "PREPARING");
+            let mut orders: BTreeMap<_, _> = stay.chain([moves]).collect();
+            let start = Instant::now();
+            let (mut now, end) = (start, start + Duration::from_secs(3600));
+            let mut tried = BTreeMap::<String, u32>::new();
+            let mut moving = Duration::ZERO;
+            while now < end {
+                let next = next_of(&orders, now).unwrap().drive.clone();
+                *tried.entry(next.clone()).or_default() += 1;
+                if next == "moves" {
+                    // A step of a move that has no problem.
+                    let step = Duration::from_millis(100);
+                    (now, moving) = (now + step, moving + step);
+                } else {
+                    now += PATIENCE;
+                    hold_back(&mut orders, &next, PATIENCE, now);
+                }
+            }
+            let share = moving.as_secs_f64() / (now - start).as_secs_f64();
+            let fair = 1. / (objects + 1) as f64;
+            assert!(share > fair * 0.8, "{objects} {drives}: {share}");
+            // Each of them still gets its turn.
+            assert_eq!(tried.len(), drives + 1);
+            let tries = tried.iter().filter(|(id, _)| *id != "moves");
+            assert!(tries.map(|(_, n)| *n).min() > Some(2), "{tried:?}");
+        }
+    }
+
     #[test]
     fn nothing_passes_a_drive_that_is_copied() {
         let now = Instant::now();
         let next = |orders: &[(&str, &str, u64)]| {
             let turns = orders.iter().enumerate();
             let orders = turns.map(|(turn, (drive, stage, wait))| {
-                let mut order: Order = serde_json::from_value(json!({
-                    "drive": drive, "to": 0, "turn": turn, "stage": stage,
-                    "documents": [], "done": 0, "places": [], "error": null,
-                }))
-                .unwrap();
+                let (drive, mut order) = order(drive, 0, turn, stage);
                 order.tries.next = Some(now + Duration::from_secs(*wait));
-                (drive.to_string(), order)
+                (drive, order)
             });
-            next_of(&orders.collect()).map(|order| order.drive.clone())
+            next_of(&orders.collect(), now).map(|order| order.drive.clone())
         };
         let is = |drive: &str| Some(drive.to_owned());
         assert_eq!(next(&[("a", "FAILED", 0)]), None);

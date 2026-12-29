@@ -3,7 +3,7 @@
 //! the answers, and ends the objects.
 use crate::{
     every::{Log, every},
-    watched::Watched,
+    watched::{Pause, Watched},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -849,6 +849,47 @@ async fn a_drive_takes_writes_after_an_outage_and_a_cancelled_move() -> Result<(
     assert_eq!(server.finish(&drive).await?["state"], "FAILED");
     let name = json!({ "id": sprint, "name": "Later" });
     server.ask(MEMBER, RENAME, name).await?;
+    Ok(())
+}
+
+/// The store is slow at the moment in which the failed move is forgotten.
+#[tokio::test]
+async fn a_new_move_survives_the_end_of_a_failed_one() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let server = Server::over([Arc::new(MemoryStore::default()), store.clone()]).await?;
+    let drive = server.drive(1).await?;
+    let order = json!({ "id": drive, "to": 1 });
+    let cancel = || server.ask(ADMIN, CANCEL, json!({ "id": drive }));
+    server.ask(ADMIN, MOVE, order.clone()).await?;
+    cancel().await?;
+    assert_eq!(server.finish(&drive).await?["state"], "FAILED");
+
+    let gate = Pause {
+        namespace: "runtime.leaving",
+        read: Default::default(),
+        resume: Default::default(),
+    };
+    *store.gate.lock().unwrap() = Some(gate.clone());
+    // This clock goes on as soon as everything waits.
+    tokio::time::pause();
+    let begins = async {
+        gate.read.notified().await;
+        let mut begins = std::pin::pin!(server.ask(ADMIN, MOVE, order));
+        let early = tokio::time::timeout(Duration::from_secs(1), &mut begins).await;
+        gate.resume.notify_one();
+        match early {
+            Ok(begun) => begun,
+            Err(_) => begins.await,
+        }
+    };
+    let (cancelled, begun) = tokio::join!(cancel(), begins);
+    tokio::time::resume();
+    cancelled?;
+    begun?;
+    let rows = store.scan("runtime.leaving", "", None, 10).await?;
+    let state = server.state(&drive).await?;
+    assert_eq!((&state["state"], rows.len()), (&json!("PREPARING"), 1));
+    assert_eq!(server.finish(&drive).await?["object"], 1);
     Ok(())
 }
 
