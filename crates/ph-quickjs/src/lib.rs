@@ -9,6 +9,7 @@
 #[cfg(target_arch = "wasm32")]
 pub mod blocks;
 mod heap;
+mod search;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use heap::Heap;
@@ -26,6 +27,8 @@ const STEP: u64 = 10_000;
 /// The work of one small allocation. With it, a loop that builds texts or objects
 /// ends about as soon as one that only calls functions.
 const ALLOCATION: u64 = 20;
+/// After so much work of allocations, a call with a time asks for it.
+const LOOK: u64 = 65_536;
 
 /// How long one call may run.
 #[derive(Clone, Copy, Debug)]
@@ -70,6 +73,9 @@ struct Watch {
     /// The end of the call, in milliseconds or work.
     end: Arc<AtomicU64>,
     work: Arc<AtomicU64>,
+    /// Whether a function had to stop. JavaScript can catch this and go on, so
+    /// the answer means nothing.
+    stopped: Arc<AtomicBool>,
 }
 impl Watch {
     fn new(budget: Budget) -> Self {
@@ -79,6 +85,7 @@ impl Watch {
             started: Instant::now(),
             end: Arc::default(),
             work: Arc::default(),
+            stopped: Arc::default(),
         }
     }
     fn now(&self) -> u64 {
@@ -95,6 +102,7 @@ impl Watch {
             Budget::Work(work) => work,
         });
         self.end.store(end, Ordering::Relaxed);
+        self.stopped.store(false, Ordering::Relaxed);
         #[cfg(target_arch = "wasm32")]
         blocks::allow(match self.budget {
             Budget::Work(work) => work.saturating_mul(blocks::IN_A_STEP),
@@ -108,13 +116,25 @@ impl Watch {
     fn is_over(&self) -> bool {
         self.now() >= self.end.load(Ordering::Relaxed)
     }
+    /// Whether a function has to stop, although the engine did not ask yet.
+    fn stops(&self) -> bool {
+        let stops = !self.counts() && self.is_over();
+        if stops {
+            self.stopped.store(true, Ordering::Relaxed);
+        }
+        stops
+    }
     /// Whether the code may allocate this block. A loop over long texts uses up
-    /// its work long before the engine asks again.
+    /// its budget long before the engine asks again.
     fn allocates(&self, size: usize) -> bool {
         // Somebody has to fill the bytes too.
         let work = ALLOCATION + size as u64 / 8;
-        self.work.fetch_add(work, Ordering::Relaxed);
-        !self.counts() || !self.is_over()
+        let before = self.work.fetch_add(work, Ordering::Relaxed);
+        if self.counts() {
+            return !self.is_over();
+        }
+        // The clock costs as much as a small allocation.
+        before / LOOK == (before + work) / LOOK || !self.stops()
     }
     fn counts(&self) -> bool {
         matches!(self.budget, Budget::Work(_))
@@ -150,6 +170,7 @@ impl Session {
         let interrupt = watch.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || interrupt.step())));
         let context = Context::full(&runtime).map_err(broken)?;
+        let watched = watch.clone();
         let session = Self {
             context,
             watch,
@@ -158,6 +179,10 @@ impl Session {
         let descriptions = session.run(|ctx| {
             primitives(&ctx, random).catch(&ctx).map_err(broken)?;
             evaluate::<()>(&ctx, include_str!("prelude.js"))?;
+            search::define(&ctx, &watched, limits.heap_bytes)
+                .catch(&ctx)
+                .map_err(broken)?;
+            evaluate::<()>(&ctx, include_str!("methods.js"))?;
             evaluate::<()>(&ctx, bundle)?;
             evaluate(&ctx, "PowerhouseCodeFirst.descriptions")
         })?;
@@ -184,7 +209,8 @@ impl Session {
         if self.exhausted.load(Ordering::Relaxed) {
             return Err(Failure::OutOfMemory);
         }
-        if (answer.is_err() || self.watch.counts()) && self.watch.is_over() {
+        let unsure = answer.is_err() || self.watch.counts();
+        if self.watch.stopped.load(Ordering::Relaxed) || unsure && self.watch.is_over() {
             return Err(Failure::Interrupted);
         }
         answer
