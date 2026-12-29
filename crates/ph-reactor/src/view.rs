@@ -291,6 +291,25 @@ impl View {
         }));
         self
     }
+    /// The place of the last write of a document in the order of this store,
+    /// or 0 without one. The times in the operations of a peer do not tell
+    /// when they arrived here. `revisions` are the ones of the document.
+    pub async fn last_write(
+        &self,
+        key: &DocumentKey,
+        revisions: &BTreeMap<String, u32>,
+    ) -> Result<u64> {
+        let mut last = 0;
+        for (scope, revision) in revisions {
+            let Some(index) = revision.checked_sub(1) else {
+                continue;
+            };
+            let stream = ph_store::Stream::new(&key.document_id, &key.branch, scope);
+            let events = self.reactor.store().stream(&stream, index.into(), 1);
+            last = events.await?.first().map_or(last, |e| last.max(e.ordinal));
+        }
+        Ok(last)
+    }
     /// Host-level visibility of an identifier, including a purge notification
     /// for which no document remains. Live content must also pass `access`.
     pub fn permitted(&self, id: &str) -> bool {

@@ -480,13 +480,13 @@ const screens = {
     ...three,
     steps: ["key Tab", "key Tab", "key Tab"],
   },
+  "settings-about": { ...settings, steps: click(180, 223) },
+  "start-many-drives": { size: wide, drives: drives.length },
   "start-many-drives-end": {
     size: wide,
     drives: drives.length,
     steps: ["move 700 500", "wheel 3000", "wait 700"],
   },
-  "settings-about": { ...settings, steps: click(180, 223) },
-  "start-many-drives": { size: wide, drives: drives.length },
   "start-many-drives-narrow": { size: narrow, drives: drives.length },
 };
 const chosen = Object.keys(screens).filter(
@@ -828,7 +828,13 @@ async function start(page, origin, screen) {
       await act(page, `drop ${documents[doc]}`);
       await tile.waitFor();
       await page.getByText("Upload successful").waitFor();
+      // The message stays there after a new start.
       await page.getByLabel("Close", { exact: true }).first().click();
+      // The next start sorts the drives by their last changes. The native
+      // window starts with all of its content.
+      await page.goto(origin);
+      await page.getByRole("heading", { name: place, exact: true }).click();
+      await tile.waitFor();
     }
     await tile.click();
     await page.locator("#document-editor-container").waitFor();
@@ -929,10 +935,19 @@ try {
   }
   for (const theme of options.theme) {
     let context, page;
-    filled.clear();
+    // What the profile of the browser has.
+    let known = { drives: 0, document: false };
     for (const name of chosen) {
       const screen = screens[name];
       const [width, height] = screen.size;
+      const own = Boolean(screen.document);
+      // The drives and documents of an earlier screen would change this one.
+      if (context && (screen.drives < known.drives || own !== known.document)) {
+        await context.close();
+        context = undefined;
+      }
+      if (!context) known = { drives: 0, document: own };
+      known.drives = Math.max(known.drives, screen.drives ?? 0);
       const file = (side) => join(output, `${name}-${theme}-${side}.png`);
       const app = [screen.drives === undefined ? name : "window"];
       app.push("--size", ...screen.size.map(String));
@@ -964,6 +979,7 @@ try {
         timeout: 60000,
       });
       if (!context) {
+        filled.clear();
         const picture = readFileSync(file("native"));
         context = await browser.newContext({
           deviceScaleFactor: picture.readUInt32BE(16) / width,

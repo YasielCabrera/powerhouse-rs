@@ -394,7 +394,6 @@ fn documents_of_the_system_ask_for_their_drive() -> Result<()> {
             let drive = client.create_named(ph_drive::DRIVE, name).await?;
             let space = client.drive(&drive.key());
             space.create(ph_examples::SPRINT, "Budget", None).await?;
-            tokio::time::sleep(Duration::from_millis(2)).await;
         }
         Ok(())
     })?;

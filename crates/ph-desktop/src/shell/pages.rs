@@ -282,7 +282,6 @@ async fn two_drives(ws: &mut Workspace) -> Result<()> {
     // The newest drive is the first one, and this is not the order of the names.
     for name in ["Archive", "Studio"] {
         client.create_named(ph_drive::DRIVE, name).await?;
-        tokio::time::sleep(Duration::from_millis(2)).await;
     }
     let loose = client.create_named(ph_examples::SPRINT, "Loose plan");
     loose.await.map(drop)

@@ -512,6 +512,32 @@ struct Place {
 }
 /// What is at each path of a picture.
 type Places = std::collections::BTreeMap<String, Place>;
+async fn add(ws: &Workspace, places: &mut Places, entry: &str) -> Result<()> {
+    let client = &ws.runtime.client;
+    let (path, model) = match entry.split_once('|') {
+        Some((path, model)) => (path, Some(model)),
+        None => (entry.trim_end_matches('/'), None),
+    };
+    let (above, name) = path.rsplit_once('/').context("an entry needs a drive")?;
+    let place = places.get(above);
+    let mut place = place.with_context(|| format!("no {above}"))?.clone();
+    let space = client.drive(&place.drive);
+    let folder = place.folder.as_deref();
+    match model {
+        Some(file) if file.ends_with(".phd") => {
+            let doc = client.import_bytes(&std::fs::read(file)?).await?.document;
+            space.put(&doc, folder).await?;
+            place.document = Some(doc.key());
+        }
+        Some(model) => {
+            let doc = space.create(model, name, folder).await?;
+            place.document = Some(doc.key());
+        }
+        None => place.folder = Some(space.mkdir(name, folder).await?.id),
+    }
+    places.insert(path.into(), place);
+    Ok(())
+}
 /// Create what a picture shows.
 async fn fill(ws: &Workspace, picture: &Picture) -> Result<Places> {
     let client = &ws.runtime.client;
@@ -524,35 +550,19 @@ async fn fill(ws: &Workspace, picture: &Picture) -> Result<Places> {
             document: None,
         };
         places.insert(name.clone(), place);
-        // The drives are in the order of their last changes.
+        // The drives are in the order of their last changes, so each one gets
+        // its content before the next one is there.
         let own = |entry: &&String| {
             let rest = entry.strip_prefix(name.as_str());
-            rest.is_some_and(|rest| rest.starts_with('/'))
+            rest.is_some_and(|rest| rest.starts_with('/')) && !entry.ends_with(".phd")
         };
         for entry in picture.entries.iter().filter(own) {
-            let (path, model) = match entry.split_once('|') {
-                Some((path, model)) => (path, Some(model)),
-                None => (entry.trim_end_matches('/'), None),
-            };
-            let (above, name) = path.rsplit_once('/').context("an entry needs a drive")?;
-            let place = places.get(above);
-            let mut place = place.with_context(|| format!("no {above}"))?.clone();
-            let space = client.drive(&place.drive);
-            let folder = place.folder.as_deref();
-            match model {
-                Some(file) if file.ends_with(".phd") => {
-                    let doc = client.import_bytes(&std::fs::read(file)?).await?.document;
-                    space.put(&doc, folder).await?;
-                    place.document = Some(doc.key());
-                }
-                Some(model) => {
-                    let doc = space.create(model, name, folder).await?;
-                    place.document = Some(doc.key());
-                }
-                None => place.folder = Some(space.mkdir(name, folder).await?.id),
-            }
-            places.insert(path.into(), place);
+            add(ws, &mut places, entry).await?;
         }
+    }
+    // In Connect somebody drops the files on a drive that is there.
+    for entry in picture.entries.iter().filter(|e| e.ends_with(".phd")) {
+        add(ws, &mut places, entry).await?;
     }
     Ok(places)
 }
