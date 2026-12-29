@@ -138,8 +138,11 @@ export async function worker({ node, authorization, ...settings } = {}) {
     async sleep() {
       const before = await starts();
       assert(before > 0, "no counter of the starts");
-      for (let nap = 0; nap < 3; nap++) {
-        await delay(NAP);
+      // The question and an exchange with a peer both begin the rest again.
+      // The pauses between exchanges grow with the time since the last change,
+      // so a longer nap has room for a whole rest.
+      for (let nap = 1; nap <= 3; nap++) {
+        await delay(nap * NAP);
         if ((await starts()) > before) return;
       }
       throw Error("the object did not sleep");
