@@ -562,6 +562,7 @@ if (profiles.has("peers")) {
     "drive-links.mjs",
     "protected.mjs",
     "late-edit.mjs",
+    "search-order.mjs",
     "same-slug.mjs",
     "upgrade-order.mjs",
     "refused-edits.mjs",

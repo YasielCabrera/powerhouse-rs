@@ -97,6 +97,10 @@ struct End {
     groups: BTreeSet<String>,
     /// Of the document and its links.
     digest: String,
+    /// When that server got the last operation. A move changes the place of the
+    /// document in no list. An earlier version does not send it.
+    #[serde(default)]
+    changed: Option<i64>,
 }
 /// How much of a document a server has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,7 +316,9 @@ impl Reactor {
             let (_, head) = self.head(key).await?;
             let head = head.context(Fault::DOCUMENT_NOT_FOUND)?;
             let links = self.links_of(key, head.links).await?;
+            let (_, view) = self.published(&key.storage_key()).await?;
             Some(End {
+                changed: view.map(|view| view.changed),
                 accounts: self.earlier_accounts(key, Some(&head)).await?,
                 groups: head.groups.clone(),
                 digest: digest(&head, &links)?,
@@ -433,19 +439,19 @@ impl Reactor {
             batch
                 .guard(HEAD, &slot, revision)
                 .guard(VIEW, &slot, view)
-                .put(HEAD, &slot, json!(head))
-                .put(VIEW, &slot, Published::value(&head.document, head.links)?);
+                .put(HEAD, &slot, json!(head));
             Self::index_access(None, &head, &mut batch);
+            let mut view = Published::after(None, head.document, head.links);
+            view.changed = end.changed.unwrap_or(view.changed);
+            batch.put(VIEW, &slot, view.value()?);
             let mut index = Index::new(self);
-            index
-                .publish(None, &head.document, head.links, Some(&links), &mut batch)
-                .await?;
+            index.publish(None, &view, Some(&links), &mut batch).await?;
             index.finish(&mut batch).await?;
             // Nobody sees the document yet, but a later write follows it.
             let change = Publication {
                 previous: None,
                 edges: difference(&[], &projection.document.relationships),
-                document: head.document,
+                document: view.document,
             };
             let told = change.told();
             match self.commit_heads(batch, &told).await {

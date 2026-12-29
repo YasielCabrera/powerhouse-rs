@@ -293,7 +293,7 @@ impl Job {
 
 pub(crate) const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     ph_rt::time::SystemTime::now()
         .duration_since(ph_rt::time::UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as i64)

@@ -245,12 +245,18 @@ impl Reactor {
         }
         // The view of a job that waits is another one. Its publication follows
         // from this head.
-        if published.is_some_and(|view| view.links == before && view.document == head.document) {
-            batch.guard(crate::VIEW, name, view.revision).put(
-                crate::VIEW,
-                name,
-                Published::value(&document, at)?,
-            );
+        if let Some(published) = published
+            && published.links == before
+            && published.document == head.document
+        {
+            let next = Published {
+                document: document.clone(),
+                links: at,
+                ..published
+            };
+            batch
+                .guard(crate::VIEW, name, view.revision)
+                .put(crate::VIEW, name, next.value()?);
             let (revision, drive) = self.record::<Drive>(DRIVE, name).await?;
             if let Some(drive) = drive.and_then(|drive| drive.with_apart(before, at)) {
                 batch
