@@ -33,10 +33,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -90,6 +87,9 @@ impl Stage {
 struct Order {
     drive: String,
     to: usize,
+    /// The moves began in this order.
+    #[serde(default)]
+    turn: u64,
     stage: Stage,
     /// The drive is the last one.
     documents: Vec<DocumentKey>,
@@ -104,6 +104,43 @@ struct Order {
     /// takes no writes. After a restart it reads everything again.
     #[serde(skip)]
     named: Arc<tokio::sync::Mutex<Named>>,
+    #[serde(skip)]
+    tries: Tries,
+}
+/// The tries in a row that failed.
+#[derive(Clone, Copy, Debug, Default)]
+struct Tries {
+    count: u32,
+    /// When the first one began.
+    since: Option<Instant>,
+    /// When the next one is.
+    next: Option<Instant>,
+}
+/// The order that has its turn now, or whose next try comes first.
+fn next_of(orders: &BTreeMap<String, Order>) -> Option<&Order> {
+    let undone = |order: &&Order| order.stage == Stage::Undoing;
+    // One after the other, so that few drives wait at a time. A later one can
+    // have a document that left an earlier one.
+    let place = |order: &&Order| match order.stage {
+        Stage::Copying | Stage::Switching => 0,
+        Stage::Cleaning => 1,
+        _ => 2,
+    };
+    let moves = orders.values();
+    let moves = moves.filter(|order| order.stage != Stage::Failed && !undone(order));
+    let first = moves.min_by_key(|order| (place(order), order.turn));
+    // Nobody can write into a drive that is copied, so nothing passes it.
+    if first.as_ref().is_some_and(|order| place(order) == 0) {
+        return first;
+    }
+    // A drive that stays is in use again, so the others pass it while it waits.
+    // They can need the documents that the other object still has to forget.
+    let now = Instant::now();
+    let all = first.into_iter().chain(orders.values().filter(undone));
+    all.min_by_key(|order| {
+        let pause = order.tries.next.filter(|next| *next > now);
+        (pause, !undone(order))
+    })
 }
 /// What the new object knows about a drive on its way.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -246,9 +283,6 @@ struct Inner {
     /// Held during each step for a drive that comes.
     coming: tokio::sync::Mutex<BTreeMap<String, Coming>>,
     news: tokio::sync::Notify,
-    tries: AtomicU32,
-    /// When the first of these tries began.
-    trying: Mutex<Option<Instant>>,
     starts: tokio::sync::Mutex<()>,
     /// The drives that an administrator wants to keep here.
     cancelled: Mutex<BTreeSet<String>>,
@@ -286,8 +320,6 @@ impl Moves {
             orders: Mutex::new(orders.clone()),
             coming: tokio::sync::Mutex::new(coming),
             news: Default::default(),
-            tries: Default::default(),
-            trying: Default::default(),
             starts: Default::default(),
             cancelled: Default::default(),
         }));
@@ -311,9 +343,6 @@ impl Moves {
     fn cancelled(&self) -> MutexGuard<'_, BTreeSet<String>> {
         let cancelled = self.0.cancelled.lock();
         cancelled.unwrap_or_else(PoisonError::into_inner)
-    }
-    fn trying(&self) -> MutexGuard<'_, Option<Instant>> {
-        self.0.trying.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// Look between two steps.
     fn is_wanted(&self, drive: &str) -> Result<()> {
@@ -468,6 +497,27 @@ impl Moves {
         let known = coming.get(&drive).map(|known| known.documents.clone());
         let known = known.unwrap_or_default();
         let (before, after) = (ids(&known), ids(&documents));
+        let new = |key: &DocumentKey| {
+            after.contains(&key.document_id) && !before.contains(&key.document_id)
+        };
+        let busy = |other: &str| {
+            Fault::SERVER_BUSY.because(format!(
+                "Object {} still has documents of the drive {other}, which moved before. That move has to end first.",
+                self.0.objects.own + 1
+            ))
+        };
+        // Another drive that does not come any more can still have one of them
+        // here, and its end removes all of its documents.
+        for (other, known) in coming.iter().filter(|(id, _)| **id != drive) {
+            ensure!(!known.documents.iter().any(new), busy(other));
+        }
+        // So does the end of a drive that left.
+        let left = |order: &&Order| {
+            matches!(order.stage, Stage::Switching | Stage::Cleaning)
+                && order.documents.iter().any(new)
+        };
+        let left = self.orders().values().find(left).map(|o| o.drive.clone());
+        ensure!(left.is_none(), busy(&left.unwrap_or_default()));
         for id in after.difference(&before) {
             ensure!(
                 !host.reactor.is_document_id_taken(id).await?,
@@ -620,9 +670,11 @@ impl Moves {
             // It tells about a processor that failed.
             runner.place_of_drive(&drive, 0).await?;
         }
+        let last = self.orders().values().map(|order| order.turn).max();
         self.save(&Order {
             drive: drive.clone(),
             to,
+            turn: last.unwrap_or_default() + 1,
             stage: Stage::Preparing,
             documents,
             done: 0,
@@ -630,22 +682,23 @@ impl Moves {
             error: None,
             files: None,
             named: Default::default(),
+            tries: Default::default(),
         })
         .await?;
         self.cancelled().remove(&drive);
-        self.0.tries.store(0, Ordering::Relaxed);
         self.0.news.notify_one();
         self.state(&drive).await?.context("the order is gone")
     }
     async fn cancel(&self, drive: &str) -> Result<()> {
         let stage = {
             // The move looks for this under the same lock before it switches.
-            let orders = self.orders();
-            let Some(order) = orders.get(drive) else {
+            let mut orders = self.orders();
+            let Some(order) = orders.get_mut(drive) else {
                 return Ok(());
             };
             if matches!(order.stage, Stage::Preparing | Stage::Copying) {
                 self.cancelled().insert(drive.to_owned());
+                order.tries.next = None;
             }
             order.stage
         };
@@ -676,7 +729,13 @@ impl Moves {
         );
         let peers = host.sync.peers_of_drive(drive).await?;
         let documents = host.reactor.documents_of_drive(drive, &peers.created);
-        let documents = documents.await?;
+        let mut documents = documents.await?;
+        // What was in this drive before can still be on its way here with
+        // another one.
+        for known in self.0.coming.lock().await.values() {
+            let coming = ids(&known.documents);
+            documents.retain(|key| !coming.contains(&key.document_id));
+        }
         for key in &documents {
             let kind = host.reactor.stored_type(key).await?;
             let runs = ["powerhouse/workflow", "powerhouse/connection"];
@@ -721,6 +780,8 @@ impl Moves {
             Stage::Preparing => {
                 self.is_wanted(&drive)?;
                 if order.files.is_none() {
+                    // It waited for the moves before, and changed meanwhile.
+                    order.documents = self.list(&drive).await?;
                     self.announce_to(order).await?;
                 }
                 // Look until nothing is left, so that few come after the fence.
@@ -777,9 +838,10 @@ impl Moves {
                     return Ok(());
                 }
                 self.remove(LEAVING, &drive).await?;
-                self.orders().remove(&drive);
                 host.set_moving(&ids, None);
                 host.reactor.open_documents(&ids);
+                // From here on, the documents can come back.
+                self.orders().remove(&drive);
             }
             Stage::Undoing => {
                 self.tell::<Value>(to, Step::Drop { drive }, PATIENCE)
@@ -792,12 +854,31 @@ impl Moves {
         Ok(())
     }
     async fn announce_to(&self, order: &Order) -> Result<()> {
+        self.look_for_undone(order)?;
         let step = Step::Announce {
             drive: order.drive.clone(),
             from: self.0.objects.own,
             documents: order.documents.clone(),
         };
         self.tell(order.to, step, PATIENCE).await
+    }
+    /// A drive that stayed can have had one of the documents, and the other
+    /// object still has to forget it.
+    fn look_for_undone(&self, order: &Order) -> Result<()> {
+        let documents = ids(&order.documents);
+        for other in self.orders().values_mut() {
+            let mut keys = other.documents.iter();
+            if other.stage == Stage::Undoing
+                && other.to == order.to
+                && keys.any(|key| documents.contains(&key.document_id))
+            {
+                // It has its turn before the next try of this one.
+                other.tries.next = None;
+                let reason = format!("The move of the drive {} has to end first.", other.drive);
+                return Err(Fault::SERVER_BUSY.because(reason).into());
+            }
+        }
+        Ok(())
     }
     async fn missing_files(&self, order: &Order) -> Result<Vec<FilePlace>> {
         let Some(files) = &self.0.files else {
@@ -822,12 +903,16 @@ impl Moves {
     }
     /// The drive takes no writes from here on.
     async fn fence(&self, order: &mut Order) -> Result<()> {
+        order.documents = self.list(&order.drive).await?;
         let mut closed = ids(&order.documents);
         match self.close(order, &mut closed).await {
             Ok(()) => {
                 order.stage = Stage::Copying;
                 order.done = 0;
                 order.error = None;
+                // The store can have this also after an error, so the drive
+                // stays closed until the next try or the end of the move.
+                self.orders().insert(order.drive.clone(), order.clone());
                 self.save(order).await
             }
             Err(error) => {
@@ -879,6 +964,13 @@ impl Moves {
             }
             host.set_moving(closed, Some(Moving::Leaving));
         }
+        // These left the drive just before.
+        let gone = &*closed - &ids(&order.documents);
+        reactor.open_documents(&gone);
+        host.set_moving(&gone, None);
+        // If the other object cannot take one of them yet, the drive takes
+        // writes again until the next try.
+        self.announce_to(order).await?;
         order.places = self.places(drive, end).await?;
         Ok(())
     }
@@ -1023,39 +1115,44 @@ impl Moves {
         self.0.news.notify_one();
         Ok(())
     }
-    async fn work(&self, mut order: Order) -> Result<Next> {
+    fn next_order(&self) -> Option<Order> {
+        next_of(&self.orders()).cloned()
+    }
+    async fn work(&self, mut order: Order) -> Result<()> {
         let drive = order.drive.clone();
         let began = Instant::now();
         let error = match self.advance(&mut order).await {
             Ok(()) => {
-                self.0.tries.store(0, Ordering::Relaxed);
-                *self.trying() = None;
-                return Ok(Next::Now);
+                if let Some(order) = self.orders().get_mut(&drive) {
+                    order.tries = Tries::default();
+                }
+                return Ok(());
             }
             Err(error) => error,
         };
-        let tries = self.0.tries.fetch_add(1, Ordering::Relaxed) + 1;
         let reason = ph_wire::reason(&error).to_string();
         tracing::warn!(drive, "the move of a drive waits: {reason}");
         // An administrator can have cancelled it meanwhile.
         let Some(mut order) = self.order(&drive) else {
-            return Ok(Next::Now);
+            return Ok(());
         };
+        order.tries.count += 1;
+        let tries = order.tries.count;
         // The clients wait only for a copy that goes on.
-        let late = self.trying().get_or_insert(began).elapsed() >= FENCE;
+        let late = order.tries.since.get_or_insert(began).elapsed() >= FENCE;
         let late = late && order.stage == Stage::Copying;
         let passes = is_passing(&error) || !Fault::BAD_USER_INPUT.caused(&error);
         order.error = Some(reason);
         if matches!(order.stage, Stage::Preparing | Stage::Copying)
             && (!passes || late || tries >= TRIES)
         {
-            self.undo(&mut order).await?;
-            self.0.tries.store(0, Ordering::Relaxed);
-            *self.trying() = None;
-            return Ok(Next::Now);
+            order.tries = Tries::default();
+            return self.undo(&mut order).await;
         }
+        let pause = Duration::from_millis(100 << tries.min(9));
+        order.tries.next = Some(Instant::now() + pause);
         self.orders().insert(drive, order);
-        Ok(Next::after(Duration::from_millis(100 << tries.min(9))))
+        Ok(())
     }
 }
 
@@ -1072,19 +1169,18 @@ impl Duty for Moves {
     }
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         loop {
-            // One after the other, so that few drives wait at a time.
-            let next = self
-                .orders()
-                .values()
-                .find(|order| order.stage != Stage::Failed)
-                .cloned();
-            let Some(order) = next else {
+            let Some(order) = self.next_order() else {
                 return Ok(Next::Change(None));
             };
-            let next = Box::pin(self.work(order)).await?;
+            Box::pin(self.work(order)).await?;
             budget.item();
-            if next != Next::Now || budget.spent() {
-                return Ok(next);
+            let next = self.next_order().and_then(|order| order.tries.next);
+            let pause = next.map(|next| next.saturating_duration_since(Instant::now()));
+            if let Some(pause) = pause.filter(|pause| !pause.is_zero()) {
+                return Ok(Next::after(pause));
+            }
+            if budget.spent() {
+                return Ok(Next::Now);
             }
         }
     }
@@ -1142,6 +1238,49 @@ impl Subgraph for Moves {
                 Ok(json!(true))
             }
             _ => anyhow::bail!("unknown field"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_passes_a_drive_that_is_copied() {
+        let now = Instant::now();
+        let next = |orders: &[(&str, &str, u64)]| {
+            let turns = orders.iter().enumerate();
+            let orders = turns.map(|(turn, (drive, stage, wait))| {
+                let mut order: Order = serde_json::from_value(json!({
+                    "drive": drive, "to": 0, "turn": turn, "stage": stage,
+                    "documents": [], "done": 0, "places": [], "error": null,
+                }))
+                .unwrap();
+                order.tries.next = Some(now + Duration::from_secs(*wait));
+                (drive.to_string(), order)
+            });
+            next_of(&orders.collect()).map(|order| order.drive.clone())
+        };
+        let is = |drive: &str| Some(drive.to_owned());
+        assert_eq!(next(&[("a", "FAILED", 0)]), None);
+        // A drive that stays lets the others pass, and gets its turn.
+        assert_eq!(next(&[("a", "UNDOING", 9), ("b", "PREPARING", 1)]), is("b"));
+        assert_eq!(next(&[("a", "UNDOING", 1), ("b", "PREPARING", 9)]), is("a"));
+        // The end of its move goes first, because the others can wait for it.
+        assert_eq!(next(&[("a", "PREPARING", 0), ("b", "UNDOING", 0)]), is("b"));
+        // The moves keep their order, and not that of the names.
+        assert_eq!(
+            next(&[("b", "PREPARING", 9), ("a", "PREPARING", 1)]),
+            is("b")
+        );
+        assert_eq!(
+            next(&[("a", "PREPARING", 1), ("b", "CLEANING", 9)]),
+            is("b")
+        );
+        for stage in ["COPYING", "SWITCHING"] {
+            assert_eq!(next(&[("a", "UNDOING", 1), ("b", stage, 9)]), is("b"));
+            assert_eq!(next(&[("a", "PREPARING", 1), ("b", stage, 9)]), is("b"));
         }
     }
 }
