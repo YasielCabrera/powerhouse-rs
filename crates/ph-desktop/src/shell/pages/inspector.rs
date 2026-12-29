@@ -70,9 +70,7 @@ fn the_database_shows_a_page_and_not_the_whole_table() -> Result<()> {
 
     window.click("Next page")?;
     wait_for(&mut window, "Showing 26-50 of ")?;
-    window
-        .click("Sort by ordinal, largest first")
-        .or_else(|_| window.click("ordinal, largest first"))?;
+    window.click("ordinal, largest first")?;
     let page = wait_for(&mut window, "Showing 1-25 of ")?;
     assert!(page.contains("▲") || !page.lines().any(|line| line == total.to_string()));
 
