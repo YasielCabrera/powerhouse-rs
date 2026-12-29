@@ -1,9 +1,11 @@
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{SecondsFormat, Utc};
+use ph_policy::AuthClock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::{Digest, Sha1};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use uuid::Uuid;
 
 #[cfg(debug_assertions)]
@@ -189,6 +191,14 @@ impl Action {
             made: Made(Some(now.timestamp_millis())),
         }
     }
+}
+
+/// The time of a change of rights that this process makes.
+fn auth_millis() -> i64 {
+    static CLOCK: LazyLock<Mutex<AuthClock>> = LazyLock::new(Mutex::default);
+    let mut clock = CLOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    // Another thread must not come with an older time after a newer one.
+    clock.next(Utc::now().timestamp_millis())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -399,11 +409,20 @@ pub fn check_genesis(key: &DocumentKey, action: &Action) -> Result<()> {
 }
 
 impl Action {
+    /// Each action of the `auth` scope gets a later time than the one before it
+    /// in this process, because a document takes no other one. The exception is
+    /// after the clock of the computer went back, which it follows. See
+    /// [`AuthClock`].
     pub fn scoped(scope: &str, kind: &str, input: Value) -> Self {
-        Self {
+        let mut action = Self {
             scope: scope.to_owned(),
             ..Self::new(kind, input)
+        };
+        if scope == AUTH {
+            // The present time always has a text.
+            let _ = action.set_own_time(auth_millis());
         }
+        action
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -552,6 +571,22 @@ mod tests {
         let op = Operation::new(&key, Action::new("GO", json!({})));
         op.validate(&key).unwrap();
         assert!(op.validate(&DocumentKey::main("example")).is_err());
+    }
+    #[test]
+    fn changes_of_rights_never_have_the_same_time() {
+        let times = || {
+            let actions = [(); 1_000].map(|()| Action::scoped(AUTH, "SET_GRANT", json!({})));
+            actions.map(|action| action.own_time().unwrap())
+        };
+        let threads = [(); 4].map(|()| std::thread::spawn(times));
+        let mut all = vec![];
+        for thread in threads {
+            let own = thread.join().unwrap();
+            assert!(own.is_sorted_by(|a, b| a < b));
+            all.extend(own);
+        }
+        all.sort_unstable();
+        assert!(all.is_sorted_by(|a, b| a < b), "two have the same time");
     }
     #[test]
     fn midnight_has_two_texts() {
