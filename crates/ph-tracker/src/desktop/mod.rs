@@ -266,7 +266,7 @@ impl Window {
                     self.syncing = false;
                     self.channels.failed.remove(&channel);
                 }
-                Update::SyncError { channel, error } => {
+                Update::SyncError { channel, error, .. } => {
                     self.syncing = false;
                     self.channels.fail(channel, error);
                 }

@@ -33,6 +33,8 @@ const { values: options } = parseArgs({
     output: { type: "string", default: "target/look" },
     screen: { type: "string", multiple: true },
     theme: { type: "string", multiple: true, default: ["light", "dark"] },
+    // An earlier build of the example `look`, to see what a change did.
+    program: { type: "string" },
   },
 });
 const source = process.env.PH_TS_SOURCE;
@@ -45,11 +47,13 @@ const temp = mkdtempSync(join(tmpdir(), "ph-look-"));
 const exe = (name) =>
   join(root, name + (process.platform === "win32" ? ".exe" : ""));
 
-execFileSync(
-  "cargo",
-  ["build", "--quiet", "--locked", "-p", "ph-desktop", "--example", "look"],
-  { cwd: root, stdio: "inherit" },
-);
+if (!options.program)
+  execFileSync(
+    "cargo",
+    ["build", "--quiet", "--locked", "-p", "ph-desktop", "--example", "look"],
+    { cwd: root, stdio: "inherit" },
+  );
+const program = resolve(options.program ?? exe("target/debug/examples/look"));
 const drives = [
   "Product studio",
   "Research",
@@ -216,6 +220,36 @@ const screens = {
     size: wide,
     ...studio,
     steps: [...click(320, 122), ...click(320, 266)],
+  },
+  "drive-delete-file": {
+    size: wide,
+    ...studio,
+    steps: [...click(326, 234), ...click(326, 378)],
+  },
+  "drive-hover-folder": { size: wide, ...studio, steps: ["move 200 122"] },
+  "drive-new-document-type": {
+    size: wide,
+    ...studio,
+    steps: [...click(1100, 178), ...click(600, 420)],
+  },
+  "drive-refused": {
+    ...three,
+    page: "Product studio",
+    over: "refused-guest",
+    pretend: ["--dialog", "refused-drive"],
+  },
+  "drive-refused-person": {
+    ...three,
+    page: "Product studio",
+    over: "refused-person",
+    pretend: ["--dialog", "refused-drive"],
+    person: "Ada",
+  },
+  "document-erased": {
+    ...three,
+    page: "Product studio",
+    over: "erased",
+    pretend: ["--dialog", "erased"],
   },
   "drive-drag": {
     size: wide,
@@ -394,6 +428,23 @@ const screens = {
     face: "packages",
     pretend: installs("--package"),
   },
+  "settings-packages-newer": {
+    ...settings,
+    face: "newer-package",
+    pretend: [...installs("--package"), "--dialog", "newer-package"],
+  },
+  "settings-packages-menu": {
+    ...settings,
+    face: "newer-package",
+    pretend: [...installs("--package"), "--dialog", "newer-package"],
+    steps: click(1031, 300),
+  },
+  "settings-packages-none": {
+    ...settings,
+    face: "packages",
+    pretend: installs("--package"),
+    steps: [...click(500, 221), "type xyz"],
+  },
   "settings-packages-available": {
     ...settings,
     face: "available",
@@ -410,6 +461,29 @@ const screens = {
     ...settings,
     pretend: ["--stored"],
     steps: click(180, 183),
+  },
+  "settings-narrow": { size: narrow, drives: 3, page: "settings" },
+  "settings-danger-narrow": {
+    ...{ size: narrow, drives: 3, page: "settings" },
+    pretend: ["--stored"],
+    steps: click(180, 183),
+  },
+  "account-narrow": {
+    ...{ size: narrow, drives: 3, person: "Ada" },
+    steps: click(416, 668),
+  },
+  "dialog-add-drive-narrow": {
+    ...{ size: narrow, drives: 3 },
+    steps: click(196, 668),
+  },
+  "start-focus": {
+    ...three,
+    steps: ["key Tab", "key Tab", "key Tab"],
+  },
+  "start-many-drives-end": {
+    size: wide,
+    drives: drives.length,
+    steps: ["move 700 500", "wheel 3000", "wait 700"],
   },
   "settings-about": { ...settings, steps: click(180, 223) },
   "start-many-drives": { size: wide, drives: drives.length },
@@ -553,15 +627,18 @@ async function gallery(page, origin, _screen, name) {
   script ??= await bundle();
   const html = await (await fetch(origin)).text();
   const styles = html.match(/<link[^>]+stylesheet[^>]*>/g).join("");
-  await page.route(origin + "/look", (route) =>
-    route.fulfill({
-      contentType: "text/html",
-      body: `<!doctype html>${styles}<body class="bg-background text-foreground">
+  await page.route(
+    ({ pathname }) => pathname === "/look",
+    (route) =>
+      route.fulfill({
+        contentType: "text/html",
+        body: `<!doctype html>${styles}<body class="bg-background text-foreground">
 <div id="gallery"></div><script type="module" src="/look.js"></script>`,
-    }),
+      }),
   );
   await serve(page, origin);
-  await page.goto(`${origin}/look#${name}`);
+  // Only another query makes the browser load the page again.
+  await page.goto(`${origin}/look?${name}#${name}`);
   await page.waitForSelector("#ready", { state: "attached", timeout: 10000 });
 }
 const filled = new Set();
@@ -881,11 +958,11 @@ try {
         app.push("--step", does ? `${does} ${paths.join("|")}` : step);
       }
       if (theme === "dark") app.push("--dark");
-      execFileSync(
-        exe("target/debug/examples/look"),
-        [...app, "--output", file("native")],
-        { env, stdio: ["ignore", "ignore", "inherit"], timeout: 60000 },
-      );
+      execFileSync(program, [...app, "--output", file("native")], {
+        env,
+        stdio: ["ignore", "ignore", "inherit"],
+        timeout: 60000,
+      });
       if (!context) {
         const picture = readFileSync(file("native"));
         context = await browser.newContext({

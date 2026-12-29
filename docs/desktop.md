@@ -100,7 +100,7 @@ An app that used an earlier version of the SDK needs these changes:
 | `ph_desktop::icons` with the names of Phosphor                                                                      | The names of Connect, such as `icons::TRASH`. `icons::ALL` lists them                                                                                                                                                                                                                                           |
 | `egui_extras` image loaders                                                                                         | Install them in your own window. The SDK has no SVG images anymore                                                                                                                                                                                                                                              |
 | `FontDefinitions::default()` with the fonts of egui                                                                 | It is empty. Use `Context::add_font` to add a font to the ones of the theme                                                                                                                                                                                                                                     |
-| `Update::Synced` and `SyncError` after each exchange                                                                | They come only when something changed. Keep the last one of each channel                                                                                                                                                                                                                                        |
+| `Update::Synced` and `SyncError` after each exchange                                                                | They come only when something changed. Keep the last one of each channel. `refused` tells that the server does not permit the drive to this account                                                                                                                                                             |
 | `Snapshot::operations` with the whole history                                                                       | It has the newest 50 operations, with the results of the time when they were stored: a later change of a group is not in `denied_reason`. For the others call `session.client.read().recent_operations(&key, snapshot.older.as_ref(), 50)` in a task, and again with `older` of its result until that is `None` |
 | `Command::Connect`, `Account`, `Import`, `Export`, `Attach` and `SaveAttachment` one after the other with the edits | They run beside the edits. `Update::Jobs` has the ones that run, and `Command::Cancel` ends one. A `match` on `Update` needs an arm for `Jobs`. `Workspace::apply` still waits for the end                                                                                                                      |
 | A `match` on `Update` without `Uploads` and `Told`                                                                  | `Uploads` has the files that go to a drive. Send `Command::Upload` to change them. `Told` has a short message for the person                                                                                                                                                                                    |
@@ -129,9 +129,12 @@ target/debug/ph-rs connect build examples/field-notes -o target/field-site.zip
 PH_TS_SOURCE=../powerhouse-reference node interop/look.mjs --site target/field-site.zip --output target/look
 ```
 
+The windows of the native app stay hidden, so you can work on the computer in the meantime. `--screen NAME` and `--theme light` or `--theme dark` draw only a part. To compare with an earlier version of the app, keep its `target/debug/examples/look` and name it with `--program FILE`.
+
 Known differences from Connect:
 
-- The content of most dialogs and of the settings still has the earlier layout of this app.
+- Some dialogs and pages of the settings have more than in Connect, or another text, where this app does something else: the page of the packages, the inspector and the questions before a deletion.
+- **Danger Zone** has the names of the drives as they are, because you type the name to delete a drive. Connect changes them to capitals there.
 - The page of a document has [a few differences on purpose](#what-is-different-on-the-page-of-a-document).
 - The page of a drive is always the general one. An app of a package for a drive is a web page, and the window does not open it.
 - A name in the path of a drive gets shorter when the window is too narrow for all of them. In Connect the path covers the page below it.
@@ -145,7 +148,7 @@ Known differences from Connect:
 
 ## Find your way in the window
 
-The native window has the strip and the start screen of Connect. The strip at the left has the drives, **Create New Drive**, and below them **Home**, the account and **Settings**. In a window narrower than 640 pixels the strip is a bar at the bottom. The start screen has a tile for each drive and one for a new drive. The drives have the order in which they were created here. A drive that also is on a server has another icon.
+The native window has the strip and the start screen of Connect. The strip at the left has the drives, **Create New Drive**, and below them **Home**, the account and **Settings**. In a window narrower than 640 pixels the strip is a bar at the bottom. The start screen has a tile for each drive and one for a new drive. The drive with the last change is the first one, as in Connect. A change does not move a drive while you work: the window sorts them again when a drive comes or goes, and at the next start. A drive that also is on a server has another icon.
 
 A drive can have its own picture: the `icon` in its state. The window loads it in a task when it shows the drive. It can be an `https:` address, or a `data:` address in base64. The request has no token, cookie or referrer. A file can have 2 MiB and 2,048 pixels in each direction. A drive without a picture, and one whose picture is not there yet or has an error, has the icon of Connect for such a drive. After an error the window tries again after five minutes. The offline mode loads no picture from the network.
 
@@ -176,6 +179,8 @@ Every icon, tile and row can be reached with Tab and used with Enter or Space, a
 
 - **Create Drive** needs a name. The new drive is only on this computer.
 - **Add Drive** takes the link of a drive, such as `https://example.com/d/my-drive`. The window asks the server half a second after your last key, and shows the errors of Connect below the field: for a wrong address, a server that does not answer, and a drive that is not there. You can close the dialog while it waits. Then select **Add drive** and **Confirm**. If the server does not permit the drive to you, a message asks you to log in. If you are signed in, it says that this account has no access. In offline mode the last step says that a new drive ends this mode for all servers.
+
+**A server can refuse a drive that is already here,** for example after you signed out. The same message is then in the place of the open drive. The drive and your edits stay on this computer. The cross leaves the drive out of the window until you sign in or start the app again. In offline mode the app asks no server, so you can open the drive.
 
 To change the name of a drive, see where its data is or delete it, open the menu of its icon in the strip, or of its row in **Settings**, **All documents**, and select **Edit drive settings**. **Settings**, **Danger Zone** also deletes drives. Before each deletion you type the name of the drive. You then stay where you are, unless this drive was open.
 
@@ -360,7 +365,7 @@ The window exchanges documents with each server on its own, so a server that doe
 
 A drive link in the configuration of the app needs its server once, for the address and the ID of the drive. The window does not wait for it: it opens first and finds the server after that. If the server does not answer, the window tells you once and asks again with the same waits. Later starts use the stored answer and need no network.
 
-**When a server erases a document, this app removes it too**, also if the app was offline or closed at that time. The document goes with its history, and with the attached files that no other document uses. An open document closes without a message, and an edit that the server does not have is lost. Only a server that shares the document can do this. See [the same rules for a browser](connect.md#when-a-server-erases-a-document).
+**When a server erases a document, this app removes it too**, also if the app was offline or closed at that time. The document goes with its history, and with the attached files that no other document uses. An open document closes with a message that it has been erased, and an edit that the server does not have is lost. Only a server that shares the document can do this. See [the same rules for a browser](connect.md#when-a-server-erases-a-document).
 
 Some commands take long: to connect to a server, to change the account, and to import, export, add or save a file. They run beside the others, and you can go on with your work. If one of them takes longer than a moment, a message in the corner shows it, and its cross cancels it. The result goes to the document or the drive that you started with. The window drops it if this document or drive is gone, or if you changed the account. Offline mode ends the commands that need a server. An import continues to write its document after you cancel it or change the account, once it has read the file. This document is then in the list of all documents, outside of the drive.
 

@@ -162,6 +162,7 @@ impl Shell {
         });
         ui.add_space(16. + 12.);
         if let Some(hash) = option_env!("PH_GIT_HASH") {
+            ui.add_space(12.);
             fact(ui, 14., 600., "Git hash:", short(hash));
             ui.add_space(12.);
         }
@@ -204,8 +205,9 @@ impl Shell {
         if !any {
             settings::sentence(ui, "No connected remote drives.");
         }
-        ui.add_space(16. + 12.);
+        ui.add_space(12. + 16. + 12.);
         settings::heading(ui, "Inspector");
+        ui.add_space(8.);
         let words = "Explore the local database and sync state for debugging.";
         settings::sentence(ui, words);
         ui.add_space(12.);

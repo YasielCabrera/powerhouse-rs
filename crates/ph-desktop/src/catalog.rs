@@ -83,18 +83,17 @@ fn by_title(a: &Item, b: &Item) -> Ordering {
     let id = |item: &Item| item.key.document_id.clone();
     place(a).cmp(&place(b)).then_with(|| id(a).cmp(&id(b)))
 }
-/// Each type for itself, and the oldest drive first.
-fn by_age(a: &Item, b: &Item) -> Ordering {
+/// Each type for itself, and the drive with the last change first.
+fn by_change(a: &Item, b: &Item) -> Ordering {
     let kind = |item: &Item| match item.model.as_str() {
         ph_sdk::system_models::document_drive::ID => 0,
         ph_drive::DRIVE => 1,
         _ => 2,
     };
-    let place = |item: &Item| {
-        let id = item.key.document_id.clone();
-        (kind(item), item.created.clone(), id)
-    };
-    place(a).cmp(&place(b))
+    let last = b.modified.cmp(&a.modified);
+    let id = |item: &Item| item.key.document_id.clone();
+    let same = || id(a).cmp(&id(b));
+    kind(a).cmp(&kind(b)).then(last).then_with(same)
 }
 fn by_name(a: &Item, b: &Item) -> Ordering {
     let id = |item: &Item| item.key.document_id.clone();
@@ -129,6 +128,25 @@ fn patch<T>(
     }
 }
 
+/// The same for the drives. Connect lists them again only when one comes or
+/// goes, so a change in a drive does not move it.
+fn patch_drives(list: &mut Arc<Vec<Arc<Item>>>, old: Option<&Arc<Item>>, new: Option<Arc<Item>>) {
+    if old.is_none() && new.is_none() {
+        return;
+    }
+    let list = Arc::make_mut(list);
+    let at = old.and_then(|old| list.iter().position(|item| item.key == old.key));
+    if let (Some(at), Some(new)) = (at, &new) {
+        list[at] = new.clone();
+        return;
+    }
+    if let Some(at) = at {
+        list.remove(at);
+    }
+    list.extend(new);
+    list.sort_by(|a, b| by_change(a, b));
+}
+
 impl Catalog {
     pub async fn read(view: &View) -> Result<Self> {
         let mut all = Self::default();
@@ -152,7 +170,7 @@ impl Catalog {
             let id = item.key.document_id.clone();
             (item.title.to_lowercase(), item.created.clone(), id)
         });
-        drives.sort_by(|a, b| by_age(a, b));
+        drives.sort_by(|a, b| by_change(a, b));
         all.documents = Arc::new(documents);
         all.drives = Arc::new(drives);
         Ok(all)
@@ -182,7 +200,7 @@ impl Catalog {
         patch(&mut self.documents, old, new.cloned(), by_title);
         let drive = |item: &&Arc<Item>| is_drive(&item.model);
         let (old, new) = (old.filter(drive), new.filter(drive));
-        patch(&mut self.drives, old, new.cloned(), by_age);
+        patch_drives(&mut self.drives, old, new.cloned());
         let new = self.entries.get(id).map(|entry| &entry.child);
         let other = before.as_ref().map(|entry| &entry.child) != new;
         for place in self.place.iter_mut().chain(&mut self.asked) {
@@ -659,11 +677,43 @@ mod tests {
             let view = ws.runtime.client.read();
             catalog.refresh(&view).await?;
             let full = Catalog::read(&view).await?;
+            // The drives have no new order while nothing comes or goes.
+            let drives = Arc::make_mut(&mut catalog.drives);
+            drives.sort_by(|a, b| by_change(a, b));
             assert_eq!(contents(&catalog), contents(&full), "{name}");
             let shown = ws.show(&mut catalog).await?;
             let full = ws.snapshot().await?;
             assert_eq!(lists(&shown), lists(&full), "{name}");
         }
+        ws.close().await
+    }
+
+    #[tokio::test]
+    async fn the_drives_have_the_order_of_connect() -> Result<()> {
+        let mut ws = Workspace::open(Runtime::open(Config::in_memory()).await?).await?;
+        let mut events = ws.runtime.reactor().subscribe();
+        let mut catalog = ws.catalog().await?;
+        let client = ws.runtime.client.clone();
+        let mut names = async |ws: &Workspace| {
+            // Two changes must not have the same time.
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            catalog.receive(&mut events);
+            catalog.refresh(&ws.runtime.client.read()).await?;
+            let drives = catalog.drives.iter().map(|item| item.title.clone());
+            anyhow::Ok(drives.collect::<Vec<_>>())
+        };
+        let mut keys = vec![];
+        for name in ["First", "Second", "Third"] {
+            keys.push(client.create_named(ph_drive::DRIVE, name).await?.key());
+            assert_eq!(names(&ws).await?[0], name);
+        }
+        // A change leaves each drive at its place.
+        ws.apply(Command::Rename(keys[0].clone(), "Oldest".into()))
+            .await?;
+        assert_eq!(names(&ws).await?, ["Third", "Second", "Oldest"]);
+        // The next start, or a drive that comes or goes, sorts them again.
+        client.delete(&keys[2], ph_sdk::Propagation::Orphan).await?;
+        assert_eq!(names(&ws).await?, ["Oldest", "Second"]);
         ws.close().await
     }
 

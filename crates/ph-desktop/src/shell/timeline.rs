@@ -312,7 +312,7 @@ fn item(ui: &mut Ui, rect: Rect, hour: Option<&Hour>, chosen: bool) -> bool {
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, chosen, changes.join(", ")));
     focus(ui, &response, rect, 2.);
     if response.hovered() || response.has_focus() {
-        let mut tip = Tooltip::for_enabled(&response);
+        let mut tip = tooltip(&response);
         tip.popup = tip
             .popup
             .align(RectAlign::BOTTOM)

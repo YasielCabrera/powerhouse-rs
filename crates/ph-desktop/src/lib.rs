@@ -98,7 +98,8 @@ pub struct Pretend {
     pub connection: Option<String>,
     /// Open `drive-settings` or `delete-drive` for the open drive, or
     /// `no-access` or `newer`, which need a certain server or file, or
-    /// `inspector`.
+    /// `inspector`. `refused-drive`, `erased` and `newer-package` are the
+    /// page, the message and the mark for what other programs did.
     pub dialog: Option<String>,
     /// The name and the address of a person who signed in.
     pub person: Option<(String, String)>,
@@ -523,30 +524,35 @@ async fn fill(ws: &Workspace, picture: &Picture) -> Result<Places> {
             document: None,
         };
         places.insert(name.clone(), place);
-    }
-    for entry in &picture.entries {
-        let (path, model) = match entry.split_once('|') {
-            Some((path, model)) => (path, Some(model)),
-            None => (entry.trim_end_matches('/'), None),
+        // The drives are in the order of their last changes.
+        let own = |entry: &&String| {
+            let rest = entry.strip_prefix(name.as_str());
+            rest.is_some_and(|rest| rest.starts_with('/'))
         };
-        let (above, name) = path.rsplit_once('/').context("an entry needs a drive")?;
-        let place = places.get(above);
-        let mut place = place.with_context(|| format!("no {above}"))?.clone();
-        let space = client.drive(&place.drive);
-        let folder = place.folder.as_deref();
-        match model {
-            Some(file) if file.ends_with(".phd") => {
-                let doc = client.import_bytes(&std::fs::read(file)?).await?.document;
-                space.put(&doc, folder).await?;
-                place.document = Some(doc.key());
+        for entry in picture.entries.iter().filter(own) {
+            let (path, model) = match entry.split_once('|') {
+                Some((path, model)) => (path, Some(model)),
+                None => (entry.trim_end_matches('/'), None),
+            };
+            let (above, name) = path.rsplit_once('/').context("an entry needs a drive")?;
+            let place = places.get(above);
+            let mut place = place.with_context(|| format!("no {above}"))?.clone();
+            let space = client.drive(&place.drive);
+            let folder = place.folder.as_deref();
+            match model {
+                Some(file) if file.ends_with(".phd") => {
+                    let doc = client.import_bytes(&std::fs::read(file)?).await?.document;
+                    space.put(&doc, folder).await?;
+                    place.document = Some(doc.key());
+                }
+                Some(model) => {
+                    let doc = space.create(model, name, folder).await?;
+                    place.document = Some(doc.key());
+                }
+                None => place.folder = Some(space.mkdir(name, folder).await?.id),
             }
-            Some(model) => {
-                let doc = space.create(model, name, folder).await?;
-                place.document = Some(doc.key());
-            }
-            None => place.folder = Some(space.mkdir(name, folder).await?.id),
+            places.insert(path.into(), place);
         }
-        places.insert(path.into(), place);
     }
     Ok(places)
 }

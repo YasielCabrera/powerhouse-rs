@@ -266,7 +266,8 @@ pub struct Snapshot {
     /// All documents by name. A snapshot shares its lists with the one
     /// before, so its cost does not depend on the number of documents.
     pub documents: Arc<Vec<Arc<Item>>>,
-    /// The drives, each type for itself and the oldest one first.
+    /// The drives, each type for itself. The one with the last change is the
+    /// first since a drive last came or went.
     pub drives: Arc<Vec<Arc<Item>>>,
     /// The documents in the open folder by name, or all without a drive.
     pub visible: Arc<Vec<Arc<Item>>>,
@@ -472,6 +473,16 @@ impl Workspace {
     pub(crate) async fn catalog(&self) -> Result<Catalog> {
         Catalog::read(&self.runtime.client.read()).await
     }
+    /// Whether somebody deleted or erased this document. One that this account
+    /// may not read now is still there.
+    async fn is_gone(&self, key: &DocumentKey) -> Result<bool> {
+        if self.runtime.store().is_purged(&key.document_id).await? {
+            return Ok(true);
+        }
+        let read = self.runtime.client.read().outline(key, true).await;
+        let found = ph_sdk::reactor::unless_closed(read)?.flatten();
+        Ok(found.is_some_and(|doc| doc.deleted()))
+    }
     pub(crate) async fn show(&self, catalog: &mut Catalog) -> Result<Snapshot> {
         let view = self.runtime.client.read();
         let mut prefs = self.prefs.clone();
@@ -497,7 +508,11 @@ impl Workspace {
         }
         let selected = if let Some(key) = &prefs.selected {
             // The window must open although the document names a closed group.
-            ph_sdk::reactor::unless_closed(view.get(key).await)?.flatten()
+            let found = ph_sdk::reactor::unless_closed(view.get(key).await)?.flatten();
+            if found.is_none() && self.is_gone(key).await? {
+                prefs.selected = None;
+            }
+            found
         } else {
             None
         };
@@ -1086,6 +1101,24 @@ impl Workspace {
     pub(crate) fn stay(&mut self, snapshot: &Snapshot) {
         self.prefs.drive.clone_from(&snapshot.prefs.drive);
         self.prefs.folder.clone_from(&snapshot.prefs.folder);
+        self.prefs.selected.clone_from(&snapshot.prefs.selected);
+    }
+    /// Why the snapshot has no page for what the person looked at, in the words
+    /// of `deleted-selection.ts` in Connect. None if everything is there.
+    pub(crate) async fn gone(&self, snapshot: &Snapshot) -> Result<Option<String>> {
+        let left = |own: &Option<DocumentKey>, next: &Option<DocumentKey>| {
+            own.clone().filter(|_| next.is_none())
+        };
+        let drive = left(&self.prefs.drive, &snapshot.prefs.drive);
+        let document = left(&self.prefs.selected, &snapshot.prefs.selected);
+        let viewed = drive.map(|key| (key, "drive you were viewing"));
+        let edited = document.map(|key| (key, "document you were editing"));
+        let Some((key, what)) = viewed.or(edited) else {
+            return Ok(None);
+        };
+        let erased = self.runtime.store().is_purged(&key.document_id).await?;
+        let how = if erased { "erased" } else { "deleted" };
+        Ok(Some(format!("The {what} has been {how}")))
     }
     /// End within two seconds. A write that takes longer, for example of a large
     /// import, runs at the next start.

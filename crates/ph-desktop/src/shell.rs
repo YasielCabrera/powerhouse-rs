@@ -34,6 +34,7 @@ mod connection;
 mod document;
 mod documents;
 mod drive;
+mod gate;
 mod home;
 mod missing;
 mod packages;
@@ -59,6 +60,8 @@ enum Page {
     Home,
     /// The folders and documents of the open drive.
     Drive,
+    /// The server does not permit the open drive to this account.
+    Refused,
     Document,
     Settings,
 }
@@ -140,6 +143,7 @@ pub(crate) struct Shell {
     sync: BTreeMap<String, std::result::Result<String, String>>,
     /// The servers with an exchange that the window shows.
     syncing: BTreeSet<String>,
+    gate: gate::Gate,
     /// The slow commands, and since when each of them runs.
     jobs: Vec<(Job, Instant)>,
     uploads: Vec<Arc<Upload>>,
@@ -200,6 +204,7 @@ impl Shell {
             outside: None,
             sync: Default::default(),
             syncing: Default::default(),
+            gate: Default::default(),
             jobs: vec![],
             uploads: vec![],
             list: Default::default(),
@@ -234,6 +239,7 @@ impl Shell {
                     self.states = Default::default();
                     self.sync.clear();
                     self.syncing.clear();
+                    self.gate = Default::default();
                     self.statuses = Default::default();
                     self.account = Default::default();
                 }
@@ -312,6 +318,7 @@ impl Shell {
                 Update::Synced { channel, report } => {
                     self.statuses.change();
                     self.syncing.remove(&channel);
+                    self.gate.change(&channel, false);
                     self.sync.insert(
                         channel,
                         Ok(format!(
@@ -324,9 +331,14 @@ impl Shell {
                         )),
                     );
                 }
-                Update::SyncError { channel, error } => {
+                Update::SyncError {
+                    channel,
+                    error,
+                    refused,
+                } => {
                     self.statuses.change();
                     self.syncing.remove(&channel);
+                    self.gate.change(&channel, refused);
                     self.sync.insert(channel, Err(error));
                 }
             }
@@ -375,6 +387,25 @@ impl Shell {
             }
             Some("delete-drive") => drive().map(|item| Dialog::DeleteDrive(item.key.clone())),
             Some("no-access") => Some(Dialog::NoAccess),
+            Some("refused-drive") => {
+                let data = Arc::make_mut(&mut self.data);
+                if let Some(drive) = &data.prefs.drive {
+                    let url = "https://example.com/graphql/r";
+                    let peer = ph_runtime::Peer::new("team", url, &drive.document_id);
+                    data.prefs.peers.push(peer);
+                }
+                self.gate.change("team", true);
+                None
+            }
+            Some("erased") => {
+                let words = "The document you were editing has been erased".to_owned();
+                self.told.push((Notice::Plain, words, Instant::now()));
+                None
+            }
+            Some("newer-package") => {
+                self.packages.offer("3.0.0");
+                None
+            }
             Some("inspector") => Some(Dialog::Inspector),
             Some("newer") => Some(Dialog::Newer(crate::uploads::NewerVersion {
                 model: "lab/sprint".into(),
@@ -463,6 +494,8 @@ impl Shell {
     fn page(&self) -> Page {
         if self.settings.is_some() {
             Page::Settings
+        } else if self.gated() {
+            Page::Refused
         } else if self.data.selected.is_some() {
             Page::Document
         } else if self.data.prefs.drive.is_some() {
@@ -655,6 +688,7 @@ impl Shell {
             (Page::Settings, Some(tab)) => self.plain(ui, |shell, ui| shell.settings(ui, tab)),
             (Page::Document, _) => self.plain(ui, |shell, ui| shell.document(ui)),
             (Page::Drive, _) => self.plain(ui, |shell, ui| shell.drive(ui)),
+            (Page::Refused, _) => self.plain(ui, |shell, ui| shell.refusal(ui)),
             _ => self.plain(ui, |shell, ui| shell.home(ui)),
         }
     }
