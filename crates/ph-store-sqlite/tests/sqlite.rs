@@ -47,6 +47,50 @@ async fn the_store_moves_in_parts() -> Result<()> {
     Ok(())
 }
 
+/// A commit goes to the `-wal` first. A second connection, also one of the same
+/// store, can keep SQLite from moving it into the database file at the end.
+#[tokio::test]
+async fn a_file_that_moves_has_everything() -> Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("a.sqlite");
+    let store = SqliteStore::open(&path).await?;
+    let other = SqliteStore::exported(&path).await?;
+    let mut batch = Commit::default();
+    batch.put("job", "a", json!(1));
+    store.commit(batch).await?;
+    store.close_for_move().await?;
+    let moved = dir.path().join("b.sqlite");
+    std::fs::copy(&path, &moved).unwrap();
+    other.close().await;
+    let store = SqliteStore::open(&moved).await?;
+    assert_eq!(store.get("job", "a").await?.value, Some(json!(1)));
+
+    // This one still reads what was there before the commit.
+    let other = SqliteStore::exported(&moved).await?;
+    let mut reader = other.pool().begin().await?;
+    let count = sqlx::query("SELECT COUNT(*) FROM main.ph_store_kv");
+    count.fetch_one(&mut *reader).await?;
+    let mut batch = Commit::default();
+    batch.put("job", "a", json!(2));
+    store.commit(batch).await?;
+    let mut all = vec![];
+    for _ in 0..store.pool().options().get_max_connections() {
+        let mut connection = store.pool().acquire().await?;
+        let now = sqlx::query("PRAGMA busy_timeout=0");
+        now.execute(&mut *connection).await?;
+        all.push(connection);
+    }
+    drop(all);
+    let error = store.close_for_move().await.unwrap_err().to_string();
+    assert!(error.contains("another connection"), "{error}");
+    reader.rollback().await?;
+    other.close().await;
+    let store = SqliteStore::open(&moved).await?;
+    assert_eq!(store.get("job", "a").await?.value, Some(json!(2)));
+    store.close().await;
+    Ok(())
+}
+
 /// A Durable Object keeps long values in parts. The names are those of
 /// `ph_store::embedded`.
 #[tokio::test]
