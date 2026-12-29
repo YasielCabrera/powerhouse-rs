@@ -54,5 +54,4 @@ ignore = [
     { id = "RUSTSEC-2026-0387", reason = "Only p256 and k256 0.13 use this crypto-bigint, and the fixed one needs their version 0.14. jwt-compact has no stable release for it." },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, without a known weakness. croner, oauth2, object_store and jwt-compact have it in their API." },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained, without a known weakness. It has the time zones of workflow schedules and goes away with chrono." },
-    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.1 has the fix, but the advisory names only 6.9.0. Remove this line when it names both." },
 ]
