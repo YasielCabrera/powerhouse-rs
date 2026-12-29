@@ -120,6 +120,7 @@ pub struct Desktop {
     smoke_export: Option<PathBuf>,
     measure: Option<Duration>,
     picture: Option<Picture>,
+    hidden: bool,
     initial_size: [f32; 2],
     min_size: [f32; 2],
     /// The window asks where the documents go that the system opens.
@@ -149,6 +150,7 @@ impl Desktop {
             smoke_export: None,
             measure: None,
             picture: None,
+            hidden: false,
             initial_size: [1200., 780.],
             min_size: [720., 520.],
             picks: false,
@@ -232,6 +234,12 @@ impl Desktop {
     #[doc(hidden)]
     pub fn picture(mut self, picture: Picture) -> Self {
         self.picture = Some(picture);
+        self
+    }
+    /// Keep the window outside of the screen, for a picture.
+    #[doc(hidden)]
+    pub fn hidden(mut self) -> Self {
+        self.hidden = true;
         self
     }
     /// Store this without a window. The profile must be new.
@@ -410,8 +418,17 @@ impl Desktop {
         let viewport = viewport.with_icon(egui::IconData::default());
         #[cfg(not(target_os = "macos"))]
         let viewport = viewport.with_icon(shell::icon());
+        // Nobody looks at it, and the person at this computer can go on.
+        let viewport = if self.hidden {
+            let place = viewport.with_position([-20_000., 0.]);
+            place.with_decorations(false).with_active(false)
+        } else {
+            viewport
+        };
         let native = eframe::NativeOptions {
             viewport,
+            #[cfg(all(feature = "webview", target_os = "macos"))]
+            event_loop_builder: (self.hidden || self.measure.is_some()).then(web::in_background),
             ..Default::default()
         };
         #[cfg(all(feature = "webview", target_os = "linux"))]
