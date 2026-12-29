@@ -20,6 +20,34 @@ mod sign_in;
 
 const SOON: Duration = Duration::from_secs(20);
 
+pub(crate) const SERVER: &str = "team server";
+/// Documents of a server that arrived while their model was missing.
+pub(crate) async fn waiting(store: Arc<dyn ph_store::Store>, names: &[&str]) -> Result<()> {
+    use ph_sync::{Envelope, Remote, Role, SyncManager};
+    let host: Client = Reactor::memory(ph_examples::registry()?)?.into();
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(ph_examples::drive()?)?;
+    let sync = SyncManager::new(Reactor::builder(registry).store(store).build()?);
+    let mut keys = vec![];
+    for name in names {
+        let doc = host.create_named(ph_examples::SPRINT, name).await?;
+        let task = Action::new("ADD_TASK", json!({"id":"a","title":"a"}));
+        host.apply(&doc.key(), task).await?;
+        keys.push(doc.key());
+    }
+    let ids = keys.iter().map(|key| key.document_id.clone()).collect();
+    sync.register(&Remote::drive(SERVER, "hub").only(ids), None)
+        .await?;
+    for key in keys {
+        let rows = host.read().operations(&key, &Default::default()).await?;
+        let page = [Envelope::operations(SERVER, key.document_id, vec![], rows)];
+        sync.receive(Role::Request, SERVER, &page).await?;
+    }
+    let letters = sync.load(Role::Request, SERVER).await?.dead_letters;
+    assert_eq!(letters.len(), names.len(), "{letters:?}");
+    Ok(())
+}
+
 struct Window {
     runtime: tokio::runtime::Runtime,
     session: Session,
@@ -1256,4 +1284,51 @@ fn a_panic_of_the_work_does_not_wait_for_the_lock_of_the_window() -> Result<()> 
     assert!(ended, "it waits for the lock");
     assert!(matches!(updates.recv_timeout(SOON)?, Update::Closed));
     runtime.block_on(ws.close())
+}
+
+#[test]
+fn a_document_that_waits_for_a_model_appears_with_it() -> Result<()> {
+    use ph_packages::{Artifact, Binding, ModelPin, PackageManifest};
+    let names = ["First plan", "Second plan"];
+    let arrive = async |ws: &mut Workspace| waiting(ws.runtime.store().clone(), &names).await;
+    let there = |data: &Snapshot| data.documents.len() == names.len();
+    // The model came while the app was closed.
+    let window = Window::open(Config::in_memory(), arrive)?;
+    window.snapshot("the documents after a start", there)?;
+    window.close()?;
+
+    // A person installs its package in the open app.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // The package needs the npm modules of the checkout.
+    let folder = tempfile::tempdir_in(root.canonicalize()?.join("target"))?;
+    std::fs::copy(
+        root.join("interop/sprint.ts"),
+        folder.path().join("sprint.ts"),
+    )?;
+    let mut package = PackageManifest::new("sprint");
+    let file = Artifact::capture(folder.path(), "sprint.ts")?;
+    package.artifacts.push(file);
+    package.models.push(Binding::Node {
+        path: "sprint.ts".into(),
+        export: "Sprint".into(),
+        args: vec![],
+        provides: vec![ModelPin::new(&ph_examples::sprint()?)?],
+    });
+    let manifest = folder.path().join("powerhouse.json");
+    std::fs::write(&manifest, serde_json::to_vec(&package)?)?;
+    let approved = ph_runtime::Approved::local(&manifest);
+    let registry = approved.registry_url.clone();
+    let config = Config {
+        examples: false,
+        catalog: vec![approved],
+        ..Config::in_memory()
+    };
+    let window = Window::open(config, arrive)?;
+    assert!(window.session.initial.documents.is_empty());
+    let name = "sprint".into();
+    let install = crate::packages::Change::Install { name, registry };
+    window.send(Command::Package(install));
+    window.snapshot("the documents after the package", there)?;
+    window.close()?;
+    Ok(())
 }

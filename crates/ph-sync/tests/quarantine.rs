@@ -426,12 +426,142 @@ async fn many_waiting_documents_have_a_bounded_report() -> Result<()> {
     assert_eq!(named(&host, &child).await?, "Child");
     assert_eq!(errors(&server, Role::Serve).await?.len(), 100);
 
+    // A report about a different state takes no place, so a start without the
+    // model reports one more document.
+    let store = host.reactor().store();
+    let slot = server.load(Role::Serve, NAME).await?.storage_key();
+    let mut channel = store.get("sync.channel", &slot).await?.value.unwrap();
+    channel["deadLetters"][0]["documentId"] = "other".into();
+    channel["deadLetters"][0]["errorType"] = ph_sync::HASH_MISMATCH.into();
+    let mut batch = ph_store::Commit::default();
+    batch.put("sync.channel", &slot, channel);
+    store.commit(batch).await?;
+    let (_, restarted) = reduced(&host)?;
+    assert_eq!(restarted.recover().await?, 0);
+    let found = errors(&restarted, Role::Serve).await?;
+    let missing = found.iter().filter(|kind| *kind == "MODEL_UNAVAILABLE");
+    assert_eq!((found.len(), missing.count()), (101, 100));
+
     let complete = SyncManager::new(host.reactor().clone());
     complete.recover_channels().await?;
     for sprint in &sprints {
         assert!(host.read().get(sprint).await?.is_some());
     }
+    let kept = errors(&complete, Role::Serve).await?;
+    assert_eq!(kept, [ph_sync::HASH_MISMATCH]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_start_without_the_model_writes_nothing() -> Result<()> {
+    let Drive {
+        host, sprint: one, ..
+    } = {
+        let drive = drive().await?;
+        add(&drive.client, &drive.hub, ph_examples::SPRINT, "Two").await?;
+        let to = peer(&drive.server);
+        drive.sync.sync(&drive.remote, &to, TIME).await?;
+        drive
+    };
+    let store = host.reactor().store();
+    let last = async || anyhow::Ok(store.export().await?);
+    let before = last().await?;
+    let (_, restarted) = reduced(&host)?;
+    assert_eq!(restarted.recover().await?, 0);
+    assert_eq!(last().await?, before);
+    assert_eq!(
+        errors(&restarted, Role::Serve).await?,
+        ["MODEL_UNAVAILABLE"; 2]
+    );
+
+    // Nothing else begins after a stop, and the next start goes on.
+    let complete = SyncManager::new(host.reactor().clone());
+    let asked = AtomicUsize::new(0);
+    // The questions are before the page, the channel and each document.
+    let after_one = || asked.fetch_add(1, Ordering::SeqCst) > 2;
+    assert_eq!(complete.recover_channels_until(after_one).await?.count, 1);
+    assert_eq!(errors(&complete, Role::Serve).await?.len(), 1);
+    assert_eq!(complete.recover().await?, 1);
     assert_eq!(errors(&complete, Role::Serve).await?, [""; 0]);
+    assert_eq!(named(&host, &one).await?, "Sprint");
+    Ok(())
+}
+
+/// Ten documents wait in the channel `a`, and one in each of `b` and `c`.
+async fn three_channels(host: &Client) -> Result<()> {
+    let (_, server) = reduced(host)?;
+    for (name, count) in [("a", 10), ("b", 1), ("c", 1)] {
+        let (source, _) = app()?;
+        let mut rows = vec![];
+        for _ in 0..count {
+            let sprint = source.create_named(ph_examples::SPRINT, "Sprint").await?;
+            let key = sprint.key();
+            rows.push(source.read().operations(&key, &Default::default()).await?);
+        }
+        let id = |rows: &Vec<ph_sync::Row>| rows[0].context.document_id.clone();
+        let remote = Remote::drive(name, "hub").only(rows.iter().map(id).collect());
+        server.register(&remote, None).await?;
+        for rows in rows {
+            let page = Envelope::operations(name, id(&rows), vec![], rows);
+            server.receive(Role::Request, name, &[page]).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_channel_can_be_removed_during_the_retry_of_a_start() -> Result<()> {
+    let (host, _) = app()?;
+    three_channels(&host).await?;
+    let sync = SyncManager::new(host.reactor().clone());
+    let removal = std::sync::Mutex::new(None);
+    let retry = sync.recover_channels_until(|| {
+        removal.lock().unwrap().get_or_insert_with(|| {
+            let sync = sync.clone();
+            tokio::spawn(async move {
+                sync.remove(Role::Request, "b").await?;
+                sync.remove(Role::Request, "a").await
+            })
+        });
+        false
+    });
+    // The removal gets the channel after the first eight documents, and the
+    // retry goes on with the last channel.
+    assert_eq!(retry.await?.count, 9);
+    let removal = removal.lock().unwrap().take();
+    removal.unwrap().await??;
+    let left = sync.load(Role::Request, "c").await?.dead_letters;
+    assert_eq!(left.len(), 0);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_retry_of_an_app_goes_on_after_an_outage_of_the_store() -> Result<()> {
+    let store = Watched::new(Arc::new(ph_reactor::MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let (host, sync) = (Client::from(reactor.clone()), SyncManager::new(reactor));
+    three_channels(&host).await?;
+    let waiting = async || {
+        let mut count = 0;
+        for channel in ["a", "b", "c"] {
+            count += sync.load(Role::Request, channel).await?.dead_letters.len();
+        }
+        anyhow::Ok(count)
+    };
+    assert_eq!(waiting().await?, 12);
+    // The disk fails after some documents, and for longer than one pause.
+    store.commits.store(20, Ordering::SeqCst);
+    let stop = Default::default();
+    let outage = async {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let left = waiting().await?;
+        assert!((1..12).contains(&left), "{left}");
+        store.commits.store(usize::MAX, Ordering::SeqCst);
+        anyhow::Ok(())
+    };
+    tokio::try_join!(sync.resume_channels(&stop), outage)?;
+    assert_eq!(waiting().await?, 0);
     Ok(())
 }
 

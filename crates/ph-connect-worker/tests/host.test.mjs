@@ -15,6 +15,7 @@ test("a worker that cannot open its Reactor again gives up the profile", async (
         indexFiles: async () => false,
         erasedFiles: async () => '{"unused":[],"waits":false}',
         async drain() {},
+        resume() {},
         free() {},
       };
     },
@@ -64,6 +65,7 @@ test("the files of erased documents go, one search for many erasures", async () 
           erased = [];
         },
         async drain() {},
+        resume() {},
         free() {},
       };
     },
@@ -131,6 +133,7 @@ test("a file is stored during the first search, and one that waits goes later", 
         forgetErased: async (hashes) =>
           void forgotten.push(...JSON.parse(hashes)),
         async drain() {},
+        resume() {},
         free() {},
       };
     },
@@ -187,6 +190,7 @@ test("a worker that ends does not finish the first search", async () => {
         },
         erasedFiles: async () => (searches++, '{"unused":[],"waits":false}'),
         async drain() {},
+        resume() {},
         free() {},
       };
     },

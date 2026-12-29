@@ -8,7 +8,7 @@ use crate::{
 use anyhow::Result;
 use ph_history::ModelUnavailable;
 use ph_store::Commit;
-use ph_wire::DocumentKey;
+use ph_wire::{Action, DocumentKey};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -125,6 +125,30 @@ impl Reactor {
         Ok(Some(found))
     }
 
+    /// Whether these actions on a document wait for a model that is missing.
+    pub async fn needs_model(&self, key: &DocumentKey, actions: &[&Action]) -> Result<bool> {
+        let head = self.head(key).await?.1;
+        // A document that is not created yet takes its model from the creation
+        // that waits with the other actions.
+        let kind = match &head {
+            Some(head) => Some(head.document.header.document_type.as_str()),
+            None => {
+                let created = actions.iter().find(|a| a.kind == "CREATE_DOCUMENT");
+                created.and_then(|a| a.input["model"].as_str())
+            }
+        };
+        let Some(kind) = kind else { return Ok(false) };
+        let current = match &head {
+            Some(head) => self.check_head(head),
+            None => self.check_model(kind, 0),
+        };
+        // An accepted upgrade needs its target version as well.
+        let mut targets = actions
+            .iter()
+            .filter(|a| a.kind == "UPGRADE_DOCUMENT")
+            .filter_map(|a| u32::try_from(a.input["toVersion"].as_u64()?).ok());
+        Ok(current.is_err() || targets.any(|v| self.check_model(kind, v).is_err()))
+    }
     /// The documents that wait for a missing model, and the jobs that cannot
     /// run: they write to such a document, or depend on a job that does.
     async fn unrunnable(
@@ -137,28 +161,9 @@ impl Reactor {
             .flat_map(Input::queues)
             .collect::<BTreeSet<_>>()
         {
-            let head = self.head(&key).await?.1;
-            let own = || inputs.values().filter(|i| i.key == key);
-            let actions = || own().flat_map(|i| &i.actions);
-            // A document that is not created yet takes its model from the
-            // creation that waits in the same queue.
-            let kind = match &head {
-                Some(head) => Some(head.document.header.document_type.clone()),
-                None => actions()
-                    .find(|a| a.kind == "CREATE_DOCUMENT")
-                    .and_then(|a| a.input["model"].as_str())
-                    .map(str::to_owned),
-            };
-            let Some(kind) = kind else { continue };
-            let current = match &head {
-                Some(head) => self.check_head(head),
-                None => self.check_model(&kind, 0),
-            };
-            // An accepted upgrade needs its target version as well.
-            let mut targets = actions()
-                .filter(|a| a.kind == "UPGRADE_DOCUMENT")
-                .filter_map(|a| u32::try_from(a.input["toVersion"].as_u64()?).ok());
-            if current.is_err() || targets.any(|v| self.check_model(&kind, v).is_err()) {
+            let own = inputs.values().filter(|i| i.key == key);
+            let actions: Vec<_> = own.flat_map(|i| &i.actions).collect();
+            if self.needs_model(&key, &actions).await? {
                 missing.insert(key);
             }
         }

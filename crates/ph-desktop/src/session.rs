@@ -1,6 +1,6 @@
 use crate::catalog::Catalog;
 use crate::egui;
-use crate::network::{Links, Servers};
+use crate::network::{Links, Resumed, Servers};
 use crate::online::Online;
 use crate::theme::Notice;
 use crate::uploads::{NewerVersion, Upload, Uploads};
@@ -374,6 +374,8 @@ async fn actor(
 ) -> Result<()> {
     let mut writer = ws.runtime.writer();
     let mut servers = Servers::default();
+    let mut resumed = Resumed::default();
+    resumed.start(&ws.sync).await;
     let mut jobs = Jobs::default();
     let mut uploads = Uploads::default();
     let mut links = Links::default();
@@ -508,9 +510,13 @@ async fn actor(
                     continue;
                 }
                 let account = matches!(result, Ok(Finished::Account(_)));
-                if account {
-                    // They work for the account that ends here.
+                let changed = matches!(result, Ok(Finished::Package(_)));
+                if changed || account {
+                    // They work for the account or the services that end here.
                     servers.stop_all().await;
+                    resumed.stop().await;
+                }
+                if account {
                     jobs.cancel_all();
                     uploads.clear();
                     ui.send(Update::Uploads(vec![]));
@@ -522,11 +528,14 @@ async fn actor(
                     Ok(Finished::Package(change)) => Some(change.1.clone()),
                     _ => None,
                 };
-                let changed = matches!(result, Ok(Finished::Package(_)));
                 let result = match result {
                     Ok(finished) => ws.finish(finished).boxed().await,
                     Err(error) => Err(error),
                 };
+                if changed || account {
+                    // The new model can be the one that documents wait for.
+                    resumed.start(&ws.sync).await;
+                }
                 if changed {
                     // Also after an error: the services can have failed alone.
                     ui.send(Update::Packages {
@@ -657,9 +666,9 @@ async fn actor(
             ui.send(Update::Syncing);
         }
     }
-    tokio::join!(jobs.close(), servers.stop_all());
+    tokio::join!(jobs.close(), servers.stop_all(), resumed.stop());
     ws.close().await
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

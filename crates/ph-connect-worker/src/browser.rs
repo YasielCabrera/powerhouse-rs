@@ -129,6 +129,8 @@ pub struct WorkerReactor {
     key: AppKey,
     stop: CancellationToken,
     cleanup: Arc<tokio::sync::Mutex<()>>,
+    /// The next instance waits for it too.
+    resuming: Arc<tokio::sync::Mutex<()>>,
     expires: Option<i64>,
     changed: Vec<ph_sdk::ModelChange>,
 }
@@ -221,9 +223,8 @@ impl WorkerReactor {
             ..Default::default()
         };
         let report = ph_sdk::check_models(&reactor, &policy).await?;
-        reactor.recover().await?;
         let service = Service::new(Client::new(reactor));
-        service.sync.recover().await?;
+        service.sync.recover_reactor().await?;
         let cleanup = clean_up(service.client.reactor().clone(), stop.clone());
         if let Some(names) = names {
             let reactor = service.client.reactor().clone();
@@ -231,6 +232,7 @@ impl WorkerReactor {
         }
         Ok(Self {
             cleanup,
+            resuming: Arc::default(),
             service,
             key,
             stop,
@@ -539,11 +541,28 @@ impl WorkerReactor {
             }
         });
     }
+    /// Go on with what peers sent before the end of the last instance. Many
+    /// documents can wait for a model, and their channel is locked meanwhile, so
+    /// the host calls this after its start and does not wait for it.
+    pub fn resume(&self) {
+        let (sync, stop) = (self.service.sync.clone(), self.stop.clone());
+        let active = self.resuming.clone();
+        spawn_local(async move {
+            // It is held until the last commit ended.
+            let _active = active.lock().await;
+            if let Err(e) = sync.resume_channels(&stop).await {
+                warn(&format!(
+                    "received operations wait for the next start: {e:#}"
+                ));
+            }
+        });
+    }
     pub async fn drain(&self) -> std::result::Result<(), JsValue> {
         self.stop_processors();
         self.stop.cancel();
         // The next instance opens the same store. Let the last commit end.
         drop(self.cleanup.lock().await);
+        drop(self.resuming.lock().await);
         self.service
             .client
             .reactor()

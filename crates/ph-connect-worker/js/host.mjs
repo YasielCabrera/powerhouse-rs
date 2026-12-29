@@ -292,6 +292,7 @@ export class ReactorHost {
         throw Error("WalletProfileMismatch");
       await this.reconfigure(this.names, this.user);
       await this.network.open();
+      this.instance.resume();
     } catch (error) {
       const opened = Boolean(this.journal) && !this.fault;
       await this.shutdown().catch((e) => console.error("Worker cleanup", e));
@@ -585,7 +586,10 @@ export class ReactorHost {
         this.cleanFiles();
         await this.processors.start();
         // On first boot Network.open restores the remotes before scheduling.
-        if (old) this.network.schedule();
+        if (old) {
+          this.network.schedule();
+          this.instance.resume();
+        }
       }
     }
   }
