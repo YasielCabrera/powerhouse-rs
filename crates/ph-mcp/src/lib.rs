@@ -8,6 +8,7 @@ mod catalog;
 mod drives;
 mod error;
 mod http;
+mod jsonpath;
 mod messages;
 mod schema;
 mod server;

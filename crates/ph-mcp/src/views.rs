@@ -1,48 +1,16 @@
-use crate::error::ToolError;
+use crate::{error::ToolError, jsonpath::Path};
 use anyhow::{Context, Result, ensure};
 use ph_sdk::Document;
 use serde_json::{Value, json};
-use serde_json_path::JsonPath;
 
-/// A filter is a data selector. Never pass it through an evaluation runtime.
 pub(crate) fn select(root: &Value, filter: &str) -> Result<Value> {
-    matches(root, filter).map_err(|error| ToolError::invalid(error.to_string()).into())
+    matches(root, filter).map_err(|error| ToolError::invalid(format!("{error:#}")).into())
 }
 fn matches(root: &Value, filter: &str) -> Result<Value> {
-    // Avoid recursive or repeated selectors with exponential output.
-    ensure!(
-        filter.len() <= 512
-            && filter.matches("..").count() <= 1
-            && filter.matches(',').count() <= 8
-            && filter.matches('?').count() <= 2
-            && filter.matches('(').count() <= 8,
-        "filter too complex"
-    );
-    let mut path = filter.trim().to_owned();
-    while let Some(at) = path.find("[(@.length-") {
-        let start = at + "[(@.length-".len();
-        let end = start + path[start..].find(")]").context("invalid length index")?;
-        let n = path[start..end]
-            .parse::<u32>()
-            .context("invalid length index")?;
-        path.replace_range(at..end + 2, &format!("[-{n}]"));
-    }
-    let query = JsonPath::parse(&path).context("invalid JSONPath")?;
-    let selected = query.query(root);
-    let mut quote = None;
-    let mut definite = !path.contains("..");
-    for ch in path.chars() {
-        if quote == Some(ch) {
-            quote = None;
-        } else if quote.is_none() && matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-        } else if quote.is_none() && matches!(ch, '*' | '?' | ',' | ':') {
-            definite = false;
-        }
-    }
-    let values = selected.all();
-    if definite {
-        return Ok(values.first().map(|v| (*v).clone()).unwrap_or(Value::Null));
+    let path = Path::parse(filter).context("invalid JSONPath")?;
+    let values = path.select(root)?;
+    if path.is_definite() {
+        return Ok(values.first().map_or(Value::Null, |value| (*value).clone()));
     }
     ensure!(values.len() <= 100_000, "filter matched too many values");
     let mut size = 0;

@@ -209,7 +209,11 @@ impl Tools {
         ctx.valid()?;
         let result = match name {
             "getDocumentModels" => schema::list(ctx.models()),
-            "getDocumentModelSchema" => schema::describe(ctx.models(), &args)?,
+            "getDocumentModelSchema" => {
+                let models = ctx.models().clone();
+                ctx.compute(move || schema::describe(&models, &args))
+                    .await?
+            }
             "getDrives" | "getDocuments" => {
                 let drives = name == "getDrives";
                 let parent = if drives {
@@ -268,7 +272,8 @@ impl Tools {
             }
             "getDocument" | "getDrive" => {
                 let doc = read(ctx, &target(&args)?).await?;
-                let value = views::document(&doc, &args)?;
+                let work = move || views::document(&doc, &args);
+                let value = ctx.compute(work).await?;
                 if name == "getDrive" {
                     json!({"drive":value})
                 } else {

@@ -344,3 +344,40 @@ async fn a_call_ends_also_when_the_client_is_gone() -> Result<()> {
     };
     tokio::time::timeout(Duration::from_secs(60), filed).await?
 }
+
+/// The search in a value has a number of steps, also for a filter that starts
+/// again at each value.
+#[tokio::test]
+async fn a_filter_stops_after_its_steps() -> Result<()> {
+    let mut registry = ph_examples::registry()?;
+    system_models::register(&mut registry)?;
+    let router = router(
+        Host::open(Reactor::memory(registry)?),
+        Options::default(),
+        None,
+        None,
+    );
+    let ask = async |filter: &str| {
+        let arguments = json!({"type":system_models::DRIVE,"filter":filter});
+        let params = json!({"name":"getDocumentModelSchema","arguments":arguments});
+        let (status, answer) = send(&router, &[], call("tools/call", params)).await?;
+        assert_eq!(status, 200, "{answer}");
+        anyhow::Ok(answer["result"].clone())
+    };
+    let nested = format!("$..[?${}[?${}]]", "[*,*]".repeat(7), "[*]".repeat(6));
+    for filter in [&nested, "$..[?$..[?$..*]]"] {
+        let result = ask(filter).await?;
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("filter too complex"), "{text}");
+    }
+    for filter in [
+        "$.modules[*].operations[?(@.name=='ADD_FILE')]",
+        "$.modules[*].operations[?length(@.name) > 5].name",
+        "$..operations[*].name",
+    ] {
+        let result = ask(filter).await?;
+        assert_ne!(result["isError"], true, "{filter}: {result}");
+    }
+    Ok(())
+}
