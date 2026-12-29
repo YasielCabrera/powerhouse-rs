@@ -33,24 +33,52 @@ fn name(namespace: &str, key: &str) -> Name {
 }
 /// About what the maps and the allocator need for one record.
 const OVERHEAD: usize = 280;
+/// The largest record that gets in. A larger one must not push out all others.
+fn most(limit: usize) -> usize {
+    limit / 4
+}
 
 /// The JSON text needs a third of the memory of a parsed value or less, and its
 /// size is known.
 #[derive(Clone)]
 struct Packed {
     revision: u64,
-    json: Option<Arc<[u8]>>,
+    json: Option<Arc<Box<[u8]>>>,
 }
 impl Packed {
-    /// `None` keeps the record out.
-    fn new(revision: u64, value: Option<&Value>) -> Option<Self> {
-        let json = value.map(serde_json::to_vec).transpose().ok()?;
-        let json = json.map(Into::into);
+    /// `None` keeps the record out. A text above `most` bytes is not made.
+    fn new(most: usize, revision: u64, value: Option<&Value>) -> Option<Self> {
+        let pack = |value| {
+            let least = least(value);
+            let mut text = Vec::with_capacity(if least > most { return None } else { least });
+            serde_json::to_writer(&mut text, value).ok()?;
+            (text.len() <= most).then(|| Arc::new(text.into_boxed_slice()))
+        };
+        let json = match value {
+            Some(value) => Some(pack(value)?),
+            None => None,
+        };
         Some(Self { revision, json })
     }
     fn value(&self) -> Result<Option<Value>, serde_json::Error> {
         let json = self.json.as_deref();
-        json.map(serde_json::from_slice).transpose()
+        json.map(|json| serde_json::from_slice(json)).transpose()
+    }
+}
+/// The JSON text of a value has this size or a little more. Only the escaped
+/// characters and the other digits of the numbers are missing.
+fn least(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 4,
+        Value::Number(_) => 1,
+        Value::String(text) => text.len() + 2,
+        Value::Array(items) => 1 + items.len().max(1) + items.iter().map(least).sum::<usize>(),
+        Value::Object(fields) => {
+            let texts = fields
+                .iter()
+                .map(|(name, value)| name.len() + 3 + least(value));
+            1 + fields.len().max(1) + texts.sum::<usize>()
+        }
     }
 }
 struct Kept {
@@ -133,8 +161,7 @@ impl Shelf {
     fn put(&mut self, limit: usize, name: Name, record: Packed) {
         self.remove(&name);
         let bytes = OVERHEAD + name.len() + record.json.as_ref().map_or(0, |json| json.len());
-        // One very large record must not push out all others.
-        if bytes > limit / 4 || self.uncertain > MAX_UNCERTAIN {
+        if bytes > most(limit) || self.uncertain > MAX_UNCERTAIN {
             return;
         }
         while self.bytes + bytes > limit
@@ -310,7 +337,7 @@ impl Records {
         let changes = kept.into_iter().map(|(name, change)| {
             let new = change.and_then(|(position, _, value)| {
                 // The answer of the store has the revision.
-                Some((position, Packed::new(0, value.as_ref())?))
+                Some((position, Packed::new(most(self.limit), 0, value.as_ref())?))
             });
             (name, new)
         });
@@ -349,7 +376,7 @@ impl Reading<'_> {
         self.names.iter().any(changed)
     }
     fn keep<'b>(&self, records: impl Iterator<Item = (&'b str, u64, Option<&'b Value>)>) {
-        let limit = self.records.names();
+        let (limit, largest) = (self.records.names(), most(self.records.limit));
         let mut wanted = vec![];
         let mut shelf = self.records.shelf();
         for (key, revision, value) in records {
@@ -365,9 +392,9 @@ impl Reading<'_> {
             }
         }
         drop(shelf);
-        let packed = wanted
-            .into_iter()
-            .filter_map(|(name, revision, value)| Some((name, Packed::new(revision, value)?)));
+        let packed = wanted.into_iter().filter_map(|(name, revision, value)| {
+            Some((name, Packed::new(largest, revision, value)?))
+        });
         let packed: Vec<_> = packed.collect();
         let mut shelf = self.records.shelf();
         for (name, record) in packed {
@@ -665,7 +692,7 @@ mod tests {
             let mut shelf = records.shelf();
             for n in 0..20_000 {
                 let key = format!("{n:036}:main");
-                let record = Packed::new(1, Some(&value)).unwrap();
+                let record = Packed::new(usize::MAX, 1, Some(&value)).unwrap();
                 shelf.put(records.limit, name("reactor.view", &key), record);
             }
             let counted = shelf.bytes as f64;
