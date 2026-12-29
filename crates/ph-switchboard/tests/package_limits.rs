@@ -59,11 +59,13 @@ async fn a_slow_call_ends_alone_and_a_stuck_process_starts_again() -> Result<()>
 #[tokio::test]
 async fn the_default_limit_names_the_package_before_the_request_ends() -> Result<()> {
     let mut probe = probe()?;
-    probe.settings["server"]["requestSeconds"] = json!(3);
+    probe.settings["server"]["requestSeconds"] = json!(8);
     let server = probe.start()?;
+    // The start of the process takes no time of the slow request then.
+    until_ready(&server).await?;
     let late = refused(&server, "wait", "60000").await?;
     ensure!(late["extensions"]["code"] == "TIMEOUT", "{late}");
-    let expected = "@team/probe did not answer in 2.7 seconds";
+    let expected = "@team/probe did not answer in 7.2 seconds";
     server.logged(expected).await?;
     server.stop()
 }
