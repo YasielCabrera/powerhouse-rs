@@ -1,7 +1,8 @@
 //! A write of a caller that waits for its end. Nobody else knows the ID of its
 //! job before that. If the job can run at once, one commit has both the job and
 //! its result, so the store never sees it wait. In every other case it goes
-//! through the queue, with the same ID and before every later job.
+//! through the queue with the same ID. With one server it stays before every
+//! later job. With several servers it goes to the end, and gets a later time.
 use crate::{
     Action, Admission, DocumentKey, HEAD, Observation, QUEUE, Reactor, WriteHandle,
     admission::{Checks, Input, Seen},
@@ -71,7 +72,7 @@ impl Reactor {
                     key: key.clone(),
                     batch,
                 }),
-                // Nobody else runs this document, so the job keeps its place.
+                // This process runs nothing else of the document meanwhile.
                 Some((input, lost)) => reactor.queue_direct(input, batch, lost, &direct).await,
             };
             drop(direct);
@@ -147,8 +148,9 @@ impl Reactor {
     /// The job gets its time while nobody else of this process can use its
     /// queues. A write that this process accepts after that gets a later time, and
     /// comes behind it also if this job has to go into the queue. Another server
-    /// knows nothing of the job before its commit, so a write there can sort before
-    /// it. In both cases the guard of the head keeps them apart.
+    /// knows nothing of the job before its commit. So the commit fails if the queue
+    /// or the head is no longer what gave the job its time, and the job then gets a
+    /// later one in the queue.
     async fn run_unqueued(
         &self,
         key: &DocumentKey,
@@ -169,11 +171,22 @@ impl Reactor {
             .collect();
         let slots: Vec<_> = queues.keys().map(String::as_str).collect();
         let accepting = self.0.scheduler.queues(slots.iter().copied()).await;
-        if !self.store().lookup(QUEUE, &slots).await?.is_empty() {
+        let mut seen = vec![];
+        if self.shares() {
+            for slot in &slots {
+                let queue = self.store().get(QUEUE, slot).await?;
+                if queue.value.is_some() {
+                    return Ok(Turn::Idle);
+                }
+                seen.push((QUEUE.into(), slot.to_string(), queue.revision));
+            }
+        } else if !self.store().lookup(QUEUE, &slots).await?.is_empty() {
             return Ok(Turn::Idle);
         }
         let inputs = std::slice::from_mut(input);
-        direct.until(self.follow_queues(inputs, &BTreeMap::new()).await?);
+        let followed = self.follow_queues(inputs, &BTreeMap::new()).await?;
+        direct.until(followed.newest);
+        seen.extend(followed.heads);
         drop(accepting);
         // A job that is unsure can hold up this one.
         if self.0.scheduler.next_unsure(key).is_some() {
@@ -194,6 +207,7 @@ impl Reactor {
             revision: 0,
             input,
             queues,
+            seen,
         };
         self.carry_out(key, turn, true, begun).await
     }

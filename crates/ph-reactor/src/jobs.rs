@@ -1,7 +1,7 @@
 use crate::execution::Head;
 use crate::{
-    Action, BATCH, Boxed, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
-    Operation, PROJECT, QUEUE, Reactor, State, Subject,
+    Action, BATCH, Boxed, ConsistencyToken, Document, DocumentKey, Event, HEAD, INPUT, JOB,
+    MAX_TRIES, Operation, PROJECT, QUEUE, Reactor, State, Subject,
     admission::Input,
     conflict, is_outage,
     links::{Arrival, Published},
@@ -23,7 +23,7 @@ use ph_wire::Fault;
 use ph_wire::{parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -341,6 +341,8 @@ pub(crate) struct Begun<'a> {
     pub revision: u64,
     pub input: &'a Input,
     pub queues: BTreeMap<String, DocumentKey>,
+    /// What gave a job without a queue its place. See [`Followed`].
+    pub seen: Vec<Guard>,
 }
 
 /// A job that ended and is still the first of its queues.
@@ -352,7 +354,22 @@ struct Finished<'a> {
     /// The queue of the worker.
     key: &'a DocumentKey,
     queues: &'a BTreeMap<String, DocumentKey>,
+    seen: &'a [Guard],
 }
+/// The namespace and the key of a record, and its revision.
+type Guard = (String, String, u64);
+/// The place of new actions behind everything that is stored or waits.
+pub(crate) struct Followed {
+    /// The latest time for each queue.
+    pub newest: BTreeMap<String, i64>,
+    /// The heads with this time, if another process can change them meanwhile.
+    pub heads: Vec<Guard>,
+}
+/// The revision of each head and the times that it tells.
+type Stored = BTreeMap<String, (u64, [Option<i64>; 2])>;
+/// A head can have a whole document, so a large batch reads them in parts.
+const HEADS_AT_ONCE: usize = 64;
+
 fn raced(id: &str) -> StoreError {
     StoreError::Conflict(format!("job {id} completed concurrently"))
 }
@@ -452,28 +469,51 @@ pub(crate) struct Queue {
 /// saw, so a clock that is further ahead gets no company.
 const FOLLOW_MS: i64 = 5_000;
 
-/// Whether these are changes of rights whose document has an even later one. The
-/// admission gave them a time behind it. They must also come behind those that
-/// wait, however far ahead that is.
-fn are_ahead(actions: &[&mut Action], now: i64) -> bool {
-    let is_ahead = |action: &Action| action.own_time().is_some_and(|time| time > now);
-    let mut actions = actions.iter();
-    actions.all(|action| action.scope == ph_wire::AUTH && is_ahead(action))
+/// The times that new actions for one document have to follow.
+struct Before<'a> {
+    /// Of the newest operation.
+    stored: Option<i64>,
+    /// Of the last change of rights.
+    rights: Option<i64>,
+    /// Of the newest job that waits or runs.
+    waiting: Option<i64>,
+    /// Of other actions in the same commit.
+    given: &'a [i64],
 }
 
-/// Move the times of new actions for one document behind `newest`. The result
-/// says whether anything changed.
-fn follow(actions: &mut [&mut Action], newest: i64, now: i64) -> Result<bool> {
+/// Move the times of new actions for one document behind those of others. The
+/// result says whether anything changed.
+fn follow(actions: &mut [&mut Action], before: Before<'_>, now: i64) -> Result<bool> {
     let times: Option<Vec<_>> = actions.iter().map(|action| action.own_time()).collect();
     // Somebody chose at least one of the times, and their order counts.
     let Some(first) = times.iter().flatten().min().copied() else {
         return Ok(false);
     };
-    let is_far = newest >= now.saturating_add(FOLLOW_MS);
-    if first > newest || (is_far && !are_ahead(actions, now)) {
-        return Ok(false);
+    let is_far = |time: i64| time >= now.saturating_add(FOLLOW_MS);
+    let rights = actions.iter().all(|action| action.scope == ph_wire::AUTH);
+    // The document has an even later change of rights, and the admission gave
+    // these a time behind it. They must also come behind those that wait. But an
+    // edit that is far ahead must not delay them.
+    let ahead = rights && first > now;
+    let (mut newest, mut hidden) = (None, false);
+    let mut see = |time: Option<i64>, always: bool| match time {
+        Some(time) if is_far(time) && !always => hidden = true,
+        time => newest = newest.max(time),
+    };
+    see(before.stored, false);
+    see(before.rights, rights);
+    see(before.waiting, ahead);
+    for time in before.given {
+        see(Some(*time), ahead);
     }
-    let later = now.max(newest + 1) - first;
+    let begin = match newest {
+        Some(newest) if first <= newest => now.max(newest + 1),
+        // One from the future hides the times of the others. Those that are
+        // stored came before now, and maybe after the first look at the clock.
+        _ if hidden && first < now => now,
+        _ => return Ok(false),
+    };
+    let later = begin - first;
     for (action, time) in actions.iter_mut().zip(times.into_iter().flatten()) {
         action.set_own_time(time + later)?;
     }
@@ -549,6 +589,15 @@ impl std::fmt::Display for Unanswered {
     }
 }
 impl std::error::Error for Unanswered {}
+
+/// Wait before one more try if other servers were faster several times. The
+/// time is random, so that two of them do not meet again.
+async fn give_way(refused: usize) {
+    if refused >= 3 {
+        let (_, random) = Uuid::now_v7().as_u64_pair();
+        wait(1 + (random % 20) as u32).await;
+    }
+}
 
 async fn pause(time: Duration) {
     wait(u32::try_from(time.as_millis()).unwrap_or(u32::MAX).max(1)).await;
@@ -639,13 +688,27 @@ impl Reactor {
     }
     /// Give the actions that this process just made a place behind everything
     /// that is stored or waits, so that they only append. The caller holds the
-    /// queues. The result has the latest time for each of them.
+    /// queues.
     pub(crate) async fn follow_queues(
         &self,
         inputs: &mut [Input],
         queues: &BTreeMap<String, (u64, Queue)>,
-    ) -> Result<BTreeMap<String, i64>> {
+    ) -> Result<Followed> {
+        let mut own = BTreeMap::new();
+        for input in inputs.iter() {
+            let mut keys = BTreeMap::new();
+            for action in &input.actions {
+                let key = action.write_key(&input.key);
+                *keys.entry(key).or_insert(true) &= action.own_time().is_some();
+            }
+            let keys = keys.into_iter().filter(|(_, own)| *own);
+            own.extend(keys.map(|(key, _)| (key.storage_key(), key)));
+        }
+        // Read last and together. A write of another server to one of them
+        // between here and the commit refuses the commit.
+        let stored = self.newest_stored(own).await?;
         let mut newest = BTreeMap::new();
+        let mut given = BTreeMap::<String, Vec<i64>>::new();
         for input in inputs {
             let mut targets = BTreeMap::<_, Vec<&mut Action>>::new();
             for action in &mut input.actions {
@@ -657,27 +720,22 @@ impl Reactor {
                 let known = newest.get(&slot).copied();
                 let known = known.or_else(|| queues.get(&slot)?.1.newest);
                 let known = known.max(self.0.scheduler.newest(&slot));
-                let own = actions.iter().all(|action| action.own_time().is_some());
-                let last = match own {
-                    true => {
-                        let (_, head) = self.head(&key).await?;
-                        // An edit that is far ahead must not delay a change of rights.
-                        let last = match are_ahead(&actions, now_ms()) {
-                            true => head.as_ref().and_then(|head| head.last_auth),
-                            false => head.as_ref().and_then(Head::newest),
-                        };
-                        last.max(known)
-                    }
-                    false => known,
+                let [last, rights] = stored.get(&slot).map_or([None; 2], |(_, times)| *times);
+                let given = given.entry(slot.clone()).or_default();
+                let before = Before {
+                    stored: last,
+                    rights,
+                    waiting: known,
+                    given,
                 };
-                if let Some(last) = last
-                    && follow(&mut actions, last, now_ms())?
-                {
+                if follow(&mut actions, before, now_ms())? {
                     for action in &mut actions {
                         self.identity()
                             .sign_again(&key.document_id, &key.branch, action)?;
                     }
                 }
+                let own = actions.iter().filter_map(|action| action.own_time());
+                given.extend(own.max());
                 for action in actions {
                     let time = parse_millis(&action.timestamp_utc_ms)?;
                     let last = newest.entry(slot.clone()).or_insert(time);
@@ -685,7 +743,35 @@ impl Reactor {
                 }
             }
         }
-        Ok(newest)
+        let heads = match self.shares() {
+            true => stored
+                .into_iter()
+                .map(|(slot, (revision, _))| (HEAD.into(), slot, revision))
+                .collect(),
+            false => vec![],
+        };
+        Ok(Followed { newest, heads })
+    }
+    /// The revisions of these heads and what they tell about the newest times.
+    async fn newest_stored(&self, keys: BTreeMap<String, DocumentKey>) -> Result<Stored> {
+        let mut stored = Stored::new();
+        if keys.len() > 1 {
+            let slots: Vec<_> = keys.keys().map(String::as_str).collect();
+            for slots in slots.chunks(HEADS_AT_ONCE) {
+                for row in self.store().lookup(HEAD, slots).await? {
+                    let head: Head = serde_json::from_value(row.value)?;
+                    stored.insert(row.key, (row.revision, head.newest()));
+                }
+            }
+        }
+        for (slot, key) in keys {
+            if let Entry::Vacant(missing) = stored.entry(slot) {
+                let (revision, head) = self.head(&key).await?;
+                let times = head.as_ref().map_or([None; 2], Head::newest);
+                missing.insert((revision, times));
+            }
+        }
+        Ok(stored)
     }
     /// After a lost answer this sends the jobs again under the same IDs. The
     /// store accepts them only once, also if the first commit arrives late.
@@ -744,7 +830,8 @@ impl Reactor {
         };
         let sent = lost.is_some();
         let mut accepted = false;
-        for _ in 0..MAX_TRIES {
+        for refused in 0..MAX_TRIES {
+            give_way(refused).await;
             let offered = match lost.take() {
                 Some(error) => Offered::Lost(error),
                 None => self.offer(&offer, &mut inputs).await?,
@@ -796,7 +883,8 @@ impl Reactor {
         let again = async {
             for pause in LOST_ANSWER {
                 wait(pause).await;
-                for _ in 0..MAX_TRIES {
+                for refused in 0..MAX_TRIES {
+                    give_way(refused).await;
                     let offered = match self.has(offer.jobs).await {
                         Ok(true) => return Some(Ok(())),
                         Ok(false) => self.offer(offer, inputs).await,
@@ -874,12 +962,20 @@ impl Reactor {
         }
         // The jobs that wait now came after the attempt to run this one, and
         // follow its time. In front of all of them, it cannot wait for a job
-        // that waits for it.
+        // that waits for it. A job of another server does not follow its time,
+        // so with several servers this one goes to the end.
         let busy = queues.values().any(|(_, queue)| !queue.jobs.is_empty());
-        let first = direct.filter(|_| busy).and_then(Direct::newest);
+        let first = direct.filter(|_| busy && !self.shares());
+        let first = first.and_then(Direct::newest);
         let newest = match &first {
             Some(newest) => newest.clone(),
-            None => self.follow_queues(inputs, &queues).await?,
+            None => {
+                // Another server can store a write that is in no queue. This one
+                // then gets a later time, so that it does not sort before it.
+                let followed = self.follow_queues(inputs, &queues).await?;
+                batch.guards.extend(followed.heads);
+                followed.newest
+            }
         };
         for (key, (rev, mut queue)) in queues {
             let additions = &grouped[&key];
@@ -1114,6 +1210,7 @@ impl Reactor {
             revision,
             input: &input,
             queues,
+            seen: vec![],
         };
         self.carry_out(key, turn, join, begun).await
     }
@@ -1141,6 +1238,7 @@ impl Reactor {
             revision: mut job_revision,
             input,
             queues,
+            seen,
         } = begun;
         let id = job.id.clone();
         let queued = job_revision > 0;
@@ -1250,6 +1348,7 @@ impl Reactor {
             revision: job_revision,
             key,
             queues: &queues,
+            seen: &seen,
         };
         let (mut wake, ordinals) = match self.store_finished(&finished, &job, batch).await {
             // The result does not fit in the store. The failure always does.
@@ -1389,6 +1488,7 @@ impl Reactor {
             revision,
             key: &job.key(),
             queues: &queues,
+            seen: &[],
         };
         self.store_finished(&finished, &job, Commit::default())
             .await?;
@@ -1423,6 +1523,7 @@ impl Reactor {
             revision,
             key,
             queues,
+            seen,
         } = finished;
         let receipt = job.receipt(&batch)?;
         batch.guard(JOB, *id, *revision).put(JOB, *id, receipt);
@@ -1430,6 +1531,7 @@ impl Reactor {
             let documents = queues.values().map(|key| key.document_id.clone());
             self.stage_admission(&documents.collect(), &mut batch)
                 .await?;
+            batch.guards.extend(seen.iter().cloned());
             let receipt = self.commit_heads(batch, &[]).await?;
             return Ok((BTreeSet::new(), receipt.ordinals));
         }

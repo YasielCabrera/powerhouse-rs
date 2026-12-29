@@ -406,3 +406,26 @@ async fn a_damaged_document_does_not_stop_the_start() -> Result<()> {
     r.check().await?.passed()?;
     expect(&r, other, LATE).await
 }
+
+/// A document that waits for the rest of an upgrade has no checkpoint. Its head
+/// still tells the time of its newest operation, which is a little ahead here.
+#[tokio::test]
+async fn a_new_edit_comes_last_in_a_document_without_a_checkpoint() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()), &[KIND])?;
+    let author = Author::new(&r, KIND).await?;
+    let far = json!({"global":100,"local":0});
+    author.guest(50, author.upgrade(Some(far)).await?).await?;
+    let slot = author.key.storage_key();
+    let head = r.store().get("reactor.head", &slot).await?;
+    let head = head.value.context("no head")?;
+    assert!(head.get("checkpoint").is_none());
+    assert_eq!(head["newest"], json!(author.start + 500));
+    author.guest(100, note("ahead")).await?;
+    let job = r.execute(&author.key, vec![note("new")]).await?;
+    job.ensure_applied()?;
+    let history = r.history(&author.key).await?;
+    let texts = history.stream(GLOBAL).iter();
+    let texts: Vec<_> = texts.map(|row| &row.action.input["text"]).collect();
+    assert_eq!(texts, ["ahead", "new"]);
+    Ok(())
+}

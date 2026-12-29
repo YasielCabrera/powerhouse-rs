@@ -1,13 +1,17 @@
 //! An edit whose caller waits for its end needs one commit, and nobody can tell
 //! the difference from one that went through the queue.
-use crate::outage::Outage;
+use crate::{
+    outage::Outage,
+    watched::{Pause, Watched},
+};
 use anyhow::{Context, Result};
 use futures::FutureExt;
 use ph_model::{Model, Registry};
 use ph_reactor::{
     Action, Admission, Config, Creation, DocumentKey, Event, JobStatus, MemoryStore, Observation,
-    Observer, Reactor, Unanswered,
+    Observer, Plan, Reactor, Unanswered,
 };
+use ph_signing::Identity;
 use ph_store::Store;
 use ph_wire::Relationship;
 use serde_json::json;
@@ -18,7 +22,9 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 
+type New = fn(&str) -> Vec<Action>;
 fn goal(text: &str) -> Vec<Action> {
     vec![Action::new("SET_GOAL", json!({ "goal": text }))]
 }
@@ -384,10 +390,291 @@ async fn a_slow_edit_gets_a_job_that_others_can_find() -> Result<()> {
     Ok(())
 }
 
+fn shared() -> Arc<Watched> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    store.shares.store(true, SeqCst);
+    store
+}
+/// Another server can accept an edit with an earlier time while an awaited one
+/// runs. If it sorted before that one, the log would have the awaited one again,
+/// and it would move after its answer.
+#[tokio::test]
+async fn an_awaited_edit_sees_an_edit_that_waits_on_another_server() -> Result<()> {
+    let store = shared();
+    let (one, gate) = gated_over(store.clone(), Config::default())?;
+    let (two, _) = gated_over(store.clone(), Config::default())?;
+    let key = create(&one).await?;
+    let earlier = goal("other");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    gate.set(true);
+    let awaited = tokio::spawn({
+        let (reactor, key) = (one.clone(), key.clone());
+        async move { reactor.execute(&key, goal("awaited")).await }
+    });
+    gate.reached(1).await;
+    let other = two.accept(&key, earlier, Admission::Local).await?;
+    gate.set(false);
+    awaited.await??.ensure_applied()?;
+    two.run(&key).await?;
+    other.readable().await?.ensure_applied()?;
+    assert_eq!(goals(&one, &key).await?, ["other", "awaited"]);
+    Ok(())
+}
+
+/// Runs `later` while a new write of `other` waits right before its commit.
+async fn overtake<T: Send + 'static>(
+    store: &Watched,
+    other: impl Future<Output = Result<T>> + Send + 'static,
+    later: impl Future<Output = Result<()>>,
+) -> Result<T> {
+    let (read, resume) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    *store.gate.lock().unwrap() = Some(Pause {
+        namespace: "reactor.job",
+        read: read.clone(),
+        resume: resume.clone(),
+    });
+    let other = tokio::spawn(other);
+    read.notified().await;
+    later.await?;
+    tick().await;
+    resume.notify_one();
+    other.await?
+}
+fn now() -> i64 {
+    Action::new("NOW", json!({})).own_time().unwrap()
+}
+/// Wait until the clock shows another millisecond.
+async fn tick() {
+    let begin = now();
+    while now() == begin {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+fn grant(id: &str) -> Vec<Action> {
+    let grant = json!({"id":id, "effect":"allow", "description":"",
+        "principal":{"address":"0xabc"}, "capability":{"can":"read"}});
+    vec![Action::scoped(
+        "auth",
+        "SET_GRANT",
+        json!({ "grant": grant }),
+    )]
+}
+/// The names of the goals and grants. An operation that moved is there twice.
+async fn names(reactor: &Reactor, key: &DocumentKey, scope: &str) -> Result<Vec<String>> {
+    let history = reactor.history(key).await?;
+    let names = history.stream(scope).iter().filter_map(|row| {
+        let input = &row.action.input;
+        input["goal"].as_str().or(input["grant"]["id"].as_str())
+    });
+    Ok(names
+        .filter(|name| *name != "future")
+        .map(str::to_owned)
+        .collect())
+}
+/// A client with a wrong clock wrote this one. It stays the last operation.
+fn from_the_future(mut action: Action) -> Result<Action> {
+    action.set_own_time(now() + 60_000)?;
+    action.keep_time();
+    Ok(action)
+}
+
+/// The awaited one ends after the other server looked at the document, and
+/// before the commit there.
+#[tokio::test]
+async fn an_edit_sees_an_awaited_one_that_another_server_just_stored() -> Result<()> {
+    let store = shared();
+    let identity = Identity::ephemeral();
+    let open = || {
+        let reactor = Reactor::builder(ph_examples::registry()?);
+        let reactor = reactor.identity(identity.clone());
+        reactor.store(store.clone()).build()
+    };
+    let (one, two) = (open()?, open()?);
+    let edits: [(&str, New); 2] = [("global", goal), ("auth", grant)];
+    let futures = [None, Some(goal as New), Some(grant)];
+    let cases = futures.into_iter().enumerate();
+    for (future, (scope, new)) in cases.flat_map(|future| edits.map(|edit| (future, edit))) {
+        for kind in ["queued", "batch", "awaited"] {
+            let key = create(&one).await?;
+            if let Some(wrong) = future.1 {
+                let wrong = wrong("future").into_iter().map(from_the_future);
+                let wrong = one.execute(&key, wrong.collect::<Result<_>>()?).await?;
+                wrong.ensure_applied()?;
+            }
+            let earlier = new("other");
+            tick().await;
+            let (server, document) = (two.clone(), key.clone());
+            let other = async move {
+                match kind {
+                    "queued" => server.submit(&document, earlier).await?.readable().await,
+                    "awaited" => server.execute(&document, earlier).await,
+                    _ => {
+                        let plan = Plan {
+                            key: "one".into(),
+                            document_id_or_slug: document.document_id.clone(),
+                            branch: None,
+                            scope: scope.into(),
+                            actions: earlier,
+                            depends_on: vec![],
+                        };
+                        let batch = server.submit_batch(vec![plan], Admission::Local).await?;
+                        let (_, job) = batch.wait().await?.pop_first().context("no job")?;
+                        Ok(job)
+                    }
+                }
+            };
+            let awaited = async {
+                let job = one.execute(&key, new("awaited")).await?;
+                job.ensure_applied()?;
+                Ok(())
+            };
+            let job = overtake(&store, other, awaited).await?;
+            job.ensure_applied()?;
+            let names = names(&one, &key, scope).await?;
+            assert_eq!(names, ["awaited", "other"], "{kind} {scope} {}", future.0);
+        }
+    }
+    Ok(())
+}
+
+/// The other server admitted this change of rights before it knew the last one.
+#[tokio::test]
+async fn a_refused_change_of_rights_comes_behind_one_from_the_future() -> Result<()> {
+    let store = shared();
+    let identity = Identity::ephemeral();
+    let open = || {
+        let reactor = Reactor::builder(ph_examples::registry()?);
+        let reactor = reactor.identity(identity.clone());
+        reactor.store(store.clone()).build()
+    };
+    let (one, two) = (open()?, open()?);
+    for awaited in [false, true] {
+        let key = create(&one).await?;
+        let (server, document) = (two.clone(), key.clone());
+        let other = async move {
+            match awaited {
+                true => server.execute(&document, grant("other")).await,
+                false => {
+                    let other = server.submit(&document, grant("other")).await?;
+                    other.readable().await
+                }
+            }
+        };
+        let faster = async {
+            let wrong = grant("faster").into_iter().map(from_the_future);
+            let job = one.execute(&key, wrong.collect::<Result<_>>()?).await?;
+            job.ensure_applied()
+        };
+        let job = overtake(&store, other, faster).await?;
+        job.ensure_applied()?;
+        assert_eq!(names(&one, &key, "auth").await?, ["faster", "other"]);
+    }
+    Ok(())
+}
+
+/// An operation from the future hides the times of the others. An edit that
+/// somebody prepared before the last one was stored still comes after it.
+#[tokio::test]
+async fn new_edits_keep_their_order_beside_an_operation_from_the_future() -> Result<()> {
+    for store in [shared(), Watched::new(Arc::new(MemoryStore::default()))] {
+        let reactor = Reactor::builder(ph_examples::registry()?).store(store);
+        let reactor = reactor.build()?;
+        let key = create(&reactor).await?;
+        let wrong = goal("future").into_iter().map(from_the_future);
+        let wrong = reactor.execute(&key, wrong.collect::<Result<_>>()?).await?;
+        wrong.ensure_applied()?;
+        for (scope, new) in [("global", goal as New), ("auth", grant)] {
+            let early = ["2", "3", "4"].map(new);
+            tick().await;
+            reactor.execute(&key, new("1")).await?.ensure_applied()?;
+            let [second, third, fourth] = early;
+            tick().await;
+            reactor.execute(&key, second).await?.ensure_applied()?;
+            tick().await;
+            let plan = |name: &str, actions| Plan {
+                key: name.into(),
+                document_id_or_slug: key.document_id.clone(),
+                branch: None,
+                scope: scope.into(),
+                actions,
+                depends_on: vec![],
+            };
+            let plans = vec![plan("third", third), plan("fourth", fourth)];
+            let batch = reactor.submit_batch(plans, Admission::Local).await?;
+            for job in batch.wait().await?.into_values() {
+                job.ensure_applied()?;
+            }
+            let names = names(&reactor, &key, scope).await?;
+            assert_eq!(names, ["1", "2", "3", "4"], "{scope}");
+        }
+    }
+    Ok(())
+}
+
+/// The one from the future still waits, so also the queue tells only its time.
+#[tokio::test]
+async fn a_batch_keeps_its_order_behind_a_job_from_the_future() -> Result<()> {
+    let reactor = Reactor::builder(ph_examples::registry()?).build()?;
+    for _ in 0..3 {
+        let key = create(&reactor).await?;
+        // Of two with the same time, the one with the lower ID is first. So the
+        // last one of the batch would win.
+        let mut early = ["4", "3", "2", "1"].map(goal);
+        early.reverse();
+        tick().await;
+        reactor.pause_queue();
+        let wrong = goal("future").into_iter().map(from_the_future);
+        let wrong = reactor.submit(&key, wrong.collect::<Result<_>>()?).await?;
+        let plans = early.into_iter().enumerate().map(|(n, actions)| Plan {
+            key: n.to_string(),
+            document_id_or_slug: key.document_id.clone(),
+            branch: None,
+            scope: "global".into(),
+            actions,
+            depends_on: vec![],
+        });
+        let batch = reactor.submit_batch(plans.collect(), Admission::Local);
+        let batch = batch.await?;
+        reactor.resume_queue().await?;
+        wrong.readable().await?.ensure_applied()?;
+        for job in batch.wait().await?.into_values() {
+            job.ensure_applied()?;
+        }
+        assert_eq!(names(&reactor, &key, "global").await?, ["1", "2", "3", "4"]);
+    }
+    Ok(())
+}
+
+/// Whoever sends it again, and in whatever way.
+#[tokio::test]
+async fn an_edit_that_is_stored_is_not_applied_again() -> Result<()> {
+    let store = shared();
+    let open = || {
+        let reactor = Reactor::builder(ph_examples::registry()?);
+        reactor.store(store.clone()).build()
+    };
+    let (one, two) = (open()?, open()?);
+    let key = create(&one).await?;
+    let sent = goal("once");
+    one.execute(&key, sent.clone()).await?.ensure_applied()?;
+    let stored = one.history(&key).await?.stream("global")[0].action.clone();
+    one.execute(&key, goal("later")).await?.ensure_applied()?;
+    for reactor in [&one, &two] {
+        let direct = reactor.execute(&key, vec![stored.clone()]).await?;
+        let queued = reactor.submit(&key, vec![stored.clone()]).await?;
+        for job in [direct, queued.readable().await?] {
+            let result = job.result.context("no result")?;
+            assert_eq!((result.appended, result.duplicates), (0, 1));
+        }
+        assert_eq!(goals(reactor, &key).await?, ["once", "later"]);
+    }
+    Ok(())
+}
+
 /// Reactors with one store are like servers that share a database.
 #[tokio::test]
 async fn awaited_edits_of_two_servers_are_all_there_once() -> Result<()> {
-    let store: Arc<dyn Store> = Arc::new(MemoryStore::default());
+    let store = shared();
     let open = || {
         let reactor = Reactor::builder(ph_examples::registry()?);
         reactor.store(store.clone()).build()

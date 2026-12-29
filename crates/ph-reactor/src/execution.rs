@@ -40,8 +40,7 @@ pub(crate) struct Head {
     #[serde(default)]
     pub snapshot_scopes: Option<BTreeSet<String>>,
     pub last_auth: Option<i64>,
-    /// The time of the newest operation, if the document names a group and has
-    /// no checkpoint that tells it.
+    /// The time of the newest operation, if no checkpoint tells it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newest: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,13 +51,12 @@ pub(crate) fn reference_key(group: &str, source: &str) -> String {
     format!("{}:{group}:{source}", group.len())
 }
 impl Head {
-    /// The time of the newest operation, as far as the head knows it.
-    pub(crate) fn newest(&self) -> Option<i64> {
+    /// The times of the newest operation, as far as the head knows it, and of
+    /// the newest one that changed permissions.
+    pub(crate) fn newest(&self) -> [Option<i64>; 2] {
         let checkpoint = self.checkpoint.as_ref();
-        checkpoint
-            .map(|checkpoint| checkpoint.through())
-            .or(self.newest)
-            .max(self.last_auth)
+        let newest = checkpoint.map(|checkpoint| checkpoint.through());
+        [newest.or(self.newest), self.last_auth]
     }
     pub(crate) fn index_references(&self, batch: &mut Commit, remove: bool) {
         let h = &self.document.header;
@@ -357,7 +355,7 @@ impl Reactor {
             .await?;
         let checkpoint = ph_history::Checkpoint::from_projection(&projection, options, marks)?;
         let mut newest = None;
-        if checkpoint.is_none() && !referenced.is_empty() {
+        if checkpoint.is_none() {
             for row in &projection.rows {
                 newest = newest.max(Some(parse_millis(&row.timestamp_utc_ms)?));
             }
