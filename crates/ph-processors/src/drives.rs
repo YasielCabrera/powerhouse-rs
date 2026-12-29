@@ -2129,7 +2129,7 @@ impl Runner {
         &self,
         change: impl FnOnce(&mut Drives, &Checkpoint) -> Result<BTreeSet<String>>,
     ) -> Result<()> {
-        let mut lease = self.acquire().await?;
+        let mut lease = self.command().await?;
         let result = async {
             let (mut revision, mut cp, _) = self.enter(&mut lease).await?;
             let mut drives = self
@@ -2231,7 +2231,7 @@ impl Runner {
             .factory()?
             .context("ProcessorNotFoundError")?;
         if host.on_demand().is_some() {
-            let mut lease = self.acquire().await?;
+            let mut lease = self.command().await?;
             let opened = self.open_drives(host.as_ref(), &mut lease).await;
             let release = self.release(lease).await;
             opened?;

@@ -71,6 +71,18 @@ impl Server {
             _output: output,
         }
     }
+    /// End it the way an operator does, so that it gives its leases back.
+    fn stop(mut self) {
+        let id = self.child.id();
+        #[cfg(windows)]
+        let asked = fs::File::options()
+            .write(true)
+            .open(format!(r"\\.\pipe\ph-stop-{id}"));
+        #[cfg(not(windows))]
+        let asked = Command::new("kill").arg(id.to_string()).status();
+        asked.unwrap();
+        assert!(self.child.wait().unwrap().success());
+    }
     fn token(folder: &Path) -> String {
         let args = ["--data-dir", "data", "identity", "token", "--expiry", "1h"];
         let output = command(folder, &args).output().unwrap();
@@ -346,7 +358,7 @@ fn the_work_on_a_whole_store_has_the_same_report_on_a_running_server() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    drop(server);
+    server.stop();
     copy(&folder.join("data"), &folder.join("copy"));
 
     let server = Server::start(folder, settings);

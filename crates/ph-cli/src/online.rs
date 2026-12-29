@@ -131,6 +131,7 @@ impl Server {
     ) -> Result<Admin> {
         let endpoint = self.endpoint(path);
         let client = Graphql::with_timeout(endpoint.as_str(), Duration::from_secs(60))?;
+        let client = client.with_reasons();
         Ok(Admin {
             token: authorization.is_some(),
             client: match authorization {

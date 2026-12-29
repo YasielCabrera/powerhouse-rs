@@ -85,12 +85,6 @@ const CONNECT: Duration = Duration::from_secs(10);
 const ZONE_ERROR: &[u8] = b"error code: 1042";
 const SAME_ZONE: &str = "Cloudflare refused the request with the error 1042. Either no Worker runs at this address, or this server is a Worker in the same zone and its configuration does not have the compatibility flag `global_fetch_strictly_public`";
 
-/// Whether the body of an answer tells more than its status. A server refuses
-/// an invalid request with 400 and a wrong backend with 421.
-fn explained(status: http::StatusCode) -> bool {
-    status.is_success() || matches!(status.as_u16(), 400 | 421)
-}
-
 /// Whether the address names this computer.
 pub fn is_loopback(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
@@ -118,9 +112,17 @@ pub struct Graphql {
     authorization: Option<Credentials>,
     drive_id: Option<String>,
     timeout: Option<Duration>,
+    reasons: bool,
 }
 
 impl Graphql {
+    /// Whether the body of an answer tells more than its status. A server
+    /// refuses an invalid request with 400 and a wrong backend with 421.
+    fn explained(&self, status: http::StatusCode) -> bool {
+        status.is_success()
+            || matches!(status.as_u16(), 400 | 421)
+            || self.reasons && status == http::StatusCode::SERVICE_UNAVAILABLE
+    }
     /// A transport address without bearer material, userinfo or query strings.
     pub fn endpoint(&self) -> &str {
         self.url.as_str()
@@ -188,6 +190,7 @@ impl Graphql {
             authorization: None,
             drive_id: None,
             timeout: None,
+            reasons: false,
         })
     }
     /// The provider is invoked per request so short-lived bearer tokens can
@@ -204,6 +207,12 @@ impl Graphql {
         self.timeout = Some(timeout);
         self
     }
+    /// Also read why the server cannot answer now, for a person who asked. A
+    /// peer only tries again.
+    pub fn with_reasons(mut self) -> Self {
+        self.reasons = true;
+        self
+    }
     async fn fetch(
         &self,
         mut request: Request,
@@ -218,7 +227,7 @@ impl Graphql {
         }
         let response = self.client.send(request).await?;
         let status = response.status;
-        if !explained(status) {
+        if !self.explained(status) {
             let body = response.read(256).await.unwrap_or_default();
             ensure!(body.trim_ascii() != ZONE_ERROR, SAME_ZONE);
             return Ok((status, vec![]));
@@ -263,8 +272,8 @@ impl Graphql {
             text,
         };
         let plain = || failure(format!("GraphQL HTTP {status}"));
-        ensure!(explained(status), plain());
-        let refused = status.as_u16() == 400;
+        ensure!(self.explained(status), plain());
+        let refused = matches!(status.as_u16(), 400 | 503);
         let mut body: Value = match parse(&bytes) {
             // A proxy can answer this status with a page of its own.
             Err(_) if refused => bail!(plain()),

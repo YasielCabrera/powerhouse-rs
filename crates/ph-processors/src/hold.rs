@@ -10,6 +10,7 @@ use crate::{
 use anyhow::Context;
 use ph_rt::duty::Moment;
 use ph_store::{Commit, Lease, StoreError};
+use ph_wire::Fault;
 use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 use tokio::sync::OwnedMutexGuard;
 
@@ -116,6 +117,11 @@ impl Drop for Asked {
     }
 }
 
+fn is_conflict(error: &anyhow::Error) -> bool {
+    let error = error.downcast_ref::<StoreError>();
+    error.is_some_and(StoreError::is_conflict)
+}
+
 impl Runner {
     fn lease_name(&self) -> String {
         format!("processor/{}", self.name())
@@ -170,13 +176,25 @@ impl Runner {
     /// The time until the next pass, if this error of a pass says that another
     /// process has the lease.
     pub(crate) fn waits_for_other(&self, error: &anyhow::Error) -> Option<Duration> {
-        let error = error.downcast_ref::<StoreError>();
         let other = lock(&self.rest).other;
         other
-            .filter(|_| error.is_some_and(StoreError::is_conflict))
+            .filter(|_| is_conflict(error))
             .map(|left| left.min(LOOK))
     }
-    /// The lease for a command.
+    /// The lease for a command of an operator. The error says when to try again.
+    pub(crate) async fn command(&self) -> Result<Hold> {
+        let taken = self.acquire().await;
+        let left = match &taken {
+            Err(error) if is_conflict(error) => lock(&self.rest).other,
+            _ => None,
+        };
+        let Some(left) = left else { return taken };
+        taken.context(Fault::SERVER_BUSY.because(format!(
+            "another process runs the processor {}, or did so before a crash. Its lease ends in {} seconds if it does not renew it. Try again then",
+            self.name(),
+            left.as_millis().div_ceil(1000)
+        )))
+    }
     pub(crate) async fn acquire(&self) -> Result<Hold> {
         let mut hold = Hold::default();
         let asked = Moment::now();
@@ -492,6 +510,12 @@ mod tests {
         // Another process got it meanwhile, and keeps it.
         let other = store.acquire_lease("processor/every", "other", 60_000);
         let other = other.await?;
+        let refused = runner.rewind(0).await.unwrap_err();
+        assert!(Fault::SERVER_BUSY.caused(&refused), "{refused:?}");
+        let left = refused.to_string();
+        let left = left.split("ends in ").nth(1).unwrap();
+        let left: u64 = left.split(' ').next().unwrap().parse()?;
+        assert!((1..=60).contains(&left), "{refused}");
         let before = Lease {
             owner: "before".into(),
             ..other.clone()

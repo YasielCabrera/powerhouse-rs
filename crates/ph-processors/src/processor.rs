@@ -286,7 +286,7 @@ impl Runner {
     /// materialized state for idempotent processors. Use reset for a clean rebuild.
     pub async fn rewind(&self, from: u64) -> Result<()> {
         let _exclusive = self.stopped().await;
-        let mut lease = self.acquire().await?;
+        let mut lease = self.command().await?;
         let result = async {
             let (mut revision, mut cursor, _) = self.enter(&mut lease).await?;
             ensure!(
@@ -483,7 +483,7 @@ impl Runner {
     /// stay stable across rebuilds of the same processor revision.
     pub async fn reset(&self) -> Result<()> {
         let _exclusive = self.stopped().await;
-        let mut lease = self.acquire().await?;
+        let mut lease = self.command().await?;
         let result = async {
             let mut batch = Commit::default();
             if let Some(host) = self.processor.factory()? {
