@@ -5,7 +5,7 @@ use ph_reactor::{
     Action, Admission, Creation, DocumentKey, Filter, MemoryStore, OperationFilter, Plan, Reactor,
     Store,
 };
-use ph_store::Snapshot;
+use ph_store::{Snapshot, StoredRecord};
 use ph_wire::{millis_iso, parse_millis, timestamp};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -217,21 +217,23 @@ async fn an_earlier_version_finds_the_entry_of_each_document() -> Result<()> {
     r.check().await?.passed()
 }
 
-/// The jobs run at the same time, and TypeScript runs one after the other.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_batch_keeps_the_order_of_its_jobs() -> Result<()> {
-    let r = open(Arc::new(MemoryStore::default()))?;
-    let mut keys = create(&r, 24).await?;
-    keys.rotate_left(7);
-    let edit = |key: &DocumentKey| Plan {
+fn plan(key: &DocumentKey) -> Plan {
+    Plan {
         key: key.document_id.clone(),
         document_id_or_slug: key.document_id.clone(),
         scope: "global".into(),
         branch: None,
         actions: vec![Action::new("SET_GOAL", json!({"goal":"changed"}))],
         depends_on: vec![],
-    };
-    let plans = keys.iter().map(edit).collect();
+    }
+}
+/// The jobs run at the same time, and TypeScript runs one after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_keeps_the_order_of_its_jobs() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let mut keys = create(&r, 24).await?;
+    keys.rotate_left(7);
+    let plans = keys.iter().map(plan).collect();
     let batch = r.submit_batch(plans, Admission::Local).await?;
     for (_, job) in batch.wait().await? {
         job.ensure_applied()?;
@@ -239,4 +241,100 @@ async fn a_batch_keeps_the_order_of_its_jobs() -> Result<()> {
     keys.reverse();
     assert_eq!(order(&r).await?, keys);
     r.check().await?.passed()
+}
+
+/// Change the stored view of a document, as damage would.
+fn damage(image: &mut Snapshot, key: &DocumentKey, change: impl Fn(&mut Option<Value>)) {
+    let name = key.storage_key();
+    let rows = image.records.iter_mut();
+    let mut views = rows.filter(|row| row.namespace == VIEW && row.key == name);
+    change(&mut views.next().expect("a view").value);
+}
+
+/// The entry in the index has the time of the arrival too. So a document keeps
+/// its place, and has one entry.
+#[tokio::test]
+async fn a_rebuild_repairs_a_lost_or_wrong_view() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(store.clone())?;
+    let keys = create(&r, 4).await?;
+    for (key, away) in keys.iter().zip([HOUR, 0, -HOUR, 0]) {
+        edit(&r, key, away).await?;
+    }
+    let expected = pick(&keys, &[3, 2, 1, 0]);
+    let image = store.export().await?;
+    let wrong = |view: &mut Option<Value>| {
+        let view = view.as_mut().expect("a view");
+        view["header"]["lastModifiedAtUtcIso"] = json!("2020-01-01T00:00:00.000Z");
+    };
+    let lost = |view: &mut Option<Value>| *view = None;
+    for is_lost in [true, false] {
+        let mut image = image.clone();
+        match is_lost {
+            true => damage(&mut image, &keys[1], lost),
+            false => damage(&mut image, &keys[1], wrong),
+        }
+        let store = Arc::new(MemoryStore::resume(image)?);
+        let r = open(store.clone())?;
+        assert!(r.check().await?.passed().is_err());
+        pause().await;
+        r.rebuild(&keys[1]).await?;
+        r.check().await?.passed()?;
+        assert_eq!(order(&r).await?, expected);
+        assert_eq!(stored(&store.export().await?)?.1.len(), 4);
+    }
+
+    // Without the entry too, only the time of the author is left.
+    let mut lone = image.clone();
+    damage(&mut lone, &keys[0], lost);
+    let own = format!(":{}", keys[0].document_id);
+    let entry = |row: &StoredRecord| row.namespace == RECENT && row.key.ends_with(&own);
+    lone.records.retain(|row| !entry(row));
+    let r = open(Arc::new(MemoryStore::resume(lone)?))?;
+    r.rebuild(&keys[0]).await?;
+    r.check().await?.passed()?;
+    assert_eq!(order(&r).await?, pick(&keys, &[0, 3, 2, 1]));
+
+    // A change without the view cannot know the old entry.
+    let mut image = image.clone();
+    damage(&mut image, &keys[1], lost);
+    let store = Arc::new(MemoryStore::resume(image)?);
+    let r = open(store.clone())?;
+    edit(&r, &keys[1], 0).await?;
+    assert!(r.check().await?.passed().is_err());
+    r.rebuild_all().await?;
+    r.check().await?.passed()?;
+    assert_eq!(order(&r).await?, pick(&keys, &[1, 3, 2, 0]));
+    // A purge leaves nothing.
+    let id = &keys[1].document_id;
+    let delete = Action::scoped("document", "DELETE_DOCUMENT", json!({"documentId":id}));
+    r.execute(&keys[1], vec![delete]).await?.ensure_applied()?;
+    r.purge(id).await?;
+    assert_eq!(stored(&store.export().await?)?.1.len(), 3);
+    r.check().await?.passed()
+}
+
+/// The first server publishes its change when the second one wrote a later one.
+#[tokio::test]
+async fn a_later_change_of_another_server_counts_as_the_later_one() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let (first, second) = (open(store.clone())?, open(store)?);
+    let keys = create(&first, 2).await?;
+    first.pause_projections();
+    second.pause_projections();
+    let plans = keys.iter().map(plan).collect();
+    let batch = first.submit_batch(plans, Admission::Local).await?;
+    for (_, job) in &batch.jobs {
+        job.written().await?.ensure_applied()?;
+    }
+    pause().await;
+    let action = Action::new("SET_GOAL", json!({"goal":"the last one"}));
+    second
+        .submit(&keys[0], vec![action])
+        .await?
+        .written()
+        .await?;
+    first.resume_projections().await?;
+    assert_eq!(order(&first).await?, keys);
+    first.check().await?.passed()
 }

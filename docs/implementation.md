@@ -57,12 +57,12 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.accounts` | Verified accounts of operations that an earlier version wrote, or whose proof came after the operation. The other events have their own | No |
 | `reactor.unnamed` | In a browser: a mark for a document with permissions where a signer has no verified account yet. The worker asks again for these signers | No |
 | `reactor.head` | Current state without the relationships, the folders and the nodes of a `powerhouse/document-drive`, the next undo and redo target of each scope, replay checkpoint with the revision of each group that it used, referenced groups | Yes, by `rebuild` |
-| `reactor.view` | The state that readers get, without the same parts | Yes, by `rebuild` |
+| `reactor.view` | The state that readers get, without the same parts, and the time when the last change arrived in this store | Yes, by `rebuild`, without the time of the arrival. `rebuild` keeps this time from the stored view, or from `reactor.recent` if the view is lost. Without both, the document gets the time that the author of the change wrote |
 | `reactor.link` | One record for each operation that changed a relationship, a folder or the nodes of a `powerhouse/document-drive` | Yes, by `rebuild` |
 | `reactor.link-incoming`, `reactor.type` | Indexes: the relationships by their target, and the documents by their type | Yes, by `rebuild`. A relationship that ended keeps a small mark, which a purge reads |
 | `reactor.access` | The rules that decide who may read the document. A list asks it instead of the document | Yes, by `rebuild` |
 | `reactor.card` | The name, the earlier names, the type and the deletion of the document, and the drives that list it | Yes, by `rebuild` |
-| `reactor.recent` | An index: the documents of a type, the last changed one first. [The time when the change arrived in this store](differences.md#the-order-of-a-search) decides | Yes, by `rebuild` |
+| `reactor.recent` | An index: the documents of a type, the last changed one first. [The time when the change arrived in this store](differences.md#the-order-of-a-search) decides | Yes, by `rebuild`, with the time from `reactor.view`. `rebuild` also removes the entries that no document has any more |
 | `reactor.drive`, `reactor.drive-node` | How far the nodes of a drive are prepared, and one record for each file and folder | Yes, by `rebuild` |
 | `reactor.drive-order`, `reactor.drive-name` | Indexes: the nodes of a drive and of each folder in the order of a page, and the nodes that ever had an equal name, each with the times when it took a name or gave it back | Yes, by `rebuild` |
 | `reactor.group-members` | The revision of the members of a group. A change of the name does not raise it | Yes, by `rebuild` |

@@ -4,7 +4,7 @@ use crate::{
     Operation, PROJECT, QUEUE, Reactor, State, Subject,
     admission::Input,
     conflict, is_outage,
-    links::Arrival,
+    links::{Arrival, Published},
     news::Told,
     over_limit,
     readonly::is_unavailable,
@@ -154,6 +154,20 @@ impl Job {
     pub fn is_submitted_by(&self, subject: &Subject) -> bool {
         let accounts = self.submitter.as_ref().zip(subject.address.as_ref());
         accounts.is_some_and(|(own, other)| own.eq_ignore_ascii_case(other))
+    }
+    /// Whether this document is as the job left it. A scope that the job did
+    /// not change is still as in the read view then.
+    pub(crate) fn left(&self, document: &Document, view: Option<&Published>) -> bool {
+        let key = document.key();
+        let own = self.consistency_token.coordinates.iter();
+        let own = own.filter(|at| at.document_id == key.document_id && at.branch == key.branch);
+        let mut revisions = view.map_or_else(BTreeMap::new, |view| view.document.revisions.clone());
+        for at in own {
+            let next = at.operation_index + 1;
+            let revision = revisions.entry(at.scope.clone()).or_default();
+            *revision = next.max(*revision);
+        }
+        revisions == document.revisions
     }
     /// The new job number `n` of a batch.
     pub(crate) fn of(input: &Input, meta: &BatchMeta, n: usize) -> Self {
