@@ -31,6 +31,12 @@ const ATTEMPT: &str =
     r#"query($s:String!){workflowRuntime{oauthAttempt(state:$s){status connectionId error}}}"#;
 const CHECK: &str = r#"mutation{workflowRuntime{checkConnection(connectionId:"mail"){ok}}}"#;
 
+/// The button of the page that asks the person.
+fn confirm(page: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    page.header("content-type", "application/x-www-form-urlencoded")
+        .body("confirm=yes")
+}
+
 #[tokio::test]
 async fn durable_oauth_callback_pkce_owner_refresh_and_bound_credentials() -> Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -136,7 +142,7 @@ async fn durable_oauth_callback_pkce_owner_refresh_and_bound_credentials() -> Re
     assert!(page.contains("Team inbox"), "{page}");
     assert!(page.contains(&A.to_lowercase()), "{page}");
     assert!(events.try_recv().is_err());
-    let go = || http.post(&callback).query(&answer).send();
+    let go = || confirm(http.post(&callback).query(&answer)).send();
     let (x, y) = tokio::try_join!(go(), go())?;
     let mut codes = [x.status().as_u16(), y.status().as_u16()];
     codes.sort();
@@ -183,15 +189,12 @@ async fn durable_oauth_callback_pkce_owner_refresh_and_bound_credentials() -> Re
     }
     let bad = a.call(SIGN_IN, json!({"url":callback})).await?;
     let bad_state = bad["startOAuth"]["state"].as_str().unwrap();
-    let denied = http
-        .post(&callback)
-        .query(&[
-            ("state", bad_state),
-            ("code", "abc"),
-            ("iss", "https://wrong.example/"),
-        ])
-        .send()
-        .await?;
+    let denied = http.post(&callback).query(&[
+        ("state", bad_state),
+        ("code", "abc"),
+        ("iss", "https://wrong.example/"),
+    ]);
+    let denied = confirm(denied).send().await?;
     assert_eq!(denied.status(), 400);
     assert_eq!(
         a.call(ATTEMPT, json!({"s":bad_state})).await?["oauthAttempt"]["status"],
@@ -221,7 +224,7 @@ async fn durable_oauth_callback_pkce_owner_refresh_and_bound_credentials() -> Re
     let rules = page.headers()["content-security-policy"].to_str()?;
     let form = format!("form-action 'self' {site};");
     assert!(rules.contains(&form), "{rules}");
-    let done = http.post(&callback).query(&answer).send().await?;
+    let done = confirm(http.post(&callback).query(&answer)).send().await?;
     assert_eq!(done.status(), 303);
     let next = done.headers()["location"].to_str()?;
     assert_eq!(next, format!("{site}/editor?tab=1&ph_oauth={state}"));

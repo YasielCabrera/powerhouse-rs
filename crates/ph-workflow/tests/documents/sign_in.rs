@@ -143,8 +143,15 @@ impl Desk {
     }
     /// The button of this page.
     async fn confirm(&self, state: &str) -> Result<u16> {
-        let sent = reqwest::Client::new().post(self.returned(state)).send();
-        Ok(sent.await?.status().as_u16())
+        Ok(self.post(state, "confirm=yes").await?.0)
+    }
+    async fn post(&self, state: &str, form: &'static str) -> Result<(u16, String)> {
+        let page = reqwest::Client::new()
+            .post(self.returned(state))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(form);
+        let page = page.send().await?;
+        Ok((page.status().as_u16(), page.text().await?))
     }
     async fn attempt(&self, person: &Person, state: &str) -> Result<Value> {
         let field = format!(r#"oauthAttempt(state:"{state}"){{connectionId status error}}"#);
@@ -877,6 +884,12 @@ async fn a_person_confirms_a_sign_in() -> Result<()> {
             page.contains(name) && page.contains(&me.claims().address) && !page.contains("<b>");
         assert!(shown, "{page}");
         assert!(!page.contains(&state) && !page.contains("one-time-code"));
+    }
+    // A provider can make the browser repeat the form of its own page here.
+    for form in ["", "password=x", "confirm=no"] {
+        let (status, page) = d.post(&state, form).await?;
+        assert_eq!(status, 200);
+        assert!(page.contains("Finish the sign-in?"), "{page}");
     }
     assert!(d.provider.heard().is_empty());
     assert_eq!(d.attempt(me, &state).await?["status"], "PENDING");
