@@ -1490,7 +1490,9 @@ impl RequestContext {
         let store = self.host.reactor.store();
         ensure!(
             store.writable(),
-            StoreError::LeaseLost("permissions".into())
+            store
+                .outage()
+                .unwrap_or_else(|| StoreError::LeaseLost("permissions".into()))
         );
         Ok(())
     }

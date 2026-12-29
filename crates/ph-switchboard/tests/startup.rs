@@ -3,6 +3,8 @@
 use crate::outage;
 use anyhow::{Context, Result, ensure};
 use outage::{Outage, WRITER};
+use ph_store::{StoreError, sql::Backend};
+use ph_store_sqlite::SqliteStore;
 use ph_switchboard::{Builder, Config};
 use serde_json::{Value, json};
 use std::{
@@ -178,6 +180,71 @@ async fn a_server_refuses_writes_during_an_outage_and_then_continues() -> Result
     assert_eq!(get(&url, "/ready").await?, 200);
     let (status, body) = create().await?;
     assert_eq!((status, &body["errors"]), (200, &Value::Null));
+    server.stop().await?;
+    Ok(())
+}
+
+/// SQLite has a limit of pages here, which is the same as a full disk.
+#[tokio::test]
+async fn a_server_names_a_full_disk_and_continues_when_it_has_room() -> Result<()> {
+    let store = Arc::new(SqliteStore::memory().await?);
+    let mut config = Config::default();
+    config.node.memory = true;
+    config.node.lease_ms = 1000;
+    config.server.port = 0;
+    let mut builder = Builder::new(config);
+    builder.runtime = builder.runtime.store(store.clone());
+    let server = builder.start().await?;
+    let url = server.url();
+    let ready = || async {
+        let response = timeout(LIMIT, reqwest::get(format!("{url}/ready"))).await??;
+        anyhow::Ok((response.status().as_u16(), response.text().await?))
+    };
+    assert_eq!(ready().await?.0, 200);
+
+    // Each change of a record needs one more page now.
+    sqlx::raw_sql(
+        "CREATE TABLE growth(page BLOB);
+        CREATE TRIGGER grow AFTER UPDATE ON ph_store_kv
+        BEGIN INSERT INTO growth VALUES (zeroblob(100000)); END;
+        PRAGMA max_page_count = 1",
+    )
+    .execute(store.pool())
+    .await?;
+    let writer: Arc<dyn ph_runtime::Store> = server.app.runtime.store().clone();
+    let state = |writable: bool| {
+        let writer = writer.clone();
+        timeout(LIMIT, async move {
+            while writer.writable() != writable {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    state(false).await?;
+    let refused = writer.commit(Default::default()).await.unwrap_err();
+    assert!(matches!(refused, StoreError::LeaseLost(_)), "{refused}");
+    let text = refused.to_string();
+    assert!(text.contains("database or disk is full"), "{text}");
+    let (status, text) = ready().await?;
+    assert_eq!(status, 503);
+    assert_eq!(
+        text,
+        "the server cannot write, because the disk of its store is full"
+    );
+    let (status, body) = post(&url, "/graphql", json!({"query": CREATE})).await?;
+    let error = &body["errors"][0];
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(error["extensions"]["code"], "STORE_UNAVAILABLE", "{body}");
+    let text = error["message"].as_str().unwrap_or_default();
+    assert!(text.contains("the disk of its store is full"), "{body}");
+    assert!(!text.contains("database"), "{body}");
+
+    sqlx::raw_sql("PRAGMA max_page_count = 1000000")
+        .execute(store.pool())
+        .await?;
+    state(true).await?;
+    assert!(writer.outage().is_none());
+    assert_eq!(ready().await?.0, 200);
     server.stop().await?;
     Ok(())
 }

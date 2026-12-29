@@ -700,6 +700,8 @@ One process at a time writes to a store, unless [several servers share it](#seve
 
 A write whose actions have an ID and a time of their own can be sent again without a look, because the server recognizes them. Sync clients do this, so their requests get status 503 here too.
 
+**A full disk has its own text.** If the server cannot renew its lease because the database has no room, `/ready` says that the disk of its store is full, and refused requests say so too. The log has the reason in the words of the database. The server continues by itself when there is room again.
+
 **A change of document permissions on one server applies on the next one at once.** Only the server with the lease answers, and it reads the permissions from the store when it takes the lease. A server without the lease refuses to answer from the permissions and the records in its memory, and it forgets them when the lease ends. No restart is necessary. One case takes longer: a computer or container that was suspended for longer than the lease can answer with the earlier permissions after it wakes up, until its next renewal. That usually takes at most a third of `node.leaseMs`, 10 seconds by default. If a renewal gets no answer, it can take the whole lease, 30 seconds by default. A shorter lease makes both times shorter. Open subscriptions of packages end with `STORE_UNAVAILABLE` when the lease ends, so clients must subscribe again. This is a decision of this project, and it can change.
 
 ### Several servers with one store

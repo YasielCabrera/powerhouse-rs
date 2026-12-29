@@ -92,6 +92,15 @@ impl StoreError {
     pub fn is_conflict(&self) -> bool {
         matches!(self, Self::Conflict(_))
     }
+    /// Whether the disk of the database has no room, also if a lease ended
+    /// because of that.
+    pub fn is_full(&self) -> bool {
+        let (Self::Backend(text) | Self::Unwritten(text) | Self::LeaseLost(text)) = self else {
+            return false;
+        };
+        // The words of SQLite, and the code of PostgreSQL.
+        text.contains("database or disk is full") || text.contains("SQLSTATE 53100")
+    }
     /// Whether the same request can succeed later: after an outage, a
     /// conflict, a lost lease or an update of this software. After a move, the
     /// new server can still do it. The store refuses the others each time, so
@@ -717,6 +726,12 @@ pub trait Store: Send + Sync {
     /// write. Reading can still work. A store has no such state of its own.
     fn writable(&self) -> bool {
         true
+    }
+    /// Why every commit is refused, if [`Self::writable`] is false and this
+    /// store knows the reason. It has the text of the database, so it is for
+    /// the log and not for a client.
+    fn outage(&self) -> Option<StoreError> {
+        None
     }
     /// Where this store moved to, as far as this process knows without a read.
     /// Every commit with data then fails with [`StoreError::Moved`], so nobody
