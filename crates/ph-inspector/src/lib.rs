@@ -204,14 +204,19 @@ pub fn remote(ch: &Channel, health: Option<&Health>, now: i64) -> Value {
 }
 /// The fields of TypeScript, and the reason of the last failure.
 fn snapshot(ch: &Channel, health: Option<&Health>) -> Value {
-    let state = connection(ch.role, ch.last_exchange_at.is_some(), health);
+    let notice = ch.notice();
+    let state = match notice {
+        Some(_) => "error",
+        None => connection(ch.role, ch.last_exchange_at.is_some(), health),
+    };
     let health = health.filter(|_| ch.role == Role::Request);
     let health = health.cloned().unwrap_or_default();
     json!({"state":state,"failureCount":health.failures,
         "lastSuccessUtcMs":health.last_success_at.or(ch.last_exchange_at).unwrap_or(0),
         "lastFailureUtcMs":health.last_failure_at.unwrap_or(0),
         "pushBlocked":health.push_failures>0,"pushFailureCount":health.push_failures,
-        "receivingPages":false,"requiresAuth":health.requires_auth,"lastError":health.last_error})
+        "receivingPages":false,"requiresAuth":health.requires_auth,
+        "lastError":health.last_error.or(notice.map(Into::into))})
 }
 pub fn select<'a>(channels: &'a [Channel], id: &str) -> Result<&'a Channel> {
     let mut selected = channels

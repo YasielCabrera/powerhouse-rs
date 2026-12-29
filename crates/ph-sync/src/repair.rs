@@ -73,7 +73,9 @@ impl SyncManager {
                 }
             }
             Repair::Rebuild => {
+                ch.settle_older_copy();
                 ch.send_taken_again();
+                ch.offer_markers_again();
                 self.retry_documents(&mut ch).await?;
                 // Re-enumerate currently authorized rows. Existing unacked
                 // pointers stay durable until the replacement scan commits.

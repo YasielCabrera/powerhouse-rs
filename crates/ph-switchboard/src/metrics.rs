@@ -225,6 +225,7 @@ struct Metrics {
     /// Until then a scrape gets the last lag again.
     lag_until: Arc<tokio::sync::Mutex<Option<Instant>>>,
     holds: Gauge,
+    older_copies: Gauge,
     current: Current,
     workflows: Option<ph_workflow::Engine>,
     token: Option<Token>,
@@ -275,6 +276,7 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
     } = counts.clone().unwrap_or_default();
     let lag = Gauge::default();
     let holds = Gauge::default();
+    let older_copies = Gauge::default();
     let head = Gauge::default();
     registry.register(
         "powerhouse_http_requests",
@@ -300,6 +302,11 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
         "powerhouse_sync_holds",
         "Outstanding sync holds",
         holds.clone(),
+    );
+    registry.register(
+        "powerhouse_sync_older_copies",
+        "Channels that report an older copy of the data of a server",
+        older_copies.clone(),
     );
     let current = Current::default();
     current.register(&mut registry, workflows.is_some());
@@ -348,6 +355,7 @@ pub(crate) fn mount(router: Router, sources: Sources<'_>) -> (Router, Router) {
         lag,
         lag_until: Arc::default(),
         holds,
+        older_copies,
         current,
         workflows,
         token,
@@ -490,9 +498,10 @@ async fn measure(m: &Metrics) -> Result<u64> {
     if let Some(bytes) = crate::Memory::used() {
         current.memory.set(bytes as i64);
     }
-    let holds = m.api.host.sync.totals().await?.holds;
+    let totals = m.api.host.sync.totals().await?;
     m.head.set(head as i64);
-    m.holds.set(holds as i64);
+    m.holds.set(totals.holds as i64);
+    m.older_copies.set(totals.notices as i64);
     Ok(head)
 }
 /// Set all gauges for a scrape.
@@ -527,7 +536,7 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
         let blocked = sync.some_holds_of(&c, SHOWN).await?;
         shown.push(json!({"id":c.id,"name":c.name,"role":c.role,"progress":c.progress,"holds":info.held,"deadLetters":c.dead_letters.len(),
             "collectionId":c.collection_id,"peerRevision":info.peer_manifest_revision,"pending":info.pending,
-            "blocked":blocked,
+            "notice":info.notice,"blocked":blocked,
             "failures":c.dead_letters.iter().take(100).map(|d|json!({"documentId":d.document_id,"branch":d.branch,"kind":d.error_type,"count":d.operation_count})).collect::<Vec<_>>()}));
     }
     let packages=m.managed.manager().packages().iter().map(|p|json!({"name":p.name,"models":p.models().collect::<Vec<_>>(),
@@ -541,7 +550,7 @@ async fn collect(m: &Metrics) -> Result<serde_json::Value> {
     workers.extend(m.managed.workers());
     Ok(
         json!({"head":head,"subgraphs":m.api.routes(),"omittedSubgraphs":m.api.host.omitted.list(),"processors":processors,"channels":shown,
-        "channelTotals":{"channels":totals.channels,"pending":totals.pending,"holds":totals.holds,"deadLetters":totals.dead_letters},
+        "channelTotals":{"channels":totals.channels,"pending":totals.pending,"holds":totals.holds,"deadLetters":totals.dead_letters,"notices":totals.notices},
         "transfers":transfers,"failedTransfers":failed_transfers,"platform":platform,
         "workers":workers,"execution":execution,"uptime":m.start.elapsed().as_secs(),"requests":m.requests.get(),"errors":m.errors.get(),
         "policy":m.api.host.read_settings(|auth| auth.policy())?,"observedAt":ph_runtime::now()}),

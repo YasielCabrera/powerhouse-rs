@@ -95,6 +95,9 @@ pub struct Exchange {
     pub pending: usize,
     pub held: usize,
     pub dead_letters: usize,
+    /// What is wrong with the whole channel, although the exchange succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     /// The budget ended first, so another exchange has to follow now.
     #[serde(skip)]
     pub paused: bool,
@@ -120,6 +123,7 @@ impl Exchange {
         self.pending = ch.unsettled();
         self.held = ch.held();
         self.dead_letters = ch.dead_letters.len();
+        self.notice = ch.notice().map(Into::into);
         self.processed = ch.progress.processed;
         self.acknowledged = ch.progress.acknowledged;
     }
@@ -138,6 +142,8 @@ pub(crate) struct Session {
     awaiting: u64,
     /// How long nothing had moved then.
     still: Duration,
+    /// The last position that the peer confirmed.
+    confirmed: u64,
 }
 
 /// What the store has of a channel. Another save moves its revision.
@@ -306,6 +312,9 @@ impl SyncManager {
         let known = key(&ch.peer);
         let mut touch = remote.touch(self);
         touch.id = ch.transport_id().to_owned();
+        if let Some(manifest) = &mut touch.manifest {
+            manifest.positions = Some(ch.positions());
+        }
         let mut reply = transport.touch(touch.clone()).await?;
         ensure!(reply.success, "TouchChannelError");
         // A backup can predate a push that this same peer has committed.
@@ -330,6 +339,7 @@ impl SyncManager {
             );
             ensure!(ch.staged == 0, "UnprocessedInbox");
             touch.id = uuid::Uuid::new_v4().to_string();
+            touch.manifest = Some(self.manifest().clone());
             let fresh = transport.touch(touch.clone()).await?;
             ensure!(
                 fresh.success && fresh.ack_ordinal == 0 && key(&fresh.manifest) == announced,
@@ -354,6 +364,8 @@ impl SyncManager {
         }
         ch.restored &= !restored;
         let revision = reply.manifest.as_ref().map(|m| m.revision.clone());
+        let says = |m: &mut Manifest| std::mem::take(&mut m.older_copy);
+        ch.hear_older_copy(reply.manifest.as_mut().is_some_and(says));
         ch.negotiate(reply.manifest)?;
         // A new start can confirm later rows, but it lost the ones before them.
         ch.meet(revision.as_ref());
@@ -532,6 +544,7 @@ impl SyncManager {
         let mut held = session.as_ref().and_then(|session| session.held.clone());
         let mut result = Exchange::default();
         let mut awaiting = session.as_ref().map_or(0, |session| session.awaiting);
+        let mut confirmed = session.as_ref().map_or(0, |session| session.confirmed);
         let (mut idle, mut rounds) = (0, 0);
         // A part ends only after an answer that this side could use. A new
         // agreement alone is no progress, and the next part would repeat it.
@@ -581,9 +594,16 @@ impl SyncManager {
                 }
                 page => page?,
             };
-            session = None;
             // The work for this page is no time that the peer needed.
             let mut waited = progress.elapsed();
+            session = None;
+            if page.ack_ordinal < std::mem::replace(&mut confirmed, page.ack_ordinal) {
+                // The next touch tells whether this is an older copy.
+                announced = self.handshake(&mut ch, remote, transport, false).await?;
+                held = None;
+                awaiting = 0;
+                continue;
+            }
             result.polls += 1;
             budget.item();
             let current = page.peer_manifest_revision.as_deref() == Some(&self.manifest().revision);
@@ -757,7 +777,9 @@ impl SyncManager {
                             moved = Instant::now();
                             0
                         } else {
-                            let before = (result.pushed, ch.rejected.len());
+                            let refused =
+                                |ch: &Channel| ch.rejected.len() + ch.marker_refusals.len();
+                            let before = (result.pushed, refused(&ch));
                             let highest = self
                                 .push_documents(
                                     &mut ch,
@@ -767,7 +789,7 @@ impl SyncManager {
                                     &mut result,
                                 )
                                 .await;
-                            if highest.is_ok() || before != (result.pushed, ch.rejected.len()) {
+                            if highest.is_ok() || before != (result.pushed, refused(&ch)) {
                                 moved = Instant::now();
                             }
                             // After an error of the own store, the channel here
@@ -820,6 +842,7 @@ impl SyncManager {
                 held,
                 awaiting: 0,
                 still: Duration::ZERO,
+                confirmed,
             };
             self.keep_session(&remote.id, session);
             return Ok(result);
@@ -833,6 +856,7 @@ impl SyncManager {
             held,
             awaiting,
             still: moved.elapsed(),
+            confirmed,
         };
         self.keep_session(&remote.id, session);
         Ok(result)

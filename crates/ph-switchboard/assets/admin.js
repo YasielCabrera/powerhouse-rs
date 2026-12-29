@@ -52,8 +52,9 @@ function table(labels,rows,numerics=[]){
 
 let data,token="",paused=false,active="overview",running=false,revision=0;
 const includes=(...values)=>values.join(" ").toLowerCase().includes($("search").value.trim().toLowerCase());
-const issue=c=>c.holds+c.deadLetters+c.pending>0;
+const issue=c=>!!c.notice||c.holds+c.deadLetters+c.pending>0;
 function channelStatus(c){
+  if(c.notice)return tag("Older copy","warn");
   if(c.deadLetters)return tag("Rejected","warn");
   if(c.holds)return tag("Held","warn");
   if(c.pending)return tag("Pending","off");
@@ -89,7 +90,7 @@ function overview(){
     number("Log position",head,"Latest committed ordinal"),
     number("Sync channels",all.channels,quantity(all.pending,"outgoing row")+" pending"),
     number("Processor lag",max,quantity(processors.length,"registered processor")),
-    number("Protocol holds",all.holds,quantity(all.deadLetters,"rejected batch","rejected batches"))
+    number("Protocol holds",all.holds,quantity(all.deadLetters,"rejected batch","rejected batches")+(all.notices?", "+quantity(all.notices,"older copy","older copies"):""))
   );
   $("small-channels").replaceChildren(channelTable(sorted.slice(0,5),true));
   $("small-processors").replaceChildren(processorTable([...processors].sort((a,b)=>b.lag-a.lag).slice(0,5)));

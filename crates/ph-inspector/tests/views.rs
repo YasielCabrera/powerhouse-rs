@@ -67,6 +67,15 @@ async fn a_synchronized_drive_is_connected_and_complete() -> Result<()> {
     assert_eq!(inbox["cursorOrdinal"], inbox["liveLatestOrdinal"]);
     let empty = json!({"inbox":0,"outbox":0,"deadLetter":0});
     assert_eq!(view["mailboxDepths"], empty);
+    // The exchanges succeed, but the other side has an older copy of its data.
+    let mut older = serde_json::to_value(&channel)?;
+    older["olderCopy"] = json!({"confirmed": 0});
+    let view = ph_inspector::remote(&serde_json::from_value(older)?, health.as_ref(), last);
+    let snapshot = &view["connection"]["snapshot"];
+    assert_eq!(snapshot["state"], "error");
+    assert_eq!(snapshot["failureCount"], 0);
+    let error = snapshot["lastError"].as_str().unwrap_or_default();
+    assert!(error.contains("ph-rs sync --channel"), "{error}");
     assert_eq!(ph_inspector::select(&[channel], NAME)?.name, NAME);
 
     client.create_named(system_models::DRIVE, "Second").await?;

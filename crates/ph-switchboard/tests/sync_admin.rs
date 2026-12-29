@@ -207,6 +207,36 @@ async fn an_operator_repairs_a_document_while_the_drive_keeps_syncing() -> Resul
         Ok(sprint.state[GLOBAL]["tasks"].as_array().unwrap().len() == 2)
     })
     .await?;
+
+    // Three clients know more than this server. The documents of one are lost.
+    let store = b.app.runtime.store();
+    let own = store.get("sync.channel", "request:office").await?;
+    let mut batch = Commit::default();
+    for id in ["broken", "laptop", "phone"] {
+        let mut value = own.value.clone().context("no channel")?;
+        value["id"] = json!(id);
+        value["name"] = json!(id);
+        value["role"] = json!("serve");
+        value["olderCopy"] = json!({ "confirmed": 9 });
+        if id != "broken" {
+            value["set"] = Value::Null;
+        }
+        batch.put("sync.channel", format!("serve:{id}"), value);
+    }
+    store.commit(batch).await?;
+    let accept = |drive: &str| format!(r#"mutation{{syncAcceptOlderCopy(driveId:"{drive}")}}"#);
+    let refused = visitor.send(&accept(&hub.document_id)).await?;
+    assert!(refused["errors"][0].is_object(), "{refused}");
+    let answer = operator.send(&accept("other")).await?;
+    assert_eq!(answer["data"]["syncAcceptOlderCopy"], 0, "{answer}");
+    let answer = operator.send(&accept(&hub.document_id)).await?;
+    let error = answer["errors"][0]["message"].as_str().unwrap_or_default();
+    assert!(error.contains("serve:broken"), "{answer}");
+    for (id, is_left) in [("broken", true), ("laptop", false), ("phone", false)] {
+        let row = store.get("sync.channel", &format!("serve:{id}")).await?;
+        let settled = &row.value.context("no channel")?["olderCopy"]["settled"];
+        assert_eq!(settled.is_null(), is_left, "{id}");
+    }
     b.stop().await?;
     a.stop().await
 }

@@ -1115,3 +1115,32 @@ test("a server that never answers stops neither other remotes nor a removal", as
     ["hub"],
   );
 });
+
+test("a tab sees that the server has an older copy", async (t) => {
+  const notice = "OlderCopyError: the server has an older copy";
+  // What the server does with each request.
+  const steps = [{}, { notice }, { notice }, {}];
+  const { host, network, add } = connected(t, (method) => {
+    if (method === "details") return { info: {} };
+    if (method === "statuses") return {};
+    return steps.shift();
+  });
+  const seen = [];
+  host.publish = (_, { eventType, event }) => {
+    if (eventType !== 20005) return;
+    const { state, lastError, failureCount } = event.snapshot;
+    seen.push([state, lastError, failureCount]);
+  };
+  // The test starts each exchange, not a timer.
+  network.begin = () => {};
+  await add("team");
+  for (const expected of [
+    [["error", notice, 0]],
+    [],
+    [["connected", null, 0]],
+  ]) {
+    seen.length = 0;
+    await network.op("triggerPull", ["team"]);
+    assert.deepEqual(seen, expected);
+  }
+});

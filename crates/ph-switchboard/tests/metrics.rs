@@ -162,6 +162,9 @@ async fn a_scrape_reads_the_same_with_one_and_with_many_channels() -> Result<()>
                 value["deadLetters"] = json!([{"documentId": "d", "error": "e", "errorType": "t",
                     "jobId": "j", "branch": "main", "scopes": [], "operationCount": 1}]);
             }
+            if n == 170 {
+                value["olderCopy"] = json!({"confirmed": 9});
+            }
             batch.put(CHANNELS, format!("serve:{id}"), value);
         }
         if channels > 1 {
@@ -188,7 +191,14 @@ async fn a_scrape_reads_the_same_with_one_and_with_many_channels() -> Result<()>
         if channels > 1 {
             // The one with a problem is among them, and it is the first.
             assert_eq!(shown[0]["id"], "copy-0150");
+            assert_eq!(shown[0]["notice"], Value::Null);
+            // Then the one of a client that knows more than this server.
+            assert_eq!(shown[1]["id"], "copy-0170");
+            let notice = shown[1]["notice"].as_str().unwrap_or_default();
+            assert!(notice.contains("syncAcceptOlderCopy"), "{notice}");
             assert_eq!(console["channelTotals"]["deadLetters"], 1);
+            assert_eq!(console["channelTotals"]["notices"], 1);
+            ensure!(text.contains("powerhouse_sync_older_copies 1"), "{text}");
         }
         server.close().await?;
         runtime.close().await?;
