@@ -77,6 +77,10 @@ pub struct QueueEntry {
     pub action_count: usize,
     pub operation_count: usize,
     pub retry_count: usize,
+    /// The model that this server lacks for the job. The other jobs of its
+    /// documents wait until a server with the model ran it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_model: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -162,9 +166,10 @@ impl Reactor {
             is_paused: self.queue_paused(),
             ..Default::default()
         };
-        let mut seen = BTreeSet::new();
+        let (mut seen, mut first) = (BTreeSet::new(), BTreeSet::new());
         for item in self.entries(QUEUE).await? {
             let jobs = serde_json::from_value::<Queue>(item.value)?.jobs;
+            first.extend(jobs.front().cloned());
             for (i, id) in jobs.into_iter().enumerate() {
                 if !seen.insert(id.clone()) {
                     continue;
@@ -212,6 +217,10 @@ impl Reactor {
                     *total -= 1;
                     continue;
                 };
+                if first.contains(&entry.id) {
+                    let missing = self.missing_for(&input).await?;
+                    entry.missing_model = missing.map(|model| model.0);
+                }
                 let count = input.actions.len();
                 if input.source_peer.is_some() {
                     entry.kind = "load";

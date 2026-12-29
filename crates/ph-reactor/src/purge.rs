@@ -3,6 +3,7 @@
 use crate::{
     ACCOUNTS, ADMISSIONS, Action, Boxed, DocumentKey, Event, HEAD, HELD, INPUT, JOB, Job,
     JobStatus, MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW,
+    absent::Doomed,
     admission::Input,
     check_signature, conflict,
     execution::{DISPATCH, Dispatch},
@@ -505,7 +506,8 @@ impl Reactor {
         // Capture job versions before inspecting heads. New branches conflict
         // on ADMISSIONS and new jobs cannot appear after a successful erase.
         self.settle_held().await?;
-        let doomed = self.held_dependents(id).await?;
+        let branches = self.branches().await?;
+        let doomed = self.doomed(id, &branches).await?;
         let Search {
             mut found,
             mut open,
@@ -515,7 +517,7 @@ impl Reactor {
                 break search;
             }
         };
-        found.extend(doomed.iter().cloned());
+        found.extend(doomed.jobs.iter().cloned());
         self.ended(id, &mut found, &mut open).await?;
         self.check_waiting(id, &found, &doomed).await?;
         // What ended during the check was not among them.
@@ -530,7 +532,7 @@ impl Reactor {
         let closed = local && self.is_closed_group(id).await?;
         let mut index = Index::new(self);
         let mut kept = vec![];
-        let branches = self.branches().await?;
+        doomed.leave_queues(&mut batch);
         for (revision, head) in self.heads(&[&id.to_owned()], &branches).await? {
             let doc = &head.document;
             let slot = doc.key().storage_key();
@@ -550,13 +552,20 @@ impl Reactor {
             index.purge(doc, &mut batch).await?;
             kept.push(doc.header.branch.clone());
             count += doc.revisions.values().map(|n| u64::from(*n)).sum::<u64>();
-            let q = self.store().get(QUEUE, &slot).await?;
-            ensure!(
-                q.value.is_none(),
-                Fault::PURGE_BUSY.because("pending writes")
-            );
+            // A queue that the doomed writes leave has its guard.
+            if doomed
+                .queues
+                .get(&slot)
+                .is_none_or(|(_, q)| !q.jobs.is_empty())
+            {
+                let q = self.store().get(QUEUE, &slot).await?;
+                ensure!(
+                    q.value.is_none(),
+                    Fault::PURGE_BUSY.because("pending writes")
+                );
+                batch.guard(QUEUE, &slot, q.revision);
+            }
             batch
-                .guard(QUEUE, &slot, q.revision)
                 .guard(HEAD, &slot, revision)
                 .delete(HEAD, &slot)
                 .delete(ACCOUNTS, &slot)
@@ -672,6 +681,12 @@ impl Reactor {
         let kind = record.document_type().to_owned();
         let told = Told::Purged(id.to_owned(), kind, applied_deletion, record.hidden);
         self.commit_heads(batch, &[told]).await?;
+        // The next writes to the other documents can run.
+        for (name, (_, queue)) in &doomed.queues {
+            if !queue.jobs.is_empty() {
+                self.start(DocumentKey::from_storage_key(name)?);
+            }
+        }
         Ok((record, applied_deletion, audience))
     }
 
@@ -752,7 +767,7 @@ impl Reactor {
         &self,
         id: &str,
         jobs: &BTreeSet<String>,
-        doomed: &BTreeSet<String>,
+        doomed: &Doomed,
     ) -> Result<()> {
         let mut after: Option<String> = None;
         loop {
@@ -762,7 +777,7 @@ impl Reactor {
             };
             after = Some(last.key.clone());
             for row in page {
-                if doomed.contains(&row.key) {
+                if doomed.jobs.contains(&row.key) {
                     continue;
                 }
                 let input: Input = serde_json::from_value(row.value)?;
@@ -778,34 +793,34 @@ impl Reactor {
         }
     }
     /// The receipts that nobody needs any more, and those that must go together
-    /// with the document: of a held job, and of a write that is not visible yet.
+    /// with the document: of a doomed job, and of a write that is not visible yet.
     async fn receipts(
         &self,
         jobs: &BTreeSet<String>,
-        doomed: &BTreeSet<String>,
+        doomed: &Doomed,
     ) -> Result<(Vec<Receipt>, Vec<Receipt>)> {
         let (mut done, mut last) = (vec![], vec![]);
         let ids: Vec<_> = jobs.iter().map(String::as_str).collect();
         for ids in ids.chunks(RECEIPTS as usize) {
             for row in self.store().lookup(JOB, ids).await? {
                 let job: Job = serde_json::from_value(row.value)?;
-                let held = doomed.contains(&row.key);
+                let ends = doomed.jobs.contains(&row.key);
                 ensure!(
-                    job.status.finished() || held,
+                    job.status.finished() || ends,
                     Fault::PURGE_BUSY.because("pending writes")
                 );
                 let shared = job.meta.batch_job_ids.is_empty();
                 let settled = matches!(job.status, JobStatus::ReadReady | JobStatus::Failed);
-                let receipts = if settled && !held {
+                let receipts = if settled && !ends {
                     &mut done
                 } else {
                     &mut last
                 };
                 receipts.push(Receipt {
+                    held: doomed.held.contains(&row.key),
                     id: row.key,
                     revision: row.revision,
                     batch: shared.then_some(job.meta.batch_id),
-                    held,
                 });
             }
         }

@@ -11,6 +11,7 @@ mod error_names;
 mod group_rules;
 mod groups;
 mod growth;
+mod held;
 #[path = "../../ph-store/tests/common/host.rs"]
 mod host;
 mod idle;

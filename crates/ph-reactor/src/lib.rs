@@ -4,6 +4,7 @@
 //! Use `Reactor::submit` for application writes, `Reactor::submit_as` for a
 //! previously authenticated caller, and `Reactor::ingest` for peer traffic.
 //! `View` binds the read policy to a subject everywhere it is used.
+mod absent;
 mod admission;
 mod ahead;
 mod at_once;
@@ -372,6 +373,7 @@ struct Inner {
     held: std::sync::RwLock<readonly::Held>,
     /// Whether the start left the search for writes without a model.
     unheld: tokio::sync::Mutex<bool>,
+    absent: absent::Absent,
     /// The nodes of the drives that changed last.
     contents: contents::Recent,
     careful: Option<careful::Careful>,
@@ -472,6 +474,7 @@ impl Builder {
                 read_only: Default::default(),
                 held: Default::default(),
                 unheld: Default::default(),
+                absent: Default::default(),
                 contents: Default::default(),
                 careful: self.restarts.map(careful::Careful::new),
                 erasure: Default::default(),

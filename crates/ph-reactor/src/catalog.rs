@@ -88,5 +88,6 @@ impl ModelUpdate<'_> {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = registry;
         self.owner.0.states.clear();
+        self.owner.0.absent.clear();
     }
 }

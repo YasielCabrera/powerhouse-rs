@@ -86,7 +86,7 @@ async fn inspection_http_access_load_feedback_live_telemetry_and_replay() -> Res
         .await?;
     let id = &app["Sprint"]["createDocument"]["id"];
     let response=g.query(r#"{inspection {info{access{admin sql}} loadsModelsOnDemand
-       queueState{isPaused totalPending totalExecuting}
+       queueState{isPaused totalPending totalExecuting pendingJobs{id missingModel}}
        attachmentInfo{present storeKind hasReplicator held bytesHeld}
        validateDocument(documentId:"budget"){documentId isConsistent keyframeIssues snapshotIssues streamOrderIssues}
        processors{processorId lastOrdinal phase clearable status}

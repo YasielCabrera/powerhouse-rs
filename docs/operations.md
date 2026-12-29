@@ -731,6 +731,21 @@ The start is also refused with `privacy`, with `authorization.ownerClaim`, with 
 
 **An upgrade can need a stop of all servers.** A version that changes the tables or the stored records cannot work beside an earlier one. After a change of the tables, the earlier servers cannot write any more. With other records, the new server waits until the earlier ones have ended, and so does a change from `"one"` to `"many"` and back. A rolling update between other versions needs no stop. `ph-rs identity` and `ph-rs login` also need a stop of all servers for a change.
 
+#### A write waits for a model that no server has
+
+This can happen after an update that removes a package. The document is read only then, and the write waits in the queue. A write to several documents, such as a batch, also stops the later writes to the other ones. As an administrator, ask `/graphql/inspection` on one of the servers:
+
+```graphql
+{ inspection { queueState { totalPending pendingJobs { id documentId missingModel } } } }
+```
+
+`missingModel` is the model that this server lacks for the job, such as `lab/sprint v1`. Only the first job of a queue has it, because the others wait for that one. Another server can have the model, so ask each of them if their packages differ. Then choose one:
+
+- **Start a server with the model**, or install its package. It runs the job, and then the ones behind it.
+- **Set the write aside, if you do not want the package back.** Stop all servers. Start one on the same database with `PH_INSTANCES=one`, with `PH_ROLE=all` if it has another role, and without `server.runDueTokenEnv` in its settings file. Wait until `/ready` says `accepted writes that wait for a missing model`, and then stop the server normally, not with `kill -9`. With many waiting writes, `/ready` can answer before it says that. The server takes the job out of the queue and keeps it. Then start the others as before. The job runs if a server with the model starts one day. It then goes behind the edits that came meanwhile, with a new time. Some keep their time, and so sort before a later edit, as any late edit does: those that a client signed, those that a peer sent, and those with a time that the client chose. The server sees that it did if the time is more than about 5 seconds away from the signature, or has another form than `2026-01-31T12:00:00.000Z`. No command cancels a single job.
+
+Nobody can use such a write after its document is erased. So if a peer sends an erasure of the document, that erasure also ends the write and what depends on it. This happens when no server ran the write for a minute. Until then, and on a server with the role `requests`, the erasure answers `PURGE_BUSY`, and the server asks for it again.
+
 #### Separate the requests from the background work
 
 Some platforms give a server time only while it answers a request, and start and stop servers with the load. There, let some servers answer requests and one do the rest. Set `node.role`, `PH_ROLE` or `--role`, together with `node.instances` `"many"`:
@@ -1580,7 +1595,8 @@ One channel, document or model with a problem does not stop the server. It makes
 
 * **A stored document has no installed model.** The document is read only. Queries and outgoing sync still serve it. Every write fails with `ModelUnavailable`, including a rename, a deletion and a change of the document's own access rules. Attachments of the document are not transferred. To erase the document, install the model first, because an erasure needs a deletion. `ph-rs doctor` and a restore replay every document, so they fail until the model is installed. The log and `/ready` name the model, and `/ready` still answers 200 because all other documents work. With many documents, this takes [a moment after the start](#what-a-start-does).
 * **A peer sends an operation for such a document.** The operations of that document wait on the server, and the channel reports a dead letter with the type `MODEL_UNAVAILABLE`. A document that tightened access settings refuse has the type `FORBIDDEN`. The other documents of the page and all other channels continue. [Repair one document](#repair-one-document-of-a-channel) tells how to continue.
-* **The model is installed again.** Restart the server. It first applies the writes that it had accepted and not yet run, in their original order, and then the waiting operations of each channel. Until that restart the documents with such writes stay read only, also after a live package install. `/ready` counts these writes.
+* **The model is installed again.** Restart the server. It first applies the writes that it had accepted and not yet run, in their original order, and then the waiting operations of each channel. Until that restart the documents with such writes stay read only, also after a live package install. `/ready` counts these writes. With several servers, the writes wait in the queue instead. They need no restart, and `/ready` counts only those that you set aside. [`missingModel`](#a-write-waits-for-a-model-that-no-server-has) shows them.
+* **Several servers share the store, and one of them lacks the model.** An accepted write then stays in the queue, and a server with the model runs it, after about 15 seconds if the server that accepted it is gone. A server with the [role](#separate-the-requests-from-the-background-work) `requests` does not look for such writes, so give the model to one with another role. [A write that no server can run](#a-write-waits-for-a-model-that-no-server-has) stops the later writes of its documents.
 * **A definition changed without a new version.** The server starts. It logs a warning if the edit can change the result of stored operations. [Model an edit](applications.md#model-an-edit) lists the edits that need a new version.
 
 Set `node.strictModels` to true to refuse a start with a missing model or with such an edit. Removing a package from a running server is refused while stored documents use its models. Only [a server in a Worker](worker.md#install-a-package) permits it, because it has no start without the package.

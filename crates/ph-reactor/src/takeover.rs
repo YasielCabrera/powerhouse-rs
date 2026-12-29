@@ -1,8 +1,12 @@
 //! The accepted writes of a process that ended while others go on with the
 //! same store.
-use crate::{CREATED, JOB, Job, PROJECT, QUEUE, Reactor, jobs::Queue, refusal::is_passing};
+use crate::{
+    CREATED, INPUT, JOB, Job, PROJECT, QUEUE, Reactor, admission::Input, jobs::Queue,
+    refusal::is_passing,
+};
 use anyhow::Result;
 use ph_rt::time::Instant;
+use ph_wire::DocumentKey;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -26,11 +30,15 @@ impl TakeOver {
     /// its drive. Without the link, it stays protected.
     const LINK: Duration = Duration::from_secs(30);
     const PAUSE: Duration = Duration::from_secs(5);
+    /// The process that looks after the writes had time for several attempts, so
+    /// it probably lacks the model.
+    const STUCK: Duration = Duration::from_secs(10);
 }
 
 impl Reactor {
     /// Go on with the writes that no process works on any more. The result
-    /// tells whether something still waits, so that the next look is soon.
+    /// tells whether something waits that can run here, so that the next look
+    /// is soon.
     pub async fn take_over(&self, seen: &mut TakeOver) -> Result<bool> {
         let first = seen
             .last
@@ -38,6 +46,7 @@ impl Reactor {
         self.settle_held().await?;
         let mut waiting = BTreeMap::new();
         let mut left = vec![];
+        let mut waits = false;
         let queues = self.entries(QUEUE).await?.into_iter().filter_map(|entry| {
             let queue: Queue = serde_json::from_value(entry.value).ok()?;
             Some((QUEUE, entry.key, queue.jobs.front()?.clone()))
@@ -56,6 +65,9 @@ impl Reactor {
         }
         for (kind, name, job) in found {
             let place = (kind, name);
+            // It cannot run here, so it does not need a look soon.
+            let paused = kind == QUEUE && self.0.absent.pauses(&job);
+            waits |= !paused;
             let mut since = Instant::now();
             let before = seen.waiting.get(&place).filter(|(id, _)| *id == job);
             if let Some((_, first)) = before {
@@ -63,7 +75,7 @@ impl Reactor {
             }
             let due = match kind == CREATED && linked.contains(&job) {
                 true => since.elapsed() >= TakeOver::LINK,
-                false => first || since.elapsed() >= TakeOver::PATIENCE,
+                false => !paused && (first || since.elapsed() >= TakeOver::PATIENCE),
             };
             if due {
                 since = Instant::now();
@@ -71,7 +83,6 @@ impl Reactor {
             }
             waiting.insert(place, (job, since));
         }
-        let waits = !waiting.is_empty();
         seen.waiting = waiting;
         seen.last = Some(Instant::now());
         for (kind, id) in left {
@@ -107,5 +118,48 @@ impl Reactor {
         }
         self.refresh_later().await;
         Ok(waits)
+    }
+
+    /// Run the writes that the process with [`Reactor::take_over`] leaves
+    /// waiting, if this one has their model. The first look only remembers them.
+    pub async fn run_stuck(&self, seen: &mut TakeOver) -> Result<()> {
+        self.settle_held().await?;
+        let mut waiting = BTreeMap::new();
+        for entry in self.entries(QUEUE).await? {
+            // A record that cannot be read stops only its own queue.
+            let queue = serde_json::from_value::<Queue>(entry.value).ok();
+            let Some(job) = queue.and_then(|queue| queue.jobs.front().cloned()) else {
+                continue;
+            };
+            let place = (QUEUE, entry.key);
+            let before = seen.waiting.get(&place).filter(|(id, _)| *id == job);
+            let mut since = before.map_or_else(Instant::now, |(_, first)| *first);
+            if since.elapsed() >= TakeOver::STUCK && !self.0.absent.pauses(&job) {
+                since = Instant::now();
+                match self.stuck_document(&job).await {
+                    Ok(document) => document.into_iter().for_each(|key| self.start(key)),
+                    Err(error) if is_passing(&error) => return Err(error),
+                    Err(error) => tracing::error!(
+                        job,
+                        "a waiting write cannot be read: {}",
+                        ph_wire::reason(&error)
+                    ),
+                }
+            }
+            waiting.insert(place, (job, since));
+        }
+        seen.waiting = waiting;
+        Ok(())
+    }
+    /// The document of a job that this process has the model for.
+    async fn stuck_document(&self, job: &str) -> Result<Option<DocumentKey>> {
+        let Some(input) = self.record::<Input>(INPUT, job).await?.1 else {
+            return Ok(None);
+        };
+        if self.missing_for(&input).await?.is_some() {
+            self.0.absent.note(job);
+            return Ok(None);
+        }
+        Ok(Some(input.key))
     }
 }
