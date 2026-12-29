@@ -12,6 +12,14 @@ import { largest } from "./storage.mjs";
 const EDITS = Number(process.env.PH_GROWTH_EDITS ?? 5000);
 const STEP = 250;
 const MIB = 1024 * 1024;
+// The most that one edit writes, in MiB. The write-ahead log takes two or three
+// of its parts. A file below 2 MiB has no parts, so an edit that makes it longer
+// writes all of it. Here that is the table of the records and an index of the
+// events, sometimes both in one edit.
+const MOST = 3 + 2 * 2;
+// Most edits write only the log. A large table without parts would add its own
+// size to every second one.
+const MEAN = 3;
 const server = createServer(serveFixtures);
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
@@ -80,7 +88,7 @@ try {
     await page.evaluate((mib) => ask("test-grow", "test-grown", { mib }), mib);
     const { time, mean, most } = await cost(page, plan);
     const text = `an edit with a table of ${mib} MiB writes ${mean.toFixed(1)} MiB, at most ${most.toFixed(1)}`;
-    assert.ok(most < 4, text);
+    assert.ok(mean < MEAN && most < MOST, text);
     console.log(`PASS ${text}, in ${time} ms`);
   }
   await page.evaluate(() => ask("test-grow", "test-grown", { mib: 0 }));
