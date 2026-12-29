@@ -1,6 +1,6 @@
 use crate::http::{
     large::Handover,
-    room::{Answer, Held, NoAnswer, Ticket},
+    room::{Answer, Held, NoAnswer, Ticket, weigh},
 };
 use crate::{
     Host, Identity, OperationKind, ReactorGraph, RequestContext, Scalars, Unconfirmed,
@@ -36,7 +36,7 @@ use ph_wire::{Fault, Weight};
 use serde_json::{Value, json};
 use std::{
     any::TypeId,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     pin::Pin,
     sync::{Arc, Mutex, OnceLock, RwLock, Weak},
 };
@@ -455,7 +455,9 @@ impl Api {
         ctx.origin = origin;
         let mut request = request.data(ctx.clone());
         if !request.data.contains_key(&TypeId::of::<Answer>()) {
-            request = request.data(self.host.answer());
+            // Without a client, all that have no account share one place.
+            let caller = ctx.identity.subject().address.unwrap_or_default();
+            request = request.data(self.host.answer(&caller.to_ascii_lowercase()));
         }
         let mut response = self.ready(route).await?.execute(request).await;
         ctx.name_accepted(&mut response);
@@ -1245,8 +1247,36 @@ fn same(a: &Arc<dyn Subgraph>, b: &Arc<dyn Subgraph>) -> bool {
 struct Source {
     value: Value,
     graph: Arc<dyn Subgraph>,
-    /// Its place in the memory of a small host.
+    /// Its place in the answer.
     held: Option<Held>,
+    /// What the large values in it weigh, by their address. A query can ask for
+    /// the same one many times.
+    weights: Mutex<HashMap<usize, usize>>,
+}
+impl Source {
+    /// One that is so small is weighed again each time.
+    const SMALL: usize = 4 * 1024;
+    fn new(value: Value, graph: Arc<dyn Subgraph>, held: Option<Held>) -> Self {
+        Self {
+            value,
+            graph,
+            held,
+            weights: Mutex::default(),
+        }
+    }
+    /// What this part of the value weighs. It stays at its address.
+    fn weigh(&self, part: &Value) -> usize {
+        let weights = || self.weights.lock().unwrap_or_else(|e| e.into_inner());
+        let at = std::ptr::from_ref(part).addr();
+        if let Some(known) = weights().get(&at) {
+            return *known;
+        }
+        let weight = weigh(part);
+        if weight > Self::SMALL {
+            weights().insert(at, weight);
+        }
+        weight
+    }
 }
 /// An object inside of such a value. The fields of a large document need no
 /// copy of it.
@@ -1261,6 +1291,9 @@ enum Step {
     Entry(usize),
 }
 impl Item {
+    fn weigh(&self) -> usize {
+        self.source.weigh(self.value())
+    }
     fn value(&self) -> &Value {
         let steps = self.path.iter();
         steps.fold(&self.source.value, |value, step| match step {
@@ -1278,16 +1311,22 @@ impl Item {
 fn hold(
     answer: Option<&Answer>,
     value: &Value,
-    count: impl FnOnce(&Answer, &Value) -> Result<Held, NoAnswer>,
+    weigh: impl FnOnce() -> usize,
 ) -> async_graphql::Result<Option<Held>> {
     let answer = answer.filter(|_| !value.is_null());
-    let held = answer.map(|answer| count(answer, value)).transpose();
+    let held = answer.map(|answer| answer.hold(weigh)).transpose();
     held.map_err(no_place)
+}
+/// The same for what a resolver returned.
+fn returned(answer: Option<&Answer>, value: &Value) -> Result<Option<Held>, NoAnswer> {
+    let answer = answer.filter(|_| !value.is_null());
+    answer.map(|a| a.returned(weigh(value))).transpose()
 }
 fn no_place(full: NoAnswer) -> Error {
     let refusal = full.error();
     let mut error = Error::new(refusal.message);
     error.extensions = refusal.extensions;
+    error.source = refusal.source;
     error
 }
 /// What each object of this field weighs in the answer without its values. Its
@@ -1325,7 +1364,7 @@ impl<'a> Below<'a> {
         match &item.source.held {
             Some(held) if item.path.is_empty() => held.keep(),
             _ => {
-                let held = hold(self.answer, item.value(), Answer::hold)?;
+                let held = hold(self.answer, item.value(), || item.weigh())?;
                 held.iter().for_each(Held::keep);
             }
         }
@@ -1464,15 +1503,23 @@ fn field(
                     let Resolved { parent, name, .. } = &*resolved;
                     let (session, request) = context(&ctx, &resolved, &catalog, owner)?;
                     let mutation = request.operation == OperationKind::Mutation;
+                    let writes = changes(mutation, ctx.path_node.as_ref());
                     // Each row of a list can have a copy of these at the same
                     // time. Those of a root field are a part of the request.
-                    let _asked = match root || changes(mutation, ctx.path_node.as_ref()) {
+                    let _asked = match root || writes {
                         true => None,
-                        false => Some((
-                            hold(answer, &request.arguments, Answer::hold)?,
-                            hold(answer, &request.selection, Answer::hold)?,
-                            hold(answer, &request.info, Answer::hold)?,
-                        )),
+                        false => {
+                            let own = |value| hold(answer, value, || weigh(value));
+                            // Code outside of this program gets the object too.
+                            let parent = item.filter(|_| graph.needs_info());
+                            let copy = |item: &Item| hold(answer, item.value(), || item.weigh());
+                            Some((
+                                own(&request.arguments)?,
+                                own(&request.selection)?,
+                                own(&request.info)?,
+                                parent.map(copy).transpose()?,
+                            ))
+                        }
                     };
                     // Before it does anything outside of the store.
                     if parent == "Mutation"
@@ -1483,6 +1530,9 @@ fn field(
                     let answer = answer.filter(|_| mutation);
                     if let Some(answer) = answer {
                         answer.changes();
+                        if writes {
+                            answer.begins();
+                        }
                     }
                     let result = graph.resolve(&session, request).await;
                     // A read without the lease can miss what the caller may
@@ -1513,20 +1563,20 @@ fn field(
                     {
                         ticket.ease();
                     }
-                    let held = match hold(ctx.data_opt(), &value, Answer::returned) {
+                    let held = match returned(ctx.data_opt(), &value) {
                         // The parts that the client asked for can be small.
-                        Err(_) if parent == "Mutation" => None,
-                        held => held?,
+                        Err(_) if writes => None,
+                        held => held.map_err(no_place)?,
                     };
                     // Nothing refused this field before it ran.
                     if let Some(answer) = answer
-                        && changes(mutation, ctx.path_node.as_ref())
+                        && writes
                         && let Some(fields) = Copies::of(ctx.data_opt(), &ctx.item.node)
                     {
                         answer.runs(fields).map_err(no_place)?;
                     }
                     let graph = graph.clone();
-                    let source = Arc::new(Source { value, graph, held });
+                    let source = Arc::new(Source::new(value, graph, held));
                     Ok(Item {
                         source,
                         path: vec![],
@@ -1645,9 +1695,9 @@ fn subscription(
             Ok(stream.map(move |result| {
                 session.valid().map_err(graphql_error)?;
                 let value = result.map_err(&failed)?;
-                let held = hold(answer.as_ref(), &value, Answer::returned)?;
+                let held = returned(answer.as_ref(), &value).map_err(no_place)?;
                 let graph = graph.clone();
-                let source = Arc::new(Source { value, graph, held });
+                let source = Arc::new(Source::new(value, graph, held));
                 let item = Item {
                     source,
                     path: vec![],

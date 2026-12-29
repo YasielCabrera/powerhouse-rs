@@ -15,6 +15,17 @@ use ph_rt::time::Instant;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 
+/// A request as the package gets it.
+#[derive(serde::Serialize)]
+struct Message<'a> {
+    id: u64,
+    part: u32,
+    request: &'a Value,
+    user: Option<&'a ph_identity::Claims>,
+    write: bool,
+    access: Value,
+}
+
 /// The requests of open subscriptions. The server limits the subscriptions,
 /// and they must not take the places of other calls while they wait.
 const STREAM_METHODS: [&str; 7] = [
@@ -474,15 +485,24 @@ impl Connection {
             request["operation"] = json!(ctx.operation().follow(&self.operations));
             request["ended"] = json!(told);
         }
-        let text = serde_json::to_vec(
-            &json!({"id":id,"part":self.part,"request":request,"user":subject,"write":write,"access":access}),
-        )?;
+        // The request can have a large document, so there is no copy of it but
+        // the text.
+        let text = serde_json::to_vec(&Message {
+            id,
+            part: self.part,
+            request: &request,
+            user: subject,
+            write,
+            access,
+        })?;
         if text.len() >= limit {
             self.operations.extend(told);
             return Err(HandlerFailed("extension request too large".into()).into());
         }
         // A processor batch has the allowance of its operations.
         let rows = request["rows"].as_array().map_or(1, |r| r.len().max(1));
+        let (events, for_caller) = (request["stream"].as_u64(), has_caller(&request));
+        drop(request);
         let alive = {
             let mut routes = self.wire().routes.lock();
             let own = |route: &&Route| !route.stream && route.part == self.part;
@@ -492,7 +512,7 @@ impl Connection {
             }
             let alive = self.alive();
             if alive {
-                routes.insert(id, self.route(tx, stream, request["stream"].as_u64()));
+                routes.insert(id, self.route(tx, stream, events));
             }
             alive
         };
@@ -583,7 +603,7 @@ impl Connection {
                         let known = ph_api::Unconfirmed::read(&result);
                         return Err(ph_api::Refusal::returned(e, code, known).into());
                     }
-                    if !has_caller(&request) {
+                    if !for_caller {
                         let name = self
                             .secrets
                             .redact(result["name"].as_str().unwrap_or("Error"));

@@ -531,9 +531,9 @@ async fn execute(
     };
     let origin = origin(&headers);
     let _running = client.enter(&api.host, &identity).await;
+    let answer = api.host.answer(&client.caller(Some(&identity)));
     let identity = identity.for_request(&headers);
     let mut request = request.data(crate::Headers::new(&headers));
-    let answer = api.host.answer();
     request = request.data(answer.clone());
     if let Some(ticket) = ticket {
         request = request.data(ticket);

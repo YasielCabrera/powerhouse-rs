@@ -5,7 +5,8 @@
 //! it, and so does each answer. A host such as a Worker ends if they need too
 //! much memory, so one that finds no room gets a refusal in place of the
 //! others. A native server has more room. There a request waits for it, see
-//! [`Room::enter`], and each answer has a limit of its own, see [`Own`].
+//! [`Room::enter`], and each answer has a limit of its own, see [`Own`]. What
+//! the answers have above a free part comes from another room, see [`Answers`].
 use super::{failure, later};
 use crate::limits::Callers;
 use axum::{
@@ -34,6 +35,10 @@ pub(super) const ROOM: usize = 5 * 1024 * 1024;
 const SHARE: usize = 4;
 /// What the values of one answer can weigh.
 pub const MOST_ANSWER: usize = ROOM * SHARE;
+/// So much of each answer is free on a host with more memory.
+const FREE_ANSWER: usize = 4 * 1024 * 1024;
+/// A larger answer takes its place in such steps, and not for each value.
+const STEP: usize = 64 * 1024;
 /// So much of each request is free, so that small ones always find room.
 const FREE: usize = 64 * 1024;
 /// An eighth of a room with callers is only for requests that need at most this,
@@ -131,10 +136,19 @@ impl Place {
     }
     /// Give back what this weight does not need.
     fn shrink(&mut self, weight: usize) {
-        let more = self.size().saturating_sub(weight.saturating_sub(FREE));
+        self.give(self.size().saturating_sub(weight.saturating_sub(FREE)));
+    }
+    fn give(&mut self, more: usize) {
         for permit in [&mut self.all, &mut self.own].into_iter().flatten() {
             drop(permit.split(more));
         }
+    }
+}
+
+fn join(held: &mut Option<OwnedSemaphorePermit>, more: OwnedSemaphorePermit) {
+    match held {
+        Some(held) => held.merge(more),
+        none => *none = Some(more),
     }
 }
 
@@ -353,10 +367,7 @@ impl Room {
         }
         let permit = self.large.free.clone().try_acquire_many_owned(more);
         let permit = permit.map_err(|_| Full::Busy)?;
-        match &mut place.all {
-            Some(all) => all.merge(permit),
-            none => *none = Some(permit),
-        }
+        join(&mut place.all, permit);
         Ok(())
     }
     /// Answer a request, and count its body while it arrives. The place is held
@@ -420,12 +431,10 @@ pub struct NoAnswer {
     changed: bool,
 }
 impl NoAnswer {
-    /// Whether this error is about the place of an answer.
+    /// Whether this error is about the place of an answer. A resolver can fail
+    /// with the same code.
     pub(crate) fn made(error: &async_graphql::ServerError) -> bool {
-        let code = error.extensions.as_ref().and_then(|e| e.get("code"));
-        [Fault::SERVER_BUSY.name(), TOO_LARGE]
-            .iter()
-            .any(|name| code.is_some_and(|code| *code == async_graphql::Value::from(*name)))
+        error.source::<Self>().is_some()
     }
     pub(crate) fn code(self) -> &'static str {
         match self {
@@ -438,7 +447,9 @@ impl NoAnswer {
     }
     /// For one field, or for a whole operation.
     pub(crate) fn error(self) -> async_graphql::ServerError {
-        crate::weight::refusal(self.to_string(), self.code(), None)
+        let mut error = crate::weight::refusal(self.to_string(), self.code(), None);
+        error.source = Some(Arc::new(self));
+        error
     }
     fn answer(self) -> Response {
         if self.code() == Fault::SERVER_BUSY.name() {
@@ -478,7 +489,7 @@ struct Growing {
     within: Within,
     weight: usize,
     changed: bool,
-    /// So many fields had to run that no other object of it begins.
+    /// A part had no place, so nobody looks at the size of the others.
     over: Option<Full>,
 }
 enum Within {
@@ -488,6 +499,16 @@ enum Within {
         place: Place,
     },
     Own(Own),
+}
+/// What the answers of all callers can have together, above [`FREE_ANSWER`] of
+/// each. One caller can have half of it.
+#[derive(Clone)]
+pub(crate) struct Answers(Part);
+impl Answers {
+    pub fn new(size: usize) -> Self {
+        let size = size.min(Semaphore::MAX_PERMITS);
+        Self(Part::new(size, size / 2))
+    }
 }
 /// The limit of one answer on a host with more memory. The server has what the
 /// resolvers return in any case, and a document can be large. So an answer can
@@ -500,6 +521,34 @@ struct Own {
     largest: usize,
     /// The most for all of it.
     most: usize,
+    answers: Answers,
+    /// What this caller can have of these.
+    caller: Arc<Semaphore>,
+    place: Place,
+}
+impl Own {
+    fn set(&mut self, weight: usize) -> Result<(), Full> {
+        let with = |size: usize| size.saturating_mul(2).saturating_add(MOST_ANSWER);
+        let limit = with(self.returned).min(self.most.max(with(self.largest)));
+        if weight > limit {
+            return Err(Full::Never { weight, limit });
+        }
+        let above = weight.saturating_sub(FREE_ANSWER).next_multiple_of(STEP);
+        // One document can be larger than the share, and then it has all of it.
+        let (needs, has) = (above.min(self.answers.0.share), self.place.size());
+        if needs <= has {
+            self.place.give(has - needs);
+            return Ok(());
+        }
+        let find = |free: &Arc<Semaphore>| {
+            let found = free.clone().try_acquire_many_owned((needs - has) as u32);
+            found.map_err(|_| Full::Busy)
+        };
+        let (own, all) = (find(&self.caller)?, find(&self.answers.0.free)?);
+        join(&mut self.place.own, own);
+        join(&mut self.place.all, all);
+        Ok(())
+    }
 }
 impl Within {
     fn set(&mut self, weight: usize) -> Result<(), Full> {
@@ -514,14 +563,7 @@ impl Within {
                 place.shrink(needs);
                 Ok(())
             }
-            Self::Own(own) => {
-                let with = |size: usize| size.saturating_mul(2).saturating_add(MOST_ANSWER);
-                let limit = with(own.returned).min(own.most.max(with(own.largest)));
-                match weight > limit {
-                    true => Err(Full::Never { weight, limit }),
-                    false => Ok(()),
-                }
-            }
+            Self::Own(own) => own.set(weight),
         }
     }
 }
@@ -539,12 +581,15 @@ impl Answer {
         let place = Place::default();
         Self::within(Within::Room { room, place })
     }
-    /// With a limit of its own, whatever the others have.
-    pub(crate) fn alone(most: usize) -> Self {
+    /// With a limit of its own.
+    pub(crate) fn of(caller: &str, answers: Answers, most: usize) -> Self {
         Self::within(Within::Own(Own {
             returned: 0,
             largest: 0,
             most,
+            caller: answers.0.callers.line(caller, answers.0.share),
+            answers,
+            place: Place::default(),
         }))
     }
     fn within(within: Within) -> Self {
@@ -562,14 +607,29 @@ impl Answer {
     pub(crate) fn changes(&self) {
         self.state().changed = true;
     }
-    /// Count a value for as long as the result lives, or longer after
-    /// [`Held::keep`].
-    pub(crate) fn hold(&self, value: &serde_json::Value) -> Result<Held, NoAnswer> {
-        self.held(weigh(value))
+    /// The next change begins. The one before it can have had no place for its
+    /// answer, but most of that is gone.
+    pub(crate) fn begins(&self) {
+        self.state().over = None;
     }
-    /// The same for what a resolver returned.
-    pub(crate) fn returned(&self, value: &serde_json::Value) -> Result<Held, NoAnswer> {
-        let weight = weigh(value);
+    /// Count a value for as long as the result lives, or longer after
+    /// [`Held::keep`]. After the first refusal nobody weighs another one.
+    pub(crate) fn hold(&self, weigh: impl FnOnce() -> usize) -> Result<Held, NoAnswer> {
+        let state = self.state();
+        let (over, changed) = (state.over, state.changed);
+        drop(state);
+        if let Some(full) = over {
+            return Err(NoAnswer { full, changed });
+        }
+        let held = self.held(weigh());
+        if let Err(refused) = &held {
+            self.state().over = Some(refused.full);
+        }
+        held
+    }
+    /// The same for what a resolver returned. The server has it in any case, and
+    /// the parts that the client asked for can be small.
+    pub(crate) fn returned(&self, weight: usize) -> Result<Held, NoAnswer> {
         self.expect(weight);
         self.held(weight)
     }
@@ -583,19 +643,12 @@ impl Answer {
     /// Count the fields of an object before one of them runs. All of them need
     /// memory until the last one is done, also those that ask for the same.
     pub(crate) fn runs(&self, fields: usize) -> Result<Held, NoAnswer> {
-        let state = self.state();
-        let (over, changed) = (state.over, state.changed);
-        drop(state);
-        if let Some(full) = over {
-            return Err(NoAnswer { full, changed });
-        }
-        let held = self.held(fields.saturating_mul(Weight::OBJECT));
-        if let Err(refused) = &held
-            && matches!(refused.full, Full::Never { .. })
-        {
-            self.state().over = Some(refused.full);
-        }
-        held
+        self.hold(|| fields.saturating_mul(Weight::OBJECT))
+    }
+    /// The same for an object that changes something, so it runs without a
+    /// place too.
+    pub(crate) fn always_runs(&self, fields: usize) -> Option<Held> {
+        self.held(fields.saturating_mul(Weight::OBJECT)).ok()
     }
     fn held(&self, weight: usize) -> Result<Held, NoAnswer> {
         let mut state = self.state();
@@ -615,9 +668,14 @@ impl Answer {
         state.set(all)
     }
     /// Only this text of the answer is left. It needs no memory for values and
-    /// no copies.
+    /// no copies, and a small room has more for each byte of its size.
     pub(crate) fn sends(&self, bytes: usize) -> Result<(), NoAnswer> {
-        self.state().set(bytes / 2)
+        let mut state = self.state();
+        let weight = match state.within {
+            Within::Room { .. } => bytes / 2,
+            Within::Own(_) => bytes,
+        };
+        state.set(weight)
     }
     /// The client has all of it, and the next event can come.
     pub(crate) fn clear(&self) {
@@ -629,9 +687,17 @@ impl Answer {
         let _ = state.set(0);
     }
 }
-fn weigh(value: &serde_json::Value) -> usize {
+pub(crate) fn weigh(value: &serde_json::Value) -> usize {
     // Writing a value into a counter cannot fail.
-    Weight::measure(value).unwrap_or_default().total()
+    let weight = Weight::measure(value).unwrap_or_default();
+    #[cfg(test)]
+    WEIGHED.set(WEIGHED.get() + weight.bytes());
+    weight.total()
+}
+#[cfg(test)]
+thread_local! {
+    /// How many bytes this thread weighed.
+    pub(crate) static WEIGHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 /// A value that belongs to an [`Answer`].
 pub(crate) struct Held {
@@ -776,6 +842,76 @@ impl Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Api, Host, Identity, Request as Query};
+    use serde_json::json;
+
+    /// 16 times a part of a selection, doubled so many times.
+    fn copies(on: &str, part: &str, doubled: usize) -> String {
+        let first = format!("fragment a0 on {on}{{{}}}", part.repeat(16));
+        let more = (1..=doubled).map(|n| {
+            let below = n - 1;
+            format!("fragment a{n} on {on}{{...a{below} ...a{below}}}")
+        });
+        first + &more.collect::<String>()
+    }
+
+    #[tokio::test]
+    async fn a_large_value_is_weighed_once() -> anyhow::Result<()> {
+        const SIZE: usize = 200_000;
+        let client = ph_sdk::Client::new(ph_sdk::Reactor::memory(ph_examples::registry()?)?);
+        let made = client.create_named(ph_examples::SPRINT, "Plan").await?;
+        let goal = ph_sdk::Action::new("SET_GOAL", json!({"goal": "g".repeat(SIZE)}));
+        client.apply(&made.key(), goal).await?;
+        let api = Api::new(Host::open(client.reactor().clone()))?;
+        let id = &made.header.id;
+        let state = copies("PHDocument", "state ", 8);
+        let query = format!(r#"{{document(idOrSlug:"{id}"){{document{{...a8}}}}}}{state}"#);
+        WEIGHED.set(0);
+        let answer = api.execute("", Identity::default(), Query::new(query));
+        let answer = serde_json::to_value(answer.await?)?;
+        let code = &answer["errors"][0]["extensions"]["code"];
+        assert_eq!(code, TOO_LARGE, "{answer:.300}");
+        // The whole result, and the state in it.
+        let weighed = WEIGHED.get();
+        assert!(weighed < 3 * SIZE, "{} times", weighed / SIZE);
+        Ok(())
+    }
+
+    #[test]
+    fn after_a_refusal_nobody_weighs_a_value() {
+        let answers = Answers::new(usize::MAX);
+        let answer = Answer::of("", answers, 0);
+        assert!(answer.hold(|| MOST_ANSWER + 1).is_err());
+        assert!(answer.hold(|| unreachable!("it has no place")).is_err());
+        answer.begins();
+        assert!(answer.hold(|| 1).is_ok());
+    }
+
+    #[test]
+    fn the_answers_of_all_callers_have_one_room() {
+        const MB: usize = 1024 * 1024;
+        let answers = Answers::new(64 * MB);
+        let next = |caller: &str| Answer::of(caller, answers.clone(), 32 * MB);
+        let held = |answer: &Answer, size: usize| {
+            let held = answer.returned(size);
+            held.map(|held| held.keep()).map_err(|refused| refused.full)
+        };
+        // One document can be larger than the share of its caller.
+        let first = next("a");
+        held(&first, 100 * MB).unwrap();
+        let second = next("a");
+        held(&second, FREE_ANSWER).unwrap();
+        assert_eq!(held(&second, STEP), Err(Full::Busy));
+        let other = next("b");
+        held(&other, 20 * MB).unwrap();
+        assert_eq!(held(&next("c"), 21 * MB), Err(Full::Busy));
+        // Its text needs less than its values, and the next event starts again.
+        first.sends(10 * MB).unwrap();
+        held(&second, 20 * MB).unwrap();
+        first.clear();
+        drop((second, other));
+        assert_eq!(answers.0.free.available_permits(), 64 * MB);
+    }
 
     #[test]
     fn a_request_finds_room_after_others_left() {
@@ -973,14 +1109,13 @@ mod tests {
     fn an_answer_holds_its_values_and_then_its_text() {
         let room = Room::default();
         let free = || room.large.free.available_permits();
-        let text = |size: usize| serde_json::Value::String("x".repeat(size));
         let answer = Answer::new(room.clone());
         // A resolver has a value, and a part of it goes into the answer.
-        let whole = answer.hold(&text(MOST_ANSWER / 2)).unwrap();
-        let part = answer.hold(&text(MOST_ANSWER / 4)).unwrap();
+        let whole = answer.hold(|| MOST_ANSWER / 2).unwrap();
+        let part = answer.hold(|| MOST_ANSWER / 4).unwrap();
         part.keep();
         drop(part);
-        let more = answer.hold(&text(MOST_ANSWER / 2)).err().unwrap();
+        let more = answer.hold(|| MOST_ANSWER / 2).err().unwrap();
         assert_eq!(more.code(), "ANSWER_TOO_LARGE");
         assert!(more.to_string().contains(&MOST_ANSWER.to_string()));
         let before = free();
@@ -988,15 +1123,16 @@ mod tests {
         assert!(free() >= before + ROOM / 2 - FREE);
         // Another one finds no place now.
         let other = Answer::new(room.clone());
-        let large = text(MOST_ANSWER - MOST_ANSWER / 8);
-        let busy = other.hold(&large).err().unwrap();
+        let large = || MOST_ANSWER - MOST_ANSWER / 8;
+        let busy = other.hold(large).err().unwrap();
         assert_eq!(busy.code(), Fault::SERVER_BUSY.name());
         // Nobody may repeat a change because of its answer.
         other.changes();
-        let done = other.hold(&large).err().unwrap();
+        let done = other.hold(large).err().unwrap();
         assert_eq!(done.code(), "ANSWER_TOO_LARGE");
         answer.sends(MOST_ANSWER / 4).unwrap();
-        assert!(other.hold(&large).is_ok());
+        other.begins();
+        assert!(other.hold(large).is_ok());
         drop(answer);
         assert_eq!(free(), ROOM);
     }

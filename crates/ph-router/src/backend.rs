@@ -128,15 +128,13 @@ impl Endpoint for Embedded {
             .ok_or_else(|| anyhow::anyhow!("missing GraphQL field {}", r.field))
     }
     async fn subscribe(&self, r: &Request) -> Result<Changes> {
-        let ctx = self.api.host.request(self.identity.clone());
-        ctx.valid()?;
-        let schema = self.api.schema("r")?;
-        let request = self.request(r).data(ctx);
+        let request = self.request(r);
+        let mut stream = (self.api)
+            .subscribe("r", self.identity.clone(), request)
+            .await?;
         let field = r.field.clone();
         Ok(Box::pin(async_stream::try_stream! {
             use futures::StreamExt;
-            let stream=schema.execute_stream(request);
-            futures::pin_mut!(stream);
             while let Some(response)=stream.next().await {
                 accepted(&response)?;
                 yield response.data.into_json()?[&field].clone();
@@ -479,6 +477,9 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
+    use ph_api::Host;
+    use ph_sdk::{Action, Client, Reactor};
 
     #[test]
     fn a_text_that_is_too_deep_to_read_counts_as_a_write() {
@@ -491,5 +492,37 @@ mod tests {
         for levels in [200, 2_000, 1_000_000] {
             assert!(nested(levels).is_mutation());
         }
+    }
+
+    #[tokio::test]
+    async fn an_event_of_an_embedded_backend_can_need_too_much() -> Result<()> {
+        let client = Client::new(Reactor::memory(ph_examples::registry()?)?);
+        let api = Api::new(Host::open(client.reactor().clone()))?;
+        let backend = Backend::embedded("a", api, Identity::default());
+        let key = client.create_named(ph_examples::SPRINT, "Plan").await?;
+        // Each name needs memory again in each of 1,024 copies.
+        let name = "n".repeat(2_000);
+        let names: String = (0..16).map(|n| format!("{name}{n}:id ")).collect();
+        let large = (1..=10).fold(format!("fragment a0 on PHDocument{{{names}}}"), |all, n| {
+            let below = n - 1;
+            format!("{all}fragment a{n} on PHDocument{{...a{below} ...a{below}}}")
+        });
+        for (part, rest, fits) in [("id", "", true), ("...a10", &*large, false)] {
+            let query = format!(
+                "subscription{{documentChanges(search:{{}}){{documents{{{part}}}}}}}{rest}"
+            );
+            let request = Request::new("documentChanges", query, serde_json::json!({}));
+            let mut changes = backend.subscribe(&request).await?;
+            // The backend listens when the first event is asked for.
+            let edit = async {
+                tokio::task::yield_now().await;
+                let goal = Action::new("SET_GOAL", serde_json::json!({"goal": part}));
+                client.apply(&key.key(), goal).await
+            };
+            let (event, edited) = tokio::join!(changes.next(), edit);
+            edited?;
+            assert_eq!(event.expect("an event").is_ok(), fits, "{part:.10}");
+        }
+        Ok(())
     }
 }

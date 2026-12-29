@@ -2,7 +2,7 @@
 //! of a write.
 use crate::{
     Kept, Refusal, RequestContext, STORE_MOVED, STORE_UNAVAILABLE, WRITE_UNCONFIRMED,
-    store_unavailable,
+    http::room::NoAnswer, store_unavailable,
 };
 use anyhow::Error;
 use async_graphql::{Response, ServerError, Value as GraphqlValue};
@@ -50,12 +50,15 @@ impl Unconfirmed {
         }
         fields
     }
-    /// The text of an error that does not say that a part is done.
-    fn before(&self, error: &str) -> String {
+    fn names(&self) -> String {
         let job = self.job_id.iter().map(|job| format!("the job {job}"));
         let new = self.document_ids.iter();
         let new = new.map(|id| format!("the new document {id}"));
-        let all = job.chain(new).collect::<Vec<_>>().join(", ");
+        job.chain(new).collect::<Vec<_>>().join(", ")
+    }
+    /// The text of an error that does not say that a part is done.
+    fn before(&self, error: &str) -> String {
+        let all = self.names();
         format!(
             "The server did a part of this request already, so do not send all of it again. Look for {all} first, and send only what is missing. The other part failed: {error}"
         )
@@ -221,15 +224,19 @@ impl RequestContext {
         }
     }
     /// Name what the store took in each error after which clients send the
-    /// whole request again. Its code stays.
+    /// whole request again, and in one about an answer without a place, which
+    /// has no other name for a new document. The code stays.
     pub(crate) fn name_accepted(&self, response: &mut Response) {
         let known = self.accepted.get().and_then(|known| known.clone().known());
         let Some(known) = known else {
             return;
         };
-        let errors = response.errors.iter_mut();
-        for error in errors.filter(|error| is_repeated(error)) {
-            error.message = known.before(&error.message);
+        for error in &mut response.errors {
+            error.message = match (is_repeated(error), NoAnswer::made(error)) {
+                (true, _) => known.before(&error.message),
+                (_, true) => format!("{} The server took {}.", error.message, known.names()),
+                _ => continue,
+            };
             let Some(extensions) = &mut error.extensions else {
                 continue;
             };
