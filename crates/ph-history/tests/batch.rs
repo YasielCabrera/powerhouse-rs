@@ -163,3 +163,22 @@ fn a_batch_can_have_no_answer_or_an_error_of_the_host() -> Result<()> {
     assert_eq!(error.downcast_ref::<ModelError>(), Some(&stopped));
     Ok(())
 }
+
+/// A model that answers only the first action of each batch soon gets single
+/// calls.
+#[test]
+fn a_batch_that_ends_early_makes_the_next_ones_smaller() -> Result<()> {
+    let mut lab = Lab::new()?;
+    for time in 3..60 {
+        lab.note(ALICE, time, "a")?;
+    }
+    for (most, few) in [(1, 5), (2, 6), (1000, 1)] {
+        let (registry, counts) = batched(&lab.registry, most)?;
+        let replay = Replay::new(&registry);
+        replay.derive(&lab.key, &lab.history, &lab.evidence)?;
+        let calls = counts[0].load(Relaxed);
+        ensure!((1..=few).contains(&calls), "{calls} batches of {most}");
+    }
+    compare(&lab.registry, &lab.key, &lab.history, &lab.evidence)?;
+    Ok(())
+}
