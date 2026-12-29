@@ -3,7 +3,7 @@
 //! runs its operations. Only the socket itself belongs to the host.
 pub use super::session::{Close, INIT_TIME, Operation, Output, Protocol, Session};
 pub use super::stream::Events;
-use super::{Client, denial, resolve, stream, unauthenticated};
+use super::{Client, denial, resolve, stream, stream::Guard, unauthenticated};
 use crate::{Api, Host, Identity, Request};
 use anyhow::Context as _;
 #[cfg(feature = "native")]
@@ -378,7 +378,17 @@ impl Connection {
         identity: &Identity,
         request: Request,
     ) -> BoxStream<'static, crate::Response> {
-        stream::operation(self, identity.clone(), request, None)
+        stream::operation(self, identity.clone(), request, Guard::Operation, None)
+    }
+    /// The same for a host that asks [`Connection::admit`] before each message,
+    /// so that nobody has to ask twice.
+    #[cfg(feature = "native")]
+    pub(super) fn run_unchecked(
+        &self,
+        identity: &Identity,
+        request: Request,
+    ) -> BoxStream<'static, crate::Response> {
+        stream::operation(self, identity.clone(), request, Guard::Socket, None)
     }
     /// Run a saved subscription again. This returns as soon as it listens, so
     /// the host can then take the request that woke it. The check of the

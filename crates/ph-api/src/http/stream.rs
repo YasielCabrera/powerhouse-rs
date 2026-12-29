@@ -115,6 +115,14 @@ impl Api {
         ))
     }
 }
+/// Who checks the credential before an event goes to the client. Once is enough.
+pub(super) enum Guard {
+    /// The operation itself.
+    Operation,
+    /// The host of a WebSocket, with [`Connection::admit`] for each message.
+    #[cfg(feature = "native")]
+    Socket,
+}
 /// Who runs an operation.
 enum Mode {
     /// The application itself, which has no client.
@@ -122,6 +130,7 @@ enum Mode {
     Client {
         client: Arc<Client>,
         by_host: bool,
+        guard: Guard,
         /// The client named a drive when it connected.
         drive: Option<String>,
         /// It runs again after the host slept. A check that asks another server
@@ -134,12 +143,14 @@ pub(super) fn operation(
     connection: &Connection,
     identity: Identity,
     request: Request,
+    guard: Guard,
     again: Option<Listening>,
 ) -> BoxStream<'static, Payload> {
     let api = &connection.api;
     let mode = Mode::Client {
         client: connection.client.clone(),
         by_host: connection.by_host,
+        guard,
         drive: connection.headers.get("drive-id").cloned(),
         again,
     };
@@ -158,7 +169,13 @@ pub(super) async fn again(
     request: Request,
 ) -> BoxStream<'static, Payload> {
     let listening = Listening::default();
-    let events = operation(connection, identity, request, Some(listening.clone()));
+    let events = operation(
+        connection,
+        identity,
+        request,
+        Guard::Operation,
+        Some(listening.clone()),
+    );
     let mut events = events.fuse();
     let first = poll_fn(|cx| match events.poll_next_unpin(cx) {
         Poll::Pending if listening.all() => Poll::Ready(None),
@@ -175,15 +192,17 @@ fn run(
     mode: Mode,
 ) -> BoxStream<'static, Payload> {
     let signed = identity.claims().is_some();
-    let (client, by_host, again, drive) = match mode {
-        Mode::Inside => (None, false, None, None),
+    let (client, by_host, again, drive, guard) = match mode {
+        Mode::Inside => (None, false, None, None, Guard::Operation),
         Mode::Client {
             client,
             by_host,
             again,
             drive,
-        } => (Some(client), by_host, again, drive),
+            guard,
+        } => (Some(client), by_host, again, drive, guard),
     };
+    let guards = signed && matches!(guard, Guard::Operation);
     let addressed = client.is_some().then_some(drive.is_some());
     let caller = client.as_ref().map(|client| client.caller(Some(&identity)));
     let mut check = Check::new(&api.host, by_host);
@@ -242,7 +261,7 @@ fn run(
                 next=events.next()=>{
                     let Some(mut event)=next else{break};
                     ctx.name_accepted(&mut event);
-                    if signed&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
+                    if guards&&let Err(error)=ctx.host.admit(&ctx.identity).await{yield ended(&error);break;}
                     yield event;
                     // The client has this one, because it asks for the next.
                     if let Some(answer)=&answer{answer.clear();}
@@ -329,6 +348,7 @@ impl Events {
             &self.connection,
             self.identity.clone(),
             self.request()?,
+            Guard::Operation,
             None,
         );
         let hello = Event::default().comment("connected");
@@ -431,7 +451,7 @@ async fn stream(
             if let Some(ticket) = &place {
                 request = request.data(ticket.clone());
             }
-            let events = operation(&connection, identity, request, None);
+            let events = operation(&connection, identity, request, Guard::Operation, None);
             let events = events.inspect(move |_| {
                 if let Some(ticket) = place.as_ref().filter(|_| !keeps) {
                     ticket.release();

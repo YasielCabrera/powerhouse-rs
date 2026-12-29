@@ -109,6 +109,8 @@ The rules are the same code for both. [Generated trees and changes](../crates/ph
 
 **A GraphQL schema is built at its first request** if [the store knows](../crates/ph-api/src/engine.rs) that the same subgraphs fitted together before. The record `runtime.checked` has a digest of their schemas, of the types of the installed models, and of the source of `ph-api` and `Cargo.lock`, which [the build](../crates/ph-api/build.rs) adds. It holds no schema: a schema needs the resolvers of the program, so the program always makes it from its present text.
 
+**A sign-in is checked for each request and for each event of a subscription.** [The file of the credentials](../crates/ph-identity/src/credentials.rs) is read again only if it is another file or has another size or time. The check takes no lock, because a writer always replaces the complete file. For 2 to 3 seconds after a change, each check locks and reads the file, because two changes can share the same time. On Windows, each check takes the lock, because only an open file tells there whether it is another one, and an open file cannot always be replaced.
+
 **The members of a group come from two places.** [Members](../crates/ph-reactor/src/members.rs) describes the records.
 
 - An access check, and an edit that is newer than every change of the group, use the present members in the head of the group. They never read the earlier changes.
