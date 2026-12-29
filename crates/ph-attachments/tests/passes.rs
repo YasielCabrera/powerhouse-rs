@@ -1,13 +1,14 @@
 //! The clean-up in passes of one item, each perhaps in a new process.
 use crate::store::{self, over_all_forms};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ph_attachments::{Options, Service};
 use ph_rt::{
     duty::{Budget, Duty, Next},
     time::{Duration, SystemTime},
 };
 use ph_sdk::{Reactor, Registry, Subject};
-use ph_store::Store;
+use ph_store::{Commit, Store};
+use serde_json::json;
 use std::sync::Arc;
 use store::{Form, TestStore};
 
@@ -95,6 +96,14 @@ async fn unused_files_go_in_small_passes(form: Form) -> Result<()> {
         let upload = service.put(&user(), &id, format!("{n}").into()).await?;
         hashes.push(upload.hash);
     }
+    // An import copies the times as they are.
+    const HEADER: &str = "attachments.metadata";
+    let header = store.get(HEADER, &hashes[0]).await?.value;
+    let mut header = header.context("no file")?;
+    header["lastAccessedAtUtc"] = json!("yesterday");
+    let mut batch = Commit::default();
+    batch.put(HEADER, &hashes[0], header);
+    store.commit(batch).await?;
     passes(&*duty(&service, unused)).await?;
     store.pass_days(2);
     let first = duty(&service, unused);

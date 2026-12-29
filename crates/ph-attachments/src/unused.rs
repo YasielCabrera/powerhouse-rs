@@ -283,7 +283,7 @@ impl Service {
                         continue;
                     }
                     if !used {
-                        if self.is_due(&header, unused.since, now)? {
+                        if self.is_due(&header, unused.since, now) {
                             due.push(row.key.clone());
                         }
                         continue;
@@ -302,11 +302,13 @@ impl Service {
         }
         Ok((page.len() >= rows as usize).then_some(last))
     }
-    /// Somebody who read the file lately can still need it.
-    fn is_due(&self, header: &Header, since: u64, now: u64) -> Result<bool> {
-        let read = u64::try_from(parse_millis(&header.last_accessed_at_utc)?)?;
+    /// Somebody who read the file lately can still need it. An imported store can
+    /// have a time that nobody can read, and then only the note counts.
+    fn is_due(&self, header: &Header, since: u64, now: u64) -> bool {
+        let read = parse_millis(&header.last_accessed_at_utc).unwrap_or(0);
+        let read = u64::try_from(read).unwrap_or(0);
         let time = u64::from(self.unused_days) * DAY_MS;
-        Ok(now.saturating_sub(since.max(read)) >= time)
+        now.saturating_sub(since.max(read)) >= time
     }
     /// The hashes in (after, last] that a document names.
     async fn used(
@@ -362,7 +364,7 @@ impl Service {
             let now = store.now_ms().await?;
             if waiting.contains(hash)
                 || header.status != Status::Available
-                || !(unused.erased || self.is_due(&header, unused.since, now)?)
+                || !(unused.erased || self.is_due(&header, unused.since, now))
             {
                 continue;
             }
