@@ -409,8 +409,7 @@ impl Model {
     ) -> Result<Self> {
         Arc::make_mut(&mut self.contract).external = Some(Arc::new(validate));
         for scope in ["global", "local"] {
-            self.contract
-                .validate_scope(self.specification(), scope, self.initial(scope))?;
+            self.check_schema(scope, self.initial(scope))?;
         }
         Ok(self)
     }

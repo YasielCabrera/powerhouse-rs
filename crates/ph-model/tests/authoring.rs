@@ -1,6 +1,6 @@
 use ph_model::{
-    DomainError, Empty, Model, ModelBuilder, ModelError, ModelType, Registry, Transition, Value,
-    definition_id, json,
+    DomainError, Empty, Model, ModelBuilder, ModelError, ModelType, Registry, Representation,
+    Scalar, Transition, Value, definition_id, json,
 };
 use serde::{Deserialize, Serialize};
 
@@ -633,4 +633,50 @@ fn a_state_is_checked_until_the_model_accepts_it() {
     let error = reduce(&next, &mut checked, input).unwrap_err();
     assert!(matches!(error, ModelError::Invalid(_)));
     assert!(checked);
+}
+
+#[derive(Clone, Serialize, Deserialize, ModelType)]
+#[serde(untagged)]
+enum Tag {
+    Known(Known),
+    Free(Free),
+}
+#[derive(Clone, Serialize, Deserialize, ModelType)]
+struct Known {
+    #[ph(scalar = "Name")]
+    name: String,
+}
+#[derive(Clone, Serialize, Deserialize, ModelType)]
+struct Free {
+    name: String,
+}
+#[derive(Clone, Serialize, Deserialize, ModelType)]
+struct Tagged {
+    tag: Tag,
+}
+
+/// A host cannot tell which member an initial state has when the package refuses
+/// a scalar of the first one. So it asks the package for the whole state.
+#[test]
+fn a_package_decides_about_a_union_in_the_initial_state() {
+    let name = Scalar::new("Name", Representation::String, |value| value != "other");
+    let tag = Tag::Free(Free {
+        name: "other".into(),
+    });
+    let native = ModelBuilder::new("test/tagged", "Tagged", 1, Tagged { tag })
+        .scalar(name)
+        .build()
+        .unwrap();
+    let host = |accepts: bool| {
+        Model::new(native.definition().clone(), 1, |_, _, _| unreachable!())?
+            .with_state_validator(move |_, _| match accepts {
+                true => Ok(()),
+                false => Err(ModelError::Invalid("no member".into())),
+            })?
+            .with_package_validator(|checks| Ok(checks.iter().all(|(_, value)| *value != "other")))
+    };
+    assert!(host(true).is_ok());
+    assert!(host(false).is_err());
+    let alone = Model::new(native.definition().clone(), 1, |_, _, _| unreachable!()).unwrap();
+    assert!(alone.with_package_validator(|_| Ok(false)).is_err());
 }
