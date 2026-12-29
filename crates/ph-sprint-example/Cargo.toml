@@ -23,6 +23,11 @@ name = "options_model"
 path = "examples/options.rs"
 crate-type = ["cdylib"]
 
+[[example]]
+name = "statics_model"
+path = "examples/statics.rs"
+crate-type = ["cdylib"]
+
 [dependencies]
 ph-model = { path = "../ph-model" }
 serde = { version = "1", features = ["derive"] }

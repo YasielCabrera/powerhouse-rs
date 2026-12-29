@@ -1,6 +1,9 @@
-use ph_model::{DomainError, Empty, ModelBuilder, ModelError, ModelType, Value, json};
+use ph_model::{
+    DomainError, Empty, ModelBuilder, ModelError, ModelType, Representation, Scalar, Value, json,
+};
 use ph_model_wasm::{WasmOptions, load_embedded};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 fn fixture(response: &Value, run: &str, output: &str) -> Vec<u8> {
     let data = serde_json::to_vec(response).unwrap();
@@ -114,6 +117,107 @@ fn guest_protocol_and_validation_are_shared_by_both_hosts() {
     assert_eq!(invalid["error"]["kind"], "invalid");
 }
 
+/// The states go to the guest once, and then only what an action changes.
+#[test]
+fn a_chain_sends_the_states_once() {
+    let models = [ph_sprint_example::model().unwrap()];
+    let tasks: Vec<_> = (0..500)
+        .map(|n| json!({"id":n.to_string(),"title":"a title","done":false}))
+        .collect();
+    let first = json!({"name":"Sprint","goal":"","tasks":tasks});
+    let mut chain = ph_model::wasm::Chain::default();
+    let mut sent = 0;
+    let mut ask = |request: Value| {
+        let request = request.to_string();
+        let answer = chain.exchange(Ok(&models), request.as_bytes());
+        sent += request.len() + answer.len();
+        serde_json::from_slice::<Value>(&answer).unwrap()
+    };
+    let wrong = json!({"method":"states","states":{"global":{"name":1}}});
+    assert_eq!(ask(wrong), json!({"value":true}));
+    assert_eq!(ask(json!({"method":"check"}))["error"]["kind"], "invalid");
+    let states = json!({"method":"states","states":{"global":first}});
+    assert_eq!(ask(states), json!({"value":true}));
+    let mut state = first.clone();
+    for n in 0..600 {
+        let action = json!({"type":"COMPLETE_TASK","scope":"global","input":{"id":n.to_string()}});
+        let answer = ask(json!({"method":"reduce","action":action}));
+        match models[0].reduce(&state, &action, &Value::Null) {
+            Ok(next) => {
+                let change = &answer["value"]["change"];
+                let own = serde_json::from_value::<ph_model::Change>(change.clone()).unwrap();
+                own.apply(&mut state).unwrap();
+                assert_eq!(state, next.state);
+                let apply = json!({"method":"apply","scope":"global","change":change});
+                assert_eq!(ask(apply), json!({"value":true}));
+            }
+            Err(_) => assert_eq!(answer["error"]["code"], "MISSING_TASK"),
+        }
+    }
+    assert_eq!(state["tasks"][499]["done"], true);
+    let size = first.to_string().len();
+    assert!(sent < size * 2 + 600 * 500, "{sent}");
+}
+
+/// The code of a package runs in a chain as often as in a single call, and
+/// never in the instance that keeps the states.
+#[test]
+fn a_chain_checks_the_scalars_of_the_package_for_each_action() {
+    #[derive(Default, Serialize, Deserialize, ModelType)]
+    struct Marks {
+        #[ph(scalar = "Mark")]
+        mark: String,
+    }
+    #[derive(Serialize, Deserialize, ModelType)]
+    struct SetMark {
+        mark: String,
+    }
+    static CHECKS: AtomicUsize = AtomicUsize::new(0);
+    let model = ModelBuilder::new("lab/marks", "Marks", 1, Marks::default())
+        .scalar(Scalar::new("Mark", Representation::String, |value| {
+            CHECKS.fetch_add(1, SeqCst);
+            value != "wrong"
+        }))
+        .global::<SetMark>("marks", "setMark", |state, input, _| {
+            state.mark = input.mark;
+            Ok(())
+        })
+        .build();
+    let models = [model.unwrap()];
+    let mut chain = ph_model::wasm::Chain::default();
+    let mut ask = |request: Value| {
+        CHECKS.store(0, SeqCst);
+        let answer = chain.exchange(Ok(&models), request.to_string().as_bytes());
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        (answer, CHECKS.load(SeqCst))
+    };
+    let mut state = json!({"mark":"first"});
+    let done = |checks| (json!({"value":true}), checks);
+    let states = json!({"method":"states","states":{"global":state}});
+    assert_eq!(ask(states.clone()), done(0));
+    // `reduce` checks them, and here the states go away.
+    assert_eq!(ask(json!({"method":"check"})), done(0));
+    assert_eq!(ask(states), done(0));
+    for mark in ["second", "wrong"] {
+        let action = json!({"type":"SET_MARK","scope":"global","input":{"mark":mark}});
+        let (answer, checks) = ask(json!({"method":"reduce","action":action}));
+        let request = json!({"method":"reduce","state":state,"action":action});
+        CHECKS.store(0, SeqCst);
+        let alone = ph_model::wasm::exchange(Ok(&models), request.to_string().as_bytes());
+        let alone: Value = serde_json::from_slice(&alone).unwrap();
+        assert_eq!(checks, CHECKS.load(SeqCst));
+        assert_eq!(checks, 2);
+        assert_eq!(answer["error"], alone["error"]);
+        assert_eq!(answer["error"].is_null(), mark == "second");
+        if mark == "second" {
+            let change = &answer["value"]["change"];
+            let apply = json!({"method":"apply","scope":"global","change":change});
+            assert_eq!(ask(apply), done(0));
+            state = alone["value"]["state"].clone();
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, ModelType)]
 struct Steps {
     built: u8,
@@ -213,6 +317,36 @@ fn each_call_starts_with_the_models_of_one_build() {
     // A guest of an earlier SDK has the same results, with a build in each call.
     let (early, _) = counter("");
     assert_eq!(run(&early, WasmOptions::default().fuel).unwrap(), states);
+    let early_model = load_embedded(&early).unwrap();
+    assert!(!early_model.takes_batch("global", "STEP"));
+
+    // A wrong `chain` changes no result. `$answer` is the place of the output.
+    for chain in [
+        "(i32.const -1)",
+        "(global.set $answer (i32.const -8)) (i32.const 14)",
+        "(global.set $answer (i32.const 2048)) (i32.const 14)",
+        "(global.set $answer (i32.const 1024)) (i32.const 64)",
+        "(i32.const 0)",
+        "(loop (br 0)) (unreachable)",
+        "(loop (drop (memory.grow (i32.const 1))) (br 0)) (unreachable)",
+        "(unreachable)",
+    ] {
+        let warm = format!(
+            r#"(func (export "warm") (call $build)) (func (export "chain") (result i32) {chain})"#
+        );
+        let (wrong, _) = counter(&warm);
+        let model = load_embedded(&wrong).unwrap();
+        assert!(model.takes_batch("global", "STEP"));
+        let first = model.initial("global");
+        let answers = model.reduce_batch(&json!({"global":first}), &vec![step.clone(); 3]);
+        assert!(answers.len() < 2, "{chain}");
+        for answer in answers {
+            let mut own = first.clone();
+            model.apply(&mut own, &mut false, &step, answer).unwrap();
+            assert_eq!(own, state, "{chain}");
+        }
+        assert_eq!(run(&wrong, WasmOptions::default().fuel).unwrap(), states);
+    }
 
     // Another export can have the name too.
     for other in [

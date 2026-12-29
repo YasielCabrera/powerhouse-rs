@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub mod board;
 pub mod decimals;
 pub mod options;
+pub mod statics;
 
 ph_model::export_model!(model);
 

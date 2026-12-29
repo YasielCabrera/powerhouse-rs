@@ -146,7 +146,8 @@ impl Transition {
 }
 
 /// The answer of a [batch](Model::with_batch) to one action.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Edit {
     /// What the action changed in the state of its scope, if anything.
     pub change: Option<Change>,
@@ -259,7 +260,7 @@ impl Model {
 
     /// Whether a reduction can depend on the state of another scope.
     pub fn reads_other_scopes(&self) -> bool {
-        !self.ignores_context || self.batch.is_some()
+        !self.ignores_context
     }
 
     /// Replay any state that the reducers and upgrades return. TypeScript
@@ -280,7 +281,8 @@ impl Model {
     /// where each call is expensive. It gets the states of all scopes and the
     /// actions in their order, and each action reduces the states that the ones
     /// before it left. It can answer only the first ones. An error changes no
-    /// state, and the next actions go on. No answer means that the caller has
+    /// state, and the next actions go on. A model [without a
+    /// context](Self::without_context) reads only the scope of each action. No answer means that the caller has
     /// to reduce the actions one by one.
     pub fn with_batch(
         mut self,
@@ -548,6 +550,25 @@ impl Model {
         Ok(result)
     }
 
+    /// What an action changes in a state that this model accepted. If the
+    /// package has code of its own for scalars, this runs it as often as
+    /// [`Self::reduce`]. The other checks of the states are up to the caller.
+    /// The memory of the guest ends after this answer, so nobody frees the state.
+    pub(crate) fn change(&self, state: &Value, action: &Value) -> Result<Edit> {
+        let has_code = !self.contract.predicates.is_empty();
+        let scope = self.accept(state, &mut !has_code, action)?;
+        let next = catch_host(|| (self.reducer)(state, action, &Value::Null))?;
+        if has_code {
+            self.check_result(scope, &next.state)?;
+        }
+        let change = Change::between(state, &next.state);
+        std::mem::forget(next.state);
+        Ok(Edit {
+            change,
+            dispatches: next.dispatches,
+        })
+    }
+
     /// Check an action and the state before it. Returns the scope.
     fn accept<'a>(&self, state: &Value, checked: &mut bool, action: &'a Value) -> Result<&'a str> {
         let scope = contract::field(action, "scope")?;
@@ -575,6 +596,25 @@ impl Model {
                 .validate_scope(self.specification(), scope, state);
         }
         object(scope, state)
+    }
+    /// Whether [`Self::change`] leaves the checks of the states to the caller.
+    fn leaves_checks(&self) -> bool {
+        self.contract.predicates.is_empty() && !self.raw_dispatch && self.checks_replay
+    }
+    /// Check a state of a batch, if nothing else does.
+    pub(crate) fn check_kept(&self, scope: &str, state: &Value) -> Result<()> {
+        match self.leaves_checks() {
+            true => self.check_state(scope, state),
+            false => Ok(()),
+        }
+    }
+    /// Check what this change made of a state of a batch, if nothing else does.
+    pub(crate) fn check_changed(&self, scope: &str, change: &Change, state: &Value) -> Result<()> {
+        let root = &self.specification()["state"][scope]["root"];
+        match self.leaves_checks() && !root.is_null() {
+            true => self.contract.validate_change(root, change, state),
+            false => Ok(()),
+        }
     }
     fn check_result(&self, scope: &str, state: &Value) -> Result<()> {
         if self.raw_dispatch {

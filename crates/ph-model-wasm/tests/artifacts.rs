@@ -1,8 +1,8 @@
 //! These tests consume real cdylib artifacts built separately for wasm32.
-use ph_model::{DomainError, ModelError, Registry, Value, json};
-use ph_model_wasm::{load, load_embedded};
+use ph_model::{Change, DomainError, Edit, Model, ModelError, Registry, Value, json};
+use ph_model_wasm::{WasmOptions, load, load_embedded};
 use ph_reactor::{Action, Reactor};
-use std::{env, fs, path::PathBuf};
+use std::{collections::BTreeMap, env, fs, path::PathBuf};
 
 fn target(name: &str) -> PathBuf {
     env::var_os(name)
@@ -80,6 +80,353 @@ async fn a_refused_operation_has_the_name_of_its_error() -> anyhow::Result<()> {
         }])
     );
     Ok(())
+}
+
+/// A replay of many actions gives the same operations as one call for each,
+/// also with a reducer that keeps values outside of the state.
+#[tokio::test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+async fn a_batch_gives_the_operations_of_single_calls() -> anyhow::Result<()> {
+    // Enough for each action, but not for some of them together.
+    let [model, ..] = statics(WasmOptions {
+        fuel: 80_000_000,
+        ..Default::default()
+    });
+    assert!(model.takes_batch("global", "LOOK"));
+    let inner = model.clone();
+    let single = Model::new(
+        model.definition().clone(),
+        model.version(),
+        move |state, action, context| inner.reduce(state, action, context),
+    )?
+    .without_context();
+    let look = |note: &str, turns: u32| json!({"note":note, "turns":turns});
+    let mut actions: Vec<_> = (0..500)
+        .map(|n| match n % 50 {
+            10 => Action::new("LOOK", look("refuse", 0)),
+            20 => Action::new("LOOK", json!({"note":7})),
+            30 => Action::new("SET_NAME", json!({"name":format!("name {n}")})),
+            _ => Action::new("LOOK", look(&format!("ß{n}"), 100)),
+        })
+        .collect();
+    for at in [140, 340] {
+        let undo = Action::new("RETRACT", json!({"target":actions[at - 5].id}));
+        actions.insert(at, undo);
+    }
+    let mut results = vec![];
+    for model in [&model, &single] {
+        let mut registry = Registry::new();
+        registry.register(model.clone())?;
+        let reactor = Reactor::memory(registry)?;
+        let key = reactor.create("lab/statics", Default::default()).await?;
+        let key = key.document().await?.key();
+        let job = reactor.submit(&key, actions.clone()).await?;
+        job.written().await?.ensure_success()?;
+        let replayed = reactor.replay(&key).await?;
+        let rows = replayed.rows.iter().skip(2);
+        let rows = rows.map(|row| (row.index, row.hash.clone(), row.error.clone()));
+        let state = replayed.document.state["global"].clone();
+        results.push((rows.collect::<Vec<_>>(), state));
+    }
+    let (batch, alone) = (&results[0], &results[1]);
+    assert_eq!(batch.0.len(), alone.0.len());
+    for (batch, alone) in batch.0.iter().zip(&alone.0) {
+        assert_eq!(batch, alone);
+    }
+    assert_eq!(batch.1, alone.1);
+    let (rows, state) = &results[0];
+    assert_eq!(rows.iter().filter(|row| row.2.is_some()).count(), 20);
+    // Each call was the first one of its instance.
+    assert_eq!(state["calls"], json!([1, 1, 1, 0]));
+
+    // An action that needs too much ends the batch, and fails alone.
+    let action = |turns| json!({"type":"LOOK","scope":"global","input":look("a", turns)});
+    let states = json!({"global":model.initial("global")});
+    let much = action(100_000_000);
+    let easy = vec![action(1); 20];
+    assert_eq!(model.reduce_batch(&states, &easy).len(), 20);
+    let actions = [action(1), much.clone(), action(1)];
+    assert_eq!(model.reduce_batch(&states, &actions).len(), 1);
+    let answers = model.reduce_batch(&states, &actions[1..]);
+    let alone = model.reduce(&states["global"], &much, &Value::Null);
+    let error = alone.unwrap_err();
+    assert!(matches!(&error, ModelError::Host(m) if m.contains("callSeconds")));
+    assert_eq!(answers, [Err(error)]);
+    Ok(())
+}
+
+/// The models of `statics.rs` in `ph-sprint-example`.
+fn statics(options: WasmOptions) -> [Model; 3] {
+    let wasm = "wasm32-unknown-unknown/release/examples/statics_model.wasm";
+    let wasm = fs::read(target("PH_GUEST_TARGET").join(wasm)).unwrap();
+    options.load_all(&wasm).unwrap().try_into().unwrap()
+}
+
+/// Reduce these actions alone and in batches, until the model refuses one with
+/// an error of the host. Both give the same. The result has the answers of each
+/// action and the number of rows of each batch.
+fn both_ways(model: &Model, actions: &[Value]) -> (Vec<ph_model::Result<Vec<Value>>>, Vec<usize>) {
+    let first = json!({"global":model.initial("global"), "local":model.initial("local")});
+    let scope = |action: &Value| action["scope"].as_str().unwrap().to_owned();
+    let stops = |error: &ModelError| matches!(error, ModelError::Host(_));
+
+    let (mut state, mut checked) = (first.clone(), BTreeMap::new());
+    let (mut alone, mut texts) = (vec![], vec![]);
+    for action in actions {
+        let checked = checked.entry(scope(action)).or_default();
+        let own = &mut state[scope(action)];
+        let next = model.reduce_checked(own, checked, action, &Value::Null);
+        alone.push(next.map(|next| {
+            *own = next.state;
+            next.dispatches
+        }));
+        texts.push(own.to_string());
+        if alone.last().unwrap().as_ref().is_err_and(stops) {
+            break;
+        }
+    }
+
+    let (mut state, mut checked) = (first, BTreeMap::new());
+    let (mut rows, mut batches) = (vec![], vec![]);
+    while rows.len() < alone.len() {
+        let rest = &actions[rows.len()..];
+        // After no answer, the replay uses single calls.
+        let mut answers = match batches.last() {
+            Some(0) => vec![],
+            _ => model.reduce_batch(&state, rest),
+        };
+        batches.push(answers.len());
+        if answers.is_empty() {
+            let action = &rest[0];
+            let own = &state[scope(action)];
+            let next = model.reduce(own, action, &Value::Null);
+            answers.push(next.map(|next| Edit {
+                change: Change::between(own, &next.state),
+                dispatches: next.dispatches,
+            }));
+        }
+        for (action, answer) in rest.iter().zip(answers) {
+            let checked = checked.entry(scope(action)).or_default();
+            let own = &mut state[scope(action)];
+            let row = model.apply(own, checked, action, answer);
+            assert_eq!(Some(&row), alone.get(rows.len()), "row {}", rows.len());
+            let stop = row.as_ref().is_err_and(stops);
+            // `==` takes -0.0 for 0.0.
+            let text = own.to_string();
+            assert!(stop || text == texts[rows.len()]);
+            rows.push(row);
+            if stop {
+                break;
+            }
+        }
+    }
+    (alone, batches)
+}
+
+fn grow(name: &str, value: Value) -> Value {
+    let mut data = json!({"texts":[], "numbers":[], "parts":[], "codes":[], "links":[], "dates":[],
+            "lists":[], "maps":[], "shapes":0, "wide":0, "tail":"", "drop":0});
+    data[name] = value;
+    json!({"type":"GROW", "scope":"global", "input":data})
+}
+
+/// A limit counts for the whole state of a call. A batch does not send it, and
+/// refuses the same actions.
+#[test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+fn a_batch_has_the_limits_of_single_calls() {
+    let whole = WasmOptions::default();
+    let fuel = WasmOptions {
+        fuel: 80_000_000,
+        ..whole.clone()
+    };
+    let bytes = WasmOptions {
+        max_frame_bytes: 128 * 1024,
+        ..whole.clone()
+    };
+    let memory = WasmOptions {
+        fuel: 100 * whole.fuel,
+        max_memory_bytes: 10 << 20,
+        ..whole
+    };
+    let part = json!({"id":"a","on":true});
+    let cases = [
+        (&fuel, grow("texts", json!(vec!["\"\n"; 700]))),
+        (&fuel, grow("numbers", json!(vec![0; 800]))),
+        (&fuel, grow("numbers", json!(vec![1.234_567_89e-300; 300]))),
+        (&fuel, grow("parts", json!(vec![part.clone(); 40]))),
+        (&fuel, grow("codes", json!(vec!["CODE_249"; 6]))),
+        (
+            &fuel,
+            grow("links", json!(vec!["https://a.b/c?d=e#f"; 100])),
+        ),
+        (&fuel, grow("shapes", json!(5))),
+        (&bytes, grow("texts", json!(["t".repeat(20_000)]))),
+        (
+            &bytes,
+            grow("numbers", json!(vec![1.234_567_89e-300; 1000])),
+        ),
+        (&memory, grow("numbers", json!(vec![0; 5000]))),
+        (&memory, grow("parts", json!(vec![part; 400]))),
+    ];
+    let cases = cases.map(|(options, input)| (options, vec![input; 100]));
+    // And all of these in any order, with values that go away.
+    let kinds = [
+        grow("texts", json!(["t".repeat(900), "\"\n"])),
+        grow("numbers", json!(vec![5e-324; 40])),
+        grow("parts", json!(vec![json!({"id":"b","on":false}); 20])),
+        grow("codes", json!(vec!["CODE_249"; 3])),
+        grow("links", json!(vec!["https://a.b/c"; 20])),
+        grow("shapes", json!(3)),
+        grow("dates", json!(vec!["2026-01-01T00:00:00.000Z"; 20])),
+        grow("lists", json!(vec![vec![1, 2]; 20])),
+        grow("maps", json!(vec![json!({"":{"":{"a":null}}}); 20])),
+        grow("wide", json!(4)),
+        grow("tail", json!("/more")),
+        grow("drop", json!(2)),
+    ];
+    let more_fuel = WasmOptions {
+        fuel: 160_000_000,
+        ..WasmOptions::default()
+    };
+    let mixed = [(&fuel, 1), (&fuel, 2), (&more_fuel, 3), (&memory, 4)].map(|(options, seed)| {
+        // A state needs more rows for the memory.
+        let times = if seed == 4 { 150 } else { 3 };
+        let mut seed = seed;
+        let actions = (0..400).map(|_| {
+            seed = seed * 48271 % 0x7fff_ffff_usize;
+            let mut action = kinds[seed % kinds.len()].clone();
+            for value in action["input"].as_object_mut().unwrap().values_mut() {
+                if let Value::Array(items) = value {
+                    *items = (0..times).flat_map(|_| items.clone()).collect();
+                }
+            }
+            action
+        });
+        (options, actions.collect())
+    });
+    std::thread::scope(|threads| {
+        for (options, actions) in cases.into_iter().chain(mixed) {
+            threads.spawn(move || {
+                let [model, ..] = statics(options.clone());
+                let (rows, batches) = both_ways(&model, &actions);
+                assert!(matches!(rows.last(), Some(Err(ModelError::Host(_)))));
+                assert!(batches[0] > 1);
+            });
+        }
+    });
+}
+
+/// The message of a single call is too long before the reducer can refuse the
+/// action.
+#[test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+fn a_refused_action_of_a_batch_has_the_limits_of_a_single_call() {
+    let [model, ..] = statics(WasmOptions {
+        max_frame_bytes: 64 * 1024,
+        ..Default::default()
+    });
+    let refuse = |size| {
+        let note = "refuse".to_owned() + &"e".repeat(size);
+        json!({"type":"LOOK", "scope":"global", "input":{"note":note, "turns":1}})
+    };
+    let text = grow("texts", json!(["t".repeat(15_000)]));
+    let actions = [&text, &text, &refuse(24_000), &text, &refuse(24_000)].map(Value::clone);
+    let (rows, _) = both_ways(&model, &actions);
+    assert!(matches!(rows[2], Err(ModelError::Domain(_))));
+    assert!(matches!(rows[4], Err(ModelError::Host(_))));
+}
+
+/// The guest refuses the state that a reducer made, with the error of a single
+/// call.
+#[test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+fn a_batch_refuses_the_states_of_single_calls() {
+    let [model, ..] = statics(WasmOptions::default());
+    let look =
+        |note: &str| json!({"type":"LOOK", "scope":"global", "input":{"note":note, "turns":1}});
+    let (rows, batches) = both_ways(&model, &["a", "b", "wrong", "c"].map(look));
+    assert_eq!(rows.len(), 3);
+    assert!(matches!(&rows[2], Err(ModelError::Host(error)) if error.contains("expected Code")));
+    assert_eq!(batches[0], 2);
+}
+
+/// The host keeps only some of the answers.
+#[test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+fn a_batch_ends_after_some_bytes() {
+    let [model, ..] = statics(WasmOptions {
+        fuel: 10_000_000_000,
+        max_memory_bytes: 256 * 1024 * 1024,
+        ..Default::default()
+    });
+    let actions = vec![grow("texts", json!(["t".repeat(700_000)])); 20];
+    let answers = model.reduce_batch(&json!({"global":model.initial("global")}), &actions);
+    assert_eq!(answers.len(), 6);
+    assert!(answers.iter().all(Result::is_ok));
+}
+
+/// The package refuses a text of one member of a union, and the reducer writes
+/// it into another member.
+#[test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+fn a_batch_checks_the_scalars_of_the_package_as_single_calls() {
+    let [_, model, _] = statics(WasmOptions::default());
+    let set = |value: &str| json!({"type":"SET_ITEM", "scope":"global", "input":{"value":value}});
+    let actions = ["one", "two", "wrong", "three"].map(set);
+    let (rows, batches) = both_ways(&model, &actions);
+    assert_eq!(rows.len(), 3);
+    assert!(matches!(&rows[2], Err(ModelError::Host(error)) if error.contains("scalar")));
+    assert!(batches[0] > 1);
+}
+
+/// Random values in two scopes give the same texts, also `null` beside a
+/// missing value, `-0.0`, large integers and deep lists.
+#[test]
+#[ignore = "build the examples of ph-sprint-example for wasm32-unknown-unknown --release first"]
+fn a_batch_gives_the_states_of_single_calls() {
+    let [.., model] = statics(WasmOptions::default());
+    let mut seed = 7_u64;
+    let mut random = move |limit: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % limit as u64) as usize
+    };
+    let deep = (0..60).fold(json!(0), |value, n| match n % 2 {
+        0 => json!([value]),
+        _ => json!({"a":value}),
+    });
+    let values = [
+        json!(null),
+        json!(-0.0),
+        json!(0.0),
+        json!(0),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!(5e-324),
+        json!({}),
+        json!({"a":null}),
+        json!({"a":"ß".repeat(200),"b":[1, 2]}),
+        json!({"a":"ß".repeat(199),"b":[2, 1],"c":-0.0}),
+        json!({"\"":"\u{0}✅"}),
+        deep,
+    ];
+    let mut actions = vec![];
+    for n in 0..300 {
+        let items: Vec<_> = (0..random(4)).map(|_| &values[random(13)]).collect();
+        let to = [json!(null), json!(random(20))];
+        let (scope, kind) = [("global", "REPLACE"), ("local", "REPLACE_LOCAL")][random(2)];
+        let input = json!({
+            "at":random(4 + n / 30), "remove":random(3), "to":to[random(2)], "items":items
+        });
+        actions.push(json!({"type":kind, "scope":scope, "input":input}));
+    }
+    let (rows, batches) = both_ways(&model, &actions);
+    assert_eq!(rows.len(), actions.len());
+    let refused = rows.iter().filter(|row| row.is_err()).count();
+    assert!((10..150).contains(&refused), "{refused}");
+    assert!(batches.len() < 20, "{batches:?}");
 }
 
 /// Numbers whose decimal text a careless parser rounds two times.

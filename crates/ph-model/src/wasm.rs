@@ -9,10 +9,93 @@
 //! and starts each other one with a copy of its memory. This is right only for
 //! a guest whose globals and tables have their first values again after each
 //! call. In a Rust guest, the stack pointer is the only global that changes.
-use crate::{Model, ModelError, Registry, Result, Value, catch_host, json};
+//!
+//! `chain()` is like `run()` for the requests of [`Chain`], which reduce many
+//! actions without the whole state in each request. One instance keeps the
+//! states and runs no code of the model. Each action runs in another instance, with a copy
+//! of that memory. So a reducer finds its statics as in a new instance.
+use crate::{Change, Model, ModelError, Registry, Result, Transition, Value, catch_host, json};
+use std::collections::BTreeMap;
 
 /// The version of the functions that a WebAssembly model exports.
 pub const ABI_VERSION: u32 = 1;
+
+/// The states that a guest keeps for the actions of one document.
+#[derive(Default)]
+pub struct Chain {
+    index: usize,
+    states: BTreeMap<String, Value>,
+}
+
+impl Chain {
+    /// Runs one exchange of `chain()`, as [`exchange`] does for `run()`.
+    pub fn exchange(&mut self, models: Result<&[Model]>, bytes: &[u8]) -> Vec<u8> {
+        answer(|| {
+            let mut request: Value = parse(bytes)?;
+            self.invoke(models?, &mut request)
+        })
+    }
+
+    fn invoke(&mut self, models: &[Model], request: &mut Value) -> Result<Value> {
+        let missing = || ModelError::Invalid("missing scope".into());
+        match request["method"].as_str() {
+            Some("states") => {
+                self.index = model_index(models, request)?;
+                let Value::Object(states) = request["states"].take() else {
+                    return Err(ModelError::Invalid("missing states".into()));
+                };
+                self.states = states.into_iter().collect();
+            }
+            Some("check") => {
+                let model = models.get(self.index).ok_or_else(missing)?;
+                // What a single call does with the whole state, and `reduce`
+                // does not. The host asks how much fuel and memory this needs.
+                for (scope, state) in std::mem::take(&mut self.states) {
+                    model.check_kept(&scope, &state)?;
+                    let next = json!(Transition::new(state.clone()));
+                    model.check_kept(&scope, &next["state"])?;
+                    std::hint::black_box(json!({"value":next}).to_string());
+                }
+            }
+            Some("reduce") => {
+                let model = models.get(self.index).ok_or_else(missing)?;
+                let action = &request["action"];
+                let scope = action["scope"].as_str().ok_or_else(missing)?;
+                let state = self.states.get(scope).ok_or_else(missing)?;
+                return Ok(json!(model.change(state, action)?));
+            }
+            Some("apply") => {
+                let model = models.get(self.index).ok_or_else(missing)?;
+                // A single call checks and writes the new values too.
+                std::hint::black_box(request["change"].to_string());
+                let change = serde_json::from_value::<Change>(request["change"].take())
+                    .map_err(|e| ModelError::Invalid(e.to_string()))?;
+                let scope = request["scope"].as_str().ok_or_else(missing)?;
+                let state = self.states.get_mut(scope).ok_or_else(missing)?;
+                let other = || ModelError::Host("the change belongs to another state".into());
+                change.clone().apply(state).ok_or_else(other)?;
+                model.check_changed(scope, &change, state)?;
+            }
+            _ => return Err(ModelError::Invalid("unsupported model method".into())),
+        }
+        Ok(Value::Bool(true))
+    }
+}
+
+fn model_index(models: &[Model], request: &Value) -> Result<usize> {
+    let index = match request.get("index") {
+        None if models.len() == 1 => 0,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| ModelError::Invalid("invalid model index".into()))?,
+        _ => return Err(ModelError::Invalid("missing model index".into())),
+    };
+    match index < models.len() {
+        true => Ok(index),
+        false => Err(ModelError::Invalid("unknown model index".into())),
+    }
+}
 
 fn invoke(models: &[Model], request: &Value) -> Result<Value> {
     if request["method"] == "describe" {
@@ -32,17 +115,7 @@ fn invoke(models: &[Model], request: &Value) -> Result<Value> {
             .collect::<Vec<_>>();
         return Ok(json!({"abi":ABI_VERSION, "models":descriptions}));
     }
-    let index = match request.get("index") {
-        None if models.len() == 1 => 0,
-        Some(v) => v
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| ModelError::Invalid("invalid model index".into()))?,
-        _ => return Err(ModelError::Invalid("missing model index".into())),
-    };
-    let model = models
-        .get(index)
-        .ok_or_else(|| ModelError::Invalid("unknown model index".into()))?;
+    let model = &models[model_index(models, request)?];
     match request["method"].as_str() {
         Some("validateState") => {
             let scope = request["scope"]
@@ -99,12 +172,15 @@ fn invoke(models: &[Model], request: &Value) -> Result<Value> {
 
 /// Runs one ABI exchange without assuming a particular WebAssembly runtime.
 pub fn exchange(models: Result<&[Model]>, bytes: &[u8]) -> Vec<u8> {
-    let result = catch_host(|| {
-        let request =
-            serde_json::from_slice(bytes).map_err(|e| ModelError::Invalid(e.to_string()))?;
-        invoke(models?, &request)
-    });
-    match result {
+    answer(|| invoke(models?, &parse(bytes)?))
+}
+
+fn parse(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice(bytes).map_err(|e| ModelError::Invalid(e.to_string()))
+}
+
+fn answer(work: impl FnOnce() -> Result<Value>) -> Vec<u8> {
+    match catch_host(work) {
         Ok(value) => json!({"value": value}),
         Err(ModelError::Domain(e)) => {
             json!({"error":{"kind":"domain","code":e.code,"message":e.message}})
@@ -151,10 +227,24 @@ macro_rules! export_models {
             std::thread_local! {
                 static MODELS: $crate::Result<Vec<$crate::Model>> = ($build)();
                 static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                static CHAIN: std::cell::RefCell<$crate::wasm::Chain> = std::cell::RefCell::default();
+            }
+
+            /// Replaces the request in the buffer by its answer.
+            fn answer(exchange: impl FnOnce($crate::Result<&[$crate::Model]>, &[u8]) -> Vec<u8>) -> usize {
+                BUFFER.with_borrow_mut(|buffer| {
+                    *buffer = MODELS.with(|models| {
+                        exchange(models.as_deref().map_err(Clone::clone), buffer)
+                    });
+                    buffer.len()
+                })
             }
 
             #[unsafe(no_mangle)]
             pub extern "C" fn warm() {
+                // The first use takes the seeds of all hash maps from the
+                // addresses of that moment. Here they do not depend on a request.
+                let _ = std::hash::RandomState::new();
                 MODELS.with(|_| ());
             }
 
@@ -168,12 +258,12 @@ macro_rules! export_models {
 
             #[unsafe(no_mangle)]
             pub extern "C" fn run() -> usize {
-                BUFFER.with_borrow_mut(|buffer| {
-                    *buffer = MODELS.with(|models| {
-                        $crate::wasm::exchange(models.as_deref().map_err(Clone::clone), buffer)
-                    });
-                    buffer.len()
-                })
+                answer($crate::wasm::exchange)
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn chain() -> usize {
+                CHAIN.with_borrow_mut(|chain| answer(|models, bytes| chain.exchange(models, bytes)))
             }
 
             #[unsafe(no_mangle)]
