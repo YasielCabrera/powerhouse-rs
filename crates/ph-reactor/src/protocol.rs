@@ -1,7 +1,7 @@
 //! Fleet-wide options. Authority belongs to the operator, never to a sync
 //! message, a co-resident package or an untrusted document.
 use crate::{
-    QUEUE, Reactor, ReplayOptions, State, Store,
+    Boxed, QUEUE, Reactor, ReplayOptions, State, Store,
     links::{RECORDS, VERSION},
 };
 use anyhow::{Context, Result, ensure};
@@ -182,6 +182,19 @@ impl Reactor {
     /// read, and convert the records of an earlier version. Cache only an
     /// observed, immutable pin.
     pub async fn verify_profile(&self) -> Result<()> {
+        // Every read asks this, and nearly none has to look into the store.
+        let converted = || self.0.records_checked.load(Ordering::Acquire);
+        if self.0.profile_checked.load(Ordering::Acquire)
+            && (self.2 == State::Converting || converted())
+        {
+            return Ok(());
+        }
+        self.check_store().await
+    }
+    fn check_store(&self) -> Boxed<'_, ()> {
+        Box::pin(self.check_settings())
+    }
+    async fn check_settings(&self) -> Result<()> {
         if !self.0.profile_checked.load(Ordering::Acquire)
             && pinned(self.store().as_ref(), self.config().replay).await?
         {
@@ -190,8 +203,7 @@ impl Reactor {
         if self.2 == State::Converting {
             return Ok(());
         }
-        // Boxed, because every read holds this future and nearly none needs it.
-        Box::pin(self.upgrade_records()).await
+        self.upgrade_records().await
     }
 
     /// The first admission and its immutable replay profile either commit

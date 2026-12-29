@@ -1,8 +1,8 @@
 //! Permanent erasure is a privileged operation. A signed main/document
 //! marker replaces the log on every branch, including on a cold replica.
 use crate::{
-    ACCOUNTS, ADMISSIONS, Action, DocumentKey, Event, HEAD, HELD, INPUT, JOB, Job, JobStatus,
-    MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW,
+    ACCOUNTS, ADMISSIONS, Action, Boxed, DocumentKey, Event, HEAD, HELD, INPUT, JOB, Job,
+    JobStatus, MAX_TRIES, Operation, PROJECT, PURGED, QUEUE, Reactor, SLUG, VIEW,
     admission::Input,
     check_signature, conflict,
     execution::{DISPATCH, Dispatch},
@@ -421,7 +421,15 @@ impl Reactor {
         self.searches().remove(id);
         result
     }
-    async fn try_to_erase(
+    fn try_to_erase<'a>(
+        &'a self,
+        id: &'a str,
+        options: &'a PurgeOptions,
+        peer: Option<PurgeRecord>,
+    ) -> Boxed<'a, PurgeRecord> {
+        Box::pin(self.erase_all(id, options, peer))
+    }
+    async fn erase_all(
         &self,
         id: &str,
         options: &PurgeOptions,

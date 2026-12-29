@@ -1,6 +1,6 @@
 use crate::execution::Head;
 use crate::{
-    Action, BATCH, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
+    Action, BATCH, Boxed, ConsistencyToken, Document, DocumentKey, Event, INPUT, JOB, MAX_TRIES,
     Operation, PROJECT, QUEUE, Reactor, State, Subject,
     admission::Input,
     conflict, is_outage,
@@ -611,7 +611,14 @@ impl Reactor {
             batch: job.meta,
         })
     }
-    pub(crate) async fn enqueue(
+    pub(crate) fn enqueue<'a>(
+        &'a self,
+        inputs: Vec<Input>,
+        known: Option<Known<'a>>,
+    ) -> Boxed<'a, Vec<WriteHandle>> {
+        Box::pin(self.add_jobs(inputs, known))
+    }
+    async fn add_jobs(
         &self,
         inputs: Vec<Input>,
         known: Option<Known<'_>>,
@@ -943,7 +950,14 @@ impl Reactor {
         ahead.settle().await?;
         ran
     }
-    async fn run_turns(&self, key: &DocumentKey, asks: bool) -> Result<(usize, Option<Duration>)> {
+    fn run_turns<'a>(
+        &'a self,
+        key: &'a DocumentKey,
+        asks: bool,
+    ) -> Boxed<'a, (usize, Option<Duration>)> {
+        Box::pin(self.take_turns(key, asks))
+    }
+    async fn take_turns(&self, key: &DocumentKey, asks: bool) -> Result<(usize, Option<Duration>)> {
         self.verify_profile().await?;
         self.report_unsure(key).await?;
         let answers = self.3.clone().unwrap_or_default();
@@ -1106,7 +1120,16 @@ impl Reactor {
 
     /// Run a job and store its end. A job without a queue does not end if it
     /// has to wait for something.
-    pub(crate) async fn carry_out(
+    pub(crate) fn carry_out<'a>(
+        &'a self,
+        key: &'a DocumentKey,
+        turn: tokio::sync::SemaphorePermit<'a>,
+        join: bool,
+        begun: Begun<'a>,
+    ) -> Boxed<'a, Turn> {
+        Box::pin(self.run_begun(key, turn, join, begun))
+    }
+    async fn run_begun(
         &self,
         key: &DocumentKey,
         turn: tokio::sync::SemaphorePermit<'_>,

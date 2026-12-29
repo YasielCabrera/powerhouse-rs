@@ -1,6 +1,6 @@
 //! Replay the documents of which an earlier version stored another result.
 use crate::{
-    Action, DocumentKey, HEAD, Reactor, State, SubjectBindings, conflict, distant::is_away,
+    Action, Boxed, DocumentKey, HEAD, Reactor, State, SubjectBindings, conflict, distant::is_away,
     event_row, execution::Head, protocol::SETTINGS, refusal::is_passing, wait,
 };
 use anyhow::Result;
@@ -216,7 +216,15 @@ impl Reactor {
     /// continues from it, so a write decides about the complete history. Only a
     /// group does not keep its members, because the rules can take the rights of
     /// one of them away. It stays closed, see `is_closed_group`.
-    async fn decide_upgraded(
+    fn decide_upgraded<'a>(
+        &'a self,
+        setting: &'a str,
+        name: String,
+        left: &'a mut BTreeSet<String>,
+    ) -> Boxed<'a, ()> {
+        Box::pin(self.decide_one(setting, name, left))
+    }
+    async fn decide_one(
         &self,
         setting: &str,
         name: String,

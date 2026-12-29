@@ -667,6 +667,11 @@ impl Reactor {
     }
 }
 
+/// The future of a function with much code below it. Every part of a program
+/// that waits for an `async fn` gets a copy of its code, and of all that it waits
+/// for. Behind this, the program has the code once.
+pub(crate) type Boxed<'a, T> = futures::future::BoxFuture<'a, Result<T>>;
+
 async fn wait(ms: u32) {
     ph_rt::time::sleep(Duration::from_millis(ms.into())).await;
 }
