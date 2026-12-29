@@ -1,7 +1,7 @@
 use crate::check::SavedRows;
 use crate::{
     ACCOUNTS, Boxed, ConsistencyToken, Document, DocumentKey, Edge, HEAD, History, Job, JobStatus,
-    Outcome, Projection, Reactor, ResultSet, Targets, admission::Input, links::Linked,
+    Projection, Reactor, ResultSet, Targets, admission::Input, links::Linked,
     members::OTHER_REFERENCES,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -876,8 +876,7 @@ impl Reactor {
             let Some(op) = stored.get(id.as_str()) else {
                 return Ok(None);
             };
-            result.outcomes.insert(id, Outcome::from(*op));
-            result.operations.push((*op).clone());
+            result.add(id, op, input.import);
         }
         Ok(Some(result))
     }
@@ -1136,15 +1135,7 @@ impl Reactor {
             let op = *by_id
                 .get(id.as_str())
                 .context("operation not present in result")?;
-            let outcome = Outcome::from(op);
-            // The caller of an import only asks for these.
-            if input.import && matches!(outcome, Outcome::Applied) {
-                continue;
-            }
-            result.outcomes.insert(id, outcome);
-            if !input.import {
-                result.operations.push(op.clone());
-            }
+            result.add(id, op, input.import);
         }
         // A job describes each physical append, including any replayed
         // suffix. Only combining separate jobs reduces to per-stream maxima.

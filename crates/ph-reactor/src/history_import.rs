@@ -2,8 +2,7 @@
 //! commit has all of it. So the store has the whole document or nothing, and
 //! nobody ever reads a part.
 use crate::{
-    Action, Admission, DocumentKey, Event, JobStatus, Observation, Outcome, PROJECT, Reactor,
-    WriteHandle,
+    Action, Admission, DocumentKey, Event, JobStatus, Observation, PROJECT, Reactor, WriteHandle,
     admission::{Checks, Input},
     conflict,
     jobs::{BatchMeta, Finished, Job, Unanswered, give_way},
@@ -170,10 +169,7 @@ impl Reactor {
         drop(gate);
         let result = job.result.as_ref();
         let operations = result.map_or(0, |result| result.appended);
-        // A document that is read only gives the outcomes of all.
-        let outcomes = result.iter().flat_map(|result| result.outcomes.values());
-        let refused = outcomes.filter(|outcome| !matches!(outcome, Outcome::Applied));
-        let rejected = refused.count();
+        let rejected = result.map_or(0, |result| result.outcomes.len());
         self.observe(Observation::Begun { id: &id });
         self.observe(Observation::Executed {
             id: &id,

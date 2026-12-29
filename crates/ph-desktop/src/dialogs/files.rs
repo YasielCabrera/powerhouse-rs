@@ -68,8 +68,8 @@ impl OpenFiles {
         for file in &mut self.files {
             let seen = file.seen.get_or_insert_with(|| {
                 let path = file.path.clone();
-                let registry = around.client.reactor().registry();
-                let look = move || uploads::look(&path, &registry);
+                let client = around.client.clone();
+                let look = move || uploads::look(&path, &client);
                 Pending::new(around.executor, ctx, async move {
                     let seen = tokio::task::spawn_blocking(look).await;
                     seen.unwrap_or(Seen::Invalid)

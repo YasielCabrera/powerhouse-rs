@@ -195,6 +195,7 @@ async fn undone_edits_and_permissions_come_back() -> Result<()> {
 async fn a_refused_file_stores_nothing() -> Result<()> {
     let client = client(|config| {
         config.max_actions = 10;
+        config.max_job_bytes = 16 << 10;
         config.max_state_bytes = Some(4096);
         config.max_import_bytes = 1 << 20;
     })?;
@@ -223,12 +224,53 @@ async fn a_refused_file_stores_nothing() -> Result<()> {
     let limit = "node.limits.maxStateBytes is 4096";
     assert!(error.contains(limit), "{error}");
 
+    // No peer could take this operation.
+    long.apply(&key, goal("x".repeat(16 << 10))).await?;
+    let error = refused(&client, long.export(&key).await?).await?;
+    let limit = "node.limits.maxJobBytes is 16384";
+    assert!(error.contains(limit), "{error}");
+
     long.apply(&key, goal("x".repeat(1 << 20))).await?;
     let file = long.export(&key).await?.encode()?;
     let error = client.import_bytes(&file).await.err();
     let error = error.context("the file was imported")?.to_string();
     let limit = "node.limits.maxImportBytes is 1048576";
     assert!(error.contains(limit), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_import_into_a_read_only_document_does_not_store_it_twice() -> Result<()> {
+    #[derive(Default, serde::Serialize, serde::Deserialize, ph_sdk::ModelType)]
+    struct Later {
+        goal: String,
+    }
+    let file = file(33).await?;
+    let client = usual()?;
+    client.import_bytes(&file).await?;
+    // This server only has a later version of the model.
+    let next = ph_sdk::ModelBuilder::new(ph_examples::SPRINT, "Sprint", 9, Later::default());
+    let mut registry = ph_sdk::Registry::new();
+    registry.register(next.build()?)?;
+    let builder = Reactor::builder(registry);
+    let reactor = builder.store(client.reactor().store().clone()).build()?;
+    let archive = Archive::decode(&file)?;
+    let rows = archive.operations.values().flatten();
+    let actions = rows.map(|row| row.action.clone()).collect();
+    let kind = ph_examples::SPRINT.to_owned();
+    let key = archive.key()?;
+    let imported = reactor.import_history(&key, kind, actions).await?;
+    assert_eq!(imported.rejected, 0);
+    let jobs = reactor.store().get("reactor.job", &imported.handle.id);
+    let result = &jobs.await?.value.context("no receipt")?["result"];
+    assert_eq!(
+        (&result["readOnly"], &result["duplicates"]),
+        (&json!(true), &json!(35))
+    );
+    assert_eq!(
+        (&result["operations"], &result["outcomes"]),
+        (&json!([]), &json!({}))
+    );
     Ok(())
 }
 

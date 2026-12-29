@@ -813,14 +813,19 @@ impl Reactor {
         if !matches!(admission, Admission::Peer { .. }) {
             actions.iter().try_for_each(crate::refusal::check_new)?;
         }
-        let (size, most) = (
-            Weight::measure(&actions)?.bytes(),
-            self.config().max_job_bytes,
-        );
-        ensure!(
-            checks.import || size <= most,
-            self.exceeded(format!("a job has {size} bytes"), "maxJobBytes", most)
-        );
+        // A peer gets the operations of an import in pages, but never a part of one.
+        let (what, jobs) = match checks.import {
+            true => ("an operation of the file", actions.chunks(1)),
+            false => ("a job", actions.chunks(actions.len())),
+        };
+        let most = self.config().max_job_bytes;
+        for job in jobs {
+            let size = Weight::measure(&job)?.bytes();
+            ensure!(
+                size <= most,
+                self.exceeded(format!("{what} has {size} bytes"), "maxJobBytes", most)
+            );
+        }
         ensure!(
             !self.store().is_purged(&key.document_id).await?,
             Fault::purged(&key.document_id)
