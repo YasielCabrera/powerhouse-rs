@@ -764,12 +764,17 @@ if (profiles.has("browser")) {
   play("Outgoing requests with fetch", "fetch-client.mjs");
   if (!values["no-build"]) {
     js("Tasks and timers in WebAssembly", "crates/ph-rt/tests/hosts.mjs");
-    js("Rust browser worker", "crates/ph-connect-worker/js/build.mjs");
+    js(
+      "Rust browser worker",
+      "crates/ph-connect-worker/js/build.mjs",
+      "--limit",
+    );
     js(
       "Rust browser worker with workflows",
       "crates/ph-connect-worker/js/build.mjs",
       "--runtime-only",
       "--workflows",
+      "--limit",
     );
     js(
       "Original Connect tab and reference worker",

@@ -216,7 +216,7 @@ ph-rs package import node_modules/@powerhousedao/workflow/dist/node/pieces/react
 These choices can still change:
 
 - **The screens are the published ones** of `@powerhousedao/workflow`, the same as in TypeScript. This port has no copy of them. Rust checks and applies every edit, in the browser and on the server, with the same code.
-- **A site without the setting has no code of the screens.** With them, the ZIP grows by about 1 MB to 21.5 MB. The WebAssembly file of the worker grows by 543 KB, or 95 KB compressed, for the two document types.
+- **A site without the setting has no code of the screens.** With them, the ZIP of the example `field-notes` grows by 1 MB to 22.9 MB. The WebAssembly file of the worker grows by 526 KB, or 102 KB compressed, for the two document types.
 - **A site without the screens can open a drive that has workflows.** It shows `Document type not supported` for them, or does not list them if the browser never had them. The other documents work as usual, and nothing is lost: edits that wait in the browser still reach the server, and the documents appear after you build the site with the screens.
 - **Vetra Studio is not part of a Rust site**, because TypeScript 6.4 removes it.
 

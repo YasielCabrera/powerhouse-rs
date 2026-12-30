@@ -1,5 +1,12 @@
 import { build } from "esbuild";
-import { copyFileSync, mkdirSync } from "node:fs";
+import {
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { bindings } from "./bindgen.mjs";
 import { copyPglite } from "./pglite-buffers.mjs";
 import { execFileSync } from "node:child_process";
@@ -14,6 +21,12 @@ mkdirSync(out, { recursive: true });
 function run(prog, args) {
   execFileSync(prog, args, { stdio: "inherit" });
 }
+// WebKit keeps no response of 10 MB or more. The page, the worker and the
+// offline copy then each download the file again. With "--limit", as in the
+// checks of this project, such a build fails and keeps the runtime of before.
+// Somebody who builds a site cannot repair it, and gets only a warning.
+const KEPT = 9.8e6;
+const limited = process.argv.includes("--limit");
 if (!process.argv.includes("--bundle-only")) {
   run("cargo", [
     "build",
@@ -24,14 +37,27 @@ if (!process.argv.includes("--bundle-only")) {
     "ph-connect-worker",
     "--target",
     "wasm32-unknown-unknown",
-    "--release",
+    // A fifth smaller than with the profile `release`.
+    ...["--profile", "dist"],
     ...(workflows ? ["--features", "workflows"] : []),
   ]);
-  bindings(
-    join(target, "wasm32-unknown-unknown/release/ph_connect_worker.wasm"),
-    workflows ? join(out, "workflows") : out,
-    "ph_connect_worker",
-  );
+  const made = mkdtempSync(join(target, "browser-runtime-"));
+  try {
+    bindings(
+      join(target, "wasm32-unknown-unknown/dist/ph_connect_worker.wasm"),
+      made,
+      "ph_connect_worker",
+    );
+    const { size } = statSync(join(made, "ph_connect_worker_bg.wasm"));
+    if (size > KEPT) {
+      const text = `The runtime has ${(size / 1e6).toFixed(1)} MB. Safari downloads a file above ${KEPT / 1e6} MB several times in a first visit.`;
+      if (limited) throw Error(text);
+      console.warn(text);
+    }
+    cpSync(made, workflows ? join(out, "workflows") : out, { recursive: true });
+  } finally {
+    rmSync(made, { recursive: true, force: true });
+  }
   if (!runtimeOnly)
     run("cargo", [
       "build",

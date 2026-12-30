@@ -136,7 +136,8 @@ opt-level = "s"
 lto = "thin"
 strip = "symbols"
 
-# For the programs of a release: scripts/release-build.mjs. The server has 41 MB
+# For the programs of a release (scripts/release-build.mjs) and the runtime of the
+# browser worker (crates/ph-connect-worker/js/build.mjs). The server has 41 MB
 # instead of 64, but the last step of its build needs 4 GB of memory.
 [profile.dist]
 inherits = "release"
