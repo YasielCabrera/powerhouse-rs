@@ -18,6 +18,13 @@ pub struct SqliteStore {
     writers: std::sync::Arc<sql::Writers>,
 }
 
+/// The times between two attempts at what SQLite refuses at once while another
+/// connection does the same. It does not look at `busy_timeout` then.
+const BACKOFF: [Duration; 7] = {
+    let ms = Duration::from_millis;
+    [ms(5), ms(10), ms(20), ms(40), ms(80), ms(160), ms(320)]
+};
+
 /// An import converts the records of an earlier version.
 const EXPORTED_CLOCK: &str = "CREATE TEMP VIEW ph_store_clock AS
     SELECT singleton, 6 AS version, head FROM main.ph_store_clock";
@@ -76,7 +83,7 @@ impl SqliteStore {
         // shared lock. Upgrading to WAL can fail with SQLITE_BUSY immediately
         // (SQLite bypasses busy_timeout to avoid a lock upgrade deadlock).
         // Retry only this connection step, never an ambiguous write.
-        let mut backoff = [5, 10, 20, 40, 80, 160, 320].into_iter();
+        let mut backoff = BACKOFF.into_iter();
         let pool = loop {
             match SqlitePoolOptions::new()
                 .max_connections(connections())
@@ -96,7 +103,7 @@ impl SqliteStore {
                     let Some(delay) = backoff.next() else {
                         return Err(sqlx::Error::Database(error).into());
                     };
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    tokio::time::sleep(delay).await;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -218,8 +225,18 @@ impl SqliteStore {
     /// there: two connections that close at the same moment stop each other,
     /// and SQLite reports that to nobody.
     pub async fn close_for_move(&self) -> Result<()> {
-        let moved = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)");
-        let busy: sqlx::Result<i64> = moved.fetch_one(&self.pool).await;
+        let mut backoff = BACKOFF.into_iter();
+        let began = std::time::Instant::now();
+        let busy = loop {
+            let moved = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)");
+            let busy: sqlx::Result<i64> = moved.fetch_one(&self.pool).await;
+            // SQLite waits for a reader, but not for another checkpoint.
+            let has_waited = began.elapsed() > Duration::from_secs(10);
+            match (&busy, backoff.next()) {
+                (Ok(1..), Some(delay)) if !has_waited => tokio::time::sleep(delay).await,
+                _ => break busy,
+            }
+        };
         self.close().await;
         if busy? != 0 {
             let error = "another connection keeps changes out of the database file";
