@@ -522,6 +522,16 @@ impl SyncManager {
             refusals: Some(refusals.cloned().collect()),
         }
     }
+    /// Save the end of the last page after an error. Without this, the peer does
+    /// not hear of it while the error comes each time. If the next page is
+    /// already in the channel, the store can have it or not, so nothing is saved.
+    /// The next exchange then applies the last page again.
+    async fn save_end(&self, ch: &mut Channel) -> Result<()> {
+        if ch.ending.page.is_some() && ch.inbox.is_none() && ch.parts == 0 {
+            self.save(ch, Commit::default()).await?;
+        }
+        Ok(())
+    }
     /// Save the channel if anything changed.
     async fn keep(&self, ch: &mut Channel, stored: &mut Stored) -> Result<()> {
         let is_known = stored.revision == ch.revision && ch.ending.page.is_none();
@@ -619,10 +629,7 @@ impl SyncManager {
                     continue;
                 }
                 Err(error) => {
-                    // Without this, the next exchange applies the last page again.
-                    if ch.ending.page.is_some() {
-                        self.save(&mut ch, Commit::default()).await?;
-                    }
+                    self.save_end(&mut ch).await?;
                     return Err(error);
                 }
                 Ok(page) => page,
@@ -728,13 +735,20 @@ impl SyncManager {
                 let question = self.question(&ch, high.max(ch.progress.seen));
                 ch.ending.follows = follows;
                 let accepted = self.accept_page(&mut ch, page.envelopes.into());
-                let receipt = if follows {
+                let accepted = if follows {
                     // Both go on to their end. The peer can have the same store.
-                    let (receipt, answer) = tokio::join!(accepted, transport.poll(question));
+                    let (accepted, answer) = tokio::join!(accepted, transport.poll(question));
                     ahead = Some(answer);
-                    receipt?
+                    accepted
                 } else {
-                    accepted.await?
+                    accepted.await
+                };
+                let receipt = match accepted {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        self.save_end(&mut ch).await?;
+                        return Err(error);
+                    }
                 };
                 ch.ending.follows = false;
                 if ch.ending.page.is_none() {
