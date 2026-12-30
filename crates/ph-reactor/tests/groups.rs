@@ -5,8 +5,9 @@ use async_trait::async_trait;
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_policy::GROUP_DOCUMENT_TYPE;
 use ph_reactor::{
-    Action, Admission, Builder, Config, Creation, DocumentKey, Ending, Event, GroupHome,
+    Action, Admission, Builder, Config, Creation, DocumentKey, Ending, Event, GroupHome, GroupPage,
     GroupPlace, Job, JobStatus, MemoryStore, RECORDS_VERSION, Reactor, Restarts, Store, Subject,
+    event_row,
 };
 use ph_signing::{Identity, User};
 use ph_store::{
@@ -17,7 +18,7 @@ use ph_wire::{AUTH, DOCUMENT, GLOBAL, millis_iso, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -987,6 +988,38 @@ impl GroupHome for Confirms {
     }
 }
 
+fn copy_on(home: &Lab, store: &MemoryStore) -> Result<Reactor> {
+    let copy = open(Arc::new(store.clone()), &home.owner, &home.calls)?;
+    copy.take_groups_from(Arc::new(Confirms))?;
+    Ok(copy)
+}
+/// The number of operations that the copy takes until it has everything, or
+/// `None` if it was removed.
+async fn follow(
+    home: &Lab,
+    copy: &Reactor,
+    group: &DocumentKey,
+    mut place: GroupPlace,
+) -> Result<Option<usize>> {
+    let (id, mut taken) = (&group.document_id, 0);
+    loop {
+        let page = home.r.group_page(id, place).await?.context("no group")?;
+        taken += page.rows.len();
+        match copy.copy_group(id, page).await? {
+            Some(next) => place = next,
+            None => return Ok(None),
+        }
+        if place.revision != 0 {
+            break;
+        }
+    }
+    let view = |r: &Reactor| r.view(Subject::default()).unrestricted();
+    let (there, here) = (view(&home.r), view(copy));
+    let (there, here) = (there.require(group).await?, here.require(group).await?);
+    assert_eq!(there.state, here.state);
+    Ok(Some(taken))
+}
+
 #[tokio::test]
 async fn a_copy_of_a_group_takes_each_operation_once() -> Result<()> {
     let mut home = Lab::new()?;
@@ -1010,32 +1043,10 @@ async fn a_copy_of_a_group_takes_each_operation_once() -> Result<()> {
     let whole = read();
 
     let store = MemoryStore::default();
-    let open_copy = || -> Result<Reactor> {
-        let copy = open(Arc::new(store.clone()), &home.owner, &home.calls)?;
-        copy.take_groups_from(Arc::new(Confirms))?;
-        Ok(copy)
-    };
-    // The number of operations that the copy takes until it has everything.
-    let follow = async |copy: &Reactor, mut place: GroupPlace| -> Result<usize> {
-        let mut taken = 0;
-        loop {
-            let page = home.r.group_page(id, place).await?.context("no group")?;
-            place = page.place.clone();
-            taken += page.rows.len();
-            copy.copy_group(id, page).await?;
-            if place.revision != 0 {
-                break;
-            }
-        }
-        let view = |r: &Reactor| r.view(Subject::default()).unrestricted();
-        let (there, here) = (view(&home.r), view(copy));
-        let (there, here) = (there.require(&group).await?, here.require(&group).await?);
-        assert_eq!(there.state, here.state);
-        Ok(taken)
-    };
-    let copy = open_copy()?;
+    let copy = copy_on(&home, &store)?;
     read();
-    let all = follow(&copy, GroupPlace::default()).await?;
+    let all = follow(&home, &copy, &group, GroupPlace::default()).await?;
+    let all = all.context("no copy")?;
     assert!(all > 600);
     // Three pages, and each one begins where the last one ended.
     let bytes = read();
@@ -1043,25 +1054,103 @@ async fn a_copy_of_a_group_takes_each_operation_once() -> Result<()> {
     drop(copy);
 
     // The next process of the copy asks only for what is new.
-    let copy = open_copy()?;
+    let copy = copy_on(&home, &store)?;
     let place = copy.group_place(id).await?;
-    assert_eq!(follow(&copy, place).await?, 0);
+    let taken = follow(&home, &copy, &group, place).await?;
+    assert_eq!(taken, Some(0));
     let bytes = read();
     assert!(bytes < whole / 100, "{bytes} of {whole}");
     // It moves 600 others behind it, which the copy has already.
     home.send(&group, vec![late]).await?;
     let place = copy.group_place(id).await?;
-    assert_eq!(follow(&copy, place).await?, 1);
+    let taken = follow(&home, &copy, &group, place).await?;
+    assert_eq!(taken, Some(1));
 
     // A home from an earlier backup can have another operation at the place.
     let mut place = copy.group_place(id).await?;
     place.operation = Some("another".into());
-    assert_eq!(follow(&copy, place).await?, all + 1);
+    let taken = follow(&home, &copy, &group, place).await?;
+    assert_eq!(taken, Some(all + 1));
     // The place only saves work, so nothing waits for its repair.
     let mut damaged = Commit::default();
     damaged.put("reactor.group-place", id, json!("no place"));
     store.commit(damaged).await?;
     let place = copy.group_place(id).await?;
-    assert_eq!(follow(&copy, place).await?, all + 1);
+    let taken = follow(&home, &copy, &group, place).await?;
+    assert_eq!(taken, Some(all + 1));
+    Ok(())
+}
+
+/// The home had an earlier version for the first answer. That one sent each
+/// operation where a replay put it last, and named no operation at the place.
+#[tokio::test]
+async fn a_copy_of_a_group_goes_on_after_an_update_of_the_home() -> Result<()> {
+    let mut home = Lab::new()?;
+    let group = home.create(GROUP_DOCUMENT_TYPE, "main").await?;
+    let id = &group.document_id;
+    let mut actions = vec![home.member("ADD_MEMBER", "0xgone")?];
+    let late = home.member("ADD_MEMBER", "0xlate")?;
+    for n in 0..298 {
+        let name = Action::new("SET_GROUP_NAME", json!({"name":format!("Name {n}")}));
+        actions.push(home.stamp(name)?);
+    }
+    actions.push(home.member("REMOVE_MEMBER", "0xgone")?);
+    for part in actions.chunks(100) {
+        home.send(&group, part.to_vec()).await?;
+    }
+    home.send(&group, vec![late]).await?;
+
+    let log = home.store.document(id, "main", 0, 10_000).await?;
+    let mut last = BTreeMap::new();
+    for event in &log {
+        last.insert(&event.operation_id, event.ordinal);
+    }
+    let mut old = log.iter().filter(|e| last[&e.operation_id] == e.ordinal);
+    let events: Vec<_> = old.by_ref().take(256).collect();
+    assert!(old.count() > 40);
+    let through = events.last().context("no operation")?.ordinal;
+    let rows = events.into_iter().map(event_row).collect::<Result<_>>()?;
+    let place = GroupPlace {
+        through,
+        ..Default::default()
+    };
+    let page = GroupPage {
+        place: place.clone(),
+        rows,
+        accounts: Default::default(),
+    };
+    let copy = copy_on(&home, &MemoryStore::default())?;
+    copy.copy_group(id, page).await?;
+    // It has the state of the home, without the member that left.
+    assert!(follow(&home, &copy, &group, place).await? > Some(40));
+    let state = copy.view(Subject::default()).unrestricted();
+    let state = json!(state.require(&group).await?.state);
+    assert!(!state.to_string().contains("0xgone"), "{state}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_of_a_group_loses_what_its_home_does_not_have() -> Result<()> {
+    let before = MemoryStore::default();
+    let mut home = Lab::on(before.clone(), person("0xowner"))?;
+    let group = home.create(GROUP_DOCUMENT_TYPE, "main").await?;
+    let id = &group.document_id;
+    let stay = home.member("ADD_MEMBER", "0xstays")?;
+    home.send(&group, vec![stay]).await?;
+    let backup = MemoryStore::resume(before.export().await?)?;
+    let extra = home.member("ADD_MEMBER", "0xextra")?;
+    home.send(&group, vec![extra]).await?;
+    let store = MemoryStore::default();
+    let copy = copy_on(&home, &store)?;
+    follow(&home, &copy, &group, GroupPlace::default()).await?;
+
+    // The home goes back, and somebody changes the group there.
+    let mut home = Lab::on(backup, home.owner.clone())?;
+    let other = home.member("ADD_MEMBER", "0xother")?;
+    home.send(&group, vec![other]).await?;
+    let place = copy.group_place(id).await?;
+    assert_eq!(follow(&home, &copy, &group, place).await?, None);
+    let place = copy.group_place(id).await?;
+    assert!(follow(&home, &copy, &group, place).await?.is_some());
     Ok(())
 }

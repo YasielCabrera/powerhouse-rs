@@ -380,18 +380,18 @@ A request can also get one of these answers. **`DRIVES_APART` and `WRONG_OBJECT`
 
 | Code | Status | Meaning |
 | --- | --- | --- |
-| `DRIVES_APART` | 400 | It names documents of several objects. Send one request for each drive. There is no job and no relation between them |
+| `DRIVES_APART` | 400 | It names documents of several objects, or it has a list such as `findDocuments` and names a document that is not in the first object. Send one request for each drive, and the list alone. There is no job and no relation between them |
 | `WRONG_OBJECT` | 421 | It names a drive, and a document that is not in the object of this drive. Groups, credentials and packages need a request without a drive |
 | `TOO_MANY_NAMES` | 400 | It names more than 1,000 documents, jobs and channels. The server would have to look for each of them, so it reads nothing and refuses the request. Send several requests |
 | `wrong-shard` | 421 | No object has the drive, as [on a server of several](operations.md) that lacks it |
 | `TRUST_UNAVAILABLE` | 503, or 200 with this code in `errors` | The object needs another one for this decision, and gets no answer. It can be a group, a stored credential, or whether a new ID is free. Try again, and keep the credential |
 | `DRIVE_MOVING` | 503 | The drive [moves to another object](#move-a-drive). The server did nothing for this request, so send it again. With `jobId` or `documentIds` in the error, the status is 200 and [a part is done](operations.md#an-outage-of-the-database) |
-| `SERVER_BUSY` | 503 | The Worker in front looks for the drives of 100 other requests at the moment. A request for a drive that it knows still works. Try again |
-| `OBJECT_UNAVAILABLE` | 503 | One object gives no answer, and it can have the document. Try again. **The server never guesses**, so it does not say "not found" and does not create a document a second time |
+| `SERVER_BUSY` | 503 | The Worker in front looks for the drives of 100 other requests at the moment, or of 25 from the same IP address. A request for a drive that it knows still works. Try again |
+| `OBJECT_UNAVAILABLE` | 503 | One object gives no answer, for example within 10 seconds, and it can have one of the documents. Try again. **The server never guesses**, so it does not say "not found" and does not create a document a second time |
 
 **IDs and slugs are unique in the whole server.** Before a document gets one, its object asks all others. So a new document needs an answer of each object, and it does not matter which way the document comes: from a client, a sync peer or a package. A document that another object already has is refused with `DocumentAlreadyExistsError`. For a sync peer, this is a dead letter with the reason, and its other documents go on. **Only a sync peer can bring a slug twice**, because its document has the slug already. Both documents then stay, and a request with the slug can find each of them or fail with `DRIVES_APART`. Use the ID, or give one of them another slug.
 
-**The Worker in front remembers for 3 seconds that nobody has a drive.** If a client asks for a drive before somebody makes it, the request can fail for so long after that.
+**The Worker in front remembers for 3 seconds that nobody has a drive.** If a client asks for a drive before somebody makes it, the request can fail for so long after that. An edit over HTTP through the same instance of the Worker ends this at once, and one over a WebSocket does not.
 
 ### Permissions
 
@@ -399,6 +399,7 @@ A request can also get one of these answers. **`DRIVES_APART` and `WRONG_OBJECT`
 
 - An object reads a [group](operations.md#change-a-group) from the first one when a decision needs it, and asks again after 2 seconds. **So a member that you remove loses access everywhere within about 2 seconds.** The same holds for a credential that you revoke.
 - An object stores how far its copy of a group is. After a start it asks only for the newer changes, and gets many groups in several answers. If one group fails, only the documents that name it wait.
+- If the first object goes back to an earlier backup, a copy can have changes that it does not have. The object then removes the copy and takes the whole group again. Until this is done, it refuses what needs the group.
 - Without an answer of the first object, the others refuse everything that needs a group or a stored credential. The rest goes on.
 - You change a group only without a drive in the request. The other objects have a hidden copy.
 - Objects without requests ask nothing, and can sleep.
