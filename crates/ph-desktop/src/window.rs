@@ -291,6 +291,10 @@ impl WebWindow {
         let options = crate::web::linux_webview(options)?;
         let checking = self.probe.is_some();
         start::open::watch();
+        // The stop came while the services started.
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
         let (tx, rx) = mpsc::channel();
         let closed = CancellationToken::new();
         let _closed = closed.clone().drop_guard();
@@ -332,6 +336,7 @@ impl WebWindow {
                     config: self,
                     result: Some(tx),
                     closed: exits,
+                    minimized: false,
                     child: None,
                     started: Instant::now(),
                     reply: None,
@@ -363,6 +368,7 @@ struct Shell {
     config: WebWindow,
     result: Option<mpsc::Sender<Result<Option<Value>>>>,
     closed: CancellationToken,
+    minimized: bool,
     child: Option<Child>,
     downloads: Rc<RefCell<Downloads>>,
     events: Events,
@@ -454,8 +460,6 @@ impl Shell {
                     } else if report["minimize"] == true {
                         let minimize = egui::ViewportCommand::Minimized(true);
                         events.context.send_viewport_cmd(minimize);
-                        // A minimized window draws no frame that prints events.
-                        println!("{}", json!({"minimized":true}));
                     }
                     #[cfg(target_os = "macos")]
                     if let Some(path) = report["finder"].as_str()
@@ -676,6 +680,14 @@ impl eframe::App for Shell {
         if self.child.is_some() {
             crate::web::pump_gtk(ctx);
         }
+        if self.config.probe.is_some() {
+            let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+            // A minimized window draws no frame that prints events.
+            if minimized && !self.minimized {
+                println!("{}", json!({"minimized":true}));
+            }
+            self.minimized = minimized;
+        }
         // A window that closes leaves each offer to the program that made it.
         if self.result.is_some() && !ctx.input(|i| i.viewport().close_requested()) {
             self.files
@@ -683,6 +695,11 @@ impl eframe::App for Shell {
         }
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        // eframe draws once more before it closes the window. That frame must
+        // not open a page or a dialog.
+        if ui.input(|i| i.viewport().close_requested()) {
+            return;
+        }
         if self.result.is_some() {
             let result = match self.tick(ui, frame) {
                 Ok(None) => return,

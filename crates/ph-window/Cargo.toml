@@ -17,6 +17,7 @@ ph-host = { path = "../ph-host" }
 ph-connect = { path = "../ph-connect" }
 clap.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing.workspace = true
 axum = { workspace = true, features = ["default", "ws"] }
 tempfile.workspace = true
 ph-switchboard = { path = "../ph-switchboard", default-features = false, features = ["native"] }

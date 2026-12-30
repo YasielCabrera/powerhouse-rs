@@ -102,7 +102,12 @@ const helpers = String.raw`
     if (now) URL.revokeObjectURL(url);
   };
 `;
-const run = async (name, script, args = [], options = {}) => {
+const run = async (
+  name,
+  script,
+  args = [],
+  { profile = "profile", ...options } = {},
+) => {
   const file = join(root, name + ".js");
   writeFileSync(file, helpers + script);
   return runWindow(
@@ -111,7 +116,7 @@ const run = async (name, script, args = [], options = {}) => {
       "--url",
       address + "/",
       "--data-dir",
-      join(root, "profile"),
+      join(root, profile),
       "--probe",
       "--probe-script",
       file,
@@ -361,12 +366,22 @@ try {
     `,
   );
   const frames = idle.report.result;
-  // On Linux the page gets its turns from the window. Two frames belong to the
-  // question, and the system can cause a few. A timer of 200 ms gave 15 more.
-  if (process.platform !== "linux") assert(frames <= 10, String(frames));
+  // Two frames belong to the question, and the system can cause a few. A timer
+  // of 200 ms gave 15 more. On Linux the page gets its turns from the window:
+  // about 46 frames here, and 180 if it never becomes quiet.
+  const most = process.platform === "linux" ? 90 : 10;
+  assert(frames <= most, String(frames));
   console.log(
     `PASS  A window without input drew ${frames} frames in 3 seconds`,
   );
+
+  // The parent is gone before the window is there.
+  await run("early", "return;", ["--parent"], {
+    profile: "early",
+    stopped: true,
+  });
+  assert.deepEqual(readdirSync(join(root, "early/webview")), []);
+  console.log("PASS  A stop during the start opens no page");
 
   // A minimized window draws no frames. Its page goes on, and a stop from
   // outside ends the window in the normal way.

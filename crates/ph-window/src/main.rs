@@ -2,7 +2,7 @@
 //! the HTTP service, including any local Reactor, runs on Tokio workers.
 // Windows opens a console next to a program without this.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use ph_desktop::{
     Config,
@@ -10,7 +10,7 @@ use ph_desktop::{
     window::{Probe, WebWindow, Window},
 };
 use ph_packages::archive::{Application, file_digest};
-use ph_switchboard::runtime::CancellationToken;
+use ph_switchboard::runtime::{self as ph_runtime, CancellationToken};
 use ph_window::{EarlierStore, Service};
 use std::{
     fs,
@@ -272,8 +272,13 @@ fn run(args: Options) -> Result<()> {
     if let Some(server) = service {
         let lost = matches!(&server,Service::Node(s) if s.lost().is_cancelled());
         let ended = runtime.block_on(server.stop());
-        // The end of such a server is an error too, but it tells less.
-        ensure!(!lost, "lost local Reactor ownership");
+        if lost {
+            // These follow from it and tell less.
+            for error in [ended.err(), result.err()].into_iter().flatten() {
+                tracing::warn!("the end without a store: {error:#}");
+            }
+            bail!(ph_runtime::LOST);
+        }
         ended?;
     }
     if let Some(report) = result? {

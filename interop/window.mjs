@@ -226,7 +226,7 @@ async function verifyLostStore() {
   );
   await assert.rejects(
     lost,
-    /the window stopped with 1: [^]*lost local Reactor ownership/,
+    /the window stopped with 1: [^]*the writer lease of the store is lost/,
   );
   console.log("PASS  A minimized window ends when it loses its store");
 }
