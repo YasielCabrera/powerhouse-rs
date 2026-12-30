@@ -21,7 +21,7 @@ export function walletPolicy({ wallet, verifyIdentity, bearer }) {
   return {
     partitioned: wallet.partitioned === true,
     forget: wallet.forget,
-    async prepare({ appKey, user, journal }) {
+    async prepare({ appKey, user, journal, signal }) {
       accountId(user);
       const { address, chainId, networkId } = user;
       // Pin a profile to one chain, account and application key. The trusted
@@ -41,6 +41,7 @@ export function walletPolicy({ wallet, verifyIdentity, bearer }) {
         appKey,
         user: { address, chainId, networkId },
         journal,
+        signal,
       });
       if (!result?.credential) throw Error("IdentityNotAuthorizedError");
       return {
