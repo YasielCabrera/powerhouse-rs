@@ -85,6 +85,22 @@ async fn durable_queue_reopens_before_write_and_before_publication() -> Result<(
     Ok(())
 }
 
+/// Work from before the pause can still look for writes, and finds new ones.
+#[tokio::test]
+async fn a_pause_also_holds_for_work_that_goes_on() -> Result<()> {
+    let r = reactor()?;
+    r.pause_projections();
+    let write = r.create(ph_examples::SPRINT, Creation::default()).await?;
+    write.written().await?;
+    r.project_pending().await?;
+    r.recover().await?;
+    let head = r.store().head().await?;
+    assert_eq!(r.settled_through(head).await?, 0);
+    r.resume_projections().await?;
+    assert_eq!(r.settled_through(head).await?, head);
+    write.readable().await?.ensure_applied()
+}
+
 #[tokio::test]
 async fn delayed_publications_keep_the_order_of_their_writes() -> Result<()> {
     let r = reactor()?;
