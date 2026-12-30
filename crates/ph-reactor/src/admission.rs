@@ -581,6 +581,8 @@ impl Reactor {
         handle.readable().await
     }
 
+    /// Store a job and start it. The job can still come after its caller went
+    /// away, so send an edit again with the same action IDs.
     pub async fn submit(&self, key: &DocumentKey, actions: Vec<Action>) -> Result<WriteHandle> {
         self.submit_as(key, actions, Admission::Local).await
     }

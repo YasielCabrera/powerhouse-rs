@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_model::ModelError;
-use ph_rt::time::Instant;
+use ph_rt::{duty::Holder, time::Instant};
 use ph_signing::SignatureError;
 use ph_store::{Commit, StoreError};
 use ph_wire::Fault;
@@ -1088,9 +1088,14 @@ impl Reactor {
         waits: Waits,
     ) -> Result<(usize, Option<Duration>)> {
         let ahead = self.ahead();
-        let ran = ahead.run_turns(key, waits).await;
-        ahead.settle().await?;
-        ran
+        // The jobs of others are here too, so they do not depend on the duty of
+        // this caller.
+        let work = async {
+            let ran = ahead.run_turns(key, waits).await;
+            ahead.settle().await?;
+            ran
+        };
+        Holder::default().hold(work).await
     }
     fn run_turns<'a>(
         &'a self,

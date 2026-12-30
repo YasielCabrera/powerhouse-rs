@@ -168,6 +168,8 @@ fn order(plans: &[Plan]) -> Result<Vec<usize>> {
 }
 
 impl Reactor {
+    /// Store these jobs together and start them. They can still come after their
+    /// caller went away, so send them again with the same action IDs.
     pub async fn submit_batch(&self, plans: Vec<Plan>, admission: Admission) -> Result<Batch> {
         self.prepare_plans(plans, Some(admission), None)
             .await?

@@ -12,6 +12,8 @@ use std::{
 };
 use tokio::sync::Notify;
 
+type Look = Box<dyn Fn(&Commit) + Send + Sync>;
+
 /// A store that counts the work of its callers. It can also stop like a
 /// process that crashes, and it lets other tasks run between two calls.
 pub struct Watched {
@@ -86,6 +88,8 @@ pub struct Watched {
     appended: AtomicU32,
     /// Tell the program that other servers use this store too.
     pub shares: AtomicBool,
+    /// The task of each commit calls it.
+    pub committing: OnceLock<Look>,
 }
 
 /// The next scan of this namespace tells `read` that it has its rows, and gives
@@ -144,6 +148,7 @@ impl Watched {
             archive: AtomicU32::new(0),
             appended: AtomicU32::new(0),
             shares: AtomicBool::new(false),
+            committing: OnceLock::new(),
         })
     }
     fn inner(&self) -> &Arc<dyn Store> {
@@ -431,6 +436,9 @@ impl Store for Watched {
     }
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
         tokio::task::yield_now().await;
+        if let Some(look) = self.committing.get() {
+            look(&batch);
+        }
         let view = |change: &(String, _, _)| change.0 == "reactor.view";
         while self.held.load(SeqCst) && batch.changes.iter().any(view) {
             self.waiting.notify_one();

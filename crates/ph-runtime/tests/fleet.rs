@@ -521,12 +521,18 @@ async fn an_instance_that_was_away_changes_nothing_of_a_duty_it_lost() -> Result
             let small = vec![Action::new("SET_GOAL", json!({"goal":"late"}))];
             let large = small.iter().cycle().take(101).cloned();
             let large = large.map(|action| Action::new(&action.kind, action.input));
+            let is_lost = |error: anyhow::Error| {
+                let lost = |cause: &StoreError| matches!(cause, StoreError::LeaseLost(_));
+                let lost = error
+                    .chain()
+                    .any(|cause| cause.downcast_ref().is_some_and(lost));
+                assert!(lost, "{error:?}");
+            };
             for edits in [small.clone(), large.collect()] {
-                let edited = self.3.execute(&self.4, edits).await;
-                assert!(edited.is_err(), "{edited:?}");
+                is_lost(self.3.execute(&self.4, edits).await.unwrap_err());
             }
             let submitted = self.3.submit(&self.4, small).await;
-            assert!(submitted.is_err());
+            is_lost(submitted.map(drop).unwrap_err());
             self.5.fetch_add(1, SeqCst);
             written?;
             Ok(Next::Change(None))

@@ -7,6 +7,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
+use tokio::sync::Notify;
 
 /// The lease that lets one process write.
 pub const WRITER: &str = "runtime/writer";
@@ -70,6 +71,9 @@ pub struct Outage<S = MemoryStore> {
     pub fate: Mutex<Option<(&'static str, Fate)>>,
     /// Milliseconds that a commit to the namespace `slow` needs to get there.
     pub delay: AtomicU64,
+    /// The database has the next commit when this tells the first one, and its
+    /// answer waits for the second one.
+    pub answer: Mutex<Option<[Arc<Notify>; 2]>>,
     /// How many commits this process sent.
     pub commits: AtomicUsize,
     /// How many records it read by key.
@@ -106,6 +110,7 @@ impl<S: Store> Outage<S> {
             ended: Default::default(),
             fate: Default::default(),
             delay: Default::default(),
+            answer: Default::default(),
             commits: Default::default(),
             reads: Default::default(),
             feeds: Default::default(),
@@ -304,6 +309,11 @@ impl<S: Store> Store for Outage<S> {
         let mut names = batch.changes.iter().map(|(name, ..)| name.as_str());
         let lost = names.any(|name| self.is_silent(Some(name)));
         let receipt = self.connect()?.commit(batch).await?;
+        let answer = self.answer.lock().unwrap().take();
+        if let Some([stored, told]) = answer {
+            stored.notify_one();
+            told.notified().await;
+        }
         if lost {
             let name = self.silent.lock().unwrap().take();
             let reads = self.forgets.swap(0, SeqCst);
