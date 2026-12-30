@@ -44,11 +44,12 @@ export function growth(samples, noise = 16) {
 /**
  * Whether an idle program keeps far more memory than it uses, or nobody knows.
  * The program and its threads need a part that does not depend on the use, and
- * the numbers in use do not have the pages of SQLite.
- * @param {{ usedMb?: number, memoryMb: number, pagesMb: number }} idle
+ * the numbers in use do not have the pages of SQLite. A busy moment leaves small
+ * blocks in use between free ones, so a tenth of the most memory can stay.
+ * @param {{ usedMb?: number, memoryMb: number, pagesMb: number, peakMb: number }} idle
  */
-export const hoards = ({ usedMb, memoryMb, pagesMb }) =>
-  usedMb === undefined || memoryMb > 2 * usedMb + 24 + pagesMb;
+export const hoards = ({ usedMb, memoryMb, pagesMb, peakMb }) =>
+  usedMb === undefined || memoryMb > 2 * usedMb + 24 + pagesMb + peakMb / 10;
 
 /** The reasons why a run with these results fails. */
 export function failures({
