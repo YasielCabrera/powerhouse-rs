@@ -25,10 +25,12 @@ impl Driver {
         cfg.node.examples = true;
         cfg.node.data_dir = std::env::var("PH_CASE_STORE")?.into();
         cfg.server.port = 0;
-        // Use a shorter real writer lease for the disposable crash test.
-        // Reopening may have to wait for the dead process's fence to expire.
-        cfg.node.lease_ms = 2_000;
         let role = field(req, "role")?;
+        // Only a client is killed and opened again, and that waits for the end
+        // of its lease. A server would lose such a short one on a slow disk.
+        if role == "client" {
+            cfg.node.lease_ms = 2_000;
+        }
         let mut remote = match role {
             "client" => {
                 let endpoint = field(req, "endpoint")?;
@@ -164,6 +166,7 @@ impl Driver {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    ph_switchboard::log("warn");
     let mut peer: Option<Driver> = None;
     for line in io::stdin().lock().lines() {
         let req: Value = serde_json::from_str(&line?)?;
