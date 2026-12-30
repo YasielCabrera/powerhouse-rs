@@ -75,7 +75,8 @@ const schedule = signedIn(
     assert(all.length - ended.length <= 1);
     for (const [n, time] of times.slice(1).entries()) {
       const minutes = (time - times[n]) / 60_000;
-      assert(minutes >= 1 && minutes % 1 === 0, `${minutes} minutes`);
+      // One that is late by a whole interval begins a new count.
+      assert(minutes === 1 || minutes >= 2, `${minutes} minutes`);
     }
     return `${times.length} runs`;
   },
