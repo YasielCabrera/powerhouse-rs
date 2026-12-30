@@ -9,7 +9,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ph_drive::{Kind, Listing, Node, document_drive, numbered};
+use ph_drive::{Child, Kind, Listing, Node, document_drive, numbered};
 use ph_store::Keys;
 use ph_wire::{DOCUMENT, Fault, GLOBAL};
 use serde_json::json;
@@ -75,7 +75,16 @@ enum Source {
     Parts(String),
     /// Some rows of this drive change several nodes. It also has what the
     /// state of a document-drive declares.
-    Listed(Listing, BTreeMap<String, Node>),
+    Listed {
+        listing: Listing,
+        records: BTreeMap<String, Node>,
+        /// The files that the listing does not have, if a damaged record left
+        /// out one of them. Usually it is empty.
+        unread: BTreeSet<String>,
+        /// The listing as if it had the unread files. Only their places are
+        /// right, and they say which answers are not complete.
+        whole: Listing,
+    },
 }
 
 /// The start of the keys that follow all keys with this prefix.
@@ -111,9 +120,9 @@ impl View {
                     if !self.reactor.link(&mut document, links).await? {
                         continue;
                     }
-                    let (listing, records) = self.listed(&document, &visible).await?;
+                    let source = self.listed(&document, &visible).await?;
                     document = document.without_links();
-                    Source::Listed(listing, records)
+                    source
                 }
             };
             return Ok(Some(DrivePages {
@@ -127,16 +136,32 @@ impl View {
     }
 
     /// The nodes from all rows of a drive.
-    async fn listed(
-        &self,
-        document: &Document,
-        visible: &Visible<'_>,
-    ) -> Result<(Listing, BTreeMap<String, Node>)> {
+    async fn listed(&self, document: &Document, visible: &Visible<'_>) -> Result<Source> {
         let layout = DriveLayout::read(document)?;
-        let files = layout.files().into_iter().map(str::to_owned).collect();
+        let files: BTreeSet<_> = layout.files().into_iter().map(str::to_owned).collect();
         let branch = &document.header.branch;
-        let listing = layout.nodes(self.children(files, branch, visible).await?)?;
-        Ok((listing, layout.into_records()))
+        let all = self.clone().complete();
+        let (children, unread) = match all.children(files.clone(), branch, visible).await {
+            Err(error) if !self.complete && crate::damage(&error).is_some() => {
+                let children = self.children(files.clone(), branch, visible).await?;
+                let left = files.into_iter().filter(|id| !children.contains_key(id));
+                let left = left.collect();
+                (children, left)
+            }
+            children => (children?, BTreeSet::new()),
+        };
+        let whole = if unread.is_empty() {
+            Listing::default()
+        } else {
+            let unread = unread.iter().map(|id| (id.clone(), Child::default()));
+            layout.nodes(children.clone().into_iter().chain(unread).collect())?
+        };
+        Ok(Source::Listed {
+            listing: layout.nodes(children)?,
+            records: layout.into_records(),
+            unread,
+            whole,
+        })
     }
 
     /// What a listing needs from the documents that this reader may see.
@@ -145,12 +170,12 @@ impl View {
         ids: BTreeSet<String>,
         branch: &str,
         visible: &Visible<'_>,
-    ) -> Result<BTreeMap<String, ph_drive::Child>> {
+    ) -> Result<BTreeMap<String, Child>> {
         let ids = self.readable(ids, branch, visible).await?;
         let keys = ids.iter().map(|id| DocumentKey::new(id, branch));
         let keys: Vec<_> = keys.map(|key| key.storage_key()).collect();
         let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        let mut cards = self.reactor.found::<Card>(CARD, &keys).await?;
+        let mut cards = self.found::<Card>(CARD, &keys).await?;
         let children = ids.into_iter().zip(keys).filter_map(|(id, key)| {
             let child = cards.remove(key)?.1.child?;
             Some((id, child))
@@ -177,7 +202,8 @@ impl DrivePages<'_> {
         self.document.key()
     }
 
-    /// One node, without the others.
+    /// One node, without the others. A damaged one is an error, and so it is in
+    /// all other answers about certain nodes.
     pub async fn node(&self, id: &str) -> Result<Option<Node>> {
         Ok(self.nodes([id]).await?.pop())
     }
@@ -188,14 +214,15 @@ impl DrivePages<'_> {
     }
     async fn records(&self, ids: BTreeSet<String>) -> Result<Vec<Node>> {
         Ok(match &self.source {
-            Source::Listed(_, records) => {
+            Source::Listed { records, .. } => {
                 let ids = ids.iter().filter_map(|id| records.get(id));
                 ids.cloned().collect()
             }
             Source::Parts(part) => {
                 let ids = ids.into_iter();
                 let ids = ids.filter(|id| ph_wire::validate_name(id).is_ok());
-                let parts = self.parts(part, ids).await?.into_iter();
+                let view = self.view.clone().complete();
+                let parts = self.parts(&view, part, ids).await?.into_iter();
                 let drive = &self.document.header.id;
                 parts
                     .filter_map(|(id, part)| part.rows.declared(drive, &id))
@@ -205,42 +232,65 @@ impl DrivePages<'_> {
     }
     /// The nodes with these IDs, in the order of their IDs.
     pub async fn nodes(&self, ids: impl IntoIterator<Item = &str>) -> Result<Vec<Node>> {
+        self.nodes_for(&self.view.clone().complete(), ids).await
+    }
+    /// `view` decides about the damaged ones.
+    async fn nodes_for(
+        &self,
+        view: &View,
+        ids: impl IntoIterator<Item = &str>,
+    ) -> Result<Vec<Node>> {
         let ids: BTreeSet<_> = ids.into_iter().map(str::to_owned).collect();
         match &self.source {
-            Source::Listed(listing, _) => Ok(ids
-                .iter()
-                .filter_map(|id| listing.get(id))
-                .cloned()
-                .collect()),
+            Source::Listed {
+                listing, unread, ..
+            } => {
+                let found = ids.iter().filter_map(|id| listing.get(id));
+                let found = found.cloned().collect();
+                if view.complete {
+                    self.check(view, ids.intersection(unread).cloned()).await?;
+                }
+                Ok(found)
+            }
             Source::Parts(part) => {
                 let ids = ids
                     .into_iter()
                     .filter(|id| ph_wire::validate_name(id).is_ok());
-                let mut parts = self.parts(part, ids).await?;
+                let mut parts = self.parts(view, part, ids).await?;
                 let files = parts.iter().filter(|(id, _)| {
                     let node = self.shown(&parts, id);
                     node.is_some_and(|node| node.kind == Kind::File)
                 });
                 let files: BTreeSet<_> = files.map(|(id, _)| id.clone()).collect();
                 let branch = &self.document.header.branch;
-                let readable = self.view.readable(files.clone(), branch, &self.visible);
+                let readable = view.readable(files.clone(), branch, &self.visible);
                 let readable = readable.await?;
                 parts.retain(|id, _| !files.contains(id) || readable.contains(id));
                 self.named(part, &parts, readable).await
             }
         }
     }
+    /// An error if one of these files that a listing left out is damaged.
+    async fn check(&self, view: &View, ids: impl Iterator<Item = String>) -> Result<()> {
+        let ids: BTreeSet<_> = ids.collect();
+        if !ids.is_empty() {
+            let branch = &self.document.header.branch;
+            view.children(ids, branch, &self.visible).await?;
+        }
+        Ok(())
+    }
     fn shown(&self, parts: &BTreeMap<String, Part>, id: &str) -> Option<Node> {
         parts.get(id)?.node(&self.document.header.id, id)
     }
     async fn parts(
         &self,
+        view: &View,
         part: &str,
         ids: impl Iterator<Item = String>,
     ) -> Result<BTreeMap<String, Part>> {
         let keys: Vec<_> = ids.map(|id| format!("{part}:{id}")).collect();
         let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        let found = self.view.reactor.found::<Part>(NODE, &keys).await?;
+        let found = view.found::<Part>(NODE, &keys).await?;
         let start = part.len() + 1;
         let found = found.into_iter();
         Ok(found
@@ -274,24 +324,19 @@ impl DrivePages<'_> {
             }
         });
         let ranges: Vec<_> = ranges.collect();
-        let mut members = vec![BTreeMap::new(); ranges.len()];
-        for (ranges, members) in ranges.chunks(256).zip(members.chunks_mut(256)) {
-            let mut each = |index: usize, entry: ph_store::Entry| {
-                let id = entry.key[ranges[index].start.len()..].to_owned();
-                members[index].insert(id, entry.value);
-            };
-            self.view.reactor.store().visit(ranges, &mut each).await?;
-        }
+        let members = self.view.ranges(&ranges).await?;
+        let members = members.into_iter().zip(&ranges).map(|(rows, range)| {
+            // A damaged one has no number, like a hidden one.
+            let rows = rows.into_iter().filter_map(|(key, value)| {
+                let id = key[range.start.len()..].to_owned();
+                Some((id, serde_json::from_value::<Turns>(value?).ok()?))
+            });
+            rows.collect::<BTreeMap<_, _>>()
+        });
         // A node that never met another one has no number.
         let shared = asked.into_values().zip(members);
-        let mut shared = shared
-            .filter(|(_, members)| members.len() > 1)
-            .map(|(nodes, members)| {
-                let members = members.into_iter();
-                let members = members.map(|(id, turns)| Ok((id, serde_json::from_value(turns)?)));
-                Ok((nodes, members.collect::<Result<BTreeMap<String, Turns>>>()?))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let shared = shared.filter(|(_, members)| members.len() > 1);
+        let mut shared: Vec<_> = shared.collect();
         // Mostly the files have no rules, and one decision is for all of them.
         let (mut guarded, mut others) = (BTreeSet::new(), vec![]);
         for (id, turns) in shared.iter().flat_map(|(_, members)| members) {
@@ -332,7 +377,7 @@ impl DrivePages<'_> {
     pub async fn page(&self, page: &Page<'_>) -> Result<(Vec<Node>, Option<Place>)> {
         let part = match &self.source {
             Source::Parts(part) => part,
-            Source::Listed(listing, _) => {
+            Source::Listed { listing, .. } => {
                 let nodes = listing.list(page.folder, page.kind);
                 let mut nodes = nodes
                     .into_iter()
@@ -358,17 +403,22 @@ impl DrivePages<'_> {
                 let start = after
                     .as_ref()
                     .map(|after| format!("{prefix}{}", place(after.created, &after.id)));
-                let store = self.view.reactor.store();
-                let rows = store.scan(ORDER, &prefix, start.as_deref(), count as u32);
-                for row in rows.await? {
-                    next.push((entry(&row.key[prefix.len()..])?, kind));
+                let rows =
+                    self.view
+                        .reactor
+                        .scan_sound(ORDER, &prefix, start.as_deref(), count as u32);
+                let rows = rows.await?;
+                // The key alone gives the place.
+                let damaged = rows.damaged.iter().map(|row| &row.key);
+                for key in damaged.chain(rows.entries.iter().map(|row| &row.key)) {
+                    next.push((entry(&key[prefix.len()..])?, kind));
                 }
             }
             next.sort_by(|(a, _), (b, _)| a.cmp(b));
             let last = next.len() < count;
             next.truncate(count);
             after = next.last().map(|(place, _)| place.clone()).or(after);
-            found.extend(self.shown_places(next).await?);
+            found.extend(self.shown_places(self.view, next).await?);
             if last {
                 break;
             }
@@ -376,34 +426,44 @@ impl DrivePages<'_> {
         let more = found.len() > page.limit;
         found.truncate(page.limit);
         let next = found.last().filter(|_| more).cloned();
-        let mut nodes = self.in_order(&found).await?;
+        let mut nodes = self.in_order(self.view, &found).await?;
         nodes.retain(|node| found.binary_search(&Place::of(node)).is_ok());
         Ok((nodes, next))
     }
     /// Leave out the files that the reader may not see.
-    async fn shown_places(&self, places: Vec<(Place, Kind)>) -> Result<Vec<Place>> {
+    async fn shown_places(&self, view: &View, places: Vec<(Place, Kind)>) -> Result<Vec<Place>> {
         let files = places.iter().filter(|(_, kind)| *kind == Kind::File);
         let files = files.map(|(place, _)| place.id.clone()).collect();
         let branch = &self.document.header.branch;
-        let readable = self.view.readable(files, branch, &self.visible).await?;
+        let readable = view.readable(files, branch, &self.visible).await?;
         let places = places.into_iter();
         let places =
             places.filter(|(place, kind)| *kind == Kind::Folder || readable.contains(&place.id));
         Ok(places.map(|(place, _)| place).collect())
     }
-    async fn in_order(&self, places: &[Place]) -> Result<Vec<Node>> {
-        let mut nodes = self
-            .nodes(places.iter().map(|place| place.id.as_str()))
-            .await?;
+    async fn in_order(&self, view: &View, places: &[Place]) -> Result<Vec<Node>> {
+        let ids = places.iter().map(|place| place.id.as_str());
+        let mut nodes = self.nodes_for(view, ids).await?;
         nodes.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
         Ok(nodes)
     }
 
-    /// The node and everything below it, in the order of TypeScript.
+    /// The node and everything below it, in the order of TypeScript. Commands on
+    /// all of them use this, so a damaged one is an error.
     pub async fn descendants(&self, root: &str) -> Result<Vec<Node>> {
+        let view = self.view.clone().complete();
         let part = match &self.source {
             Source::Parts(part) => part,
-            Source::Listed(listing, _) => {
+            Source::Listed {
+                listing,
+                unread,
+                whole,
+                ..
+            } => {
+                let below = whole.descendants(root).into_iter();
+                let below = below.map(|node| node.id.clone());
+                let below = below.filter(|id| unread.contains(id));
+                self.check(&view, below).await?;
                 let mut nodes: Vec<_> = listing.descendants(root).into_iter().cloned().collect();
                 nodes.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
                 return Ok(nodes);
@@ -433,37 +493,38 @@ impl DrivePages<'_> {
                     })
                 });
                 let (kinds, ranges): (Vec<_>, Vec<_>) = ranges.unzip();
-                let mut each = |index: usize, row: ph_store::Entry| {
-                    let place = entry(&row.key[ranges[index].start.len()..]);
-                    below.push(place.map(|place| (place, kinds[index])));
-                };
-                self.view.reactor.store().visit(&ranges, &mut each).await?;
+                let rows = view.ranges(&ranges).await?;
+                for ((rows, range), kind) in rows.into_iter().zip(&ranges).zip(kinds) {
+                    for (key, _) in rows {
+                        below.push((entry(&key[range.start.len()..])?, kind));
+                    }
+                }
             }
-            let mut below = below.into_iter().collect::<Result<Vec<_>>>()?;
             below.retain(|(place, _)| !found.contains_key(&place.id));
             parents = vec![];
-            for place in self.shown_places(below).await? {
+            for place in self.shown_places(&view, below).await? {
                 parents.push(place.id.clone());
                 found.insert(place.id.clone(), place);
             }
         }
         let places: Vec<_> = found.into_values().collect();
-        self.in_order(&places).await
+        self.in_order(&view, &places).await
     }
 
     /// All nodes.
     pub async fn listing(self) -> Result<Listing> {
         let part = match self.source {
-            Source::Listed(listing, _) => return Ok(listing),
+            Source::Listed { listing, .. } => return Ok(listing),
             Source::Parts(ref part) => part.clone(),
         };
-        let rows = self
-            .view
-            .reactor
-            .prefixed(NODE, &format!("{part}:"))
-            .await?;
-        let ids = rows.iter().map(|row| &row.key[part.len() + 1..]);
-        Ok(self.nodes(ids).await?.into_iter().collect())
+        let prefix = format!("{part}:");
+        let (rows, damaged) = self.view.reactor.prefixed_around(NODE, &prefix).await?;
+        for damage in damaged {
+            self.view.leave_out(damage)?;
+        }
+        let ids = rows.iter().map(|row| &row.key[prefix.len()..]);
+        let nodes = self.nodes_for(self.view, ids).await?;
+        Ok(nodes.into_iter().collect())
     }
 
     /// Plans commands about these nodes without the others. It also knows the

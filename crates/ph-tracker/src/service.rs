@@ -113,6 +113,7 @@ pub async fn starter(app: &ph_switchboard::App) -> Result<String> {
     let client = &app.runtime.client;
     let drives = client
         .read()
+        .complete()
         .find(&Filter {
             document_type: Some(system_models::DRIVE.into()),
             ..Default::default()
@@ -134,7 +135,7 @@ pub async fn starter(app: &ph_switchboard::App) -> Result<String> {
         parent_id: Some(drive.header.id.clone()),
         ..Default::default()
     };
-    if client.read().find(&filter).await?.is_empty() {
+    if client.read().complete().find(&filter).await?.is_empty() {
         let doc = client
             .drive(&drive.key())
             .create(TYPE, "Launch readiness", None)

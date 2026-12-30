@@ -425,6 +425,39 @@ async fn a_server_that_takes_over_goes_on_with_the_same_workflows() -> Result<()
     s.stop().await
 }
 
+/// A missing workflow counts as deleted, and then its runs end for good.
+#[tokio::test]
+async fn a_damaged_workflow_goes_on_after_the_repair() -> Result<()> {
+    let w = World::new().await?;
+    let s = w.serve(vec![], true).await?;
+    let me = &w.editor;
+    let key = s.create(me, WORKFLOW, "Waits").await?;
+    let mut edits = vec![trigger(CORE, "manual", json!({}))];
+    edits.extend(add(step("ask", CORE, "approval", json!({}))));
+    edits.extend([publish(), status("ENABLED")]);
+    s.edit(me, &key, edits).await?;
+    let run = s.fire(me, &key).await?["runId"].as_str().map(str::to_owned);
+    let run = run.context("run")?;
+    s.stop().await?;
+
+    let mut damage = ph_store::Commit::default();
+    damage.put("reactor.view", key.storage_key(), json!("cut"));
+    w.store.commit(damage).await?;
+    let s = w.serve(vec![], true).await?;
+    s.refused(me, &key, "cannot read a stored record").await?;
+    assert!(s.engine.follow().await.is_err());
+    // The answer waits for the repair too.
+    let waiting = s.engine.get(&run).await?.waiting.context("no question")?;
+    let answer = json!({"body":{"approved":true}});
+    let id = &waiting.waitpoint_id;
+    s.engine.resume(&run, id, answer).await?;
+    assert_eq!(s.engine.get(&run).await?.status, Status::Pending);
+    s.api.host.reactor.rebuild(&key).await?;
+    assert_eq!(ended(&s.engine, &run).await?.status, Status::Succeeded);
+    assert_eq!(s.fire(me, &key).await?["status"], "WAITING");
+    s.stop().await
+}
+
 #[tokio::test]
 async fn a_configured_workflow_wins_over_a_document_with_its_id() -> Result<()> {
     let w = World::new().await?;

@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ph_history::{EdgeChange, Link};
-use ph_store::{Commit, Damage, Entry, StoreError, lookup_around, scan_around};
+use ph_store::{Around, Commit, Damage, Entry, StoreError, lookup_around, scan_around};
 use ph_wire::{DOCUMENT, Fault, Relationship, millis_iso, parse_millis};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
@@ -213,7 +213,7 @@ fn hash(value: &Value) -> String {
 pub(crate) fn slot(document: &str, position: usize) -> String {
     format!("{document}:{position:010}")
 }
-fn incoming_key(source: &DocumentKey, target: &str, kind: &str) -> String {
+pub(crate) fn incoming_key(source: &DocumentKey, target: &str, kind: &str) -> String {
     let target = DocumentKey::new(target, &source.branch).storage_key();
     format!("{target}:{}", hash(&json!([source.document_id, kind])))
 }
@@ -228,6 +228,22 @@ pub(crate) fn type_prefix(branch: &str, document_type: Option<&str>) -> String {
         prefix.push(':');
     }
     prefix
+}
+/// The names of the documents in a page of the index of types, by their places
+/// in it. The key of a damaged entry has the name too.
+pub(crate) fn typed_owners(page: Around) -> Result<BTreeMap<String, String>> {
+    let sound = page.entries.into_iter().map(|row| (row.key, row.value));
+    let damaged = page.damaged.into_iter().map(|row| (row.key, Value::Null));
+    let names = sound.chain(damaged).map(|(key, name)| {
+        if let Value::String(name) = name {
+            return Ok((key, name));
+        }
+        let (branch, place) = key.split_once(':').context("invalid type index")?;
+        let (_, id) = place.split_once(':').context("invalid type index")?;
+        let name = format!("{branch}:{id}");
+        Ok((key, name))
+    });
+    names.collect()
 }
 /// Whether a text can be the part of a key after the branch.
 pub(crate) fn is_type_place(place: &str) -> bool {
@@ -492,23 +508,6 @@ impl Reactor {
         );
         Ok(())
     }
-    /// The ones among these added relationships that are still there, as they
-    /// are now. A relationship that ended and started again has two entries.
-    pub(crate) async fn current_edges(
-        &self,
-        source: &DocumentKey,
-        added: Vec<Edge>,
-    ) -> Result<Vec<Edge>> {
-        let key = |edge: &Edge| incoming_key(source, &edge.target_id, &edge.relationship_type);
-        let keys: Vec<_> = added.iter().map(key).collect();
-        let names: Vec<_> = keys.iter().map(String::as_str).collect();
-        let found = self.found::<Incoming>(INCOMING, &names).await?;
-        let edges = added.into_iter().zip(&keys).filter_map(|(edge, key)| {
-            let now = found.get(key)?.1.edge.as_ref()?;
-            (now.created_at == edge.created_at).then(|| now.clone())
-        });
-        Ok(edges.collect())
-    }
     /// Every relationship to a document, also from a deleted source.
     pub(crate) async fn incoming(&self, target: &DocumentKey) -> Result<Vec<Incoming>> {
         self.verify_profile().await?;
@@ -531,26 +530,6 @@ impl Reactor {
             .into_iter()
             .map(|row| Ok((row.key, serde_json::from_value(row.value)?)));
         rows.collect()
-    }
-    /// The next documents of a branch, of one type if it is given.
-    pub(crate) async fn documents(
-        &self,
-        branch: &str,
-        document_type: Option<&str>,
-        after: &mut Option<String>,
-    ) -> Result<Vec<String>> {
-        self.verify_profile().await?;
-        let prefix = type_prefix(branch, document_type);
-        let rows = self
-            .store()
-            .scan(TYPES, &prefix, after.as_deref(), 64)
-            .await?;
-        *after = rows.last().map(|row| row.key.clone());
-        let keys = rows.into_iter().map(|row| {
-            let key = row.value.as_str().context("invalid type index")?;
-            Ok(key.to_owned())
-        });
-        keys.collect()
     }
     pub(crate) async fn prefixed(&self, namespace: &str, prefix: &str) -> Result<Vec<Entry>> {
         let mut rows: Vec<Entry> = vec![];

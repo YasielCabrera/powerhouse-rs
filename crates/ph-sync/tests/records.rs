@@ -863,6 +863,10 @@ async fn the_protocols_of_a_new_document_need_only_the_channels_of_its_drive() -
         saved_by_an_earlier_version().await?;
         server.recover().await?;
         assert_eq!(ask().await?["base-reducer"], 2);
+        // Nobody can tell which drive it is in, so there is no answer.
+        store.damage("reactor.access", &drives[0].storage_key());
+        assert!(ask().await.is_err());
+        store.damaged.lock().unwrap().clear();
         server.remove(Role::Serve, "old").await?;
         assert_eq!(ask().await?["base-reducer"], 3);
     }

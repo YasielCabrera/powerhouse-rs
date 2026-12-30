@@ -6,7 +6,7 @@ use crate::{
     workspace::{file_name, save_bytes},
 };
 use anyhow::{Context, Result};
-use ph_drive::Kind;
+use ph_drive::{Kind, Listing};
 use ph_sdk::{Archive, Client, DocumentKey, Drive};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -52,7 +52,10 @@ pub(crate) async fn folder(
     id: String,
     extensions: Extensions,
 ) -> Result<Option<String>> {
-    let nodes = drive.listing().await?;
+    // All of them, or an error if one below the folder is damaged.
+    let view = client.read();
+    let nodes = drive.pages(&view).await?.descendants(&id).await?;
+    let nodes: Listing = nodes.into_iter().collect();
     let nodes = nodes.descendants(&id);
     let root = nodes.first().context("The folder was deleted")?;
     // Connect writes the name without the characters of a path.

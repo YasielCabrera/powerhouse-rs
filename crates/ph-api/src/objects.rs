@@ -962,12 +962,15 @@ impl crate::RequestContext {
         self.valid()?;
         let work = async {
             let readable = self.reader();
-            let mut found = self.view.named(names, by_slug, filter, &readable).await?;
+            // A caller who names a damaged document must not take it for one
+            // that does not exist.
+            let view = self.view.clone().complete();
+            let mut found = view.named(names, by_slug, filter, &readable).await?;
             let ids = found.iter().take(limit).map(|(_, id)| id.clone());
             let ids: Vec<_> = ids.collect();
             let branch = filter.branch.as_deref().unwrap_or("main");
             let scopes = filter.scopes.as_deref();
-            let (documents, read) = self.view.documents(&ids, branch, scopes).await?;
+            let (documents, read) = view.documents(&ids, branch, scopes).await?;
             let left = found.split_off(read).into_iter().map(|(name, _)| name);
             let names: BTreeMap<_, _> = found.into_iter().map(|(name, id)| (id, name)).collect();
             let documents = documents.into_iter().filter_map(|document| {

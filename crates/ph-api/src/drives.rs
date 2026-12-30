@@ -94,8 +94,10 @@ impl Subgraph for DriveGraph {
             "reactorDrive" => {
                 let key = DocumentKey::main(text(args, "id")?);
                 // Missing and hidden drives look the same.
-                let Ok(drive) = ctx.read_document(&key, None).await else {
-                    return Ok(Value::Null);
+                let drive = match ctx.read_document(&key, None).await {
+                    Ok(drive) => drive,
+                    Err(error) if ph_sdk::reactor::damage(&error).is_some() => return Err(error),
+                    Err(_) => return Ok(Value::Null),
                 };
                 let global = &drive.state["global"];
                 if drive.header.document_type != ph_sdk::system_models::DRIVE || !global.is_object()

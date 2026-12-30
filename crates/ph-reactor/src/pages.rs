@@ -2,8 +2,9 @@
 //! the indexes say which documents belong to the page, and only these are read.
 use crate::{
     Document, DocumentKey, Edge, Filter, Reactor, SLUG, VIEW, View,
+    damage::parse,
     index::{CARD, Card, RECENT, Summary, recent_id, recent_prefix},
-    links::{Linked, Published, TYPES, is_child, is_type_place, type_prefix},
+    links::{Linked, Published, TYPES, is_child, is_type_place, type_prefix, typed_owners},
     view::pause,
 };
 use anyhow::{Context, Result, ensure};
@@ -254,24 +255,23 @@ impl View {
         let mut found = vec![];
         while found.len() <= limit {
             let count = (limit + 1 - found.len()).clamp(16, 1024);
-            let store = self.reactor.store();
-            let rows = store.scan(TYPES, prefix, after.as_deref(), count as u32);
-            let rows = rows.await?;
-            let done = rows.len() < count;
-            after = rows.last().map(|row| row.key.clone()).or(after);
+            let mut page = self
+                .reactor
+                .scan_sound(TYPES, prefix, after.as_deref(), count as u32)
+                .await?;
+            after = page.next.take();
             let mut shown = vec![];
-            for row in rows {
-                let name = row.value.as_str().context("invalid type index")?;
-                let key = DocumentKey::from_storage_key(name)?;
+            for (place, name) in typed_owners(page)? {
+                let key = DocumentKey::from_storage_key(&name)?;
                 if visible(&key.document_id) {
-                    shown.push((key, row.key));
+                    shown.push((key, place));
                 }
             }
             let keys: Vec<_> = shown.iter().map(|(key, _)| key.clone()).collect();
             let readable: BTreeSet<_> = self.may_read(&keys).await?.into_iter().collect();
             let shown = shown.into_iter().filter(|(key, _)| readable.contains(key));
             found.extend(shown.map(|(key, row)| (row, key.document_id)));
-            if done {
+            if after.is_none() {
                 break;
             }
         }
@@ -290,13 +290,14 @@ impl View {
     ) -> Result<Vec<Summary>> {
         self.reactor.verify_profile().await?;
         let prefix = recent_prefix(branch, None);
-        let store = self.reactor.store();
-        let rows = store.scan(RECENT, &prefix, after.as_deref(), 512).await?;
-        *after = (rows.len() == 512)
-            .then(|| rows.last().map(|row| row.key.clone()))
-            .flatten();
-        let (mut found, mut unknown) = (vec![], vec![]);
-        for row in rows {
+        let page = self
+            .reactor
+            .scan_sound(RECENT, &prefix, after.as_deref(), 512)
+            .await?;
+        *after = page.next;
+        let own = page.damaged.iter().filter_map(|row| recent_id(&row.key));
+        let (mut found, mut unknown) = (vec![], own.map(str::to_owned).collect::<Vec<_>>());
+        for row in page.entries {
             // An earlier version can still write a row without a summary.
             match serde_json::from_value(row.value) {
                 Ok(summary) => found.push(summary),
@@ -320,8 +321,9 @@ impl View {
             if n > 0 {
                 pause().await;
             }
-            for row in self.reactor.store().lookup(VIEW, keys).await? {
-                let document = Published::read(&row.key, row.revision, row.value)?.document;
+            let views = self.found_as(VIEW, keys, Published::read).await?;
+            for (_, view) in views.into_values() {
+                let document = view.document;
                 if document.ready() && !document.deleted() {
                     found.push(Summary::of(&document));
                 }
@@ -367,16 +369,16 @@ impl View {
     /// The times of the documents that are not deleted, by their IDs. The
     /// caller decides who may see them.
     async fn all_shown(&self, branch: &str) -> Result<BTreeMap<String, Shown>> {
-        let store = self.reactor.store();
         let (mut shown, mut after) = (BTreeMap::new(), None::<String>);
         let prefix = recent_prefix(branch, None);
         loop {
-            let rows = store.scan(RECENT, &prefix, after.as_deref(), LISTED);
-            let rows = rows.await?;
-            let done = rows.len() < LISTED as usize;
-            after = rows.last().map(|row| row.key.clone());
+            let page = self
+                .reactor
+                .scan_sound(RECENT, &prefix, after.as_deref(), LISTED)
+                .await?;
+            after = page.next;
             // An earlier version can still write a row without a summary.
-            let rows = rows.into_iter();
+            let rows = page.entries.into_iter();
             let rows = rows.filter_map(|row| serde_json::from_value::<Summary>(row.value).ok());
             for summary in rows {
                 // The latest change comes first. An earlier version can leave
@@ -384,7 +386,7 @@ impl View {
                 let id = summary.id.clone();
                 shown.entry(id).or_insert_with(|| summary.into());
             }
-            if done {
+            if after.is_none() {
                 return Ok(shown);
             }
             pause().await;
@@ -392,17 +394,22 @@ impl View {
     }
     /// The documents that the reader may see, without their times.
     async fn all_children(&self, branch: &str, mut each: impl FnMut(Listed)) -> Result<()> {
-        let store = self.reactor.store();
         let mut after = None::<String>;
         let prefix = DocumentKey::new("", branch).storage_key();
         loop {
-            let rows = store.scan(CARD, &prefix, after.as_deref(), LISTED).await?;
-            let done = rows.len() < LISTED as usize;
-            after = rows.last().map(|row| row.key.clone());
+            let page = self
+                .reactor
+                .scan_sound(CARD, &prefix, after.as_deref(), LISTED)
+                .await?;
+            after = page.next;
+            for damage in page.damaged {
+                self.leave_out(damage)?;
+            }
             let mut children = BTreeMap::new();
-            for row in rows {
+            for row in page.entries {
+                let card = parse::<Card>(CARD, &row.key, row.revision, row.value);
                 // A card can wait for its document.
-                if let Some(child) = serde_json::from_value::<Card>(row.value)?.child {
+                if let Some(child) = self.sound(card)?.and_then(|card| card.child) {
                     children.insert(row.key, child);
                 }
             }
@@ -423,7 +430,7 @@ impl View {
                     groups: auth.map(referenced_group_ids),
                 });
             }
-            if done {
+            if after.is_none() {
                 return Ok(());
             }
             pause().await;
@@ -442,14 +449,15 @@ impl View {
             self.reactor.verify_profile().await?;
             let names: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();
             let names: Vec<_> = names.iter().map(String::as_str).collect();
-            let mut views = self.reactor.found::<Value>(VIEW, &names).await?;
+            let mut views = self.found::<Value>(VIEW, &names).await?;
             // After the content, so that it never shows what its reader lost.
             for (key, scopes) in self.scopes_of(keys).await? {
                 let name = key.storage_key();
                 let Some((revision, view)) = views.remove(&name) else {
                     continue;
                 };
-                let view = Published::read(&name, revision, view)?;
+                let view = self.sound(Published::read(&name, revision, view))?;
+                let Some(view) = view else { continue };
                 if view.document.ready() && !view.document.deleted() {
                     let read = Self::filtered(view, &scopes, None);
                     read.into_iter().for_each(|(document, _)| each(document));
@@ -483,7 +491,7 @@ impl View {
             .collect();
         let names: Vec<_> = keys.iter().map(String::as_str).collect();
         self.reactor.verify_profile().await?;
-        let mut found = self.reactor.found::<String>(SLUG, &names).await?;
+        let mut found = self.found::<String>(SLUG, &names).await?;
         let ids = keys.iter().filter_map(|key| Some(found.remove(key)?.1));
         Ok(ids.collect())
     }
@@ -505,7 +513,7 @@ impl View {
                 let keys: Vec<_> = keys.map(|key| key.storage_key()).collect();
                 let keys: Vec<_> = keys.iter().map(String::as_str).collect();
                 self.reactor.verify_profile().await?;
-                self.reactor.found::<String>(SLUG, &keys).await?
+                self.found::<String>(SLUG, &keys).await?
             }
             false => BTreeMap::new(),
         };
@@ -527,7 +535,7 @@ impl View {
         let readable = self.may_read(&keys).await?;
         let readable: BTreeSet<_> = readable.iter().map(DocumentKey::storage_key).collect();
         let keys: Vec<_> = readable.iter().map(String::as_str).collect();
-        let cards = self.reactor.found::<Card>(CARD, &keys).await?;
+        let cards = self.found::<Card>(CARD, &keys).await?;
         let kind = filter.document_type.as_ref();
         found.retain(|(_, key)| {
             let card = cards.get(&key.storage_key());
@@ -542,7 +550,9 @@ impl View {
 
     /// The relationships of a document whose other documents the reader may
     /// see. An incoming one stays after the deletion of its source, unless
-    /// `live` asks only for sources that a reader can open.
+    /// `live` asks only for sources that a reader can open. A damaged source is
+    /// an error, because its callers must not take the document for one without
+    /// this parent.
     pub async fn edge_page(
         &self,
         key: &DocumentKey,
@@ -556,7 +566,9 @@ impl View {
             kind,
             live,
         };
-        let edges = self.walk(key, wanted, window).await?;
+        let mut view = self.clone();
+        view.complete |= incoming;
+        let edges = view.walk(key, wanted, window).await?;
         Ok(window.cut(edges))
     }
 
@@ -577,7 +589,7 @@ impl View {
             let names: Vec<_> = keys.iter().map(DocumentKey::storage_key).collect();
             let names: Vec<_> = names.iter().map(String::as_str).collect();
             self.reactor.verify_profile().await?;
-            let views = self.reactor.store().lookup(VIEW, &names).await?;
+            let views = self.found::<Value>(VIEW, &names).await?;
             // After the content, so that it never shows what its reader lost.
             let scoped = self.scopes_of(keys).await?;
             let mut scoped: BTreeMap<_, _> = scoped
@@ -585,17 +597,19 @@ impl View {
                 .map(|(key, scopes)| (key.storage_key(), scopes))
                 .collect();
             let mut found = BTreeMap::new();
-            for row in views {
-                let Some(allowed) = scoped.remove(&row.key) else {
+            for (name, (revision, view)) in views {
+                let Some(allowed) = scoped.remove(&name) else {
                     continue;
                 };
-                let view = Published::read(&row.key, row.revision, row.value)?;
+                let view = self.sound(Published::read(&name, revision, view))?;
+                let Some(view) = view else { continue };
                 if view.document.ready()
                     && !view.document.deleted()
                     && let Some((document, links)) = Self::filtered(view, &allowed, scopes)
                 {
-                    let document = self.complete(document, links, scopes).await?;
-                    found.extend(document.map(|document| (row.key, document)));
+                    let document = self.with_nodes(document, links, scopes).await;
+                    let document = self.unless_unread(document)?.flatten();
+                    found.extend(document.map(|document| (name, document)));
                 }
             }
             // Two relationships can name the same document.
@@ -632,23 +646,26 @@ impl View {
         let mut found = vec![];
         while found.len() < window.end() {
             let count = window.next(found.len());
-            let store = self.reactor.store();
-            let rows = store.scan(RECENT, &prefix, after.as_deref(), count as u32);
-            let rows = rows.await?;
-            let done = rows.len() < count;
-            after = rows.last().map(|row| row.key.clone()).or(after);
+            let page = self
+                .reactor
+                .scan_sound(RECENT, &prefix, after.as_deref(), count as u32)
+                .await?;
+            after = page.next;
+            // The key alone gives the document and its place.
+            let keys = page.damaged.into_iter().map(|row| row.key);
+            let keys = keys.chain(page.entries.into_iter().map(|row| row.key));
             let mut shown = vec![];
-            for row in rows {
-                let id = recent_id(&row.key).context("invalid order of a type")?;
+            for row in keys.collect::<BTreeSet<_>>() {
+                let id = recent_id(&row).context("invalid order of a type")?;
                 if (window.visible)(id) {
-                    shown.push((DocumentKey::new(id, branch), row.key));
+                    shown.push((DocumentKey::new(id, branch), row));
                 }
             }
             let keys: Vec<_> = shown.iter().map(|(key, _)| key.clone()).collect();
             let readable: BTreeSet<_> = self.may_read(&keys).await?.into_iter().collect();
             let shown = shown.into_iter().filter(|(key, _)| readable.contains(key));
             found.extend(shown.map(|(_, row)| row));
-            if done {
+            if after.is_none() {
                 break;
             }
         }
@@ -729,7 +746,7 @@ impl View {
                         Some(EdgeChange::Added(edge)) => Some(edge),
                         _ => None,
                     });
-                    let current = self.reactor.current_edges(&key, added.collect()).await?;
+                    let current = self.current_edges(&key, added.collect()).await?;
                     (current, end == count)
                 }
             };
@@ -752,7 +769,7 @@ impl View {
             let mut shown = BTreeSet::new();
             if live || !incoming {
                 let names_ref: Vec<_> = names.keys().map(String::as_str).collect();
-                let cards = self.reactor.found::<Card>(CARD, &names_ref).await?;
+                let cards = self.found::<Card>(CARD, &names_ref).await?;
                 for (name, (_, card)) in cards {
                     let child = card.child.filter(|child| child.deleted.is_none());
                     let wanted = |child: &ph_drive::Child| {
