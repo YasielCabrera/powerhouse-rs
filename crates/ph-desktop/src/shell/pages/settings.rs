@@ -162,7 +162,8 @@ fn a_person_installs_only_what_the_configuration_approves() -> Result<()> {
         &mut window,
         "Package \"example/board\" installed successfully",
     )?;
-    assert!(window.shell.dialog.is_none());
+    // The message comes before the next snapshot, and the dialog closes after it.
+    window.until("the end of the dialog", |shell| shell.dialog.is_none())?;
     let page = words(&mut window);
     assert!(page.contains("No packages available to install."), "{page}");
     // Its editor is one of the choices at once.
