@@ -3,7 +3,7 @@
 //! in its own transaction. No network import can mint a host receipt.
 use super::*;
 use opentelemetry::context::FutureExt;
-use ph_reactor::{Batch, CREATED, Plan, handed, is_outage};
+use ph_reactor::{Batch, CREATED, Creation, Plan, handed, is_outage};
 use ph_store::Share;
 use ph_wire::DOCUMENT;
 use ph_wire::Fault;
@@ -26,6 +26,37 @@ pub(crate) struct New {
     pub key: DocumentKey,
     pub actions: Vec<Action>,
     pub admission: Admission,
+    /// The document that has the content of this one.
+    pub source: Option<DocumentKey>,
+}
+
+/// A copy of a document that nobody has stored yet. It does not have the
+/// content, because the documents of a folder can be larger than the memory.
+pub struct Copy {
+    new: New,
+    pub document_type: String,
+}
+impl Copy {
+    pub fn id(&self) -> &str {
+        &self.new.key.document_id
+    }
+}
+/// The change of a document that names new ones.
+pub(crate) struct Link {
+    pub parent: DocumentKey,
+    /// The folder of the drive that has to be there at the end.
+    pub folder: Option<String>,
+    pub changes: Vec<Action>,
+}
+/// Only a reader of the whole state may copy it.
+pub(crate) fn check_complete(document: &Document) -> Result<()> {
+    ensure!(
+        [DOCUMENT, "auth", "global", "local"]
+            .iter()
+            .all(|scope| document.state.get(scope).is_some()),
+        "cannot copy a partial view"
+    );
+    Ok(())
 }
 
 /// What a request for several documents did until now.
@@ -96,14 +127,85 @@ impl RequestContext {
         changes: Vec<Action>,
         drafts: &[serde_json::Value],
     ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
-        let (handle, children) = self.submit_drafts(parent, changes, drafts).await?;
-        let job = handle.readable().await.map_err(|error| {
-            let ids = children.iter().map(|child| child.key.document_id.clone());
-            let error = Kept::with_created(error, &ids.collect::<Vec<_>>());
-            Kept::with_lost(error, &handle.id)
-        })?;
-        job.ensure_applied()?;
-        Ok((handle, children))
+        linked(self.submit_drafts(parent, changes, drafts).await?).await
+    }
+    /// A copy of this document. It checks what `link_copies` needs, and the
+    /// caller can plan many of them, because they have no content.
+    pub async fn plan_copy(&self, source: &DocumentKey) -> Result<Copy> {
+        let document = self.outline(source).await?;
+        check_complete(&document)?;
+        let version = document.version();
+        let source = document.key();
+        let policy = &document.state["auth"];
+        ph_policy::verify_duplicated_policy(&source.document_id, policy, policy)?;
+        let header = document.header;
+        let options = Creation {
+            name: header.name,
+            branch: header.branch,
+            meta: Some(header.meta),
+            ..Default::default()
+        };
+        let draft = self.draft(&header.document_type, Some(version), options)?;
+        let (key, actions) = self.prepare_draft(&draft)?;
+        Ok(Copy {
+            new: New {
+                key,
+                actions,
+                admission: Admission::LocalFor(self.subject.clone()),
+                source: Some(source),
+            },
+            document_type: header.document_type,
+        })
+    }
+    /// Like `link_drafts`, for copies. It reads and stores the content of one
+    /// after the other. `folder` is the place of the copies in a drive. Without
+    /// it at the end, nobody could see them.
+    pub async fn link_copies(
+        &self,
+        parent: &DocumentKey,
+        folder: Option<&str>,
+        changes: Vec<Action>,
+        copies: Vec<Copy>,
+    ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
+        let key = self.outline(parent).await?.key();
+        let children = copies.into_iter().map(|copy| copy.new).collect();
+        let link = Link {
+            parent: key,
+            folder: folder.map(str::to_owned),
+            changes,
+        };
+        linked(self.create_linked(link, children).await?).await
+    }
+    async fn check_folder(&self, drive: &DocumentKey, id: &str) -> Result<()> {
+        let Some(pages) = self.drive_pages(drive).await? else {
+            anyhow::bail!(Fault::not_found(&drive.document_id));
+        };
+        let folder = pages.node(id).await?;
+        ensure!(
+            folder.is_some_and(|node| node.kind == ph_drive::Kind::Folder),
+            "FolderNotFoundError"
+        );
+        Ok(())
+    }
+    /// Give a copy the content that its source has now.
+    async fn filled(&self, mut new: New) -> Result<New> {
+        let Some(source) = new.source.take() else {
+            return Ok(new);
+        };
+        let mut document = self.require(&source).await?;
+        document.initial_state = Value::Null;
+        check_complete(&document)?;
+        let version = document.version();
+        let registry = self.host.reactor.registry();
+        let model = registry.get(&document.header.document_type, version);
+        let model = model.context(Fault::MODEL_UNAVAILABLE)?;
+        let policy = document.state["auth"].clone();
+        let state = Creation::complete_state(model, document.state)?;
+        ph_policy::verify_duplicated_policy(&source.document_id, &policy, &state["auth"])?;
+        let upgrade = new.actions.get_mut(1).context("missing upgrade")?;
+        upgrade.input["toVersion"] = json!(version);
+        upgrade.input["initialState"] = state;
+        Ok(new)
     }
     /// Like `link_drafts`, but the caller looks at the change of the parent
     /// itself. The parent can have refused it.
@@ -127,16 +229,26 @@ impl RequestContext {
                 key: child,
                 actions,
                 admission: Admission::LocalFor(self.subject.clone()),
+                source: None,
             });
         }
-        self.create_linked(key, changes, children).await
+        let link = Link {
+            parent: key,
+            folder: None,
+            changes,
+        };
+        self.create_linked(link, children).await
     }
     pub(crate) async fn create_linked(
         &self,
-        parent: DocumentKey,
-        changes: Vec<Action>,
+        link: Link,
         children: Vec<New>,
     ) -> Result<(WriteHandle, Vec<WriteHandle>)> {
+        let Link {
+            parent, changes, ..
+        } = &link;
+        // Before the first document, which would stay without its place.
+        self.host.reactor.check_action_count(changes.len())?;
         let linked: BTreeSet<_> = changes.iter().filter_map(Action::link_target).collect();
         let mut pending = BTreeSet::new();
         for New { key, .. } in &children {
@@ -148,14 +260,15 @@ impl RequestContext {
             );
             pending.insert(id.to_owned());
         }
-        self.admission_with_drafts(&parent, &changes, &pending)
+        self.admission_with_drafts(parent, changes, &pending)
             .await?;
         let ctx = self.clone();
+        let parent = parent.clone();
         // The documents are hidden until the end, so this survives the loss of
         // the request.
         let work = async move {
             let mut made = Made::default();
-            let written = ctx.write_linked(&parent, changes, children, &pending, &mut made);
+            let written = ctx.write_linked(link, children, &pending, &mut made);
             let written = written.await;
             let Made { hidden, created } = made;
             let mut shown = Ok(());
@@ -191,24 +304,42 @@ impl RequestContext {
     /// has what this did before an error.
     async fn write_linked(
         &self,
-        parent: &DocumentKey,
-        changes: Vec<Action>,
+        link: Link,
         children: Vec<New>,
         pending: &BTreeSet<String>,
         made: &mut Made,
     ) -> Result<WriteHandle> {
+        let Link {
+            parent,
+            folder,
+            changes,
+        } = link;
         for new in children {
-            let child = self.store_creation(new, Some(parent.clone())).await?;
-            made.hidden.push(child.clone());
-            let job = self.creation_job(&child).await?;
-            made.created.push(child.key.document_id.clone());
-            job.ensure_applied()?;
+            let copied = new.source.is_some();
+            let new = self.filled(new).await?;
+            let id = new.key.document_id.clone();
+            let stored = async {
+                let child = self.store_creation(new, Some(parent.clone())).await?;
+                made.hidden.push(child.clone());
+                self.creation_job(&child).await
+            };
+            let stored = stored.await;
+            let is_open = |error: &anyhow::Error| is_outage(error) || is_timeout(error);
+            // Nobody knows whether this copy is there or still comes.
+            if stored.is_ok() || (copied && stored.as_ref().is_err_and(is_open)) {
+                made.created.push(id);
+            }
+            stored?.ensure_applied()?;
+        }
+        if let Some(folder) = &folder {
+            // Somebody can have removed it since the start.
+            Box::pin(self.check_folder(&parent, folder)).await?;
         }
         let admission = self
-            .admission_with_drafts(parent, &changes, pending)
+            .admission_with_drafts(&parent, &changes, pending)
             .await?;
         let reactor = &self.host.reactor;
-        let link = reactor.submit_awaited(parent, changes, admission).await?;
+        let link = reactor.submit_awaited(&parent, changes, admission).await?;
         self.accepted.job(&link.id);
         // The caller reads the result. Whatever it is, the documents appear now.
         let _ = link.readable().await;
@@ -276,6 +407,7 @@ impl RequestContext {
             key,
             actions,
             admission,
+            source: None,
         };
         self.store_creation(new, None).await
     }
@@ -324,6 +456,7 @@ impl RequestContext {
             key,
             mut actions,
             admission,
+            ..
         } = new;
         actions.extend(self.run_policy(&actions));
         let id = &key.document_id;
@@ -681,6 +814,19 @@ impl Host {
         }
         Ok(())
     }
+}
+/// Wait until the parent has its change, and it must not refuse it.
+async fn linked(
+    (handle, children): (WriteHandle, Vec<WriteHandle>),
+) -> Result<(WriteHandle, Vec<WriteHandle>)> {
+    let job = handle.readable().await;
+    let applied = job.map_err(|error| Kept::with_lost(error, &handle.id));
+    let applied = applied.and_then(|job| job.ensure_applied());
+    applied.map_err(|error| {
+        let ids = children.iter().map(|child| child.key.document_id.clone());
+        Kept::with_created(error, &ids.collect::<Vec<_>>())
+    })?;
+    Ok((handle, children))
 }
 fn is_timeout(error: &anyhow::Error) -> bool {
     let fault = error.downcast_ref::<Fault>();

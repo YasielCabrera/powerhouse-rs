@@ -67,7 +67,7 @@ async fn copy(
     );
     let mut ids = BTreeMap::new();
     let mut changes = vec![];
-    let mut drafts = vec![];
+    let mut copies = vec![];
     for entry in items {
         let folder = if entry.id == node {
             parent
@@ -86,17 +86,21 @@ async fn copy(
                 id
             }
             Kind::File => {
-                let draft = ctx.duplicate_draft(&DocumentKey::main(&entry.id)).await?;
-                let id = required(&draft["header"], "id")?.to_owned();
-                let kind = required(&draft["header"], "documentType")?;
-                changes.extend(layout.attach(&id, &entry.name, kind, folder)?);
-                drafts.push(draft);
+                let copy = ctx.plan_copy(&DocumentKey::main(&entry.id)).await?;
+                let id = copy.id().to_owned();
+                changes.extend(layout.attach(&id, &entry.name, &copy.document_type, folder)?);
+                copies.push(copy);
                 id
             }
         };
         ids.insert(entry.id.clone(), id);
     }
-    let (h, parts) = ctx.link_drafts(&drive.key(), changes, &drafts).await?;
+    let written = ctx.link_copies(&drive.key(), parent, changes, copies).await;
+    // A piece learns it from the answer to each of its writes.
+    let (h, parts) = match of_piece(args) {
+        true => written?,
+        false => written.map_err(Kept::unplaced)?,
+    };
     composite(ctx, args, h, parts, ids.remove(node)).await
 }
 

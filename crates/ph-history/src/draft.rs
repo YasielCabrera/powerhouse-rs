@@ -1,11 +1,35 @@
 //! PHDocument creation before its first durable write. Native, browser
 //! and store-free clients use the same document ID and seed validation.
 use crate::{Created, Creation};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use ph_wire::{Action, DOCUMENT, DocumentKey, Fault};
 use serde_json::{Value, json};
 
 impl Creation {
+    /// The state of a new document, with the defaults of the model for each
+    /// field that is not there.
+    pub fn complete_state(model: &ph_model::Model, partial: Value) -> Result<Value> {
+        let mut state = Creation::shared_snapshot(model);
+        state["local"] = model.initial("local").clone();
+        let Value::Object(partial) = partial else {
+            bail!("initialState must be an object");
+        };
+        for (scope, value) in partial {
+            ensure!(
+                matches!(scope.as_str(), "auth" | "document" | "global" | "local"),
+                "unknown initial scope"
+            );
+            let Value::Object(fields) = value else {
+                bail!("expected an initial state object");
+            };
+            state[&scope]
+                .as_object_mut()
+                .context("missing scope defaults")?
+                .extend(fields);
+        }
+        state["document"]["version"] = json!(model.version());
+        Ok(state)
+    }
     /// Use an empty object for an unclaimed draft, as in the TS client.
     pub fn draft(self, model: &ph_model::Model, public_key: Value) -> Result<Value> {
         let mut options = self;
@@ -13,26 +37,7 @@ impl Creation {
         // Code-first createState accepts partial scopes. Only expand new drafts.
         // Signed imports and upgrades retain their original state byte for byte.
         if let Some(partial) = options.initial_state.take() {
-            let mut state = Creation::shared_snapshot(model);
-            state["local"] = model.initial("local").clone();
-            for (scope, value) in partial
-                .as_object()
-                .context("initialState must be an object")?
-            {
-                ensure!(
-                    matches!(scope.as_str(), "auth" | "document" | "global" | "local"),
-                    "unknown initial scope"
-                );
-                let fields = value
-                    .as_object()
-                    .context("expected an initial state object")?;
-                state[scope]
-                    .as_object_mut()
-                    .context("missing scope defaults")?
-                    .extend(fields.clone());
-            }
-            state["document"]["version"] = json!(model.version());
-            options.initial_state = Some(state);
+            options.initial_state = Some(Self::complete_state(model, partial)?);
         }
         let draft = options.unsigned(model, public_key)?;
         let op = &draft.actions[0];

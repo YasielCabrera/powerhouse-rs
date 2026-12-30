@@ -73,6 +73,10 @@ impl Reactor {
         Ok(self.store().is_purged(id).await?
             || self.head(&DocumentKey::main(id)).await?.1.is_some())
     }
+    /// Whether the store has this branch of a document, also a deleted one.
+    pub async fn is_stored(&self, key: &DocumentKey) -> Result<bool> {
+        Ok(self.head(key).await?.1.is_some())
+    }
 }
 impl View {
     /// An export must reconstruct the whole document. Check the committed

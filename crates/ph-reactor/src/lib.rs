@@ -653,6 +653,13 @@ impl Reactor {
         let place = self.config().settings;
         format!("{what}. The limit {place}limits.{setting} is {value}")
     }
+    /// Whether one job can have this number of actions.
+    pub fn check_action_count(&self, count: usize) -> Result<()> {
+        let most = self.config().max_actions;
+        let what = || format!("invalid action count: a job has {count} actions");
+        ensure!(count <= most, self.exceeded(what(), "maxActions", most));
+        Ok(())
+    }
     async fn entries(&self, namespace: &str) -> Result<Vec<Entry>> {
         self.verify_profile().await?;
         let (mut result, mut after) = (vec![], Some(String::new()));

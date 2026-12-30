@@ -729,10 +729,6 @@ impl Workspace {
                     prefs.selected = None;
                 }
             }
-            Command::Copy { id, name } => {
-                let folder = prefs.folder.as_deref();
-                self.drive()?.put_copy(&id, folder, &name).await?;
-            }
             Command::Duplicate(key, name) => {
                 let doc = c.duplicate(&key, &name).await?;
                 if prefs.drive.is_some() && !is_drive(&doc.header.document_type) {
@@ -830,6 +826,7 @@ impl Workspace {
             | Command::Attach(..)
             | Command::SaveAttachment(..)
             | Command::Import(_)
+            | Command::Copy { .. }
             | Command::Export(..)
             | Command::Download(_)
             | Command::DownloadFolder { .. } => unreachable!("`begin` gives these a task"),

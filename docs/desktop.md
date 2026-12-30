@@ -201,7 +201,7 @@ The page of a drive has the parts of the drive explorer of Connect: the path wit
 - **Create:** a new folder gets its name in the path and opens. **Create New Document** asks for a name and a type.
 - **Rename:** the name becomes a field in its place. Enter or a click somewhere else keeps the new name, and Escape leaves the old one.
 - **Move:** drag a tile to a folder, or to a name of the path. Near the upper or lower side of the page the drag also scrolls.
-- **Duplicate:** the copy is in the open folder, with a name such as `Plan (copy) 1`. The copy of a folder has all of its content.
+- **Duplicate:** the copy is in the open folder, with a name such as `Plan (copy) 1`. The copy of a folder has all of its content. You can go on with your work during a long copy, and cancel it. The drive shows the copy when all of its documents are there. After a cancel or an error the app deletes the documents that it copied until then. If it cannot, the message names them, and they are in **Settings**, **All documents**.
 - **Delete:** a question comes first. For a folder it says how many documents the folder and the folders below it have. Like Connect, the page of a drive has no undo.
 - **Download:** a document becomes a `.phd` file, and a folder a `.zip` file with the same folders. A document that cannot be read is left out, and the message counts it.
 
@@ -371,7 +371,7 @@ A drive link in the configuration of the app needs its server once, for the addr
 
 Some commands take long: to connect to a server, to change the account, and to import, export, add or save a file. They run beside the others, and you can go on with your work. If one of them takes longer than a moment, a message in the corner shows it, and its cross cancels it. The result goes to the document or the drive that you started with. The window drops it if this document or drive is gone, or if you changed the account. Offline mode ends the commands that need a server. An import continues to write its document after you cancel it or change the account, once it has read the file. This document is then in the list of all documents, outside of the drive.
 
-When you close the window, it saves your last edits, ends the exchanges and the slow commands, and is gone within two seconds. The rest of a large import runs at the next start, and its document is then outside of the drive. Only an app with an [embedded server](#run-local-subgraphs-and-processors) can take longer: it first answers the requests that are already there, for as long as `server.drainSeconds` allows.
+When you close the window, it saves your last edits, ends the exchanges and the slow commands, and is gone within two seconds. A copy that still runs first deletes the documents that it wrote, for at most ten seconds. The rest of a large import runs at the next start, and its document is then outside of the drive. Only an app with an [embedded server](#run-local-subgraphs-and-processors) can take longer: it first answers the requests that are already there, for as long as `server.drainSeconds` allows.
 
 ### Sign in to the native app
 

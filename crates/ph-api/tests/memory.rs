@@ -1,10 +1,10 @@
-//! How much memory an edit of a large document needs, and a query that asks for
-//! the same many times.
+//! How much memory an edit of a large document needs, a query that asks for the
+//! same many times, and a copy of a folder.
 use anyhow::{Result, ensure};
 use async_graphql::Variables;
 use ph_api::{Api, Host, Identity, Request, Value, json};
 use ph_sdk::{
-    Action, Client, Creation, Reactor,
+    Action, Client, Creation, Reactor, Subject,
     reactor::{Admission, Plan},
 };
 use ph_store_sqlite::SqliteStore;
@@ -209,6 +209,72 @@ async fn a_small_query_cannot_use_all_memory() -> Result<()> {
         let code = &answer["errors"][0]["extensions"]["code"];
         assert_eq!(code, "ANSWER_TOO_LARGE", "{query:.200}: {answer:.300}");
         assert!(most < 100 * MB, "{query:.200} needs {} MB", most / MB);
+    }
+    Ok(())
+}
+
+/// The documents of a folder can be larger than the memory together.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_of_a_folder_has_one_document_in_memory() -> Result<()> {
+    const TEXT: usize = 1_000_000;
+    const MANY: usize = 24;
+    let _alone = ALONE.lock().await;
+    for package in [false, true] {
+        let mut peaks = vec![];
+        for count in [1, MANY] {
+            let folder = tempfile::tempdir()?;
+            let store = SqliteStore::open(folder.path().join("server.sqlite")).await?;
+            let reactor = Reactor::builder(ph_examples::registry()?)
+                .store(Arc::new(store))
+                .build()?;
+            let client = Client::new(reactor.clone());
+            let made = client.create_named(ph_examples::DRIVE, "Drive").await?;
+            let drive = client.drive(&made.key());
+            let source = drive.mkdir("Source", None).await?;
+            let mut files = vec![];
+            for n in 0..count {
+                let place = Some(source.id.as_str());
+                let name = n.to_string();
+                let file = drive.create(ph_examples::SPRINT, &name, place).await?;
+                let goal = Action::new("SET_GOAL", json!({"goal": "x".repeat(TEXT)}));
+                client.apply(&file.key(), goal).await?;
+                files.push(file.key());
+            }
+            // Without what the caches got from the preparation.
+            drop((client, drive));
+            let before = NOW.load(Relaxed);
+            MOST.store(before, Relaxed);
+            let copied = if package {
+                let ctx = Host::open(reactor.clone()).request(Identity::default());
+                let layout = ph_sdk::DriveLayout::read(&ctx.require(&made.key()).await?)?;
+                let (mut changes, mut copies) = (vec![], vec![]);
+                for file in &files {
+                    let copy = ctx.plan_copy(file).await?;
+                    changes.extend(layout.attach(copy.id(), "Copy", &copy.document_type, None)?);
+                    copies.push(copy);
+                }
+                let (_, made) = ctx.link_copies(&made.key(), None, changes, copies).await?;
+                made.iter().map(|child| child.key.clone()).collect()
+            } else {
+                let drive = Client::new(reactor.clone()).drive(&made.key());
+                let copy = drive.copy(&source.id, None, Some("Copy")).await?;
+                let nodes = drive.listing().await?;
+                let nodes = nodes.descendants(&copy.id).into_iter().skip(1);
+                nodes
+                    .map(|node| ph_sdk::DocumentKey::main(&node.id))
+                    .collect::<Vec<_>>()
+            };
+            peaks.push(MOST.load(Relaxed) - before);
+            assert_eq!(copied.len(), count);
+            for key in copied {
+                let copy = reactor.view(Subject::default()).require(&key).await?;
+                let goal = copy.state["global"]["goal"].as_str().unwrap_or_default();
+                assert_eq!(goal.len(), TEXT);
+            }
+        }
+        println!("package: {package}, peaks: {peaks:?}");
+        let more = peaks[1].saturating_sub(peaks[0]);
+        assert!(more < 3 * TEXT, "{MANY} documents need {peaks:?}");
     }
     Ok(())
 }

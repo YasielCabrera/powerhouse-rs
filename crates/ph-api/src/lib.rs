@@ -56,7 +56,7 @@ mod unions;
 mod variables;
 mod weight;
 pub use access::{
-    Change, Host, Identity, Notice, OwnerClaim, PackageService, RequestContext, Right,
+    Change, Copy, Host, Identity, Notice, OwnerClaim, PackageService, RequestContext, Right,
     edit_stored_permissions, guard_stored_permissions,
 };
 pub use administration::{AuthGraph, SystemGraph};

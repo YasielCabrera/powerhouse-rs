@@ -719,3 +719,70 @@ async fn a_stop_after_each_commit_leaves_no_half_document_in_a_drive() -> Result
     futures::future::try_join_all(stops).await?;
     Ok(())
 }
+
+/// Nobody finds the documents of a copy that stopped, unless its error has
+/// their IDs. A client still gets the code of the error.
+#[tokio::test]
+async fn a_copy_that_stops_names_the_documents_without_a_place() -> Result<()> {
+    use system_models::document_drive;
+    let problems = [
+        ("source", 1, "not found"),
+        ("folder", 2, "FolderNotFoundError"),
+        ("drive", 2, "already exists"),
+        ("actions", 0, "maxActions"),
+    ];
+    for (problem, stored, reason) in problems {
+        let mut registry = ph_examples::registry()?;
+        registry.register(document_drive::model()?)?;
+        let config = ph_reactor::Config {
+            max_actions: 8,
+            ..common::config()
+        };
+        let reactor = common::builder(registry).config(config).build()?;
+        let client = Client::new(reactor);
+        let drive = client.create_named(document_drive::ID, "Drive").await?;
+        let drive = drive.key();
+        let root = client.drive(&drive);
+        let folder = root.mkdir("Copies", None).await?.id;
+        let ctx = Host::open(client.reactor().clone()).request(Identity::default());
+        let layout = ph_sdk::DriveLayout::read(&ctx.require(&drive).await?)?;
+        let (mut sources, mut copies, mut changes) = (vec![], vec![], vec![]);
+        for name in ["One", "Two"] {
+            let file = root.create(ph_examples::SPRINT, name, None).await?.key();
+            let copy = ctx.plan_copy(&file).await?;
+            changes.extend(layout.attach(copy.id(), name, &copy.document_type, Some(&folder))?);
+            copies.push(copy);
+            sources.push(file);
+        }
+        let ids: Vec<_> = copies.iter().map(|copy| copy.id().to_owned()).collect();
+        match problem {
+            "source" => {
+                let orphan = ph_sdk::Propagation::Orphan;
+                client.delete(&sources[1], orphan).await?;
+            }
+            "folder" => {
+                root.remove(&folder, false).await?;
+            }
+            "drive" => changes.push(layout.mkdir(&folder, "Again", None)),
+            _ => {
+                let more = (0..8).map(|n| layout.mkdir(&format!("new-{n}"), "New", None));
+                changes.extend(more);
+            }
+        }
+        let error = ctx
+            .link_copies(&drive, Some(&folder), changes, copies)
+            .await;
+        let error = error.err().context("the copy stopped")?;
+        let code = ph_api::Refusal::of(&error).code().to_owned();
+        let refusal = ph_api::Refusal::of(&ph_api::Kept::unplaced(error));
+        assert_eq!(refusal.code(), code);
+        let text = refusal.to_string();
+        assert!(text.contains(reason), "{problem}: {text}");
+        for (n, id) in ids.iter().enumerate() {
+            assert_eq!(text.contains(id), n < stored, "{problem}: {text}");
+            let found = client.read().get(&DocumentKey::main(id)).await?;
+            assert_eq!(found.is_some(), n < stored, "{problem}");
+        }
+    }
+    Ok(())
+}

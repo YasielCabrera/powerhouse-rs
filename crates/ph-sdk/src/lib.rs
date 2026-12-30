@@ -33,7 +33,7 @@ pub use changes::{
     ChangeContext, ChangeFeed, ChangeSearch, DocumentChange, change_events, document_changes,
     project_change,
 };
-pub use drives::{Drive, DriveLayout, detach_file, listing, listing_for};
+pub use drives::{Drive, DriveLayout, Unplaced, detach_file, listing, listing_for};
 pub use ph_model::{self as model, DomainError, ModelBuilder, ModelType};
 pub use ph_reactor::Propagation;
 pub use ph_reactor::{
@@ -218,7 +218,8 @@ impl Client {
         key: &DocumentKey,
         name: &str,
     ) -> Result<(DocumentKey, Vec<Action>)> {
-        let doc = self.read().require(key).await?;
+        let mut doc = self.read().require(key).await?;
+        doc.initial_state = Value::Null;
         let options = Creation {
             name: name.into(),
             branch: doc.header.branch,
@@ -232,6 +233,16 @@ impl Client {
             options,
         )
     }
+    /// Whether this client can copy the document.
+    async fn check_copy(&self, key: &DocumentKey) -> Result<()> {
+        let doc = self.read().outline(key, false).await?;
+        let doc = doc.with_context(|| Fault::not_found(&key.document_id))?;
+        let registry = self.reactor.registry();
+        copied_model(&registry, &doc.header.document_type, &doc.state)?;
+        let policy = &doc.state[AUTH];
+        ph_policy::verify_duplicated_policy(&doc.header.id, policy, policy)?;
+        Ok(())
+    }
     /// A new document with the state of the one with this ID.
     fn prepare_state(
         &self,
@@ -240,17 +251,8 @@ impl Client {
         state: Value,
         options: Creation,
     ) -> Result<(DocumentKey, Vec<Action>)> {
-        let version = state[DOCUMENT]["version"].as_u64().unwrap_or(0) as u32;
         let registry = self.reactor.registry();
-        let current = registry
-            .get(document_type, version)
-            .context(Fault::MODEL_UNAVAILABLE)?;
-        ensure!(
-            [GLOBAL, LOCAL, AUTH, DOCUMENT]
-                .iter()
-                .all(|scope| state.get(*scope).is_some()),
-            "cannot duplicate a partial view"
-        );
+        let current = copied_model(&registry, document_type, &state)?;
         let policy = state[AUTH].clone();
         let options = Creation {
             initial_state: Some(state),
@@ -293,6 +295,24 @@ impl Client {
         let doc = self.create_named(model, name).await?;
         self.open(&doc.key(), model).await
     }
+}
+
+/// The model of a new document with this state.
+fn copied_model<'a>(
+    registry: &'a Registry,
+    document_type: &str,
+    state: &Value,
+) -> Result<&'a ph_model::Model> {
+    let version = state[DOCUMENT]["version"].as_u64().unwrap_or(0) as u32;
+    let model = registry.get(document_type, version);
+    let model = model.context(Fault::MODEL_UNAVAILABLE)?;
+    ensure!(
+        [GLOBAL, LOCAL, AUTH, DOCUMENT]
+            .iter()
+            .all(|scope| state.get(*scope).is_some()),
+        "cannot duplicate a partial view"
+    );
+    Ok(model)
 }
 
 /// An open document with a Rust type for its global state.

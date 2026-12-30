@@ -1,15 +1,15 @@
 use crate::watched;
 use anyhow::Result;
 use ph_sdk::{
-    Action, Client, Creation, DocumentKey, Filter, GLOBAL, Grant, Principal, Propagation, Reactor,
-    Registry, Relationship, Subject,
+    Action, CancellationToken, Client, Creation, DocumentKey, Filter, GLOBAL, Grant, Principal,
+    Propagation, Reactor, Registry, Relationship, Subject,
     rebuild::EarlierDrive,
     system_models::{self, document_drive},
 };
 use ph_store::MemoryStore;
 use serde_json::json;
-use std::sync::Arc;
-use watched::Watched;
+use std::{collections::BTreeSet, sync::Arc};
+use watched::{Pause, Watched};
 
 fn client() -> Result<Client> {
     client_of(Arc::new(MemoryStore::default()))
@@ -119,6 +119,69 @@ async fn a_folder_with_unnamed_nodes_can_be_copied() -> Result<()> {
     assert_eq!(root.listing().await?.descendants(&copy.id).len(), 2);
     let refused = root.copy(&folder.id, None, Some(" ")).await.unwrap_err();
     assert_eq!(refused.to_string(), "missing node name");
+    Ok(())
+}
+
+/// The person cancels it, or a source goes away after the check of all of them.
+#[tokio::test]
+async fn a_copy_that_stops_leaves_no_document_without_a_place() -> Result<()> {
+    for (cancelled, branch) in [(true, "main"), (false, "main"), (true, "draft")] {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let c = client_of(store.clone())?;
+        let team = Creation {
+            name: "Team".into(),
+            branch: branch.into(),
+            ..Default::default()
+        };
+        let made = c.create(system_models::DRIVE, team).await?;
+        let key = made.document().await?.key();
+        let root = c.drive(&key);
+        let folder = root.mkdir("Plans", None).await?;
+        for name in ["One", "Two", "Three"] {
+            let place = Some(folder.id.as_str());
+            root.create(ph_examples::SPRINT, name, place).await?;
+        }
+        let documents = async || {
+            let filter = Filter {
+                branch: Some(branch.into()),
+                ..Default::default()
+            };
+            let found = c.read().find(&filter).await?;
+            let ids = found.into_iter().map(|doc| doc.header.id);
+            anyhow::Ok(ids.collect::<BTreeSet<_>>())
+        };
+        let mut expected = documents().await?;
+        let listing = root.listing().await?;
+        let last = listing.descendants(&folder.id).last().unwrap().id.clone();
+
+        let pause = Pause {
+            namespace: "reactor.view",
+            read: Default::default(),
+            resume: Default::default(),
+        };
+        *store.gate.lock().unwrap() = Some(pause.clone());
+        let stop = CancellationToken::new();
+        let copy = {
+            let (root, stop, id) = (c.drive(&key), stop.clone(), folder.id.clone());
+            tokio::spawn(async move { root.put_copy(&id, None, "Copy", &stop).await })
+        };
+        // The first document is about to get into the store.
+        pause.read.notified().await;
+        if cancelled {
+            stop.cancel();
+        } else {
+            let last = DocumentKey::new(&last, branch);
+            c.delete(&last, Propagation::Orphan).await?;
+            expected.remove(&last.document_id);
+        }
+        pause.resume.notify_one();
+        let error = copy.await?.err().expect("the copy stopped").to_string();
+        assert_eq!(error.contains("cancelled"), cancelled, "{error}");
+        assert!(!error.contains("without a place"), "{error}");
+        assert_eq!(documents().await?, expected);
+        let left = root.listing().await?;
+        assert!(left.list(None, None).iter().all(|node| node.name != "Copy"));
+    }
     Ok(())
 }
 
