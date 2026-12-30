@@ -26,4 +26,4 @@ pub use retraction::{
     Retractions, Targets, grouped_targets, is_content, is_header, recent_targets, targets,
     undoable, unmet,
 };
-pub use stream::{Delta, History, genesis_rank, merged_order, positional};
+pub use stream::{Delta, History, genesis_rank, leave_too_long, merged_order, positional};

@@ -349,3 +349,25 @@ async fn a_later_change_of_another_server_counts_as_the_later_one() -> Result<()
     assert_eq!(order(&first).await?, keys);
     first.check().await?.passed()
 }
+
+/// The view of a document can wait for an edit when the document is calculated
+/// again. The edit then still moves the document to the front.
+#[tokio::test]
+async fn a_new_calculation_keeps_the_place_of_an_edit_that_no_view_has() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let r = open(store)?;
+    let mut keys = create(&r, 2).await?;
+    keys.reverse();
+    assert_eq!(order(&r).await?, keys);
+    r.rebuild(&keys[1]).await?;
+    assert_eq!(order(&r).await?, keys);
+    pause().await;
+    r.pause_projections();
+    let action = Action::new("SET_GOAL", json!({"goal":"changed"}));
+    r.submit(&keys[1], vec![action]).await?.written().await?;
+    r.rebuild(&keys[1]).await?;
+    r.resume_projections().await?;
+    keys.reverse();
+    assert_eq!(order(&r).await?, keys);
+    r.check().await?.passed()
+}

@@ -314,6 +314,11 @@ impl Scheduler {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.contains_key(key)
     }
+    /// Whether no worker of this process has something to do now.
+    pub fn is_idle(&self) -> bool {
+        let (documents, jobs) = self.now();
+        documents.is_empty() && jobs.is_empty()
+    }
     /// The documents and the jobs that workers of this process have now.
     fn now(&self) -> (Vec<DocumentKey>, BTreeSet<String>) {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());

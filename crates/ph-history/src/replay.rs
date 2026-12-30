@@ -304,7 +304,8 @@ impl<'a> Replay<'a> {
         // Permissions follow the time. The place of an accepted upgrade among
         // the revisions then selects the reducer of each row.
         let mut decisions = self.decide(document.clone(), &rows, evidence)?;
-        decisions.versions = upgrades::arrange(&mut rows, |id| decisions.denied.contains_key(id))?;
+        decisions.versions =
+            upgrades::arrange(history, &mut rows, |id| decisions.denied.contains_key(id))?;
         let decided = Some(&decisions);
         let mut p = self.reduce_ordered(document, rows, revisions, targets, evidence, decided)?;
         p.continues = !decisions.reads_content && p.document.state[AUTH] == decisions.auth;

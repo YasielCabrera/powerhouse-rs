@@ -12,10 +12,11 @@ use ph_api::RequestContext;
 use ph_extensions::{Delivery, Processor};
 use ph_sdk::{
     DOCUMENT, DocumentKey, GLOBAL,
-    reactor::{event_row, is_outage},
+    reactor::{event_row, is_outage, is_replay},
 };
-use ph_store::Commit;
-use std::sync::Arc;
+use ph_store::{Commit, Event, Store};
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::Mutex;
 
 pub(crate) const REACTOR: &str = "@powerhousedao/piece-reactor";
 const LIFECYCLE: &str = "workflow.document.lifecycle";
@@ -54,24 +55,36 @@ struct Feed {
     trigger: Trigger,
     engine: Engine,
     installed: u64,
+    copies: Arc<Mutex<Copies>>,
 }
 impl Engine {
     pub async fn document_triggers(&self) -> Result<Vec<Arc<dyn Processor>>> {
-        let mut list: Vec<Arc<dyn Processor>> = vec![Arc::new(Erasure(self.clone()))];
-        if self.documents.is_some() {
-            // A store can have enabled workflows from before the setting.
-            let installed = self.installed_at(DOCUMENT_FEED).await?;
-            list.push(Arc::new(DocumentFeed {
-                engine: self.clone(),
-                installed,
-            }));
-        }
+        let mut feeds = vec![];
         for flow in self.flows.values() {
             let Some(t) = flow.definition.trigger.as_ref().filter(|t| kind(t)) else {
                 continue;
             };
             let mut feed = self.feed(flow, t)?;
             feed.installed = self.installed_at(&feed.name).await?;
+            feeds.push(feed);
+        }
+        let documents = match self.documents.is_some() {
+            // A store can have enabled workflows from before the setting.
+            true => Some(self.installed_at(DOCUMENT_FEED).await?),
+            false => None,
+        };
+        let installed = feeds.iter().map(|feed| feed.installed).chain(documents);
+        let copies = Copies::new(installed.min().unwrap_or_default());
+        let mut list: Vec<Arc<dyn Processor>> = vec![Arc::new(Erasure(self.clone()))];
+        if let Some(installed) = documents {
+            list.push(Arc::new(DocumentFeed {
+                engine: self.clone(),
+                installed,
+                copies: copies.clone(),
+            }));
+        }
+        for mut feed in feeds {
+            feed.copies = copies.clone();
             list.push(Arc::new(feed));
         }
         Ok(list)
@@ -105,6 +118,7 @@ impl Engine {
             trigger: t.clone(),
             engine: self.clone(),
             installed: 0,
+            copies: Copies::new(0),
         })
     }
     fn reactor_trigger(&self, t: &Trigger) -> Result<Arc<Block>> {
@@ -123,6 +137,7 @@ impl Engine {
 struct DocumentFeed {
     engine: Engine,
     installed: u64,
+    copies: Arc<Mutex<Copies>>,
 }
 #[ph_rt::async_trait]
 impl Processor for DocumentFeed {
@@ -184,6 +199,7 @@ impl Processor for DocumentFeed {
             );
             let mut feed = engine.feed(&flow, trigger)?;
             feed.installed = *enabled;
+            feed.copies = self.copies.clone();
             if !feed.accepts("", &event.stream.scope) {
                 continue;
             }
@@ -204,6 +220,111 @@ const DOCUMENT_DRIVE: &str = ph_sdk::system_models::document_drive::ID;
 /// How far from the creation or the deletion of a document its drive can name
 /// it. The operations of one command are next to each other in the log.
 const NEAR: u32 = 32;
+
+/// The most documents and operations that [`Copies`] keeps. The newest document
+/// always stays.
+const KEPT: (usize, usize) = (64, 50_000);
+
+/// The copies in the log of the operations of the last documents that got some.
+/// All triggers share it, so that they read the log of a document once, and go
+/// on from there with its next copies.
+struct Copies {
+    /// No trigger wants what happened before.
+    from: u64,
+    /// The last one is the newest.
+    documents: Vec<(DocumentKey, Copied)>,
+}
+#[derive(Default)]
+struct Copied {
+    through: u64,
+    operations: HashMap<String, Seen>,
+}
+#[derive(Default)]
+struct Seen {
+    /// Where the operation came, if that was not before `from`.
+    came: Option<u64>,
+    /// The first copy with an effect on the document.
+    counted: Option<u64>,
+}
+impl Copies {
+    fn new(from: u64) -> Arc<Mutex<Self>> {
+        let documents = vec![];
+        Arc::new(Mutex::new(Self { from, documents }))
+    }
+    /// What the log has about the operations of this document until `end`, or
+    /// longer if another trigger is ahead.
+    async fn read(&mut self, store: &dyn Store, key: &DocumentKey, end: u64) -> Result<&Copied> {
+        let known = self.documents.iter().position(|(known, _)| known == key);
+        // An error leaves the document out, and the next attempt reads it again.
+        let (key, mut copied) = match known {
+            Some(at) => self.documents.remove(at),
+            None => {
+                let through = self.from;
+                let operations = HashMap::new();
+                (
+                    key.clone(),
+                    Copied {
+                        through,
+                        operations,
+                    },
+                )
+            }
+        };
+        while copied.through < end {
+            let page = store.document(&key.document_id, &key.branch, copied.through, 256);
+            let page = page.await?;
+            copied.through = page.last().map_or(end, |last| last.ordinal);
+            for event in page {
+                let (came, ordinal) = (!is_replay(&event), event.ordinal);
+                let counted = counts(&event);
+                let copy = copied.operations.entry(event.operation_id).or_default();
+                copy.came = copy.came.or(came.then_some(ordinal));
+                copy.counted = copy.counted.or(counted.then_some(ordinal));
+            }
+        }
+        self.documents.push((key, copied));
+        self.forget(KEPT);
+        let (_, copied) = self.documents.last().context("no document")?;
+        Ok(copied)
+    }
+    /// Keep the newest documents within this limit.
+    fn forget(&mut self, (documents, operations): (usize, usize)) {
+        let mut count = 0;
+        let newest = self.documents.iter().rev().take(documents);
+        let fit = newest.take_while(|(_, copied)| {
+            count += copied.operations.len();
+            count <= operations
+        });
+        let kept = fit.count().max(1);
+        let first = self.documents.len().saturating_sub(kept);
+        self.documents.drain(..first);
+    }
+}
+fn counts(event: &Event) -> bool {
+    let op = &event.payload["operation"];
+    op["error"].is_null() && op["deniedReason"].is_null()
+}
+
+impl Feed {
+    /// Whether this event is the first copy of its operation that counts, and
+    /// the operation is new since `installed`. A late edit or a changed group
+    /// writes earlier operations to the log again. The run of an earlier copy
+    /// can be gone from the history, so only the log tells what already had an
+    /// effect.
+    async fn is_news(&self, event: &Event, key: &DocumentKey) -> Result<bool> {
+        if !is_replay(event) {
+            return Ok(true);
+        }
+        let mut copies = self.copies.lock().await;
+        let store = self.engine.store.as_ref();
+        let copied = copies.read(store, key, event.ordinal).await?;
+        let copy = copied.operations.get(&event.operation_id);
+        Ok(copy.is_some_and(|copy| {
+            copy.came.is_some_and(|came| came > self.installed)
+                && copy.counted.is_none_or(|first| first >= event.ordinal)
+        }))
+    }
+}
 
 impl Feed {
     async fn context(&self) -> Result<RequestContext> {
@@ -363,6 +484,9 @@ impl Processor for Feed {
             {
                 return Ok(());
             }
+            if !self.is_news(event, key).await? {
+                return Ok(());
+            }
             let ctx = self.context().await?;
             if !ctx.may_deliver(&row).await? {
                 return Ok(());
@@ -394,6 +518,9 @@ impl Processor for Feed {
                 ("ADD_RELATIONSHIP", true) | ("REMOVE_RELATIONSHIP", false)
             );
         if !on_document && !on_node && !on_edge {
+            return Ok(());
+        }
+        if !self.is_news(event, key).await? {
             return Ok(());
         }
         let ctx = self.context().await?;
@@ -456,7 +583,7 @@ impl Processor for Feed {
 mod tests {
     use super::*;
     use crate::Builder;
-    use ph_store::{MemoryStore, Store};
+    use ph_store::MemoryStore;
 
     /// The cleanup of the purge can look for runs just before this.
     #[tokio::test]
@@ -472,6 +599,7 @@ mod tests {
                 "pieceVersion":"1","triggerName":"document-created"}))?,
             engine: engine.clone(),
             installed: 0,
+            copies: Copies::new(0),
         };
         let mut purge = Commit::default();
         purge.purge("erased");
@@ -484,6 +612,61 @@ mod tests {
             assert_eq!(runs.len(), 1);
             assert_eq!(runs[0].trigger, payload("other"));
         }
+        Ok(())
+    }
+
+    /// The first copy that counts is news, and the log of each document is read
+    /// once, also if the late edits of several documents alternate.
+    #[tokio::test]
+    async fn the_copies_of_several_documents_are_read_once() -> Result<()> {
+        let store = MemoryStore::default();
+        let documents = [DocumentKey::main("a"), DocumentKey::main("b")];
+        let append = async |key: &DocumentKey, index: u64, id: &str, copy: bool, denied: bool| {
+            let mut payload = json!({"operation":{"deniedReason":denied.then_some("no")}});
+            if copy {
+                payload["replayed"] = json!(true);
+            }
+            let mut batch = Commit::default();
+            batch.append(ph_store::Append {
+                stream: ph_store::Stream::new(&key.document_id, "main", GLOBAL),
+                index,
+                operation_id: id.into(),
+                payload,
+                source_peer: None,
+            });
+            store.commit(batch).await?;
+            Ok::<_, anyhow::Error>(store.head().await?)
+        };
+        for key in &documents {
+            append(key, 0, "first", false, false).await?;
+            append(key, 1, "second", false, true).await?;
+        }
+        let mut copies = Copies {
+            from: 0,
+            documents: vec![],
+        };
+        let mut known = [0, 0];
+        for round in 1..4 {
+            for (at, key) in documents.iter().enumerate() {
+                let end = append(key, 2 * round, "first", true, false).await?;
+                let begin = copies.documents.iter().find(|(of, _)| of == key);
+                assert_eq!(begin.map_or(0, |(_, copied)| copied.through), known[at]);
+                let copied = copies.read(&store, key, end).await?;
+                assert!(copied.operations["first"].counted < Some(end));
+                let end = append(key, 2 * round + 1, "second", true, false).await?;
+                let copied = copies.read(&store, key, end).await?;
+                assert_eq!(copied.operations["second"].counted == Some(end), round == 1);
+                known[at] = end;
+            }
+        }
+
+        // The newest document stays, however long it is.
+        copies.forget((2, 4));
+        assert_eq!(copies.documents.len(), 2);
+        copies.forget((2, 3));
+        assert_eq!(copies.documents.len(), 1);
+        copies.forget((2, 1));
+        assert_eq!(copies.documents[0].0, documents[1]);
         Ok(())
     }
 

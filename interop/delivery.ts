@@ -62,6 +62,9 @@ export async function processorFactory(host: IReactorProcessorHostModuleBase) {
               goal,
               removed,
               state: context.resultingState !== undefined,
+              now:
+                context.resultingState &&
+                JSON.parse(context.resultingState).global?.goal,
             });
             if (goal === "dispatch" || goal === "dispatch and wait") {
               const job = await host.dispatch.execute(

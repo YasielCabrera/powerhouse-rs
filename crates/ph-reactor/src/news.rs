@@ -4,7 +4,7 @@
 //! while somebody here follows the events, one reader goes through the log and
 //! reports each job from its receipt. The jobs of this process come the same
 //! way, because they can be newer than one that nobody here has seen yet.
-use crate::{Change, DocumentKey, Event, JOB, Job, JobStatus, Reactor, Subject};
+use crate::{Change, DocumentKey, Event, JOB, Job, JobStatus, Reactor, Subject, is_replay};
 use anyhow::Result;
 use ph_rt::time::Instant;
 use ph_store::{Commit, Receipt, changes};
@@ -395,7 +395,9 @@ impl Reactor {
             }
             for row in page {
                 let id = row.payload[WRITER].as_str().map(str::to_owned);
-                if id.is_some() && id == at.job {
+                // An event of the store itself tells about these copies.
+                let told = id.is_none() && is_replay(&row);
+                if told || id.is_some() && id == at.job {
                     at.ordinal = row.ordinal;
                     continue;
                 }

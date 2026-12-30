@@ -3040,12 +3040,23 @@ A change of a group can also decide again about earlier edits. For example, a pe
 - Until the check of a document is done, its state still has the edits that no longer count. This includes a grant that the removed member gave to somebody in such an edit. A new edit of the document does not wait for the check. It decides everything again itself.
 - The work survives a restart. After a failure the server tries again until it succeeds, with pauses of up to one minute. A command of `ph-rs` that opens the store itself does this work before it ends.
 - The check reads the history only of documents with an operation that is not older than the change. A new name of a group causes no work in other documents.
+- As in TypeScript, the server then appends the first edit with another decision, and all later ones of its scope, to the history again. So the document gets a higher revision without a new edit, and every [processor of a package](packages.md#write-a-processor) receives these edits once more with the state that counts now. The document keeps its place in lists that sort by the last change. The same happens when a late change of the permissions of a document decides again about its edits.
+- A workflow starts no second run for an edit that the history gets again. An edit that did not count before and counts now starts its first run. An edit from before somebody enabled the workflow never starts one.
+- An update of the server alone appends nothing to the documents. `ph-rs rebuild` compares each document with its history and appends what the history lacks. Processors then receive it.
+- **The cost is the history after the change.** A change with an early time appends all later edits again, in each document that names the group and where a decision changed. If somebody removes a member and adds the same member again, both with an early time, the edits are appended twice, and nothing makes the history shorter again. Each processor also receives them. In the background, the check gives way to edits for up to 0.25 seconds before each document, and rests afterwards for 0.1 seconds for each 1,000 appended operations. After each group, the log of the server has a line with the number of documents and operations. With SQLite on a laptop, the check of one document with 4,000 edits takes less than a second.
+- One document can get 10,000 operations again at once, and 4 MiB of them as JSON, which is about 4,000 signed edits. The limit is for all scopes together. If more follow, the scope that is too long stays as it is in the history, and the log of the server has a warning with the document. The document itself is right, for reads, permissions and peers. But whoever follows the history does not learn the new decision:
+  - A processor gets no correction, and the stored operation keeps its earlier `deniedReason`. A package that reads that field in the history, or that uses `replayState: "operations"`, still takes a refused edit as valid, or the other way round. [Replay the processors](#inspect-retry-and-replay-processors) that write `resultingState`. A replay does not repair one that uses the field.
+  - An edit that did not count before and counts now starts no workflow. Start it by hand if necessary.
+  - Each late edit of the document reads and replays the whole history.
+  - `ph-rs doctor` names the document in a line that starts with `Note:`.
 
 ### Check a store
 
 Stop the server and run `ph-rs doctor` with its settings, or [use `--url`](#maintain-a-running-server) while it runs. The command reads every operation, replays every document and compares the result with the stored records. It repairs nothing, and it does not create a store that is missing. A sound store gives a JSON report and exit code 0.
 
 A line that starts with `Warning:` is not a problem of the store. It names a document with a time such as `2026-01-02T03:04:05+02:00`, which earlier versions accepted. This server reads and syncs the document, and a TypeScript server refuses it.
+
+A line that starts with `Note:` is no problem either. One of them counts the documents whose history lacks a decision of today, and names the first five. These documents are right, but [processors do not know the new decision](#change-a-group). `ph-rs rebuild` appends it, if not too many operations follow. A store of an earlier version can have many such documents.
 
 The report has the version of the tables in `schemaVersion`. A store of an earlier version of `ph-rs` can need migrations. The command does not run them. It prints their names, checks no document and exits with code 1:
 
@@ -3073,7 +3084,7 @@ Error: found 2 problems:
 * **An operation is missing or its signature is wrong.** The document cannot be replayed. Restore a backup of the store. For a group, see [Open a group again](#open-a-group-again).
 * **The saved hash of an operation is wrong.** The replay does not use this hash, so the document is correct. The same line appears for one more cause: the reducer of an application changed without a new version of its model. A restore and an import accept such a store and only log the hash.
 
-The command compares the operations that count now. It does not compare the hash of a row that a later reorder replaced. A late operation in another scope can change the state behind rows that are stored already. These rows keep the hash of the time when they were written, and the command takes that into account. A later change of a group can decide again about earlier operations of a document. The command does not compare the hashes after such an operation. It also leaves out the hashes that [the new decision about an upgrade](#storage-growth-and-cleanup) replaced.
+The command compares the operations that count now. It does not compare the hash of a row that a later reorder replaced. A late operation in another scope can change the state behind rows that are stored already. These rows keep the hash of the time when they were written, and the command takes that into account. A change of a group can decide again about earlier operations of a document. If the history does not have them again, the command does not compare the hashes after such an operation. `ph-rs rebuild` then writes them to the history. It also leaves out the hashes that [the new decision about an upgrade](#storage-growth-and-cleanup) replaced.
 
 A line that starts with `Note:` is not a failure either. It names a document that still waits for a check after [a change of a group](#change-a-group). The next start does this check.
 

@@ -716,6 +716,7 @@ async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
     // Documents only run if the host asks for it.
     s.refused(&w.admin, &key, "not available").await?;
     let goal = |goal: &str| vec![Edit::new("SET_GOAL", json!({"goal":goal}))];
+    let mut late = goal("late");
     s.edit(me, &sprint, goal("before the setting")).await?;
     s.stop().await?;
 
@@ -746,6 +747,26 @@ async fn a_document_trigger_starts_with_what_happens_later() -> Result<()> {
     s.feed().await?;
     let both = s.call(me, list).await?["runs"].take();
     assert_eq!(both.as_array().map(Vec::len), Some(2), "{both}");
+
+    // A late edit writes all goals to the log again. They start nothing, also
+    // if the clean-up of the history forgot their runs.
+    let mut forgotten = ph_store::Commit::default();
+    for claim in w.store.scan("workflow.claims", "", None, 100).await? {
+        forgotten.delete("workflow.claims", claim.key);
+    }
+    assert_eq!(forgotten.changes.len(), 2);
+    w.store.commit(forgotten).await?;
+    late[0].keep_time();
+    s.edit(me, &sprint, late).await?;
+    let copies = w.store.feed(0, 1000).await?;
+    let copies = copies.iter().filter(|event| {
+        event.payload["operation"]["action"]["type"] == "SET_GOAL"
+            && ph_sdk::reactor::is_replay(event)
+    });
+    assert_eq!(copies.count(), 3);
+    s.feed().await?;
+    let all = s.call(me, list).await?["runs"].take();
+    assert_eq!(all.as_array().map(Vec::len), Some(3), "{all}");
 
     // Nothing of an erased workflow stays.
     let gone = vec![key.document_id.clone()];

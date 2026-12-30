@@ -21,7 +21,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -50,7 +50,12 @@ fn mix(version: u32, calls: &Arc<AtomicUsize>) -> Result<Model> {
         .build()?;
     Ok(match version {
         1 => model,
-        _ => model.with_upgrade(version - 1, |doc, _| Ok(doc.clone())),
+        _ => model.with_upgrade(version - 1, |doc, _| {
+            let mut next = doc.clone();
+            let n = &mut next["state"][GLOBAL]["n"];
+            *n = json!((n.as_i64().unwrap() * 37 + 5) % 1_000_003);
+            Ok(next)
+        }),
     })
 }
 
@@ -68,6 +73,8 @@ struct Counted {
     failures: AtomicUsize,
     /// How many commits still succeed.
     commits: AtomicUsize,
+    /// Whether other processes use the store too.
+    shares: AtomicBool,
 }
 impl Counted {
     fn new(inner: MemoryStore) -> Arc<Self> {
@@ -76,6 +83,7 @@ impl Counted {
             calls: Mutex::default(),
             failures: AtomicUsize::new(0),
             commits: AtomicUsize::new(usize::MAX),
+            shares: AtomicBool::new(false),
         })
     }
     fn note(&self, kind: &'static str, place: String, bytes: usize) {
@@ -91,6 +99,9 @@ fn size(value: &impl Serialize) -> usize {
 }
 #[async_trait]
 impl Store for Counted {
+    fn shared(&self) -> Option<u64> {
+        self.shares.load(SeqCst).then_some(1)
+    }
     async fn get(&self, namespace: &str, key: &str) -> Read<Record> {
         let record = self.inner.get(namespace, key).await?;
         self.note("get", format!("{namespace} {key}"), size(&record));
@@ -204,7 +215,14 @@ fn builder(store: Arc<dyn Store>, owner: &Identity, calls: &Arc<AtomicUsize>) ->
         retry_delay: Duration::from_millis(5),
         ..Config::default()
     };
-    let builder = Reactor::builder(registry).config(config);
+    // Every signer has the account that the signature names.
+    let trust = |action: &Action| {
+        let user = &json!(action)["context"]["signer"]["user"];
+        Ok(user["address"].as_str().map(str::to_owned))
+    };
+    let builder = Reactor::builder(registry)
+        .config(config)
+        .trust(Arc::new(trust));
     Ok(builder.identity(owner.clone()).store(store))
 }
 
@@ -538,6 +556,224 @@ async fn a_late_removal_decides_again_and_ends_access_at_once() -> Result<()> {
     Ok(())
 }
 
+type Decisions = BTreeMap<String, Option<String>>;
+/// What the log says about each operation that is in the document.
+async fn logged(r: &Reactor, key: &DocumentKey) -> Result<Decisions> {
+    let history = r.history(key).await?;
+    let rows = history.effective().into_iter();
+    Ok(rows
+        .map(|op| (op.action.id.clone(), op.denied_reason.clone()))
+        .collect())
+}
+/// The kinds that the log got after this ordinal, and whether they are copies.
+async fn news(r: &Reactor, key: &DocumentKey, after: u64) -> Result<Vec<(String, bool)>> {
+    let id = &key.document_id;
+    let events = r.store().document(id, &key.branch, after, 100).await?;
+    let kinds = events.iter().map(|event| {
+        let kind = event.payload["operation"]["action"]["type"].as_str();
+        (kind.unwrap().to_owned(), ph_reactor::is_replay(event))
+    });
+    Ok(kinds.collect())
+}
+
+/// Whoever follows the log learns that an operation does not count any more,
+/// also if an edit comes before the check of the documents.
+#[tokio::test]
+async fn the_log_tells_each_new_decision_once() -> Result<()> {
+    let copy = || ("FOLD".to_owned(), true);
+    let edit = ("FOLD".to_owned(), false);
+    // What comes with the check: nothing, a new edit or a late one, which moves
+    // one of the others again if the check was first.
+    for (with, checked, expected) in [
+        (None, false, vec![copy(), copy(), copy()]),
+        (
+            Some(false),
+            false,
+            vec![copy(), copy(), copy(), edit.clone()],
+        ),
+        (
+            Some(true),
+            false,
+            vec![copy(), copy(), edit.clone(), copy()],
+        ),
+        (Some(true), true, vec![copy(), copy(), copy(), edit, copy()]),
+    ] {
+        let mut lab = Lab::new()?;
+        let (group, key, leave) = left_early(&mut lab, "main").await?;
+        let last = lab.now;
+        let listed = lab.store.get("reactor.view", &key.storage_key()).await?;
+        let after = lab.store.head().await?;
+        lab.store.failures.store(usize::MAX, SeqCst);
+        lab.send(&group, vec![leave]).await?;
+        if checked {
+            lab.store.failures.store(0, SeqCst);
+            lab.r.refresh_groups().await?;
+        }
+        if let Some(late) = with {
+            let mut fold = lab.fold(9)?;
+            if late {
+                fold.timestamp_utc_ms = millis_iso(last - 5)?;
+            }
+            lab.send(&key, vec![fold]).await?;
+        }
+        // Until now no check in the background could be faster.
+        lab.store.failures.store(0, SeqCst);
+        lab.r.refresh_groups().await?;
+        let told = news(&lab.r, &key, after).await?;
+        assert_eq!(told, expected, "{with:?} {checked}");
+        assert_eq!(lab.denied(&key).await?, 3);
+        let rows = lab.r.replay(&key).await?.rows;
+        let rows = rows.into_iter().map(|op| (op.action.id, op.denied_reason));
+        assert_eq!(logged(&lab.r, &key).await?, rows.collect::<Decisions>());
+        if with.is_none() {
+            // Nobody edited it, so it stays at its place in the lists.
+            let view = lab.store.get("reactor.view", &key.storage_key()).await?;
+            let time = |view: Record| view.value.unwrap()["header"]["lastModifiedAtUtcIso"].take();
+            assert_eq!(time(view), time(listed));
+        }
+        // Another check has nothing to add.
+        let through = lab.store.head().await?;
+        lab.r.rebuild(&key).await?;
+        assert_eq!(news(&lab.r, &key, through).await?, []);
+        lab.r.check().await?.passed()?;
+    }
+    Ok(())
+}
+
+/// The log can lack a decision because one commit cannot take what follows. The
+/// document is right, the check names it, and a late edit still needs only one
+/// look at the history.
+#[tokio::test]
+async fn a_long_history_keeps_its_earlier_decisions() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let (group, key, leave) = left_early(&mut lab, "main").await?;
+    let late = lab.fold(7)?;
+    for _ in 0..5 {
+        // The model does not read the text.
+        let large = json!({"by":1,"text":"x".repeat(1024 * 1024)});
+        let large = lab.stamp(Action::new("FOLD", large))?;
+        lab.send(&key, vec![large]).await?;
+    }
+    let after = lab.store.head().await?;
+    lab.send(&group, vec![leave]).await?;
+    lab.r.refresh_groups().await?;
+    assert_eq!(lab.denied(&key).await?, 3);
+    assert_eq!(news(&lab.r, &key, after).await?, []);
+    let check = lab.r.check().await?;
+    check.passed()?;
+    let named: Vec<_> = check.undecided.iter().map(|one| &one.document).collect();
+    assert_eq!(named, [&key]);
+
+    lab.store.take();
+    let calls = lab.calls.load(SeqCst);
+    lab.send(&key, vec![late]).await?;
+    let reads = lab.store.take();
+    let reads = reads.iter().filter(|call| call.kind == "document");
+    assert_eq!(reads.count(), 1);
+    assert_eq!(lab.calls.load(SeqCst) - calls, 6);
+    assert_eq!(lab.denied(&key).await?, 3);
+    lab.r.check().await?.passed()
+}
+
+/// The receipt of an edit names only the last operation that came with it
+/// because of a changed group.
+#[tokio::test]
+async fn a_receipt_does_not_list_each_new_decision() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let (group, key, leave) = left_early(&mut lab, "main").await?;
+    lab.store.failures.store(usize::MAX, SeqCst);
+    lab.send(&group, vec![leave]).await?;
+    let fold = lab.fold(9)?;
+    let job = lab.r.execute(&key, vec![fold]).await?;
+    let places = job.consistency_token.coordinates.iter();
+    let places: Vec<_> = places.map(|at| (&*at.scope, at.operation_index)).collect();
+    // The three edits have the numbers 0 to 2, and again 3 to 5.
+    assert_eq!(places, [(GLOBAL, 6)]);
+    Ok(())
+}
+
+/// Another server hears once about a document that a changed group decided
+/// again, and not once for each operation.
+#[tokio::test]
+async fn another_server_hears_once_about_new_decisions() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let (group, key, leave) = left_early(&mut lab, "main").await?;
+    lab.store.failures.store(usize::MAX, SeqCst);
+    lab.send(&group, vec![leave]).await?;
+    lab.store.shares.store(true, SeqCst);
+    let other = open(lab.store.clone(), &lab.owner, &Arc::default())?;
+    let mut events = other.subscribe();
+    other.report_news(Some(lab.store.head().await?)).await?;
+    lab.store.failures.store(0, SeqCst);
+    lab.r.refresh_groups().await?;
+    assert_eq!(lab.denied(&key).await?, 3);
+    other.report_news(Some(lab.store.head().await?)).await?;
+    let mut heard = 0;
+    while let Ok(event) = events.try_recv() {
+        heard += usize::from(matches!(event, Event::Document { key: of, .. } if of == key));
+    }
+    assert_eq!(heard, 1);
+    Ok(())
+}
+
+/// A late edit ran after an upgrade. If a group then refuses the upgrade, the
+/// edit keeps the hash of the migrated state, because the decision about the
+/// edit is the same. That is no damage.
+#[tokio::test]
+async fn a_check_knows_the_edits_after_a_refused_upgrade() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let owner = lab.owner.user().address.clone();
+    let guest = person("0xguest");
+    let group = lab.create(GROUP_DOCUMENT_TYPE, "main").await?;
+    let join = vec![
+        lab.member("ADD_MEMBER", &owner)?,
+        lab.member("ADD_MEMBER", "0xguest")?,
+    ];
+    lab.send(&group, join).await?;
+    let key = lab.guarded(&group, "main").await?;
+    let mut everything = grant("own", &json!({"address":"0xguest"}), "execute", "*");
+    everything["principal"] = json!({"group":group.document_id});
+    let everything = Action::scoped(AUTH, "SET_GRANT", json!({"grant":everything}));
+    let everything = lab.stamp(everything)?;
+    lab.send(&key, vec![everything]).await?;
+    let late = lab.fold(5)?;
+    lab.edits(&key, 1).await?;
+    let leave = lab.member("REMOVE_MEMBER", "0xguest")?;
+    let doc = lab.r.replay(&key).await?.document;
+    let input = json!({"fromVersion":1,"toVersion":2,"revision":doc.revisions,
+        "documentId":key.document_id,"model":KIND});
+    let upgrade = lab.stamp(Action::scoped(DOCUMENT, "UPGRADE_DOCUMENT", input))?;
+    let upgraded = as_author(&lab.r, &guest).execute(&key, vec![upgrade]).await;
+    upgraded?.ensure_applied()?;
+    lab.send(&key, vec![late]).await?;
+    assert_eq!(lab.r.replay(&key).await?.document.version(), 2);
+    lab.send(&group, vec![leave]).await?;
+    lab.r.refresh_groups().await?;
+    assert_eq!(lab.r.replay(&key).await?.document.version(), 1);
+    lab.r.check().await?.passed()
+}
+
+/// The permissions of a document can also change with a time before its edits.
+#[tokio::test]
+async fn a_late_change_of_the_permissions_is_in_the_log_of_the_edits() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let group = lab.create(GROUP_DOCUMENT_TYPE, "main").await?;
+    let owner = lab.owner.user().address.clone();
+    let join = lab.member("ADD_MEMBER", &owner)?;
+    lab.send(&group, vec![join]).await?;
+    let key = lab.guarded(&group, "main").await?;
+    let id = json!({"id":format!("execute-{GLOBAL}")});
+    let revoke = lab.stamp(Action::scoped(AUTH, "REMOVE_GRANT", id))?;
+    lab.edits(&key, 2).await?;
+    let after = lab.store.head().await?;
+    lab.send(&key, vec![revoke]).await?;
+    assert_eq!(lab.denied(&key).await?, 2);
+    let copy = || ("FOLD".to_owned(), true);
+    let expected = [("REMOVE_GRANT".to_owned(), false), copy(), copy()];
+    assert_eq!(news(&lab.r, &key, after).await?, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_check_of_the_documents_survives_a_restart() -> Result<()> {
     for branch in ["main", "draft"] {
@@ -684,6 +920,9 @@ async fn both(lab: &Lab, author: &Identity, keys: [&DocumentKey; 2], action: Act
         let view = lab.r.local().unrestricted().require(key).await?;
         assert_eq!(view, replay.document);
         assert!(lab.r.validate_document(key).await?.is_consistent);
+        let decided = replay.rows.iter();
+        let decided = decided.map(|op| (op.action.id.clone(), op.denied_reason.clone()));
+        assert_eq!(logged(&lab.r, key).await?, decided.collect::<Decisions>());
         let sent = lab.r.history(key).await?.streams;
         let rows = full.history(key).await?.streams;
         for (scope, rows) in rows {
@@ -706,7 +945,7 @@ async fn both(lab: &Lab, author: &Identity, keys: [&DocumentKey; 2], action: Act
 
 #[tokio::test(flavor = "multi_thread")]
 async fn documents_of_changing_groups_equal_a_full_replay() -> Result<()> {
-    let seeds = (1..=3).map(|seed| tokio::spawn(Box::pin(changing_groups(seed))));
+    let seeds = [1, 2, 3, 10].map(|seed| tokio::spawn(Box::pin(changing_groups(seed))));
     let mut appended = 0;
     for done in futures::future::join_all(seeds).await {
         appended += done??;
@@ -716,6 +955,50 @@ async fn documents_of_changing_groups_equal_a_full_replay() -> Result<()> {
 }
 /// Random edits of a group and of a document that names it. Returns how many
 /// edits needed no replay.
+/// The document of a peer that has every change of the group before the first
+/// edit. So it never decides again, and its log has no copies for that reason.
+async fn of_a_peer_with_the_group(
+    lab: &Lab,
+    [group, key]: [&DocumentKey; 2],
+) -> Result<ph_reactor::Document> {
+    let peer = open(
+        Arc::new(MemoryStore::default()),
+        &lab.owner,
+        &Arc::default(),
+    )?;
+    for (at, kind) in [(group, GROUP_DOCUMENT_TYPE), (key, KIND)] {
+        let mut after = 0;
+        loop {
+            let id = &at.document_id;
+            let events = lab.store.document(id, &at.branch, after, 100).await?;
+            let Some(last) = events.last() else { break };
+            after = last.ordinal;
+            let arrived = events.iter().filter(|event| !ph_reactor::is_replay(event));
+            // The first two create the document together.
+            let mut jobs: Vec<Vec<Action>> = vec![];
+            for event in arrived {
+                let action = event_row(event)?.operation.action;
+                match jobs.last_mut() {
+                    Some(job) if job[0].kind == "CREATE_DOCUMENT" && job.len() == 1 => {
+                        job.push(action);
+                    }
+                    _ => jobs.push(vec![action]),
+                }
+            }
+            for actions in jobs {
+                let from = Admission::Peer {
+                    channel: "peer".into(),
+                    document_type: kind.into(),
+                };
+                // An edit with an error is in both logs.
+                let job = peer.submit_as(at, actions, from).await?.readable().await?;
+                anyhow::ensure!(job.status == JobStatus::ReadReady, "{:?}", job.error);
+            }
+        }
+    }
+    Ok(peer.replay(key).await?.document)
+}
+
 async fn changing_groups(seed: u64) -> Result<usize> {
     let mut appended = 0;
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -792,6 +1075,12 @@ async fn changing_groups(seed: u64) -> Result<usize> {
         let folds = lab.r.history(&key).await?.stream(GLOBAL).len();
         let written = both(&lab, author, keys, action).await;
         written.with_context(|| context.clone())?;
+        if step % 5 == 4 {
+            let mine = lab.r.replay(&key).await?.document;
+            let other = of_a_peer_with_the_group(&lab, [&group, &key]).await?;
+            assert_eq!(mine.state, other.state, "{context}");
+            assert_eq!(mine.version(), other.version(), "{context}");
+        }
         // `both` replays twice itself. A write that replays adds a third.
         let calls = lab.calls.load(SeqCst) - before;
         appended += usize::from(edit <= 4 && folds > 8 && calls < folds * 5 / 2);

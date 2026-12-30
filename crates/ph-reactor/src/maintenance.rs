@@ -5,7 +5,7 @@ use crate::{
     check::{SavedRows, rebuilt_through},
     conflict,
     damage::{explained, parse, unless_damaged},
-    execution::{Head, Log},
+    execution::{Added, Head, Log, append_rows},
     index::{CARD, Card, DRIVE, Index, NODE, RECENT, part_of},
     links::{Arrival, ChangedEdges, Published, difference},
     news::Told,
@@ -325,7 +325,7 @@ impl Reactor {
             _ => None,
         };
         self.repair_card(key).await?;
-        let (document, lost) = self
+        let Calculated { document, lost, .. } = self
             .calculate(key, true, &SubjectBindings::new(), listed)
             .await?;
         if let Some(lost) = lost {
@@ -417,17 +417,22 @@ impl Reactor {
         verify: bool,
         found: &SubjectBindings,
     ) -> Result<Document> {
-        Ok(self.calculate(key, verify, found, None).await?.0)
+        Ok(self.calculate(key, verify, found, None).await?.document)
     }
-    /// `listed` is the time of the last change if the view is lost. The text
-    /// says what a damaged head can have had, and what the new one lacks.
+    /// Decide again about a document of a changed group. The result is how many
+    /// operations the log got again.
+    pub(crate) async fn decide_again(&self, key: &DocumentKey) -> Result<usize> {
+        let none = SubjectBindings::new();
+        Ok(self.calculate(key, false, &none, None).await?.again)
+    }
+    /// `listed` is the time of the last change if the view is lost.
     fn calculate<'a>(
         &'a self,
         key: &'a DocumentKey,
         verify: bool,
         found: &'a SubjectBindings,
         listed: Option<Arrival>,
-    ) -> Boxed<'a, (Document, Option<String>)> {
+    ) -> Boxed<'a, Calculated> {
         Box::pin(self.calculate_all(key, verify, found, listed))
     }
     async fn calculate_all(
@@ -436,7 +441,7 @@ impl Reactor {
         verify: bool,
         found: &SubjectBindings,
         listed: Option<Arrival>,
-    ) -> Result<(Document, Option<String>)> {
+    ) -> Result<Calculated> {
         for _ in 0..MAX_TRIES {
             let (rev, old, damaged) = match verify {
                 true => self.sound_head(key).await?,
@@ -460,27 +465,49 @@ impl Reactor {
             }
             let lost = damaged.then(|| lost_accounts(key, &log)).flatten();
             let mut batch = Commit::default();
-            let saved = SavedRows::read(&log);
-            let (p, mut head) = self.derive(key, log, &mut batch).await?;
+            let (saved, seen) = (SavedRows::read(&log), log.history.revisions());
+            let (mut p, mut head) = self.derive(key, log, &mut batch).await?;
+            let changed = old
+                .as_ref()
+                .is_some_and(|old| saved.reducer_changed(&old.document, &p));
+            let mut delta = Added::default();
+            // An upgrade changes only what this version calculates.
+            let decided = match self.2 == State::Converting {
+                true => BTreeMap::new(),
+                false => self.to_write_again(key, &saved, &p.rows),
+            };
+            if !decided.is_empty() {
+                drop((p, head));
+                let none = ph_history::Delta::default();
+                let again = self.write_again(key, old.as_ref(), found, none, &seen, &decided);
+                let again = match Box::pin(again).await {
+                    Err(e) if conflict(&e) => continue,
+                    again => again?,
+                };
+                (p, head, delta) = (again.projection, again.head, again.delta);
+                let rows = p.rows.iter().map(|op| (op.id.as_str(), op)).collect();
+                let accounts = [&SubjectBindings::new(), &again.moved];
+                append_rows(&mut batch, &head.document, &delta, &rows, accounts, None)?;
+            }
             let old_or_new = old.as_ref().unwrap_or(&head);
             self.move_accounts(old_or_new, found, &mut batch).await?;
             self.settle_slug(key, old.as_ref(), &head, verify, &mut batch)
                 .await?;
+            let mut keyframe = None;
             // The keyframes have the decisions without these accounts.
             if self.2 == State::Converting
                 || !found.is_empty()
                 || !self.keyframe_issues(key).await?.is_empty()
             {
                 self.purge_keyframes(key, &mut batch).await?;
+            } else if let Some(anchor) = delta.rows.last() {
+                keyframe = Some(anchor);
             }
             head.index_references(&mut batch, false);
             let (marked, through) = self.rebuilt().await?;
             // The upgrade of the groups has a mark of its own.
             let ruled = self.2 == State::Converting
                 && head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
-            let changed = old
-                .as_ref()
-                .is_some_and(|old| saved.reducer_changed(&old.document, &p));
             let through = if !ruled && changed {
                 self.store().head().await?
             } else {
@@ -496,7 +523,12 @@ impl Reactor {
                 }
             };
             let arrived = match &previous {
-                Some(_) => None,
+                // No list shows the document as changed, because nobody edited
+                // it. The view can also wait for a real edit.
+                Some(view) => old
+                    .as_ref()
+                    .filter(|old| old.document.revisions == view.document.revisions)
+                    .map(|_| Arrival(view.changed)),
                 None => Some(listed.unwrap_or_else(|| Arrival::written(&head.document))),
             };
             let edges = match &mut previous {
@@ -521,6 +553,11 @@ impl Reactor {
             let links = p.links.clone();
             self.repair_links(before, &mut head, p.links, &mut batch)
                 .await?;
+            if let Some(anchor) = keyframe {
+                let touched = delta.touched();
+                self.write_keyframes(old.as_ref(), &head, touched.keys(), anchor, &mut batch)
+                    .await?;
+            }
             batch
                 .guard(HEAD, &slot, rev)
                 .guard(VIEW, &slot, view_rev)
@@ -563,7 +600,11 @@ impl Reactor {
                     if regrouped {
                         self.refresh_later().await;
                     }
-                    return Ok((p.document.joined()?, lost));
+                    return Ok(Calculated {
+                        document: p.document.joined()?,
+                        lost,
+                        again: delta.rows.len(),
+                    });
                 }
             }
         }
@@ -696,11 +737,21 @@ impl Reactor {
             // A purge removed it after the read of the page.
             Err(_) if matches!(self.sound_head(key).await?, (_, None, false)) => Ok(None),
             result => {
-                let (_, lost) = result.with_context(|| format!("document {}", key.document_id))?;
+                let Calculated { lost, .. } =
+                    result.with_context(|| format!("document {}", key.document_id))?;
                 Ok(Some(lost))
             }
         }
     }
+}
+
+/// A document that came from its log.
+struct Calculated {
+    document: Document,
+    /// What a damaged head can have had, and what the new one lacks.
+    lost: Option<String>,
+    /// How many operations the log got again.
+    again: usize,
 }
 
 /// Where [`Reactor::rebuild_page`] goes on.

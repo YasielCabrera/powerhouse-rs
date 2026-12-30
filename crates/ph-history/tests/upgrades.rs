@@ -1,15 +1,16 @@
 //! Upgrades and permissions in one history. The expected values are what the
 //! published TypeScript packages store for the same signed operations.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use ph_history::{
-    Checkpoint, Creation, Evidence, GroupMark, History, MemberChange, Membership, Projection,
-    Replay,
+    Checkpoint, Creation, Delta, Evidence, GroupMark, History, MemberChange, Membership,
+    Projection, Replay,
 };
 use ph_model::{Model, ModelBuilder, ModelType, Registry};
 use ph_signing::Identity;
-use ph_wire::{AUTH, Action, DOCUMENT, DocumentKey, GLOBAL, millis_iso, parse_millis};
+use ph_wire::{AUTH, Action, DOCUMENT, DocumentKey, GLOBAL, Operation, millis_iso, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 const KIND: &str = "lab/steps";
 pub const ALICE: &str = "0x00000000000000000000000000000000000000aa";
@@ -75,12 +76,12 @@ impl Lab {
         Ok(lab)
     }
     pub fn push(&mut self, who: &str, action: Action) -> Result<()> {
+        self.add(who, action).map(|_| ())
+    }
+    fn add(&mut self, who: &str, action: Action) -> Result<Delta> {
         let id = action.operation_id(&self.key);
         self.evidence.bindings.insert(id, who.into());
-        for row in self.history.plan(&self.key, vec![action], 128)?.rows {
-            self.history.push(row)?;
-        }
-        Ok(())
+        store(&mut self.history, &self.key, vec![action])
     }
     pub fn at(&self, time: i64, mut action: Action) -> Result<Action> {
         action.timestamp_utc_ms = millis_iso(self.start + time)?;
@@ -131,6 +132,13 @@ impl Lab {
     fn checkpoint(&self, p: &Projection) -> Result<Option<Checkpoint>> {
         Checkpoint::from_projection(p, Default::default(), self.evidence.marks())
     }
+}
+fn store(history: &mut History, key: &DocumentKey, actions: Vec<Action>) -> Result<Delta> {
+    let delta = history.plan(key, actions, 1_000)?;
+    for row in &delta.rows {
+        history.push(row.clone())?;
+    }
+    Ok(delta)
 }
 fn grant(id: &str, who: &str, capability: Value) -> Value {
     json!({"id":id,"effect":"allow","description":"","principal":{"address":who},
@@ -417,12 +425,127 @@ impl Lab {
     }
 }
 
+/// Append the operations again about which `now` decides in another way than
+/// `before`, as a store does it. `delta` has what the last action added.
+fn write_again(
+    history: &mut History,
+    mut delta: Delta,
+    before: &Projection,
+    now: &Projection,
+) -> Result<bool> {
+    let added: BTreeSet<_> = delta.rows.iter().map(|row| row.id.clone()).collect();
+    let old = before.rows.iter().map(|row| (&row.id, &row.denied_reason));
+    let old: BTreeMap<_, _> = old.collect();
+    let mut changed = BTreeMap::new();
+    for row in now.rows.iter().filter(|row| !added.contains(&row.id)) {
+        if old
+            .get(&row.id)
+            .is_some_and(|old| **old != row.denied_reason)
+        {
+            let first = changed.entry(row.action.scope.clone()).or_insert(row.index);
+            *first = row.index.min(*first);
+        }
+    }
+    history.write_again(&mut delta, &changed)?;
+    Ok(!changed.is_empty())
+}
+
+/// Compare a projection with the one of a log without copies.
+fn same_state(lab: &Lab, seen: &Projection, plain: &History) -> Result<()> {
+    let other = Replay::new(&lab.registry).derive(&lab.key, plain, &lab.evidence)?;
+    ensure!(
+        entries(seen) == entries(&other),
+        "{} is not {}",
+        entries(seen),
+        entries(&other)
+    );
+    let rows = |p: &Projection| -> BTreeMap<_, _> {
+        let row = |row: &Operation| {
+            (
+                row.denied_reason.clone(),
+                row.error.clone(),
+                row.hash.clone(),
+            )
+        };
+        p.rows.iter().map(|op| (op.id.clone(), row(op))).collect()
+    };
+    ensure!(seen.document.state == other.document.state, "other state");
+    ensure!(rows(seen) == rows(&other), "other results");
+    Ok(())
+}
+
+/// Two peers get the same operations. One got the removal of a right after the
+/// edits, so its log has some of them again. The migration still comes between
+/// the same edits, also for an upgrade that counted these copies.
+#[test]
+fn a_new_decision_moves_no_edit_over_an_upgrade() -> Result<()> {
+    // The times of the upgrade and of the removal. The upgrade arrives first or
+    // last, and in the second case its author can have the copies or not.
+    for (upgrade_first, counted) in [(true, 3), (false, 3), (false, 5)] {
+        let mut lab = Lab::new()?;
+        lab.evidence.groups.clear();
+        let mut changes = vec![];
+        lab.change_members(1, &mut changes, true)?;
+        let mut team = grant("g", BOB, json!({"can":"execute"}));
+        team["principal"] = json!({"group":"team"});
+        let grants =
+            json!({"version":1,"grants":[grant("a", ALICE, json!({"can":"execute"})),team]});
+        lab.auth(2, "INITIALIZE_AUTH", grants)?;
+        for (who, time, text) in [(ALICE, 3, "one"), (BOB, 6, "two"), (ALICE, 7, "three")] {
+            lab.note(who, time, text)?;
+        }
+        let upgrade =
+            |lab: &mut Lab| lab.upgrade(ALICE, 10, [1, 2], json!({GLOBAL:counted,AUTH:1}));
+        if upgrade_first {
+            upgrade(&mut lab)?;
+        }
+        let mut plain = lab.history.clone();
+        let before = lab.derive()?;
+        lab.change_members(5, &mut changes, false)?;
+        let now = lab.derive()?;
+        assert!(write_again(
+            &mut lab.history,
+            Delta::default(),
+            &before,
+            &now
+        )?);
+        assert_eq!(lab.history.stream(GLOBAL).len(), 5);
+        if !upgrade_first {
+            upgrade(&mut lab)?;
+        }
+        // The other peer gets what came after the removal in the same order.
+        lab.note(ALICE, 12, "four")?;
+        lab.note(ALICE, 13, "five")?;
+        lab.note(ALICE, 14, "six")?;
+        let known: BTreeSet<_> = plain.streams.values().flatten().map(|op| &op.id).collect();
+        let rest = lab.history.streams.values().flatten();
+        let rest = rest.filter(|op| !known.contains(&op.id));
+        let rest: Vec<_> = rest.map(|op| op.action.clone()).collect();
+        store(&mut plain, &lab.key, rest)?;
+        let expected = "v2 1:one 1:three |2 2:four 2:five 2:six #100";
+        let mine = lab.derive()?;
+        assert_eq!(entries(&mine), expected, "{upgrade_first} {counted}");
+        let other = Replay::new(&lab.registry).derive(&lab.key, &plain, &lab.evidence)?;
+        assert_eq!(entries(&other), expected, "{upgrade_first} {counted}");
+        assert_eq!(denied(&mine), ["two"]);
+        // A late edit moves the edits after it, as before.
+        lab.note(ALICE, 4, "late")?;
+        let moved = "v2 1:one |2 2:late 2:three 2:four 2:five 2:six #100";
+        assert_eq!(entries(&lab.derive()?), moved, "{upgrade_first} {counted}");
+    }
+    Ok(())
+}
+
 /// Continue each history from its checkpoints, and compare every step with a
-/// full replay.
+/// full replay. A log without the copies of a changed decision gives the same.
 #[test]
 fn generated_histories_append_as_they_replay() -> Result<()> {
     let (mut appended, mut upgraded, mut refused, mut undone) = (0, 0, 0, 0);
-    for seed in 0..30 {
+    let mut again = 0;
+    for seed in 0..60 {
+        // In the second half the rights of Bob depend on the group, and
+        // the changes of the group come late.
+        let grouped = seed >= 30;
         let mut dice = Dice(seed);
         let mut lab = Lab::new()?;
         let mut bob = grant(
@@ -433,16 +556,29 @@ fn generated_histories_append_as_they_replay() -> Result<()> {
         if dice.roll(6) == 0 {
             bob["where"] = json!({"lt":[{"attr":"doc.global.seen"},{"lit":100}]});
         }
+        if grouped {
+            bob["principal"] = json!({"group":"team"});
+        }
         let mut changes = vec![];
         lab.change_members(1, &mut changes, true)?;
+        if grouped {
+            let grants = [grant("a", ALICE, json!({"can":"execute"})), bob.clone()];
+            lab.auth(2, "INITIALIZE_AUTH", json!({"version":1,"grants":grants}))?;
+        }
         let mut before = lab.derive()?;
+        let mut plain = lab.history.clone();
         for step in 1..=40 {
             let at = format!("seed {seed} step {step}");
             let now = 100 + step * 10;
             let time = now - dice.pick([0, 0, 0, 5, 50, 90]);
-            if dice.roll(16) == 0 {
+            if dice.roll(if grouped { 6 } else { 16 }) == 0 {
+                let time = if grouped { time - 60 } else { time };
                 lab.change_members(time, &mut changes, dice.roll(2) == 0)?;
+                let now = lab.derive()?;
+                let none = Delta::default();
+                again += usize::from(write_again(&mut lab.history, none, &before, &now)?);
                 before = lab.derive()?;
+                same_state(&lab, &before, &plain).context(at)?;
                 continue;
             }
             let action = lab.any_action(&mut dice, &before, now, time, &bob)?;
@@ -452,8 +588,10 @@ fn generated_histories_append_as_they_replay() -> Result<()> {
                 dice.pick([ALICE, BOB])
             };
             let checkpoint = lab.checkpoint(&before)?;
-            lab.push(who, action.clone())?;
+            let delta = lab.add(who, action.clone())?;
+            store(&mut plain, &lab.key, vec![action.clone()])?;
             let full = lab.derive()?;
+            same_state(&lab, &full, &plain).with_context(|| at.clone())?;
             upgraded += usize::from(full.document.version() > 1);
             refused += usize::from(denied(&full).contains(&"UPGRADE_DOCUMENT"));
             undone += usize::from(action.kind == "RETRACT");
@@ -472,10 +610,16 @@ fn generated_histories_append_as_they_replay() -> Result<()> {
                 assert_eq!(suffix.projection.rows.last(), full.rows.last(), "{at}");
                 assert_eq!(Some(suffix.next), lab.checkpoint(&full)?, "{at}");
             }
-            before = full;
+            let more = write_again(&mut lab.history, delta, &before, &full)?;
+            again += usize::from(more);
+            before = if more { lab.derive()? } else { full };
+            same_state(&lab, &before, &plain).context(at)?;
         }
     }
-    println!("{appended} appended, {upgraded} upgraded, {refused} refused, {undone} undone");
-    assert!(appended > 100 && upgraded > 100 && refused > 20 && undone > 20);
+    println!(
+        "{appended} appended, {upgraded} upgraded, {refused} refused, {undone} undone, \
+         {again} again"
+    );
+    assert!(appended > 100 && upgraded > 100 && refused > 20 && undone > 20 && again > 40);
     Ok(())
 }

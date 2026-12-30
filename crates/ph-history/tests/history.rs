@@ -170,3 +170,43 @@ fn a_late_edit_counts_only_the_operations_that_it_moves_first() {
     late.id = "zz".into();
     add(&mut document, late, 1).unwrap();
 }
+
+/// One commit cannot take each long history. Its scope stays as it is, and the
+/// others are written. The limit counts all scopes together.
+#[test]
+fn a_changed_decision_before_too_many_operations_stays_out_of_the_log() {
+    let rows = |scope: &str, count: u32, text: usize| {
+        let mut action = make(scope, None);
+        action.scope = scope.into();
+        action.input = json!("x".repeat(text));
+        let first = Operation::new(&DocumentKey::main("d"), action);
+        (0..count).map(move |index| Operation {
+            index,
+            ..first.clone()
+        })
+    };
+    let left = |rows: Vec<Operation>, first: u32| {
+        let mut changed: std::collections::BTreeMap<String, u32> = rows
+            .iter()
+            .map(|op| (op.action.scope.clone(), first))
+            .collect();
+        let left = ph_history::leave_too_long(&rows, &mut changed);
+        assert!(left.iter().all(|scope| !changed.contains_key(scope)));
+        (changed.into_keys().collect::<Vec<_>>(), left)
+    };
+    let names = |names: &[&str]| -> Vec<String> { names.iter().map(|&s| s.into()).collect() };
+    // The first two rows of `global` do not count, because they stay.
+    let global = |count| rows("global", count, 0);
+    let few: Vec<_> = global(10_000).chain(rows("local", 4, 0)).collect();
+    assert_eq!(left(few, 2), (names(&["global", "local"]), vec![]));
+    let many: Vec<_> = global(10_003).chain(rows("local", 4, 0)).collect();
+    assert_eq!(left(many, 2), (names(&["local"]), names(&["global"])));
+    let both: Vec<_> = global(6_000).chain(rows("local", 6_000, 0)).collect();
+    assert_eq!(left(both, 0), (names(&["global"]), names(&["local"])));
+    // Four large operations have too many bytes.
+    let mib = 1024 * 1024;
+    let large: Vec<_> = rows("global", 4, mib)
+        .chain(rows("local", 3, mib))
+        .collect();
+    assert_eq!(left(large, 0), (names(&["local"]), names(&["global"])));
+}

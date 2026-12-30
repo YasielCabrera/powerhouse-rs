@@ -407,7 +407,7 @@ async fn a_folder_without_a_hash_is_no_damage() -> Result<()> {
 }
 
 /// A member who left later loses earlier edits of a document that names the
-/// group, and no row of that document is written again.
+/// group. A log without a second copy of these edits is no damage either.
 #[tokio::test]
 async fn a_changed_group_is_no_damage() -> Result<()> {
     let r = open(MemoryStore::default())?;
@@ -436,7 +436,28 @@ async fn a_changed_group_is_no_damage() -> Result<()> {
     send(&r, &group, vec![leave]).await?;
     r.recover().await?;
     r.refresh_groups().await?;
+    assert!(!has_older_hashes(&r, &key).await?);
+    assert_sound(&r.check().await?);
+
+    let mut image = r.store().export().await?;
+    let is_copy =
+        |e: &ph_store::Event| e.stream.document_id == key.document_id && ph_reactor::is_replay(e);
+    image.events.retain(|event| !is_copy(event));
+    image.head = image.events.last().unwrap().ordinal;
+    let head = record(&mut image, "reactor.head", &key);
+    head["document"]["revisions"][GLOBAL] = json!(3);
+    head["checkpoint"] = Value::Null;
+    record(&mut image, "reactor.view", &key)["revisions"][GLOBAL] = json!(3);
+    let entries = image.records.iter_mut().filter_map(|r| r.value.as_mut());
+    for entry in entries.filter(|entry| entry["id"] == key.document_id) {
+        entry["revision"][GLOBAL] = json!(3);
+    }
+    let r = open(MemoryStore::resume(image)?)?;
     assert!(has_older_hashes(&r, &key).await?);
+    assert_sound(&r.check().await?);
+    // The next rebuild brings the log up to date.
+    r.rebuild(&key).await?;
+    assert!(!has_older_hashes(&r, &key).await?);
     assert_sound(&r.check().await?);
     Ok(())
 }
