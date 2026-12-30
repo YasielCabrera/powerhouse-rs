@@ -616,8 +616,8 @@ impl Reactor {
                 };
                 let (store, after) = (self.store().as_ref(), place.after.as_deref());
                 let page = scan_around(store, space, "", after, rows).await?;
-                let damaged = page.damaged.iter().map(ToString::to_string);
-                check.records.extend(damaged);
+                let damaged = page.damaged.iter();
+                check.records.extend(damaged.map(crate::damage::named));
                 place.after = page.next;
                 if place.after.is_none() {
                     place.part = Part::Others(place_of + 1);

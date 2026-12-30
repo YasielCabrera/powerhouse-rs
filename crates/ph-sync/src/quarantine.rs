@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result};
 use ph_reactor::{Answers, UnknownSigner};
 use ph_rt::time::{Duration, Instant};
-use ph_store::{Commit, Entry, Space};
+use ph_store::{Commit, Damage, Space, StoreError, scan_around};
 use ph_wire::{Action, Fault, Refusal, Weight, parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -175,6 +175,10 @@ impl Crowds {
         self.channels().remove(key);
     }
 }
+
+/// The rows of a waiting part. Nobody can read a damaged one, but its key still
+/// tells its place.
+type Part = std::result::Result<Vec<Row>, Damage>;
 
 /// The waiting rows of one document are in numbered parts of the store.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -497,6 +501,23 @@ impl Channel {
             || letter.error_type != MARKER_REFUSED
                 && waiting.is_some_and(|entry| entry.unchecked.is_some())
     }
+    /// The letter of a document with a waiting part that nobody can read. What
+    /// the last one said about its operations is still true.
+    fn unread_letter(&self, id: &str) -> DeadLetter {
+        let job = self.quarantined.get(id).map(|entry| &entry.job);
+        let mut letters = self.dead_letters.iter();
+        let last = letters.find(|d| d.document_id == id && Some(&d.job_id) == job);
+        let error = Fault::RECORD_DAMAGED.to_string();
+        DeadLetter {
+            document_id: id.to_owned(),
+            branch: self.filter.branch.clone(),
+            scopes: last.map_or_else(Vec::new, |last| last.scopes.clone()),
+            error_type: classify(&error).into(),
+            error,
+            job_id: job.cloned().unwrap_or_default(),
+            operation_count: last.map_or(0, |last| last.operation_count),
+        }
+    }
     pub(crate) fn report(&mut self, letter: DeadLetter) {
         self.forget_letters(&letter.document_id);
         self.add_letter(letter);
@@ -569,24 +590,37 @@ impl SyncManager {
         id: &str,
         after: Option<&str>,
         unsaved: &Unsaved,
-    ) -> Result<Vec<(String, Value)>> {
+    ) -> Result<Vec<(String, Part)>> {
         let prefix = ch.quarantine_prefix(Some(id));
         let store = self.reactor.store();
         let mut after = after.map(str::to_owned);
         loop {
             // A part is at most one internal page.
-            let found = store.scan(QUARANTINE, &prefix, after.as_deref(), 8).await?;
-            let Some(last) = found.last() else {
+            let store = store.as_ref();
+            let page = scan_around(store, QUARANTINE, &prefix, after.as_deref(), 8).await?;
+            let sound = page.entries.into_iter();
+            let sound = sound.map(|row| (row.key, row.revision, Some(row.value)));
+            let damaged = page.damaged.into_iter();
+            let damaged = damaged.map(|row| (row.key, row.revision, None));
+            let mut found: Vec<_> = sound.chain(damaged).collect();
+            found.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+            let Some((last, ..)) = found.last() else {
                 let mut changed = unsaved.parts.keys();
                 debug_assert!(!changed.any(|key| {
                     key.starts_with(&prefix) && after.as_ref().is_none_or(|after| key > after)
                 }));
                 return Ok(vec![]);
             };
-            after = Some(last.key.clone());
-            let now = |Entry { key, value, .. }| match unsaved.parts.get(&key) {
-                Some(changed) => changed.clone().map(|value| (key, value)),
-                None => Some((key, value)),
+            after = Some(last.clone());
+            let now = |(key, revision, stored): (String, u64, Option<Value>)| {
+                let value = match unsaved.parts.get(&key) {
+                    Some(changed) => Some(changed.clone()?),
+                    None => stored,
+                };
+                let rows = value.and_then(|value| unpack(value).ok());
+                let damage = || Damage::new(QUARANTINE, &key, revision);
+                let rows = rows.ok_or_else(damage);
+                Some((key, rows))
             };
             let found: Vec<_> = found.into_iter().filter_map(now).collect();
             if !found.is_empty() {
@@ -620,7 +654,8 @@ impl SyncManager {
             false => Ok(()),
         }
     }
-    /// The key and the rows of the next part of a waiting document.
+    /// The key and the rows of the next part of a waiting document. There is none
+    /// behind a damaged one, because its rows wait for the repair.
     pub(crate) async fn next_part(
         &self,
         ch: &Channel,
@@ -629,9 +664,9 @@ impl SyncManager {
     ) -> Result<Option<(String, Vec<Row>)>> {
         let prefix = ch.quarantine_prefix(Some(id));
         let store = self.reactor.store();
-        let part = store.scan(QUARANTINE, &prefix, after, 1).await?.pop();
-        part.map(|part| Ok((part.key, unpack(part.value)?)))
-            .transpose()
+        let page = scan_around(store.as_ref(), QUARANTINE, &prefix, after, 1).await?;
+        let part = page.entries.into_iter().next();
+        Ok(part.and_then(|part| Some((part.key, unpack(part.value).ok()?))))
     }
     /// Keep the rows of a failure and report it. The channel continues after
     /// the caller has saved the batch.
@@ -691,12 +726,13 @@ impl SyncManager {
                 break;
             }
             for (key, part) in parts {
-                let known: Vec<Row> = unpack(part)?;
-                let ids: BTreeSet<_> = known.iter().map(|r| r.operation.id.as_str()).collect();
-                rows.retain(|r| !ids.contains(r.operation.id.as_str()));
                 first.get_or_insert_with(|| key.clone());
                 after = Some(key.clone());
-                last = Some((key, known));
+                last = part.ok().map(|known| {
+                    let ids: BTreeSet<_> = known.iter().map(|r| r.operation.id.as_str()).collect();
+                    rows.retain(|r| !ids.contains(r.operation.id.as_str()));
+                    (key, known)
+                });
             }
         }
         if rows.is_empty() {
@@ -772,7 +808,19 @@ impl SyncManager {
             };
             after = Some(last.clone());
             for (key, part) in parts {
-                let rows: Vec<Row> = unpack(part)?;
+                let rows = match part {
+                    Ok(rows) => rows,
+                    // The later rows can need the ones that nobody can read.
+                    Err(damage) => {
+                        self.reactor.leave_out(&damage);
+                        let error = StoreError::from(damage).into();
+                        if unchecked.is_none() {
+                            unchecked = Unchecked::after(&error, last_try.as_ref())?;
+                        }
+                        failed.get_or_insert_with(|| ch.unread_letter(id));
+                        break 'parts;
+                    }
+                };
                 let count = rows.len();
                 let failure = self.apply(ch, rows, false, answers, receipt).await?;
                 let mut stop = false;
@@ -936,12 +984,9 @@ impl SyncManager {
         })
     }
     async fn needs_model(&self, ch: &Channel, id: &str) -> Result<bool> {
-        let prefix = ch.quarantine_prefix(Some(id));
-        let store = self.reactor.store();
-        let Some(part) = store.scan(QUARANTINE, &prefix, None, 1).await?.pop() else {
+        let Some((_, rows)) = self.next_part(ch, id, None).await? else {
             return Ok(false);
         };
-        let rows: Vec<Row> = unpack(part.value)?;
         let Some(first) = rows.first() else {
             return Ok(false);
         };
@@ -989,8 +1034,8 @@ impl SyncManager {
     pub(crate) async fn clear(&self, table: &str, prefix: &str, page: u32) -> Result<()> {
         self.clear_while(table, prefix, page, None).await
     }
-    /// Delete these records only while the state of this channel is at this
-    /// revision.
+    /// Delete these records, also damaged ones, only while the state of this
+    /// channel is at this revision.
     pub(crate) async fn clear_while(
         &self,
         table: &str,
@@ -1000,13 +1045,15 @@ impl SyncManager {
     ) -> Result<()> {
         loop {
             let store = self.reactor.store();
-            let entries = store.scan(table, prefix, None, page).await?;
-            if entries.is_empty() {
-                return Ok(());
-            }
+            let found = scan_around(store.as_ref(), table, prefix, None, page).await?;
+            let sound = found.entries.into_iter().map(|row| row.key);
+            let damaged = found.damaged.into_iter().map(|row| row.key);
             let mut batch = Commit::default();
-            for entry in entries {
-                batch.delete(table, entry.key);
+            for key in sound.chain(damaged) {
+                batch.delete(table, key);
+            }
+            if batch.changes.is_empty() {
+                return Ok(());
             }
             if let Some((key, revision)) = channel {
                 batch.guard(STATE, key, revision);

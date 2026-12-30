@@ -296,6 +296,8 @@ const OPERATIONS: usize = 2;
 const CHANNELS: usize = 3;
 /// Nothing fails, but the database is nearly full.
 const FULL: usize = 4;
+/// The operations of a push that wait.
+const DAMAGED: usize = 5;
 type Answer<T> = std::result::Result<T, StoreError>;
 fn lost<T>() -> Answer<T> {
     Err(StoreError::Backend("connection refused".into()))
@@ -313,6 +315,9 @@ impl Store for Faulty {
     async fn get(&self, namespace: &str, key: &str) -> Answer<Record> {
         if self.fails.load(SeqCst) == CHANNELS && namespace.starts_with("sync.") {
             return lost();
+        }
+        if self.fails.load(SeqCst) == DAMAGED && namespace == "sync.inbox" {
+            return Err(Damage::new(namespace, key, 1).into());
         }
         self.inner.get(namespace, key).await
     }
@@ -437,8 +442,25 @@ async fn a_step_waits_for_a_store_that_does_not_answer() -> Result<()> {
         assert!(sync.apply_step().await.is_err());
     }
     store.fails.store(NOTHING, SeqCst);
+    // A damaged record does not end its turn, and a new request does not wait
+    // for the end of the pause.
+    store.fails.store(DAMAGED, SeqCst);
+    assert_eq!(sync.apply_step().await?, Some(0));
+    assert_eq!(sync.apply_step().await?, None);
+    assert!(sync.next_step().is_some());
+    store.fails.store(NOTHING, SeqCst);
+    let peer = sync.peer(Subject::default());
+    let poll = Poll {
+        channel_id: CHANNEL.into(),
+        outbox_ack: 0,
+        outbox_latest: 0,
+        manifest_revision: None,
+        refusals: None,
+    };
+    ph_sync::Transport::poll(&peer, poll).await?;
     while sync.apply_step().await?.is_some() {}
     assert_eq!(count(&host, &keys).await?, rows);
+    assert!(sync.next_step().is_none());
     Ok(())
 }
 

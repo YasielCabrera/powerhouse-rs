@@ -602,6 +602,11 @@ async fn a_damaged_head_is_named_and_a_rebuild_repairs_it() -> Result<()> {
     store.damage("reactor.head", &slot);
     store.damage("identity.credentials", "a secret");
     store.damage("reactor.job", "a job");
+    let (table, part) = ("sync.quarantine", "serve:a secret\nsprint-1\n0");
+    let mut waiting = Commit::default();
+    waiting.put(table, part, json!([]));
+    store.commit(waiting).await?;
+    store.damage(table, part);
 
     let check = r.check().await?;
     let named: Vec<_> = check.problems.iter().map(|p| &p.document).collect();
@@ -610,6 +615,9 @@ async fn a_damaged_head_is_named_and_a_rebuild_repairs_it() -> Result<()> {
     let error = check.passed().unwrap_err().to_string();
     assert!(error.contains("reactor.head"), "{error}");
     assert!(!error.contains("a secret"), "{error}");
+    let waits = "sync.quarantine is damaged, of document sprint-1. ";
+    assert!(error.contains(waits), "{error}");
+    assert!(error.contains("syncClearDeadLetter"), "{error}");
     assert!(!error.contains(&second.document_id), "{error}");
 
     // The document is not a new one, and nobody can erase it like this.

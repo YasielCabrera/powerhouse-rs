@@ -2,17 +2,19 @@
 //! both count, so nobody can use them until the repair, and everything else
 //! goes on.
 use crate::watched::Watched;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
 use ph_api::{Api, Host, RequestContext, Right, router};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
+use ph_model::Registry;
 use ph_reactor::{Config, MemoryStore, Reactor};
-use ph_sdk::{Action, Client, Creation, DocumentKey};
+use ph_sdk::{Action, Client, Creation, Document, DocumentKey, Filter, reactor::Page};
 use ph_store::{Commit, Store};
 use ph_sync::{Envelope, Remote, Row, SyncManager};
+use ph_system_models::document_drive;
 use ph_wire::{GLOBAL, Relationship};
 use serde_json::json;
 use std::{
@@ -24,9 +26,18 @@ use tower::ServiceExt;
 const ADMIN: &str = "0x00000000000000000000000000000000000000ad";
 const MEMBER: &str = "0x0000000000000000000000000000000000000001";
 
+/// GraphQL has no place for the second drive beside the examples.
+fn with_drives() -> Result<Registry> {
+    let mut models = ph_examples::registry()?;
+    models.register(document_drive::model()?)?;
+    Ok(models)
+}
 /// `limit` is for a host that keeps the parents of so many documents only.
 async fn open(store: &Arc<Watched>, limit: Option<usize>) -> Result<Host> {
-    let reactor = Reactor::builder(ph_examples::registry()?)
+    open_with(ph_examples::registry()?, store, limit).await
+}
+async fn open_with(models: Registry, store: &Arc<Watched>, limit: Option<usize>) -> Result<Host> {
+    let reactor = Reactor::builder(models)
         .store(store.clone())
         .config(Config {
             access_cache: limit,
@@ -362,7 +373,8 @@ async fn a_damaged_link_to_a_parent_is_no_outage() -> Result<()> {
     tree.store.commit(batch).await?;
     let host = open(&tree.store, Some(8)).await?;
     let member = login(&host, MEMBER)?;
-    assert_eq!(rights(&member, &tree.file).await?, (false, false));
+    // The record of the parent tells the same.
+    assert_eq!(rights(&member, &tree.file).await?, (true, true));
     // An erasure is not refused for good.
     let error = async {
         delete(&host, &tree.file).await?;
@@ -373,5 +385,348 @@ async fn a_damaged_link_to_a_parent_is_no_outage() -> Result<()> {
 
     host.reactor.rebuild(&tree.folder).await?;
     assert_eq!(rights(&member, &tree.file).await?, (true, true));
+
+    // Without both records nobody knows the parents.
+    let (own, other) = (prefix, format!("{}:", tree.folder.storage_key()));
+    let mut batch = Commit::default();
+    for (namespace, prefix) in [("reactor.link-incoming", own), ("reactor.link", other)] {
+        for row in tree.store.scan(namespace, &prefix, None, 9).await? {
+            batch.put(namespace, row.key, json!({}));
+        }
+    }
+    assert_eq!(batch.changes.len(), 2);
+    tree.store.commit(batch).await?;
+    let host = open(&tree.store, Some(8)).await?;
+    let member = login(&host, MEMBER)?;
+    assert_eq!(rights(&member, &tree.file).await?, (false, false));
+    host.reactor.rebuild(&tree.folder).await?;
+    assert_eq!(rights(&member, &tree.file).await?, (true, true));
+    Ok(())
+}
+
+/// A drive with two files, and a peer that has all three.
+struct Files {
+    store: Arc<Watched>,
+    drive: DocumentKey,
+    /// The one with the damage. It has no children.
+    first: DocumentKey,
+    other: DocumentKey,
+    client: Client,
+    sync: SyncManager,
+}
+impl Files {
+    async fn new(kind: &str) -> Result<Self> {
+        let store = Watched::new(Arc::new(MemoryStore::default()));
+        let host = open_with(with_drives()?, &store, None).await?;
+        let server = Client::from(host.reactor.clone());
+        let drive = server.create_named(kind, "Drive").await?.key();
+        let pages = server.drive(&drive);
+        let mut keys = vec![];
+        for slug in ["first", "other"] {
+            // Equal names have a number, for which others with the name count.
+            let file = pages.create(ph_examples::SPRINT, "File", None).await?;
+            let file = file.key();
+            set(&server, &file, "before").await?;
+            let slug = Action::new("SET_SLUG", json!({"slug": slug}));
+            server.apply(&file, slug).await?;
+            keys.push(file);
+        }
+        let [first, other] = keys.try_into().expect("two files");
+        host.edit_permissions(|all| {
+            for key in [&drive, &first, &other] {
+                all.set_protected(&key.document_id, false);
+            }
+        })
+        .await?;
+        let reactor = Reactor::memory(with_drives()?)?;
+        let files = Self {
+            store,
+            drive,
+            first,
+            other,
+            client: reactor.clone().into(),
+            sync: SyncManager::new(reactor),
+        };
+        files.exchange(&host).await?;
+        assert_eq!(goal(&files.client, &files.first).await?, "before");
+        Ok(files)
+    }
+    async fn exchange(&self, host: &Host) -> Result<()> {
+        let member = host.sync.peer(login(host, MEMBER)?.subject.clone());
+        let remote = Remote::drive(CHANNEL, &self.drive.document_id);
+        self.sync
+            .sync(&remote, &member, Duration::from_secs(20))
+            .await?;
+        Ok(())
+    }
+    /// The records of the first file. Its ID is in their keys, or it is their
+    /// value. The order is the same each time, also when a key moves.
+    async fn records(&self) -> Result<Vec<(String, String)>> {
+        let id = &self.first.document_id;
+        let name = self.first.storage_key();
+        let names = [json!(id), json!(name)];
+        let records = self.store.export().await?.records.into_iter();
+        // The rights of the file are in its permissions, so a server does not
+        // start before their repair.
+        let records = records.filter(|row| row.namespace != "switchboard.permissions");
+        let records = records.filter(|row| {
+            let value = row.value.as_ref();
+            let own = row.key.contains(id) || row.key.contains(&name);
+            value.is_some_and(|value| own || names.contains(value))
+        });
+        Ok(records.map(|row| (row.namespace, row.key)).collect())
+    }
+    /// What does not work for the other file, or for the first one too.
+    async fn failures(&self, host: &Host, both: bool, text: &str) -> Result<Vec<String>> {
+        use ph_sdk::reactor::Window;
+        let id = &self.other.document_id;
+        let ids: Vec<_> = match both {
+            true => vec![id.clone(), self.first.document_id.clone()],
+            false => vec![id.clone()],
+        };
+        let has = |found: Vec<String>| ids.iter().all(|id| found.contains(id));
+        let member = login(host, MEMBER)?;
+        let local = host.reactor.local();
+        let kind = Filter {
+            document_type: Some(ph_examples::SPRINT.into()),
+            ..Default::default()
+        };
+        let below = Filter {
+            parent_id: Some(self.drive.document_id.clone()),
+            ..Default::default()
+        };
+        let all = Filter::default();
+        let visible = |_: &str| true;
+        let window = || Window {
+            offset: 0,
+            limit: 10,
+            visible: &visible,
+        };
+        let names = |docs: Vec<Document>| docs.into_iter().map(|doc| doc.header.id).collect();
+        let mut failed = vec![];
+        let mut note = |step: &str, found: Result<Vec<String>>| match found {
+            Ok(found) if has(found.clone()) => {}
+            Ok(_) => failed.push(format!("{step}: missing")),
+            Err(error) => failed.push(format!("{step}: {error:#}")),
+        };
+        for (name, filter) in [("type", &kind), ("parent", &below), ("all", &all)] {
+            let find = member.find(filter).await;
+            note(&format!("find {name}"), find.map(names));
+            let find = member
+                .find(&Filter {
+                    include_deleted: true,
+                    ..filter.clone()
+                })
+                .await;
+            note(&format!("find deleted {name}"), find.map(names));
+            if name != "all" {
+                let page = member.find_page(filter, 0..10).await;
+                note(&format!("page {name}"), page.map(|page| names(page.0)));
+            }
+            let page = local.find_after(filter, None, 10, &visible).await;
+            if name != "parent" {
+                note(&format!("after {name}"), page.map(|page| names(page.0)));
+            }
+        }
+        // Each page has one document or none, and the next one goes on behind it.
+        let pages = async {
+            let (mut found, mut after) = (vec![], None);
+            loop {
+                let (page, next) = local
+                    .find_after(&kind, after.as_deref(), 1, &visible)
+                    .await?;
+                found.extend(names(page));
+                after = next;
+                if after.is_none() {
+                    return Ok(found);
+                }
+            }
+        };
+        note("small pages", pages.await);
+        let pages = async {
+            let pages = local.drive_pages(&self.drive, visible).await?;
+            let pages = pages.context("no drive")?;
+            let (mut found, mut after) = (vec![], None);
+            loop {
+                let page = Page {
+                    folder: None,
+                    kind: None,
+                    after,
+                    limit: 1,
+                };
+                let (nodes, next) = pages.page(&page).await?;
+                found.extend(nodes.into_iter().map(|node| node.id));
+                after = next;
+                if after.is_none() {
+                    return Ok(found);
+                }
+            }
+        };
+        note("small pages of the drive", pages.await);
+        let edges = member
+            .edge_page(&self.drive, false, None, false, 0..10)
+            .await;
+        let edges = edges.map(|page| page.0.into_iter().map(|edge| edge.target_id).collect());
+        note("edges", edges);
+        let related = member
+            .related_page(&self.drive, false, None, None, 0..10)
+            .await;
+        note("related", related.map(|page| names(page.0)));
+        note("readable", member.readable_documents().await);
+        let mut after = None;
+        let found = local.summaries("main", &mut after).await;
+        note(
+            "summaries",
+            found.map(|all| all.into_iter().map(|one| one.id).collect()),
+        );
+        let both_ids = [self.first.document_id.clone(), id.clone()];
+        let found = local.summaries_of("main", &both_ids).await;
+        note(
+            "summaries_of",
+            found.map(|all| all.into_iter().map(|one| one.id).collect()),
+        );
+        let mut listed = vec![];
+        let done = local.list_all("main", |one| listed.push(one.id)).await;
+        note("list_all", done.map(|()| listed));
+        let mut listed = vec![];
+        let done = local
+            .outlines(&both_ids, "main", |one| listed.push(one.header.id))
+            .await;
+        note("outlines", done.map(|()| listed));
+        let slugs = ["first".to_owned(), "other".to_owned()];
+        note("slugs", local.ids_of_slugs("main", &slugs).await);
+        for (by_slug, names) in [(true, &slugs), (false, &both_ids)] {
+            let found = local.named(names, by_slug, &all, &visible).await;
+            note(
+                "named",
+                found.map(|all| all.into_iter().map(|one| one.1).collect()),
+            );
+        }
+        let related = local.find_page(&below, &window()).await;
+        note("local related", related.map(|page| names(page.0)));
+        let drive = async {
+            let pages = local.drive_pages(&self.drive, visible).await?;
+            let pages = pages.context("no drive")?;
+            let page = Page {
+                folder: None,
+                kind: None,
+                after: None,
+                limit: 10,
+            };
+            let mut nodes = pages.page(&page).await?.0;
+            nodes.extend(pages.nodes([id.as_str()]).await?);
+            let page: Vec<_> = nodes.into_iter().map(|node| node.id).collect();
+            let below = pages.descendants(id).await?;
+            anyhow::ensure!(below.len() == 1, "no descendants");
+            let listing = pages.listing().await?;
+            anyhow::ensure!(ids.iter().all(|id| listing.get(id).is_some()), "no listing");
+            Ok(page)
+        };
+        note("drive", drive.await);
+        let drive = async {
+            let client = Client::from(host.reactor.clone());
+            anyhow::ensure!(client.drive(&self.drive).has_file(id).await?, "no file");
+            Ok(ids.clone())
+        };
+        note("client drive", drive.await);
+        // Nobody may take the damaged one for a document that does not exist.
+        let known = async {
+            let key = &self.first;
+            let pages = local.drive_pages(&self.drive, visible).await?;
+            let pages = pages.context("no drive")?;
+            let node = pages.node(&key.document_id).await;
+            anyhow::ensure!(!matches!(node, Ok(None)), "the node is gone");
+            anyhow::ensure!(!matches!(local.get(key).await, Ok(None)), "it is gone");
+            if let Err(error) = member.read_document(key, None).await {
+                anyhow::ensure!(ph_reactor::damage(&error).is_some(), "{error:#}");
+            }
+            let name = std::slice::from_ref(&key.document_id);
+            match member.find_named(&all, name, false, 0..1).await {
+                Ok((found, _)) => anyhow::ensure!(!found.is_empty(), "nobody has it"),
+                Err(error) => anyhow::ensure!(ph_reactor::damage(&error).is_some(), "{error:#}"),
+            }
+            Ok(ids.clone())
+        };
+        note("known", known.await);
+
+        let server = Client::from(host.reactor.clone());
+        for key in match both {
+            true => vec![&self.other, &self.first],
+            false => vec![&self.other],
+        } {
+            let sync = async {
+                set(&server, key, text).await.context("edit")?;
+                self.exchange(host).await.context("poll")?;
+                anyhow::ensure!(goal(&self.client, key).await? == text, "not polled");
+                let back = format!("{text} back");
+                set(&self.client, key, &back).await?;
+                self.exchange(host).await.context("push")?;
+                anyhow::ensure!(goal(&server, key).await? == back, "not pushed");
+                anyhow::ensure!(
+                    !self.client.read().require(&self.first).await?.deleted(),
+                    "lost"
+                );
+                Ok(ids.clone())
+            };
+            note("sync", sync.await);
+        }
+        Ok(failed)
+    }
+}
+async fn set(client: &Client, key: &DocumentKey, text: &str) -> Result<()> {
+    let action = Action::new("SET_GOAL", json!({"goal": text}));
+    client.apply(key, action).await?;
+    Ok(())
+}
+
+/// Each record of the file is damaged once, and repaired after that.
+async fn damage_each(kind: &str, limit: Option<usize>) -> Result<()> {
+    let files = Files::new(kind).await?;
+    let (mut n, mut failed) = (0, vec![]);
+    while let Some((namespace, key)) = files.records().await?.get(n) {
+        let case = format!("{kind} {limit:?} {namespace} {key}");
+        let mut note = |step: &str, found: Vec<String>| {
+            failed.extend(
+                found
+                    .into_iter()
+                    .map(|text| format!("{case}: {step}{text}")),
+            );
+        };
+        files.store.damage(namespace, key);
+        match open_with(with_drives()?, &files.store, limit).await {
+            Err(error) => {
+                note("start: ", vec![format!("{error:#}")]);
+                files.store.damaged.lock().unwrap().clear();
+            }
+            Ok(host) => {
+                note("", files.failures(&host, false, &format!("{n}")).await?);
+                files.exchange(&host).await.ok();
+                for key in [&files.first, &files.drive] {
+                    if let Err(error) = host.reactor.rebuild(key).await {
+                        note("rebuild: ", vec![format!("{error:#}")]);
+                    }
+                }
+                let after = files.failures(&host, true, &format!("{n} after")).await?;
+                note("after: ", after);
+                let damaged = std::mem::take(&mut *files.store.damaged.lock().unwrap());
+                if !damaged.is_empty() {
+                    note("not repaired", vec![String::new()]);
+                }
+            }
+        }
+        n += 1;
+    }
+    anyhow::ensure!(n > 8, "only {n} records");
+    anyhow::ensure!(failed.is_empty(), "{}", failed.join("\n"));
+    Ok(())
+}
+#[tokio::test]
+async fn a_damaged_record_of_a_file_costs_only_the_file() -> Result<()> {
+    let kinds = [ph_examples::DRIVE, document_drive::ID];
+    let cases = kinds.map(|kind| [None, Some(8)].map(|limit| damage_each(kind, limit)));
+    let failed = futures::future::join_all(cases.into_iter().flatten()).await;
+    let failed = failed.into_iter().filter_map(Result::err);
+    let failed: Vec<_> = failed.map(|error| format!("{error:#}")).collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
     Ok(())
 }

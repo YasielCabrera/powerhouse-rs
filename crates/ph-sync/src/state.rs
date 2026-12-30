@@ -537,11 +537,17 @@ impl SyncManager {
         });
         Ok(drive)
     }
+    /// One of another form is damaged like one that is no JSON.
+    pub(crate) fn read_channel(&self, key: &str, revision: u64, value: Value) -> Result<Channel> {
+        let damage = |_| StoreError::from(Damage::new(STATE, key, revision));
+        Ok(serde_json::from_value(value).map_err(damage)?)
+    }
     pub(crate) async fn maybe(&self, role: Role, id: &str) -> Result<(u64, Option<Channel>)> {
         validate_name(id)?;
         loop {
             let r = self.reactor.store().get(STATE, &role.key(id)).await?;
-            let mut channel: Option<Channel> = r.value.map(serde_json::from_value).transpose()?;
+            let read = |value| self.read_channel(&role.key(id), r.revision, value);
+            let mut channel = r.value.map(read).transpose()?;
             if let Some(ch) = &mut channel {
                 ch.revision = r.revision;
                 ch.saved_exchange_at = ch.last_exchange_at;

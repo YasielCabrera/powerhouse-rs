@@ -259,7 +259,8 @@ impl SyncManager {
             record.revision == ch.revision,
             StoreError::Conflict(format!("the channel {} changed", ch.name))
         );
-        let stored: Channel = serde_json::from_value(record.value.context("Channel not found")?)?;
+        let stored = record.value.context("Channel not found")?;
+        let stored = self.read_channel(&ch.storage_key(), record.revision, stored)?;
         ch.pack();
         for (id, stored) in stored.catch_up {
             let from = ch.catch_up.entry(id).or_insert(stored);
@@ -477,9 +478,21 @@ impl SyncManager {
                 .map(|p| p.source)
                 .collect::<Vec<_>>();
             if !sources.is_empty() {
-                // This also finds an operation that got damaged after its event
-                // was queued. The caller tries again without the document.
-                let events = self.reactor.store().events_at(&sources).await?;
+                // An operation can get damaged after its event was queued. Then
+                // the next page leaves out its document.
+                let events = match self.reactor.store().events_at(&sources).await {
+                    Err(error) => {
+                        let error = error.into();
+                        if !self.is_new_damage(&error) {
+                            return Err(error);
+                        }
+                        if result.is_empty() {
+                            return Box::pin(self.outgoing(ch)).await;
+                        }
+                        break 'page;
+                    }
+                    events => events?,
+                };
                 fresh.0.extend(events.into_iter().map(|e| (e.ordinal, e)));
             }
             for pointer in pending {

@@ -57,6 +57,10 @@ impl Damage {
     }
     /// The document that this is about, if the store can tell.
     pub fn document(&self) -> Option<String> {
+        if self.namespace == "sync.quarantine" {
+            // Behind the key of the channel, and before the number of the part.
+            return Some(self.key.split('\n').nth(1)?.to_owned());
+        }
         if self.document.is_some() || !DOCUMENTS.contains(&self.namespace.as_str()) {
             return self.document.clone();
         }
