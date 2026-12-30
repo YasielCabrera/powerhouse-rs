@@ -322,6 +322,7 @@ where
     assert!(!is_there("eight").await && !is_there("nine").await);
 
     leases(&a).await?;
+    a_steady_load(&a).await?;
     several_writers(&a, &b).await?;
 
     // One closes the store. Those after it learn where it went.
@@ -386,6 +387,28 @@ where
         assert!(a.flushes() - before >= 3);
         return Ok(());
     }
+}
+
+/// While somebody always waits, the commits before leave nothing behind.
+async fn a_steady_load<B: Backend>(a: &Watched<B>) -> Result<()>
+where
+    Watched<B>: Store,
+{
+    let tasks = tokio::runtime::Handle::current().metrics();
+    let before = tasks.num_alive_tasks();
+    let callers = (0..16).map(async |caller| {
+        let mut most = 0;
+        for n in 0..12 {
+            a.commit(put(&format!("steady-{caller}-{n}"))).await?;
+            most = most.max(tasks.num_alive_tasks());
+        }
+        Result::Ok(most)
+    });
+    for most in join_all(callers).await {
+        let most = most?;
+        assert!(most < before + 16, "{most} tasks, and {before} before");
+    }
+    Ok(())
 }
 
 /// Servers with one database write one log without gaps, and lose nothing.

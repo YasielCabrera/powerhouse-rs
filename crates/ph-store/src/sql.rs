@@ -19,7 +19,7 @@ use crate::{
 };
 use async_trait::async_trait;
 pub use group::Writers;
-use group::{in_turn, write_waiting};
+use group::{in_turn, write_all};
 use places::{Place, Places};
 use sqlx::{
     AssertSqlSafe, ColumnIndex, Connection, Database, Decode, Encode, Executor, IntoArguments,
@@ -664,12 +664,12 @@ where
 
     async fn commit(&self, batch: Commit) -> Result<Receipt> {
         batch.inputs()?;
-        let answer = self.writers().queue(batch);
+        let (answer, starts) = self.writers().queue(batch);
         // A task of its own goes on when this caller goes away, because other
-        // commits can be in the same group. It finds nothing if another one
-        // took this commit.
-        let backend = self.clone();
-        tokio::spawn(async move { in_turn(&backend, write_waiting(&backend)).await });
+        // commits can be in the same group.
+        if starts {
+            write_all(self.clone());
+        }
         answer.await.unwrap_or_else(|_| {
             let text = "the program ended before the database answered a commit";
             Err(StoreError::Backend(text.into()))
@@ -685,7 +685,7 @@ where
                 tx.commit().await?;
                 Ok(found.is_some())
             };
-            in_turn(&backend, page).await
+            in_turn(&backend, page, || {}).await
         });
         page.await
             .unwrap_or_else(|error| Err(StoreError::Backend(format!("a purge stopped: {error}"))))
