@@ -3,6 +3,7 @@ use crate::watched::Watched;
 use anyhow::{Result, bail, ensure};
 use ph_reactor::Config;
 use ph_rt::async_trait;
+use ph_rt::duty::{Budget, CancellationToken};
 use ph_sdk::{Action, Client, Document, DocumentKey, GLOBAL, Reactor, Subject};
 use ph_store::MemoryStore;
 use ph_sync::{
@@ -93,8 +94,13 @@ struct Peer {
     lost: Mutex<Option<usize>>,
     /// This store applies nothing more after the poll with this number.
     holds: Mutex<Option<(usize, Arc<Watched>)>>,
+    /// The answer to the poll with this number has nothing, and is the last one.
+    /// The rest of the document is no longer for this client.
+    ends: Mutex<Option<usize>>,
     /// A version that knows nothing of pages ahead.
     earlier: AtomicBool,
+    /// Such a version answers the polls, but not the touch.
+    behind: AtomicBool,
 }
 impl Peer {
     fn new(server: LocalPeer) -> Self {
@@ -104,7 +110,9 @@ impl Peer {
             asked: Notify::new(),
             lost: Mutex::default(),
             holds: Mutex::default(),
+            ends: Mutex::default(),
             earlier: AtomicBool::new(false),
+            behind: AtomicBool::new(false),
         }
     }
     fn polls(&self) -> Vec<(u64, u64)> {
@@ -121,7 +129,7 @@ impl Transport for Peer {
         }
         self.server.touch(input).await
     }
-    async fn poll(&self, input: Poll) -> Result<Page> {
+    async fn poll(&self, mut input: Poll) -> Result<Page> {
         let number = {
             let mut polls = self.polls.lock().unwrap();
             polls.push((input.outbox_ack, input.outbox_latest));
@@ -131,7 +139,15 @@ impl Transport for Peer {
             store.held.store(true, SeqCst);
         }
         self.asked.notify_one();
-        let page = self.server.poll(input).await?;
+        if self.behind.load(SeqCst) {
+            input.outbox_latest = input.outbox_ack;
+        }
+        let mut page = self.server.poll(input).await?;
+        let ends = *self.ends.lock().unwrap();
+        if ends.is_some_and(|end| number >= end) {
+            page.envelopes = Default::default();
+            page.has_more = false;
+        }
         if self
             .lost
             .lock()
@@ -197,8 +213,64 @@ async fn the_next_page_comes_while_the_last_one_is_stored() -> Result<()> {
         assert!(polls[2].1 >= first + PAGE as u64);
         store.held.store(false, SeqCst);
     };
-    let (result, ()) = tokio::join!(exchange, watch);
+    let both = async { tokio::join!(exchange, watch) };
+    let (result, ()) = tokio::time::timeout(TIME, both).await?;
     result?;
+    server.expect(&client).await
+}
+
+/// The server can wait for this, for example to erase a document.
+#[tokio::test]
+async fn an_exchange_confirms_its_last_page_although_nothing_follows() -> Result<()> {
+    let server = Server::new().await?;
+    let (_, sync) = node(&watched())?;
+    *server.peer.ends.lock().unwrap() = Some(3);
+    let result = server.exchange(&sync).await?;
+    assert!(result.processed > 0);
+    let last = server.peer.polls().pop();
+    assert_eq!(last, Some((result.processed, result.processed)));
+    Ok(())
+}
+
+/// A host that ends does not wait for the page that came early.
+#[tokio::test]
+async fn a_part_that_ends_leaves_the_page_ahead_to_the_next_one() -> Result<()> {
+    let server = Server::new().await?;
+    let store = watched();
+    let (client, sync) = node(&store)?;
+    *server.peer.holds.lock().unwrap() = Some((2, store.clone()));
+    let stop = CancellationToken::new();
+    let budget = Budget::unlimited().stopped_by(stop.clone());
+    let remote = Remote::drive("laptop", &server.drive.document_id);
+    let exchange = sync.sync_within(&remote, &server.peer, TIME, &budget);
+    let watch = async {
+        while server.peer.polls.lock().unwrap().len() < 3 {
+            server.peer.asked.notified().await;
+        }
+        stop.cancel();
+        store.held.store(false, SeqCst);
+    };
+    let both = async { tokio::join!(exchange, watch) };
+    let (result, ()) = tokio::time::timeout(TIME, both).await?;
+    let result = result?;
+    assert!(result.paused);
+    let polls = server.peer.polls();
+    assert_eq!(polls.len(), 3);
+    assert_eq!(result.processed, polls[2].1, "only what came before");
+    let result = server.exchange(&sync).await?;
+    assert_eq!(result.duplicates, 0);
+    server.expect(&client).await
+}
+
+/// During an update, an earlier version can answer behind the same address.
+/// It sends again what it has no confirmation for.
+#[tokio::test]
+async fn nothing_comes_ahead_from_a_server_that_repeats_its_pages() -> Result<()> {
+    let server = Server::new().await?;
+    let (client, sync) = node(&watched())?;
+    server.peer.behind.store(true, SeqCst);
+    let result = server.exchange(&sync).await?;
+    assert!(result.duplicates <= 2 * PAGE, "{}", result.duplicates);
     server.expect(&client).await
 }
 

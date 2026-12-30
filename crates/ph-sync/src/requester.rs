@@ -583,19 +583,25 @@ impl SyncManager {
         let mut pushed = false;
         // The next page, if it came while this side stored the last one.
         let mut ahead = None;
+        // Whether the peer sent something again that this side has. An earlier
+        // version behind the same address does, and then nothing comes ahead.
+        let mut repeats = false;
         loop {
             ensure!(moved.elapsed() < timeout, "SyncTimeoutError");
             // The wait for a confirmation has its own limit, and it finds the
             // document that the peer never confirms. It begins after the last
             // page.
             let waits = !between && awaiting > ch.progress.acknowledged;
-            if ahead.is_none() && heard && !waits && budget.spent() {
+            // A page in hand comes again in the next part.
+            if heard && !waits && budget.spent() {
                 break;
             }
-            // A question ahead has no refusals, and none that came since.
-            let told = match ahead {
-                Some(_) => 0,
-                None => ch.refusals.len().min(MAX_POLLED_REFUSALS),
+            // A question ahead has no refusals, and none that came since. It
+            // also did not confirm the last page.
+            let early = ahead.is_some();
+            let told = match early {
+                true => 0,
+                false => ch.refusals.len().min(MAX_POLLED_REFUSALS),
             };
             let answer = match ahead.take() {
                 Some(answer) => answer,
@@ -706,13 +712,16 @@ impl SyncManager {
             budget.rows(count);
             if count > 0 {
                 let known = ch.progress.processed;
-                let high = page.envelopes.iter().flat_map(|e| e.rows());
-                let high = high.map(|row| row.context.ordinal).max().unwrap_or(0);
+                let rows = page.envelopes.iter().flat_map(|e| e.rows());
+                let places = rows.map(|row| row.context.ordinal);
+                repeats |= places.clone().any(|place| place <= ch.progress.seen);
+                let high = places.max().unwrap_or(0);
                 // Own edits that are due go before the next page.
                 let is_quiet = awaiting > ch.progress.acknowledged || Instant::now() < look;
                 let follows = page.has_more
                     && is_quiet
                     && ch.reads_ahead()
+                    && !repeats
                     && ch.refusals.is_empty()
                     && !budget.spent()
                     && Weight::measure(&page.envelopes)?.bytes() <= AHEAD_BYTES;
@@ -883,7 +892,7 @@ impl SyncManager {
                 }
                 continue;
             }
-            if more || count > 0 && rounds < ROUNDS {
+            if more || (count > 0 || early) && rounds < ROUNDS {
                 continue;
             }
             ch.settle_offers();
