@@ -84,6 +84,7 @@ impl Server {
         Ok(())
     }
 }
+type Change = fn(&mut Vec<Envelope>);
 /// The connection to the server. It notes each poll.
 struct Peer {
     server: LocalPeer,
@@ -97,6 +98,10 @@ struct Peer {
     /// The answer to the poll with this number has nothing, and is the last one.
     /// The rest of the document is no longer for this client.
     ends: Mutex<Option<usize>>,
+    /// What happens to the answer of the poll with this number.
+    change: Mutex<Option<(usize, Change)>>,
+    /// The store of the client gets no answer to a commit after this poll.
+    unanswered: Mutex<Option<(usize, Arc<Watched>)>>,
     /// A version that knows nothing of pages ahead.
     earlier: AtomicBool,
     /// Such a version answers the polls, but not the touch.
@@ -111,6 +116,8 @@ impl Peer {
             lost: Mutex::default(),
             holds: Mutex::default(),
             ends: Mutex::default(),
+            change: Mutex::default(),
+            unanswered: Mutex::default(),
             earlier: AtomicBool::new(false),
             behind: AtomicBool::new(false),
         }
@@ -138,6 +145,14 @@ impl Transport for Peer {
         if let Some((_, store)) = self.holds.lock().unwrap().take_if(|(at, _)| *at == number) {
             store.held.store(true, SeqCst);
         }
+        let unanswered = self
+            .unanswered
+            .lock()
+            .unwrap()
+            .take_if(|(at, _)| *at == number);
+        if let Some((_, store)) = unanswered {
+            *store.unanswered.lock().unwrap() = Some("sync.inbox");
+        }
         self.asked.notify_one();
         if self.behind.load(SeqCst) {
             input.outbox_latest = input.outbox_ack;
@@ -147,6 +162,9 @@ impl Transport for Peer {
         if ends.is_some_and(|end| number >= end) {
             page.envelopes = Default::default();
             page.has_more = false;
+        }
+        if let Some((_, change)) = self.change.lock().unwrap().take_if(|(at, _)| *at == number) {
+            change(&mut page.envelopes);
         }
         if self
             .lost
@@ -312,6 +330,64 @@ async fn a_lost_answer_comes_again() -> Result<()> {
         assert_eq!(result.duplicates, 0);
         server.expect(&client).await?;
     }
+    Ok(())
+}
+
+/// The next page is already here when its predecessor ends. The server hears of
+/// that one although nothing can use the next one.
+#[tokio::test]
+async fn a_page_that_is_refused_does_not_hide_the_one_before() -> Result<()> {
+    let server = Server::new().await?;
+    let store = watched();
+    let (_, sync) = node(&store)?;
+    // Two envelopes with one key.
+    *server.peer.change.lock().unwrap() = Some((3, |page| page.push(page[0].clone())));
+    assert!(server.exchange(&sync).await.is_err());
+    let asked = server.peer.polls();
+    // Another process opens the store.
+    let (client, sync) = node(&store)?;
+    let known = sync.channels().await?[0].progress.processed;
+    assert_eq!(known, asked[2].1);
+    assert_eq!(server.exchange(&sync).await?.duplicates, 0);
+    server.expect(&client).await
+}
+
+#[tokio::test]
+async fn a_commit_without_an_answer_loses_no_page() -> Result<()> {
+    for number in [2, 3, 5] {
+        let server = Server::new().await?;
+        let store = watched();
+        let (_, sync) = node(&store)?;
+        *server.peer.unanswered.lock().unwrap() = Some((number, store.clone()));
+        // Either an error, or the client looked what the store has.
+        let _ = server.exchange(&sync).await;
+        assert!(store.unanswered.lock().unwrap().is_none());
+        // This process, or another one after a crash.
+        let (client, other) = node(&store)?;
+        let sync = if number == 3 { sync } else { other };
+        server.exchange(&sync).await?;
+        server.expect(&client).await?;
+    }
+    Ok(())
+}
+
+/// The letter is stored with its page, also while the next one comes.
+#[tokio::test]
+async fn a_dead_letter_of_a_page_stays_while_the_next_one_comes() -> Result<()> {
+    let server = Server::new().await?;
+    let store = watched();
+    let (_, sync) = node(&store)?;
+    *server.peer.change.lock().unwrap() = Some((2, |page| {
+        let rows = page.iter_mut().filter_map(|e| e.operations.as_mut());
+        let row = rows.flatten().next().expect("no operation");
+        row.operation.action.input = json!({"goal":"Not what was signed"});
+    }));
+    *server.peer.lost.lock().unwrap() = Some(3);
+    assert!(server.exchange(&sync).await.is_err());
+    let (_, sync) = node(&store)?;
+    let known = sync.channels().await?;
+    assert_eq!(known[0].dead_letters.len(), 1);
+    assert_eq!(known[0].progress.processed, server.peer.polls()[2].1);
     Ok(())
 }
 
