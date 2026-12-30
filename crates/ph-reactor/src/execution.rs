@@ -256,7 +256,7 @@ pub fn event_row(event: &Stored) -> Result<Row> {
                 .context("missing event document type")?
                 .to_owned(),
         },
-        operation: serde_json::from_value(event.payload["operation"].clone())?,
+        operation: Operation::deserialize(&event.payload["operation"])?,
     };
     row.check()?;
     ensure!(

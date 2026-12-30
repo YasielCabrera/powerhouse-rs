@@ -2072,7 +2072,7 @@ A request body over its limit gets status 413 and the code `PAYLOAD_TOO_LARGE`. 
 
 **Large jobs use at most half of the executors at once.** Such a job can run for many seconds, and the edits of other documents go on beside it. A job is large in two cases:
 
-- It has more than 100 actions.
+- It has more than 100 actions. Operations from a peer can be 128, which is one page of a synchronization.
 - Its number of actions times the size of the document is above 16 MiB. The size is that of the `global` and `local` state before the job, counted about as for `maxStateBytes`. The files and folders of a document-drive do not count, because an edit does little with each of them: to add one file to a drive with 20,000 takes 4 ms. So 100 edits of a text of 200 KB are large, and also one edit of a state of 17 MiB.
 
 A server with one executor has no free one, so the edits wait there. That is the default with three CPUs or fewer. If such a server has large documents, set `REACTOR_WORKERS` to 2. The jobs of one document keep their order in all cases. A job is one commit, so nothing divides it. If its state grows while it runs, or its history has to run again, it can turn out to be longer than expected. It then keeps its executor until its end. Many small jobs give the other clients more turns than one long job.

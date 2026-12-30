@@ -103,12 +103,19 @@ pub(crate) struct NewDocument {
 /// A job with more actions than this can keep an executor busy for many
 /// seconds, whatever its document has.
 const MANY: usize = 100;
+/// The same for the operations of a peer. A page has this many, and comes again
+/// if it does not end, so it can run at once like a small edit.
+const PAGE: usize = 128;
 
 impl Input {
     /// See `Scheduler::large`. A few actions are also large on a large state,
     /// but only the executor reads that, see `Reactor::check_room`.
     pub(crate) fn is_large(&self) -> bool {
-        self.actions.len() > MANY
+        let most = match self.source_peer {
+            Some(_) => PAGE,
+            None => MANY,
+        };
+        self.actions.len() > most
     }
     pub(crate) fn queues(&self) -> std::collections::BTreeSet<DocumentKey> {
         std::iter::once(self.key.clone())
