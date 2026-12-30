@@ -1,5 +1,5 @@
 //! The commits of this process that wait for its database share one flush.
-use super::{Backend, Connected, Writer, is_refused, writer};
+use super::{Backend, Connected, Taken, Writer, is_refused, writer};
 use crate::{
     Commit, Receipt, Result, StoreError,
     engine::{self, Dialect, Session},
@@ -26,6 +26,9 @@ const GROUP_BYTES: usize = 4 << 20;
 const GROUP_TIME: Duration = Duration::from_millis(250);
 /// A lease that ends sooner than this does not wait for the commits of others.
 const LEASE_ROOM: Duration = Duration::from_secs(1);
+/// The first commits of a group show how long the database needs for each, and
+/// the time of the group then tells how many can follow together.
+const FIRST: usize = 2;
 /// PostgreSQL ends the transaction of a writer that stands still. After this
 /// time the next writer of this process tries it on another connection. That
 /// one gets twice the time, and so on.
@@ -70,6 +73,16 @@ struct Queued {
     batch: Commit,
     bytes: usize,
     answer: oneshot::Sender<Result<Receipt>>,
+}
+impl Queued {
+    /// How much of the time of a group it needs, compared with others. Each row
+    /// that the database looks up or changes costs something without any value.
+    fn weight(&self) -> usize {
+        let one = &self.batch;
+        let read = one.guards.len() + one.streams.len();
+        let changed = one.changes.len() + one.forgotten.len() + one.appends.len();
+        self.bytes + 1024 + 128 * (read + changed)
+    }
 }
 impl Writers {
     pub(super) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -140,6 +153,20 @@ impl Writers {
     }
     fn next(&self) -> Option<Queued> {
         self.waiting().line.pop_front()
+    }
+    /// The next ones up to this number and weight, until one needs a savepoint.
+    /// The first one can have any weight.
+    fn next_plain(&self, most: usize, weight: usize) -> Vec<Queued> {
+        let mut waiting = self.waiting();
+        let mut before = 0;
+        let next = from_fn(|| {
+            let next = waiting.line.pop_front_if(|one| {
+                one.batch.is_plain() && (before == 0 || before + one.weight() <= weight)
+            })?;
+            before += next.weight();
+            Some(next)
+        });
+        next.take(most).collect()
     }
     /// The next one, if it was there when `last` was the last one.
     fn next_until(&self, last: u64) -> Option<Queued> {
@@ -324,8 +351,25 @@ where
         }
     };
     let size = writers.group();
-    let group = from_fn(|| writers.next()).take(size);
-    let Some(mut undone) = write_group(backend, begun, group, size).await else {
+    let is_plain = || {
+        writers
+            .waiting()
+            .line
+            .front()
+            .is_some_and(|one| one.batch.is_plain())
+    };
+    // SQLite answers in this process, so many statements cost it no time.
+    let joins = matches!(B::DIALECT, Dialect::Postgres)
+        && size > 1
+        && begun.1.is_usual::<Connected<'_, B>>()
+        && is_plain();
+    let undone = if joins {
+        write_plain(backend, begun, size).await
+    } else {
+        let group = from_fn(|| writers.next()).take(size);
+        write_group(backend, begun, group, size).await
+    };
+    let Some(mut undone) = undone else {
         return;
     };
     // A full disk, for example, can still have room for the small ones.
@@ -340,11 +384,88 @@ where
         }
     }
 }
+/// Write the next plain commits, up to this number, and flush once. A database on
+/// another computer answers three times for many of them, and not for each one.
+/// The result is that of [`write_group`].
+async fn write_plain<B: Backend<Db = DB>, DB: Database>(
+    backend: &B,
+    (mut tx, mut head): Writer<DB>,
+    mut size: usize,
+) -> Option<Group>
+where
+    DB::Arguments: IntoArguments<DB>,
+    usize: ColumnIndex<DB::Row>,
+    for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
+{
+    let writers = backend.writers();
+    let mut group = Group::new();
+    let mut start = Instant::now();
+    let mut end = start + GROUP_TIME;
+    // How many commits come next, and their weight.
+    let mut next = (FIRST, usize::MAX);
+    // They cannot go back into the line, because another writer may have seen it
+    // empty and ended. So each gets an attempt of its own.
+    let mut rest = Group::new();
+    while size > 0 && start < end {
+        let mut taken = writers.next_plain(next.0.min(size), next.1);
+        if taken.is_empty() {
+            break;
+        }
+        size -= taken.len();
+        taken.retain(|one| !one.answer.is_closed());
+        if taken.is_empty() {
+            continue;
+        }
+        let weight: usize = taken.iter().map(Queued::weight).sum();
+        let before = group.members.len();
+        let stopped = |one| (one, Err(StoreError::Unwritten(STOPPED.into())));
+        group.members.extend(taken.into_iter().map(stopped));
+        let batches = group.members.range(before..);
+        let batches: Vec<_> = batches.map(|(one, _)| &one.batch).collect();
+        let mut session = Connected::<B>(&mut tx);
+        let room = LEASE_ROOM.as_millis() as u64;
+        let written = match engine::write_together(&mut session, &batches, head, room).await {
+            Ok(written) => written,
+            Err(error) => return group.undone(error),
+        };
+        head = written.head;
+        rest.members = group.members.split_off(before + written.results.len());
+        let members = group.members.range_mut(before..);
+        for ((one, result), decided) in members.zip(written.results) {
+            if let (true, Some(left)) = (decided.is_ok(), one.batch.held_for(written.now)) {
+                let left = Duration::from_millis(left).saturating_sub(LEASE_ROOM);
+                end = end.min(start + left);
+            }
+            *result = decided.map_err(StoreError::unwritten);
+        }
+        if !rest.members.is_empty() {
+            break;
+        }
+        // The same weight for each millisecond fits into the rest of the time.
+        let done = Instant::now();
+        let left = end.saturating_duration_since(done).as_nanos();
+        let fits = weight as u128 * left / (done - start).as_nanos().max(1);
+        next = (GROUP, fits as usize);
+        start = done;
+    }
+    let undone = flush(backend, tx, group).await;
+    match undone {
+        Some(mut undone) => {
+            undone.members.append(&mut rest.members);
+            Some(undone)
+        }
+        None => (!rest.members.is_empty()).then_some(rest),
+    }
+}
 /// Write these commits and flush once. Nobody hears of a result before that,
 /// also not of a refusal, because it can come from the others. The result has
 /// the commits of a group that need an attempt of their own.
 async fn write_group<B: Backend<Db = DB>, DB: Database>(
-    #[cfg_attr(not(feature = "test-hooks"), expect(unused_variables))] backend: &B,
+    backend: &B,
     (mut tx, mut head): Writer<DB>,
     commits: impl Iterator<Item = Queued>,
     size: usize,
@@ -406,6 +527,14 @@ where
             break;
         }
     }
+    flush(backend, tx, group).await
+}
+/// End the transaction of a group, and tell its members the results.
+async fn flush<B: Backend<Db = DB>, DB: Database>(
+    #[cfg_attr(not(feature = "test-hooks"), expect(unused_variables))] backend: &B,
+    tx: Taken<DB>,
+    mut group: Group,
+) -> Option<Group> {
     if group.members.iter().all(|(_, result)| result.is_err()) {
         group.tell();
         let _ = tx.rollback().await;

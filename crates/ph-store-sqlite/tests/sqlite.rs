@@ -441,6 +441,14 @@ async fn commits_that_wait_share_a_flush() -> anyhow::Result<()> {
     groups::contract(Watched::new(a), Watched::new(b), faults).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn random_commits_give_the_same_in_a_group() -> anyhow::Result<()> {
+    let dir = scratch();
+    let alone = SqliteStore::open(dir.path().join("alone.sqlite")).await?;
+    let grouped = SqliteStore::open(dir.path().join("grouped.sqlite")).await?;
+    groups::random(Watched::new(alone), Watched::new(grouped)).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 16)]
 async fn the_reads_of_a_caller_leave_room_for_edits_and_leases() -> anyhow::Result<()> {
     let dir = scratch();

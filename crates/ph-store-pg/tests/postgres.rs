@@ -222,6 +222,47 @@ async fn a_read_sends_no_message_of_its_own_to_check_the_connection() -> anyhow:
     Ok(())
 }
 
+/// The database can be on another computer, and all other servers wait for the
+/// lock until it has answered everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_group_asks_the_database_a_few_times_and_not_for_each_commit() -> anyhow::Result<()> {
+    let cluster = Cluster::start();
+    let pooler = pooler::Pooler::start(&cluster).await;
+    let store = ph_store_pg::Source::parse(pooler.url())?;
+    let store = Watched::new(store.open(Default::default()).await?);
+    let lease = store.acquire_lease("writer", "me", 60_000).await?;
+    let edits = (0..40).map(|n| {
+        let mut edit = Commit::default();
+        edit.fence(&lease)
+            .guard("head", n.to_string(), 0)
+            .put("head", n.to_string(), json!(n))
+            .append(common::append(&n.to_string(), "main", "global", 0));
+        edit
+    });
+    let edits: Vec<_> = edits.collect();
+    let (before, count) = (pooler.requests(), edits.len());
+    let commits = groups::queued(&store, edits, groups::Flush::Go).await;
+    for answer in futures::future::join_all(commits).await {
+        answer?;
+    }
+    // Alone, each needs four and a savepoint. A fast computer needs about 15 for
+    // all of them, and a slow one more, because it makes more groups.
+    let asked = pooler.requests() - before;
+    assert!(asked < 4 * count, "{asked}");
+    Ok(())
+}
+
+/// The commits of a group share one read and one write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn random_commits_give_the_same_in_a_group() -> anyhow::Result<()> {
+    let (alone, grouped) = (Cluster::start(), Cluster::start());
+    let alone = PgStore::connect(&alone.url()).await?;
+    let grouped = PgStore::connect(&grouped.url()).await?;
+    groups::random(Watched::new(alone), Watched::new(grouped)).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
 async fn a_connection_knows_the_statement_for_any_number_of_rows() -> anyhow::Result<()> {

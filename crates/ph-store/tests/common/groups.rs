@@ -84,6 +84,9 @@ impl<B: Backend> Backend for Watched<B> {
     fn monitor(&self) -> &PoolMonitor {
         self.inner.monitor()
     }
+    fn pooled(&self) -> bool {
+        self.inner.pooled()
+    }
     fn observe_commit(&self, committed: bool) {
         if committed {
             self.flushes.fetch_add(1, SeqCst);
@@ -373,20 +376,32 @@ where
     for (n, name) in [(1, "ended"), (3, "held")] {
         assert!(matches!(&answers[n], Err(StoreError::LeaseLost(lost)) if lost == name));
     }
-    // This one has no time to wait for the others. On a slow computer it can
-    // also end before its turn.
-    loop {
-        let short = a.acquire_lease("short", "me", 990).await?;
-        let before = a.flushes();
-        let batches = vec![put("a"), fenced("short", &short), put("b"), put("c")];
-        let answers = together(a, batches).await;
-        if matches!(&answers[1], Err(StoreError::LeaseLost(_))) {
-            continue;
+    // This one has no time to wait for the others, which keep their order. On a
+    // slow computer it can also end before its turn.
+    for place in [0, 1, 4] {
+        let name = format!("short {place}");
+        loop {
+            let short = a.acquire_lease(&name, "me", 990).await?;
+            let before = a.flushes();
+            let batches = (0..8).map(|n| {
+                let mut batch = edit(&format!("{place} {} {n}", short.fence), 0);
+                if n == place {
+                    batch.fence(&short);
+                }
+                batch
+            });
+            let answers = together(a, batches.collect()).await;
+            if matches!(&answers[place], Err(StoreError::LeaseLost(_))) {
+                continue;
+            }
+            let answers = answers.into_iter().collect::<Result<Vec<_>>>()?;
+            let ordinals: Vec<_> = answers.iter().map(|answer| answer.ordinals[0]).collect();
+            assert!(ordinals.is_sorted(), "{ordinals:?}");
+            assert!(a.flushes() - before >= 3);
+            break;
         }
-        assert!(answers.iter().all(Result::is_ok), "{answers:?}");
-        assert!(a.flushes() - before >= 3);
-        return Ok(());
     }
+    Ok(())
 }
 
 /// While somebody always waits, the commits before leave nothing behind.
@@ -446,5 +461,111 @@ where
     assert_eq!(ordinals, (head + 1..=head + 2 * EACH).collect::<Vec<_>>());
     assert_eq!(a.get("group", "count").await?.value, Some(json!(2 * EACH)));
     assert_eq!(b.feed(head, 1000).await?.len() as u64, 2 * EACH);
+    Ok(())
+}
+
+struct Dice(u64);
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
+}
+/// Random commits have the same results in one group as one after the other.
+/// They share a few records and documents, so many need what another commit of
+/// the group did, and others are refused because of it.
+pub async fn random<B: Backend>(alone: Watched<B>, grouped: Watched<B>) -> anyhow::Result<()>
+where
+    Watched<B>: Store,
+{
+    let mut leases = vec![];
+    for store in [&alone, &grouped] {
+        leases.push(store.acquire_lease("held", "me", 600_000).await?);
+    }
+    let (mut written, mut refused) = (0, 0);
+    for seed in 1..=30 {
+        let mut dice = Dice(seed << 32 | 0x7F4A_7C15);
+        // A purge ends the part of a group that shares a read. So a later group
+        // also uses the documents.
+        let docs = seed / 3;
+        let mut first = Commit::default();
+        first.put("first", "first", json!(1));
+        alone.commit(first).await?;
+        let (mut expected, mut batches) = (vec![], vec![]);
+        for n in 0..24 {
+            let mut batch = Commit::default();
+            for _ in 0..dice.roll(4) {
+                let key = format!("key {}", dice.roll(6));
+                let found = alone.get("random", &key).await?.revision;
+                let is_kept = !batch.forgotten.iter().any(|(_, name)| *name == key);
+                let is_new = is_kept && !batch.changes.iter().any(|(_, name, _)| *name == key);
+                let value = json!([seed, n, batch.changes.len()]);
+                if dice.roll(3) > 0 {
+                    // Some know another revision.
+                    batch.guard("random", &key, found + u64::from(dice.roll(12) == 0));
+                }
+                match dice.roll(8) {
+                    0 if is_new => drop(batch.forget("random", &key)),
+                    1 if is_new => drop(batch.delete("random", &key)),
+                    2..7 if is_kept => drop(batch.put("random", &key, value)),
+                    _ => {}
+                }
+            }
+            for _ in 0..dice.roll(3) {
+                let doc = format!("{docs}, doc {}", dice.roll(5));
+                let stream = append(&doc, "main", "global", 0).stream;
+                let own = batch.appends.iter().filter(|row| row.stream == stream);
+                let next = alone.stream(&stream, 0, 1000).await?.len() + own.count();
+                if dice.roll(6) == 0 {
+                    batch.streams.push((stream, next as u64));
+                } else {
+                    let index = next as u64 + u64::from(dice.roll(12) == 0);
+                    batch.append(append(&doc, "main", "global", index));
+                }
+            }
+            // This one needs a savepoint.
+            if dice.roll(40) == 0 && batch.appends.is_empty() {
+                batch.purge(format!("{docs}, doc {}", dice.roll(5)));
+            }
+            let mut both = [batch.clone(), batch];
+            if dice.roll(3) == 0 {
+                let is_lost = dice.roll(6) == 0;
+                for (batch, lease) in both.iter_mut().zip(&leases) {
+                    let mut lease = lease.clone();
+                    lease.fence += u64::from(is_lost);
+                    batch.fence(&lease);
+                }
+            }
+            let [one, same] = both;
+            expected.push(alone.commit(one).await);
+            batches.push(same);
+        }
+        let answers = together(&grouped, batches).await;
+        for (n, (answer, expected)) in answers.iter().zip(&expected).enumerate() {
+            let same = match (answer, expected) {
+                (Ok(answer), Ok(expected)) => answer == expected,
+                (Err(answer), Err(expected)) => answer.to_string() == expected.to_string(),
+                _ => false,
+            };
+            assert!(
+                same,
+                "seed {seed}, commit {n}: {answer:?}, not {expected:?}"
+            );
+            match expected {
+                Ok(_) => written += 1,
+                Err(_) => refused += 1,
+            }
+        }
+        let mut images = [alone.export().await?, grouped.export().await?];
+        for image in &mut images {
+            // The two leases end at different times.
+            let records = &mut image.records;
+            records.retain(|record| !record.namespace.starts_with("$ph/lease"));
+        }
+        assert_eq!(images[0], images[1], "seed {seed}");
+    }
+    assert!(written > 200 && refused > 100, "{written} and {refused}");
     Ok(())
 }

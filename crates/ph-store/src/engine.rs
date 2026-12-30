@@ -118,11 +118,14 @@ const LIST_BYTES: usize = 1_000_000;
 
 impl Dialect {
     /// Rows of one statement, if each has this many parameters and all share
-    /// one more. Eight of them fit even the older SQLite limit of 999.
+    /// one more. In SQLite, eight of them fit even the older limit of 999.
     fn rows(self, columns: usize) -> usize {
         match self {
             Self::Embedded => (PARAMETERS - 1) / columns,
-            _ => 100,
+            Self::Sqlite => 100,
+            // Most get each column as one parameter, see `Statement::table`. The
+            // others stay far below its limit of 65,535.
+            Self::Postgres => 1000,
         }
     }
     /// Cut a list into the parts that one statement can take.
@@ -264,7 +267,7 @@ impl<'a> Statement<'a> {
                 .push(")");
         })
     }
-    /// The rows of an INSERT. PostgreSQL gets each column as one list. So the
+    /// The rows of a statement. PostgreSQL gets each column as one list. So the
     /// text does not depend on the number of rows, and the connection knows the
     /// statement the next time. A new one costs another answer.
     fn table<T, const N: usize>(
@@ -607,6 +610,11 @@ pub(crate) struct Head {
     closed: bool,
 }
 impl Head {
+    /// Whether a commit has to look at nothing but its own records and streams.
+    #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+    pub fn is_usual<S: Session>(self) -> bool {
+        !self.closed && !self.is_later::<S>()
+    }
     /// Whether this program is earlier than the store.
     fn is_later<S: Session>(self) -> bool {
         self.version > S::MIGRATIONS.len() as i64
@@ -1014,7 +1022,140 @@ pub(crate) async fn decide<'a, S: Session>(
         None if timed => s.now_ms().await?,
         now => now.unwrap_or(0),
     };
+    inputs.none_purged()?;
     Ok((batch.decide(inputs, head.ordinal, now)?, now))
+}
+
+/// The results of the first of some commits.
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+pub(crate) struct Together {
+    pub results: Vec<Result<Receipt>>,
+    /// The time that decided about the leases, or zero without any.
+    pub now: u64,
+    /// The place of the next commit in the same transaction.
+    pub head: Head,
+}
+/// Decide and write several commits that are [`Commit::is_plain`], in this
+/// order. Each one sees those before it, although all share one read and one
+/// write. The caller took `head` in the same transaction, and nobody closed the
+/// store. An error of the database leaves the transaction without a use.
+///
+/// The commits after one whose lease ends within `room` milliseconds have no
+/// result, because it does not wait for them.
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+pub(crate) async fn write_together<S: Session>(
+    s: &mut S,
+    batches: &[&Commit],
+    mut head: Head,
+    room: u64,
+) -> Result<Together> {
+    let mut known = validation::Inputs::default();
+    let wanted: Vec<_> = batches.iter().map(|batch| batch.inputs()).collect();
+    for one in wanted.iter().flatten() {
+        let names = one.records.keys().map(|name| (*name, Default::default()));
+        known.records.extend(names);
+        known.streams.extend(&one.streams);
+    }
+    let timed = batches.iter().any(|batch| batch.requires_time());
+    let now = match read_inputs(s, &mut known, timed).await? {
+        None if timed => s.now_ms().await?,
+        now => now.unwrap_or(0),
+    };
+    let (mut rows, mut results, before) = (Rows::default(), vec![], head.ordinal);
+    for (batch, wanted) in batches.iter().zip(wanted) {
+        let decided = wanted.and_then(|mut inputs| {
+            for (name, record) in &mut inputs.records {
+                record.clone_from(&known.records[name]);
+            }
+            for (stream, next) in &mut inputs.streams {
+                *next = known.streams[stream];
+                if known.purged.contains(&stream.document_id) {
+                    inputs.purged.insert(stream.document_id.clone());
+                }
+            }
+            inputs.none_purged()?;
+            batch.decide(inputs, head.ordinal, now)
+        });
+        if let Ok(receipt) = &decided {
+            for ((ns, key, _), revision) in batch.changes.iter().zip(&receipt.revisions) {
+                if let Some(record) = known.records.get_mut(&(ns.as_str(), key.as_str())) {
+                    record.revision = *revision;
+                }
+            }
+            for (ns, key) in &batch.forgotten {
+                if let Some(record) = known.records.get_mut(&(ns.as_str(), key.as_str())) {
+                    *record = Default::default();
+                }
+            }
+            for row in &batch.appends {
+                known.streams.insert(&row.stream, row.index + 1);
+            }
+            head.ordinal = receipt.head;
+            rows.add(batch, receipt);
+        }
+        results.push(decided);
+        let is_short = batch.held_for(now).is_some_and(|left| left <= room);
+        if is_short && results.last().is_some_and(Result::is_ok) {
+            break;
+        }
+    }
+    let new_head = (head.ordinal != before).then_some(head.ordinal);
+    rows.write(s, &[], new_head).await?;
+    Ok(Together { results, now, head })
+}
+
+/// A revision and its value.
+type Last<'a> = (u64, Option<&'a Value>);
+/// The rows of one commit, or of several in their order.
+#[derive(Default)]
+struct Rows<'a> {
+    /// The last revision and value of each record, or `None` for one that is
+    /// forgotten. No row may change twice in one statement of PostgreSQL.
+    records: BTreeMap<(&'a str, &'a str), Option<Last<'a>>>,
+    events: Vec<Event<&'a Value>>,
+}
+impl<'a> Rows<'a> {
+    fn add(&mut self, batch: &'a Commit, receipt: &Receipt) {
+        for ((ns, key, value), revision) in batch.changes.iter().zip(&receipt.revisions) {
+            let last = Some((*revision, value.as_ref()));
+            self.records.insert((ns, key), last);
+        }
+        let forgotten = batch.forgotten.iter();
+        self.records
+            .extend(forgotten.map(|(ns, key)| ((ns.as_str(), key.as_str()), None)));
+        let appends = batch.appends.iter().zip(&receipt.ordinals);
+        self.events.extend(appends.map(|(a, n)| Event {
+            ordinal: *n,
+            stream: a.stream.clone(),
+            index: a.index,
+            operation_id: a.operation_id.clone(),
+            payload: &a.payload,
+            source_peer: a.source_peer.clone(),
+        }));
+    }
+    async fn write<S: Session>(
+        self,
+        s: &mut S,
+        fenced: &[String],
+        new_head: Option<u64>,
+    ) -> Result<()> {
+        let (mut records, mut forgotten) = (vec![], vec![]);
+        for ((namespace, key), last) in self.records {
+            match last {
+                Some((revision, value)) => records.push(StoredRecord {
+                    namespace: namespace.into(),
+                    key: key.into(),
+                    revision,
+                    value,
+                }),
+                None => forgotten.push((namespace, key)),
+            }
+        }
+        let mut writes = Writes::default();
+        add_rows(s, &mut writes, &records, &self.events, fenced, new_head).await?;
+        add_forgotten(s, &mut writes, &forgotten).await?;
+        writes.end(s).await
+    }
 }
 
 /// Read only the requested revisions and stream heads, in bounded SQL
@@ -1033,9 +1174,13 @@ async fn read_inputs<S: Session>(
     let mut keys = inputs.records.iter_mut().collect::<Vec<_>>();
     for chunk in keys.chunks_mut(S::DIALECT.rows(3)) {
         let mut q = Statement::new("WITH wanted(pos,ns,k) AS (").payload(1);
-        q.values(chunk.iter().enumerate(), |(pos, ((ns, k), _))| {
-            [(pos as i64).into(), (*ns).into(), (*k).into()]
-        });
+        let types = ["bigint", "text", "text"];
+        q.table(
+            S::DIALECT,
+            types,
+            chunk.iter().enumerate(),
+            |(pos, ((ns, k), _))| [(pos as i64).into(), (*ns).into(), (*k).into()],
+        );
         q.push(") SELECT COALESCE(r.revision,0), CASE WHEN r.namespace=")
             .bind(crate::lease::NAMESPACE)
             .push(" THEN r.payload ELSE NULL END");
@@ -1073,7 +1218,9 @@ async fn read_inputs<S: Session>(
     let mut streams = inputs.streams.iter_mut().collect::<Vec<_>>();
     for chunk in streams.chunks_mut(S::DIALECT.rows(4)) {
         let mut q = Statement::new("WITH wanted(pos,doc,branch,scope) AS (");
-        q.values(chunk.iter().enumerate(), |(pos, (stream, _))| {
+        let types = ["bigint", "text", "text", "text"];
+        let items = chunk.iter().enumerate();
+        q.table(S::DIALECT, types, items, |(pos, (stream, _))| {
             [
                 (pos as i64).into(),
                 stream.document_id.as_str().into(),
@@ -1097,9 +1244,8 @@ async fn read_inputs<S: Session>(
         }
         for ((_, next), mut row) in chunk.iter_mut().zip(rows) {
             if let Some(doc) = row.text(0)? {
-                return Err(StoreError::Purged(doc));
-            }
-            if row.int(1)? != -1 {
+                inputs.purged.insert(doc);
+            } else if row.int(1)? != -1 {
                 **next = validation::increment(row.counter(1)?)?;
             }
         }
@@ -1126,43 +1272,10 @@ pub(crate) async fn write<S: Session>(
             write_layout(s, revision, &found).await?;
         }
     }
-    let fenced = batch.fenced();
-    // One final value per key keeps repeated in-batch writes legal on Postgres.
-    let records = batch
-        .changes
-        .iter()
-        .zip(&receipt.revisions)
-        .map(|((ns, key, value), revision)| ((ns, key), (*revision, value.as_ref())))
-        .collect::<BTreeMap<_, _>>()
-        .into_iter()
-        .map(|((namespace, key), (revision, value))| StoredRecord {
-            namespace: namespace.clone(),
-            key: key.clone(),
-            revision,
-            value,
-        })
-        .collect::<Vec<_>>();
-    let events = batch
-        .appends
-        .iter()
-        .zip(&receipt.ordinals)
-        .map(|(a, n)| Event {
-            ordinal: *n,
-            stream: a.stream.clone(),
-            index: a.index,
-            operation_id: a.operation_id.clone(),
-            payload: &a.payload,
-            source_peer: a.source_peer.clone(),
-        })
-        .collect::<Vec<_>>();
+    let mut rows = Rows::default();
+    rows.add(batch, receipt);
     let new_head = (head.ordinal != receipt.head).then_some(receipt.head);
-    let forgotten = batch.forgotten.iter();
-    let forgotten = forgotten.map(|(ns, key)| (ns.as_str(), key.as_str()));
-    let forgotten = forgotten.collect::<Vec<_>>();
-    let mut writes = Writes::default();
-    add_rows(s, &mut writes, &records, &events, &fenced, new_head).await?;
-    add_forgotten(s, &mut writes, &forgotten).await?;
-    writes.end(s).await?;
+    rows.write(s, &batch.fenced(), new_head).await?;
     for id in batch.purges.iter().chain(&batch.removals) {
         purge_page(s, id).await?;
     }
@@ -1181,7 +1294,7 @@ pub(crate) async fn write<S: Session>(
 #[derive(Default)]
 struct Writes<'a>(Option<Statement<'a>>);
 /// About the parameters of one statement in PostgreSQL. A part has at most 8,
-/// for 100 rows.
+/// for any number of rows.
 const TOGETHER: usize = 32;
 impl<'a> Writes<'a> {
     /// The place for the next one, which must have a parameter.
@@ -1220,8 +1333,9 @@ async fn add_forgotten<'a, S: Session>(
     writes: &mut Writes<'a>,
     names: &[(&'a str, &'a str)],
 ) -> Result<()> {
-    // Two parameters for each, and an index looks up every pair.
-    for chunk in names.chunks(S::DIALECT.rows(2)) {
+    // Two parameters for each, and an index looks up every pair. PostgreSQL then
+    // compares each row with all pairs of the part.
+    for chunk in names.chunks(S::DIALECT.rows(2).min(100)) {
         let q = writes.next(s).await?;
         if S::DIALECT == Dialect::Postgres {
             // The lists alone also lead to the rows. See `read_inputs`.
@@ -1761,6 +1875,7 @@ async fn append<S: Session>(s: &mut S, events: &[Event<Text>]) -> Result<()> {
         inputs.streams.insert(&event.stream, 0);
     }
     read_inputs(s, &mut inputs, false).await?;
+    inputs.none_purged()?;
     for event in events {
         if let Some(next) = inputs.streams.get_mut(&event.stream) {
             if *next != event.index {
