@@ -548,11 +548,13 @@ fn every_typescript_variable_is_mapped_refused_or_reported() {
         ("PH_ATTACHMENT_MAX_BYTES", "5"),
         ("PH_ATTACHMENT_TOTAL_MAX_BYTES", "3"),
         ("PH_ATTACHMENT_UNUSED_DAYS", "4"),
+        ("PH_ATTACHMENT_UPLOAD_MEMORY_MB", "20"),
     ])
     .unwrap();
     let a = config.attachments;
     assert_eq!((a.max_open_reservations, a.unused_days), (1, 4));
     assert_eq!((a.max_account_bytes, a.max_total_bytes), (2, 3));
+    assert_eq!(a.upload_memory_mb, 20);
     assert_eq!((a.max_bytes, a.max_anonymous_bytes), (5, 6));
     assert!(environment(&[("PH_ATTACHMENT_UNUSED_DAYS", "-1")]).is_err());
     let (config, _) = environment(&[("PH_TOKEN_MAX_SECONDS", "600")]).unwrap();

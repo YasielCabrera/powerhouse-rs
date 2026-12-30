@@ -12,7 +12,7 @@ use std::{
     sync::Weak,
     time::Duration,
 };
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 const BLOCK: usize = 256 * 1024;
 /// So many uploads are open at the same time, and so many of one account.
@@ -28,6 +28,8 @@ struct Sink {
     subject: Subject,
     sender: mpsc::Sender<Option<Bytes>>,
     result: JoinHandle<Result<Upload>>,
+    /// Ends an upload that waits for memory, which does not read its blocks.
+    abort: oneshot::Sender<()>,
 }
 pub struct PackageAttachments {
     routes: Routes,
@@ -188,6 +190,8 @@ impl Streams {
         let (sender, rx) = mpsc::channel::<Option<Bytes>>(2);
         let owner = subject.clone();
         let reservation = id.to_string();
+        let (abort, aborted) = oneshot::channel();
+        let waits = service.blobs.collects();
         let result = ph_rt::spawn(async move {
             // Only an explicit finish can commit bytes. Losing the worker,
             // cancelling or stalling never turns a prefix into a valid file.
@@ -207,7 +211,10 @@ impl Streams {
                     }
                 }
             });
-            service.upload(&owner, &reservation, stream).await
+            tokio::select! {
+                result = service.upload(&owner, &reservation, stream) => result,
+                Ok(()) = aborted, if waits => anyhow::bail!("attachment transfer interrupted"),
+            }
         });
         active.insert(
             id.into(),
@@ -215,6 +222,7 @@ impl Streams {
                 subject: subject.clone(),
                 sender,
                 result,
+                abort,
             },
         );
         Ok(())
@@ -269,6 +277,7 @@ impl Streams {
         let sink = active.remove(id).ok_or(Error::Missing)?;
         drop(active);
         if method == "abort" {
+            let _ = sink.abort.send(());
             drop(sink.sender);
             let _ = sink.result.await?;
             return Ok(Value::Null);

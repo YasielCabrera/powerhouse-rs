@@ -505,6 +505,7 @@ pub(super) fn apply(config: &mut Config, read: Read<'_>, notices: &mut Vec<Strin
             "PH_ATTACHMENT_MAX_OPEN_RESERVATIONS",
             &mut a.max_open_reservations,
         ),
+        ("PH_ATTACHMENT_UPLOAD_MEMORY_MB", &mut a.upload_memory_mb),
         ("PH_ATTACHMENT_UNUSED_DAYS", &mut a.unused_days),
     ] {
         number(read, name, limit)?;

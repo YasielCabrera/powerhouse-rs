@@ -7,6 +7,7 @@ mod index;
 mod limits;
 #[path = "../../ph-workflow/tests/support/log.rs"]
 mod log;
+mod memory;
 mod orders;
 mod passes;
 mod reservations;

@@ -1,13 +1,20 @@
 use crate::support::{Place, on_each_host, root};
 use anyhow::{Result, ensure};
 use futures::StreamExt;
-use ph_api::{ApiBuilder, Host, Identity, Value, json};
+use ph_api::{
+    ApiBuilder, Host, Identity, PackageService, RequestContext, Value, async_trait, json,
+};
 use ph_extensions::{NodeGraph, NodeOptions};
 use ph_sdk::{Action, Client, Propagation, Reactor, Relationship};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    time::Duration,
+};
+use tokio::sync::Semaphore;
 
 on_each_host! {
     package_read_client_receives_scoped_live_changes_in_order,
+    two_uploads_of_one_request_do_not_wait_for_each_other,
 }
 
 async fn package_read_client_receives_scoped_live_changes_in_order(place: Place) -> Result<()> {
@@ -135,5 +142,76 @@ async fn package_read_client_receives_scoped_live_changes_in_order(place: Place)
             .is_none()
     );
     graph.node().close().await?;
+    Ok(())
+}
+
+/// The first upload gets its memory when the second one has ended.
+struct OneAtATime {
+    reserved: AtomicUsize,
+    ended: Semaphore,
+}
+#[async_trait]
+impl PackageService for OneAtATime {
+    async fn call(&self, _: &RequestContext, method: &str, input: Value, _: bool) -> Result<Value> {
+        let is_first = input["id"] == "0";
+        Ok(match method {
+            "reserve" => {
+                let id = self.reserved.fetch_add(1, SeqCst).to_string();
+                json!({ "reservationId": id })
+            }
+            "chunk" if is_first => {
+                self.ended.acquire().await?.forget();
+                Value::Null
+            }
+            "finish" => {
+                if !is_first {
+                    self.ended.add_permits(1);
+                }
+                json!({"hash":"", "ref":input["id"]})
+            }
+            _ => Value::Null,
+        })
+    }
+}
+async fn two_uploads_of_one_request_do_not_wait_for_each_other(place: Place) -> Result<()> {
+    let root = root();
+    let folder = tempfile::tempdir_in(root.join("target"))?;
+    let path = folder.path().join("files.ts");
+    std::fs::write(
+        &path,
+        r#"
+    export const Files = ({attachments}) => ({
+      name: "files",
+      sdl: "type Query { none: Int } type Mutation { attach: [String!]! }",
+      resolvers: {
+        Mutation: {
+          async attach() {
+            const file = new Blob([new Uint8Array(10)]);
+            const uploads = ["a", "b"].map(async fileName =>
+              (await attachments.forSubject().upload({file, fileName})).ref);
+            return Promise.all(uploads);
+          }
+        }
+      }
+    });"#,
+    )?;
+    let entry = place.entry(path.to_str().unwrap(), "Files", "subgraph", json!({}))?;
+    let options = NodeOptions {
+        project_root: root,
+        output: ph_extensions::Output::Print,
+        ..Default::default()
+    };
+    let graph = NodeGraph::open(entry, options).await?;
+    let mut host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let uploads = OneAtATime {
+        reserved: AtomicUsize::new(0),
+        ended: Semaphore::new(0),
+    };
+    host.provide("attachments", uploads)?;
+    let api = ApiBuilder::new(host).graph(graph.clone())?.build()?;
+    let answer = api.execute("files", Identity::default(), "mutation{attach}");
+    let answer = tokio::time::timeout(Duration::from_secs(20), answer).await??;
+    ensure!(answer.errors.is_empty(), "{:?}", answer.errors);
+    assert_eq!(answer.data.into_json()?["attach"], json!(["0", "1"]));
     Ok(())
 }
