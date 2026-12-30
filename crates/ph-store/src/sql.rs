@@ -19,7 +19,7 @@ use crate::{
 };
 use async_trait::async_trait;
 pub use group::Writers;
-use group::{in_turn, write_all};
+use group::{PATIENCE, in_turn, write_all};
 use places::{Place, Places};
 use sqlx::{
     AssertSqlSafe, ColumnIndex, Connection, Database, Decode, Encode, Executor, IntoArguments,
@@ -668,7 +668,7 @@ where
         // A task of its own goes on when this caller goes away, because other
         // commits can be in the same group.
         if starts {
-            write_all(self.clone());
+            write_all(self.clone(), 0);
         }
         answer.await.unwrap_or_else(|_| {
             let text = "the program ended before the database answered a commit";
@@ -685,7 +685,7 @@ where
                 tx.commit().await?;
                 Ok(found.is_some())
             };
-            in_turn(&backend, page, || {}).await
+            in_turn(&backend, page, PATIENCE, || {}).await
         });
         page.await
             .unwrap_or_else(|error| Err(StoreError::Backend(format!("a purge stopped: {error}"))))

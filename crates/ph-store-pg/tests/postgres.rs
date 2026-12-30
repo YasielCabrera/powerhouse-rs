@@ -299,6 +299,38 @@ async fn a_request_goes_on_when_every_connection_of_the_pool_ended() -> anyhow::
     Ok(())
 }
 
+/// Another program holds the lock of all commits for a while.
+#[tokio::test]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_commit_that_waits_long_leaves_most_connections_free() -> anyhow::Result<()> {
+    use std::time::Duration;
+    let cluster = Cluster::start();
+    let store = PgStore::connect(&cluster.url()).await?;
+    let mut other = store.pool().begin().await?;
+    sqlx::query("UPDATE ph_store_clock SET head=head")
+        .execute(&mut *other)
+        .await?;
+    let mut batch = Commit::default();
+    batch.put("test", "waits", json!(1));
+    let commit = tokio::spawn({
+        let store = store.clone();
+        async move { store.commit(batch).await }
+    });
+    // The second writer starts after 4 seconds, and the third one after 12.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let writers: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity
+         WHERE wait_event_type='Lock' AND query LIKE 'SELECT%ph_store_clock%FOR UPDATE'",
+    )
+    .fetch_one(&mut *other)
+    .await?;
+    assert_eq!(writers, 2);
+    other.rollback().await?;
+    commit.await??;
+    assert_eq!(store.get("test", "waits").await?.revision, 1);
+    Ok(())
+}
+
 /// A platform freezes a server while it holds the lock of all commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
