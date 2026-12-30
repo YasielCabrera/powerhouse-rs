@@ -425,25 +425,39 @@ async fn a_stop_waits_for_an_awaited_edit() -> Result<()> {
     Ok(())
 }
 
-/// A large edit gets into the queue at once.
-#[tokio::test]
-async fn a_stop_waits_for_a_job_that_the_store_does_not_have_yet() -> Result<()> {
-    let store = Watched::new(Arc::new(MemoryStore::default()));
-    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
-    let reactor = reactor.build()?;
-    let key = create(&reactor).await?;
+/// The next commit with a new job waits.
+fn pause_accepting(store: &Watched) -> Pause {
     let pause = Pause {
         namespace: "reactor.queue",
         read: Arc::default(),
         resume: Arc::default(),
     };
     *store.gate.lock().unwrap() = Some(pause.clone());
+    pause
+}
+
+/// With and without other servers of the store.
+#[tokio::test]
+async fn a_stop_waits_for_a_job_that_the_store_does_not_have_yet() -> Result<()> {
+    let alone = Watched::new(Arc::new(MemoryStore::default()));
+    for store in [alone, shared()] {
+        stop_during_a_commit(store).await?;
+    }
+    Ok(())
+}
+/// A large edit gets into the queue at once.
+async fn stop_during_a_commit(store: Arc<Watched>) -> Result<()> {
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let key = create(&reactor).await?;
+    let pause = pause_accepting(&store);
     let writer = tokio::spawn({
         let (reactor, key) = (reactor.clone(), key.clone());
         let edits = (0..101).flat_map(|n: usize| goal(&n.to_string())).collect();
         async move { reactor.execute(&key, edits).await }
     });
     pause.read.notified().await;
+    assert!(reactor.is_busy());
     let mut stop = std::pin::pin!(reactor.finish());
     let early = tokio::time::timeout(Duration::from_millis(50), stop.as_mut());
     assert!(early.await.is_err());
@@ -451,6 +465,30 @@ async fn a_stop_waits_for_a_job_that_the_store_does_not_have_yet() -> Result<()>
     stop.await?;
     assert_eq!(goals(&reactor, &key).await?.len(), 101);
     writer.await??.ensure_applied()?;
+    Ok(())
+}
+
+/// A client could otherwise fill the memory with edits for a slow document,
+/// because it leaves its place at the server when it goes away.
+#[tokio::test]
+async fn an_edit_that_waits_for_another_one_ends_with_its_caller() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let key = create(&reactor).await?;
+    let pause = pause_accepting(&store);
+    let first = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        async move { reactor.submit(&key, goal("1")).await }
+    });
+    pause.read.notified().await;
+    let mut second = Box::pin(reactor.submit(&key, goal("2")));
+    assert!(second.as_mut().now_or_never().is_none());
+    drop(second);
+    pause.resume.notify_one();
+    first.await??.readable().await?.ensure_applied()?;
+    reactor.finish().await?;
+    assert_eq!(goals(&reactor, &key).await?, ["1"]);
     Ok(())
 }
 

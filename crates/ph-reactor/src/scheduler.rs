@@ -9,6 +9,7 @@ use crate::{
 use ph_model::Engine;
 use ph_rt::time::Instant;
 use ph_store::Share;
+use ph_wire::Weight;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -50,6 +51,33 @@ pub(crate) struct Unsure {
     pub created: Option<String>,
 }
 
+/// The memory for work that goes on without its caller. A caller that goes away
+/// also leaves its place at the server, so nothing else counts this work.
+#[derive(Clone)]
+pub struct Detached {
+    places: Arc<Semaphore>,
+    /// In KiB.
+    most: u32,
+}
+impl Detached {
+    pub fn new(bytes: usize) -> Self {
+        let most = u32::try_from(bytes / 1024).unwrap_or(u32::MAX);
+        // More than a semaphore can have in a browser.
+        let most = most.clamp(1, 1 << 28);
+        Self {
+            places: Arc::new(Semaphore::new(most as usize)),
+            most,
+        }
+    }
+    /// Wait for the memory of `value`. A value that needs more than all of it
+    /// goes on alone. Nobody may wait here for a second place with the first one.
+    pub async fn place(&self, value: &impl Serialize) -> anyhow::Result<OwnedSemaphorePermit> {
+        let size = Weight::measure(value)?.total() / 1024 + 1;
+        let size = u32::try_from(size).unwrap_or(u32::MAX).min(self.most);
+        Ok(self.places.clone().acquire_many_owned(size).await?)
+    }
+}
+
 /// The newest time for each queue of a job.
 type Newest = BTreeMap<String, i64>;
 
@@ -66,6 +94,8 @@ pub(crate) struct Scheduler {
     /// The part of one engine, by its number, and whether the engine still is.
     parts: Mutex<BTreeMap<usize, (Weak<usize>, Part)>>,
     projection: Arc<Semaphore>,
+    /// For the commits of new jobs whose callers can go away.
+    pub detached: Detached,
     pending: Mutex<BTreeMap<DocumentKey, bool>>,
     /// The numbers of the executors that work now.
     busy: Mutex<BTreeSet<usize>>,
@@ -163,7 +193,8 @@ impl Drop for HeldJob<'_> {
 }
 
 impl Scheduler {
-    pub fn new(limit: usize) -> Arc<Self> {
+    /// `memory` is for the jobs whose commits go on without their callers.
+    pub fn new(limit: usize, memory: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
             permits: Semaphore::new(limit),
@@ -178,6 +209,7 @@ impl Scheduler {
             unsure: Mutex::default(),
             resting: AtomicUsize::new(0),
             projection: Arc::new(Semaphore::new(1)),
+            detached: Detached::new(memory),
             queues: std::array::from_fn(|_| Gate::new(())),
             jobs: Mutex::default(),
             merged: AtomicUsize::new(0),
@@ -236,9 +268,12 @@ impl Scheduler {
     }
     /// Wait for the jobs that run without a queue. No queue shows them.
     pub async fn direct_ended(&self, goes_on: impl Fn() -> bool) {
-        while !self.direct_now().is_empty() && goes_on() {
+        while self.has_direct() && goes_on() {
             wait(10).await;
         }
+    }
+    fn has_direct(&self) -> bool {
+        !self.direct_now().is_empty()
     }
     fn direct_now(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Newest>> {
         self.direct.lock().unwrap_or_else(|e| e.into_inner())
@@ -436,6 +471,7 @@ impl Reactor {
     pub fn is_busy(&self) -> bool {
         let pending = &self.0.scheduler.pending;
         !pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || self.0.scheduler.has_direct()
             || self.0.refresh_waits.load(Relaxed)
             || self.0.refresh_retries.load(Relaxed)
     }
@@ -470,10 +506,12 @@ impl Reactor {
             for id in jobs {
                 let mut patience = crate::Patience::default();
                 loop {
+                    // One without a queue is in the store when it ends. It can
+                    // end during the look, so this comes first.
+                    let pool = &self.0.scheduler;
+                    let runs = pool.runs(&id) || pool.direct_now().contains_key(&id);
                     let Some(job) = self.job(&id).await? else {
-                        // One without a queue is in the store when it ends.
-                        let pool = &self.0.scheduler;
-                        if !pool.runs(&id) && !pool.direct_now().contains_key(&id) {
+                        if !runs {
                             break;
                         }
                         crate::wake_on(&mut events, &mut patience, true, |_| true).await;
@@ -596,8 +634,27 @@ mod tests {
     use futures::FutureExt;
 
     #[tokio::test]
+    async fn work_without_a_caller_has_a_limit() {
+        let detached = Detached::new(64 * 1024);
+        let large = "x".repeat(40 * 1024);
+        let place = |text: &str| {
+            let (detached, text) = (detached.clone(), text.to_owned());
+            async move { detached.place(&text).await.unwrap() }
+        };
+        let first = place(&large).await;
+        let small = place("small").await;
+        let mut second = Box::pin(place(&large));
+        assert!(second.as_mut().now_or_never().is_none());
+        drop(first);
+        assert!(second.now_or_never().is_some());
+        // Nobody waits for ever.
+        drop(small);
+        assert!(place(&large.repeat(2)).now_or_never().is_some());
+    }
+
+    #[tokio::test]
     async fn a_job_waits_for_no_other_one() {
-        let scheduler = Scheduler::new(2);
+        let scheduler = Scheduler::new(2, 1024);
         let first = scheduler.job("0").unwrap();
         assert!(scheduler.job("0").is_none());
         for id in 1..=2 * STRIPES {
@@ -619,7 +676,7 @@ mod tests {
 
     #[test]
     fn an_engine_that_ended_has_no_part() {
-        let scheduler = Scheduler::new(8);
+        let scheduler = Scheduler::new(8, 1024);
         let count = || scheduler.parts.lock().unwrap().len();
         let first = Engine::new();
         let steps = scheduler.steps(&first, true);

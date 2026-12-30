@@ -42,7 +42,7 @@ pub use ph_rt_macros::async_trait;
 
 pub mod duty;
 mod finish;
-pub use finish::{Finishing, finish};
+pub use finish::{Begun, Finishing, finish};
 
 /// For the attribute only.
 #[doc(hidden)]

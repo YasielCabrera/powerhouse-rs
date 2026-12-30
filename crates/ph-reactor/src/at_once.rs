@@ -140,6 +140,7 @@ impl Reactor {
     /// Store new jobs and start their queues. The store can have the jobs
     /// although the caller goes away during the commit, and nobody would run
     /// them before the next write. So then the rest goes on without the caller.
+    /// Before the commit, everything ends with the caller.
     pub(crate) async fn submit_inputs(
         &self,
         inputs: Vec<Input>,
@@ -149,7 +150,7 @@ impl Reactor {
         let keys: BTreeSet<_> = inputs.iter().map(|input| input.key.clone()).collect();
         let new = || BatchMeta::of(inputs.iter().map(|_| Uuid::now_v7().to_string()).collect());
         let batch = batch.unwrap_or_else(new);
-        let work = async move {
+        let work = |begun| async move {
             // No queue shows the jobs before their commit, and a stop of this
             // process waits for them.
             let ids = batch.batch_job_ids.clone();
@@ -157,13 +158,17 @@ impl Reactor {
                 .iter()
                 .map(|id| reactor.0.scheduler.direct(id))
                 .collect();
-            let handles = reactor.enqueue(inputs, Some(Known::new(batch))).await?;
+            let known = Known {
+                begun: Some(begun),
+                ..Known::new(batch)
+            };
+            let handles = reactor.enqueue(inputs, Some(known)).await?;
             for key in keys {
                 reactor.start(key);
             }
             Ok(handles)
         };
-        ph_rt::finish(handed(Share::now(), work)).await
+        ph_rt::finish(|begun| handed(Share::now(), work(begun))).await
     }
     pub(crate) async fn submit_input(
         &self,

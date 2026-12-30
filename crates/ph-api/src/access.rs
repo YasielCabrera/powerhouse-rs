@@ -512,6 +512,9 @@ pub struct Host {
     /// The same for the values of all answers.
     answers: Arc<std::sync::OnceLock<crate::http::room::Answers>>,
     subscriptions: crate::limits::Subscriptions,
+    /// For creations, which go on without their callers. Their jobs need another
+    /// place for the commit, so these are not the ones of the Reactor.
+    creating: ph_reactor::Detached,
     /// The subgraphs of packages that this server runs without.
     pub omitted: crate::Omitted,
     /// More lines for `/ready`. It answers 200 with them.
@@ -573,6 +576,7 @@ impl Host {
     ) -> Self {
         let sync = SyncManager::new(reactor.clone()).with_access(Arc::new(permissions.clone()));
         Self {
+            creating: ph_reactor::Detached::new(reactor.config().max_job_bytes),
             reactor,
             services: Default::default(),
             sync,

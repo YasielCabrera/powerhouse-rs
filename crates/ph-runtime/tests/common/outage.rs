@@ -308,8 +308,11 @@ impl<S: Store> Store for Outage<S> {
         }
         let mut names = batch.changes.iter().map(|(name, ..)| name.as_str());
         let lost = names.any(|name| self.is_silent(Some(name)));
+        let mut names = batch.changes.iter().map(|(name, ..)| name.as_str());
+        let accepts = names.any(|name| name == "reactor.queue");
         let receipt = self.connect()?.commit(batch).await?;
-        let answer = self.answer.lock().unwrap().take();
+        let answer = accepts.then(|| self.answer.lock().unwrap().take());
+        let answer = answer.flatten();
         if let Some([stored, told]) = answer {
             stored.notify_one();
             told.notified().await;

@@ -1,5 +1,6 @@
 //! The same promises on both hosts. `hosts.mjs` runs these tests as
 //! WebAssembly in Node.
+use futures::FutureExt;
 use ph_rt::{
     duty::Holder,
     finish, in_runtime, spawn, spawn_blocking,
@@ -16,6 +17,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
 };
+use tokio::sync::Notify;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio::test;
 #[cfg(target_arch = "wasm32")]
@@ -51,28 +53,42 @@ async fn a_task_goes_on_without_its_handle() {
 #[test]
 async fn begun_work_ends_although_its_caller_goes_away() {
     let count = Arc::new(AtomicUsize::new(0));
-    let work = |holder: Holder| {
-        let count = count.clone();
-        send(finish(holder.hold(async move {
-            sleep(ms(20)).await;
-            // It still belongs to the turn of its caller.
-            let turn = Holder::now().turn::<usize>().unwrap();
-            count.fetch_add(*turn, SeqCst)
-        })))
+    let gates = [(); 2].map(|()| Arc::new(Notify::new()));
+    let work = || {
+        let (count, [first, second]) = (count.clone(), gates.clone());
+        let turn = Holder::of(Arc::new(1_usize));
+        send(finish(|begun| {
+            turn.hold(async move {
+                first.notified().await;
+                begun.note();
+                second.notified().await;
+                // It still belongs to the turn of its caller.
+                let turn = Holder::now().turn::<usize>().unwrap();
+                count.fetch_add(*turn, SeqCst)
+            })
+        }))
     };
-    let turn = || Holder::of(Arc::new(1_usize));
-    assert_eq!(work(turn()).await, 0);
-    // Nobody waited for this one, so it did not begin.
-    drop(work(turn()));
-    assert!(timeout(ms(1), work(turn())).await.is_err());
-    let ended = async {
-        while count.load(SeqCst) < 2 {
-            sleep(ms(5)).await;
+    let open = |gate: usize| gates[gate].notify_one();
+    let ended = async |all| {
+        while count.load(SeqCst) < all {
+            sleep(ms(1)).await;
         }
     };
-    timeout(ms(20_000), ended).await.unwrap();
-    sleep(ms(40)).await;
-    assert_eq!(count.load(SeqCst), 2);
+    open(0);
+    open(1);
+    assert_eq!(work().await, 0);
+    // This one still waits, so it ends with its caller.
+    let mut waiting = work();
+    assert!((&mut waiting).now_or_never().is_none());
+    drop(waiting);
+    assert_eq!(Arc::strong_count(&count), 1);
+
+    open(0);
+    let mut begun = work();
+    assert!((&mut begun).now_or_never().is_none());
+    drop(begun);
+    open(1);
+    timeout(ms(20_000), ended(2)).await.unwrap();
     assert!(Holder::now().turn::<usize>().is_none());
 }
 
