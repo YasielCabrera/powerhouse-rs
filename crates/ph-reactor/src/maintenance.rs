@@ -80,10 +80,14 @@ impl Publication {
 
 impl Reactor {
     /// Bring the documents up to date with the operations already written.
-    /// `refresh_groups` does the same for a changed group.
+    /// `refresh_groups` does the same for a changed group. It ends when somebody
+    /// pauses this work, so nothing that was written after that is published.
     pub async fn project_pending(&self) -> Result<()> {
         // Job ids sort by admission, so changes are published in that order.
         for entry in self.entries(PROJECT).await? {
+            if !self.projections_enabled() {
+                break;
+            }
             self.project(&entry.key).await?;
         }
         Ok(())

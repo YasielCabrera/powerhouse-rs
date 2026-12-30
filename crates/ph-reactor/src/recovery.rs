@@ -202,6 +202,9 @@ impl Reactor {
                     if stopped() {
                         return Ok(false);
                     }
+                    if !self.projections_enabled() {
+                        break;
+                    }
                     self.publish_unfinished(&entry.key).await?;
                     at.after = Some(entry.key);
                 }
