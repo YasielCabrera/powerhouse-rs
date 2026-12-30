@@ -1,7 +1,7 @@
 //! An edit whose caller waits for its end needs one commit, and nobody can tell
 //! the difference from one that went through the queue.
 use crate::{
-    outage::Outage,
+    outage::{Fate, Outage},
     watched::{Pause, Watched},
 };
 use anyhow::{Context, Result};
@@ -13,7 +13,7 @@ use ph_reactor::{
 };
 use ph_rt::duty::Holder;
 use ph_signing::Identity;
-use ph_store::Store;
+use ph_store::{Store, StoreError};
 use ph_wire::Relationship;
 use serde_json::json;
 use std::{
@@ -909,5 +909,64 @@ async fn awaited_edits_of_two_servers_are_all_there_once() -> Result<()> {
         let own: Vec<_> = found.iter().filter(|goal| goal.starts_with(name)).collect();
         assert!(own.is_sorted() && own.len() == 20, "{own:?}");
     }
+    Ok(())
+}
+
+/// A job that the store took waits for room. Nobody else has to wait with it.
+#[tokio::test]
+async fn a_job_without_room_on_the_disk_holds_up_no_caller() -> Result<()> {
+    const QUICK: Duration = Duration::from_secs(10);
+    let store = Outage::new();
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let (full, other) = (create(&reactor).await?, create(&reactor).await?);
+    store.judge("too much", Fate::NoRoom);
+    let first = reactor.submit(&full, goal("too much")).await?;
+    let mut behind = vec![];
+    for _ in 0..100 {
+        behind.push(reactor.submit(&full, goal("behind")).await?);
+    }
+    let plan = |key: &DocumentKey, name: &str, after: &[&str]| Plan {
+        key: name.into(),
+        document_id_or_slug: key.document_id.clone(),
+        scope: "global".into(),
+        branch: None,
+        actions: goal(name),
+        depends_on: after.iter().map(|&name| name.to_owned()).collect(),
+    };
+    let plans = vec![plan(&full, "one", &[]), plan(&other, "two", &["one"])];
+    let batch = reactor.submit_batch(plans, Admission::Local).await?;
+    let last = &batch.jobs[1].1;
+    for handle in [&first, &behind[99], last] {
+        let ended = tokio::time::timeout(QUICK, handle.readable()).await?;
+        let error = ended.err().context("the job ended without room")?;
+        let known = error.downcast_ref::<Unanswered>();
+        assert_eq!(known.map(|known| &known.job), Some(&handle.id));
+        assert!(error.chain().any(|cause| {
+            let store = cause.downcast_ref::<StoreError>();
+            store.is_some_and(StoreError::is_full)
+        }));
+    }
+    // The store gets nothing of one more edit.
+    let commits = async || store.inner.scan("reactor.input", "", None, 1000).await;
+    let before = commits().await?.len();
+    let refused = reactor.submit_awaited(&full, goal("refused"), Admission::Local);
+    let error = refused.await.err().context("it must not wait")?;
+    let error = error.downcast_ref::<StoreError>();
+    assert!(error.is_some_and(StoreError::is_full), "{error:?}");
+    assert_eq!(commits().await?.len(), before);
+
+    // The queue goes on by itself. After its first job nobody hears of the disk
+    // any more, however long the others need.
+    store.heal();
+    let ended = async { while first.readable().await.is_err() {} };
+    tokio::time::timeout(QUICK, ended).await?;
+    behind[99].readable().await?;
+    last.readable().await?;
+    let after = reactor.submit_awaited(&full, goal("after"), Admission::Local);
+    after.await?.readable().await?;
+    let goals = goals(&reactor, &full).await?;
+    assert_eq!(goals.len(), 103);
+    assert_eq!(goals.last().map(String::as_str), Some("after"));
     Ok(())
 }

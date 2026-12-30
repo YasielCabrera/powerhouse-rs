@@ -30,6 +30,8 @@ pub enum Fate {
     Refused,
     /// The database answers, and goes away after that.
     Last,
+    /// The database takes the job, and its disk has no room for the operations.
+    NoRoom,
 }
 
 /// A database that this process can lose. Another process reads and writes
@@ -296,6 +298,12 @@ impl<S: Store> Store for Outage<S> {
         let fate = self.fate_of(&batch);
         if let Some(Fate::Refused) = fate {
             return Err(StoreError::Unwritten("connection reset".into()));
+        }
+        if let Some(Fate::NoRoom) = fate
+            && !batch.appends.is_empty()
+        {
+            let reason = "database or disk is full";
+            return Err(StoreError::Unwritten(reason.into()));
         }
         self.arrive().await?;
         let late = self.late.lock().unwrap().take_if(|late| {

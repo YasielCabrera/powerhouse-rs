@@ -436,6 +436,11 @@ impl WriteHandle {
         );
         Some(Fault::JOB_TIMEOUT.because(reason).into())
     }
+    /// Why the job does not end soon, if the disk of the store is full.
+    fn no_room(&self) -> Option<StoreError> {
+        let outage = self.reactor.store().outage().filter(StoreError::is_full);
+        outage.or_else(|| self.reactor.0.scheduler.is_full())
+    }
     pub async fn wait_status(&self, readable: bool) -> Result<Job> {
         let start = Instant::now();
         let mut events = self.reactor.0.events.subscribe();
@@ -450,6 +455,12 @@ impl WriteHandle {
             }
             if let Some(moved) = self.moved() {
                 return Err(moved);
+            }
+            // The store has the job, and does it when it has room again.
+            if start.elapsed() >= ROOM
+                && let Some(error) = self.no_room()
+            {
+                return Err(Unanswered::of(error.into(), Some(&self.id)));
             }
             ensure!(
                 start.elapsed() < self.reactor.config().read_timeout,
@@ -549,6 +560,8 @@ fn follow(actions: &mut [&mut Action], before: Before<'_>, now: i64) -> Result<b
     Ok(true)
 }
 
+/// How long the caller of a job waits for room on the disk of the store.
+const ROOM: Duration = Duration::from_millis(500);
 /// The pauses in milliseconds before a commit without an answer is sent again.
 const LOST_ANSWER: [u32; 5] = [50, 100, 200, 400, 800];
 /// The longest time for all of that. Each look can wait for a connection, and
@@ -608,8 +621,8 @@ enum Offered {
     Lost(anyhow::Error),
 }
 
-/// The store did not answer the commit of a job. It can have the job, so a
-/// caller that writes again can write twice.
+/// The store did not answer the commit of a job, or has no room for its result.
+/// It can have the job, so a caller that writes again can write twice.
 #[derive(Debug)]
 pub struct Unanswered {
     /// The first job of the commit.
@@ -627,7 +640,7 @@ impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the store can have the job {}, but did not answer",
+            "the store can have the job {}, and nobody knows its end",
             self.job
         )
     }
@@ -1114,7 +1127,11 @@ impl Reactor {
             ahead.settle().await?;
             ran
         };
-        Holder::default().hold(work).await
+        let ran = Holder::default().hold(work).await;
+        if let Err(error) = &ran {
+            self.0.scheduler.note_failure(key, error);
+        }
+        ran
     }
     fn run_turns<'a>(
         &'a self,
@@ -1183,6 +1200,7 @@ impl Reactor {
                 }
                 Ok(Turn::Later(delay)) => return Ok((count, Some(delay))),
                 Ok(Turn::Done) => {
+                    self.0.scheduler.note_end(key);
                     answers.clear();
                     answers.leave_all();
                     place = None;

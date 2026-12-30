@@ -40,6 +40,12 @@ pub(crate) fn is_short(error: &anyhow::Error) -> bool {
 pub(crate) fn is_unknown(error: &anyhow::Error) -> bool {
     matches!(error.downcast_ref(), Some(StoreError::Backend(_)))
 }
+/// Whether the disk of the store is full, and the store has nothing of the
+/// commit that failed like this.
+pub(crate) fn has_no_room(error: &anyhow::Error) -> bool {
+    let store = error.downcast_ref::<StoreError>();
+    store.is_some_and(|error| matches!(error, StoreError::Unwritten(_)) && error.is_full())
+}
 /// Whether the store failed or has no writer. The end of a job must then be
 /// looked up later, because the job can have left its queue.
 pub(crate) fn is_down(error: &anyhow::Error) -> bool {

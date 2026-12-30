@@ -7,7 +7,7 @@ use crate::{
     Action, Admission, DocumentKey, HEAD, Observation, QUEUE, Reactor, WriteHandle,
     admission::{Checks, Input, Seen},
     jobs::{BatchMeta, Begun, Job, Known, Turn, Unanswered},
-    refusal::is_unknown,
+    refusal::{has_no_room, is_unknown},
     scheduler::Direct,
 };
 use anyhow::{Context, Result};
@@ -32,8 +32,15 @@ pub fn handed<F: Future>(share: Share, work: F) -> impl Future<Output = F::Outpu
     share.hold(Holder::now().hold(work))
 }
 
-/// The job did not end. With an error, the store can have it.
-type Left = (Input, Option<anyhow::Error>);
+/// What became of a job that tried to run at once.
+enum Tried {
+    Ended,
+    /// It has to go into the queue. With an error, the store can have it.
+    Left(Box<Input>, Option<anyhow::Error>),
+    /// The store has no room for it, and has nothing of it. In the queue it
+    /// would only wait, and its caller too.
+    NoRoom(anyhow::Error),
+}
 
 impl Reactor {
     /// Like [`Reactor::submit_as`], for a caller that waits for the end of the
@@ -55,6 +62,13 @@ impl Reactor {
         mut input: Input,
         seen: Seen,
     ) -> Result<WriteHandle> {
+        // It would wait behind a job that does not fit on the disk, and take
+        // more of the disk meanwhile.
+        for document in input.queues() {
+            if let Some(error) = self.0.scheduler.is_full_for(&document) {
+                return Err(error.into());
+            }
+        }
         let batch = BatchMeta::of(vec![Uuid::now_v7().to_string()]);
         // With grouped writes, a job costs no write of its own. In careful mode
         // the store has to know a job before it runs.
@@ -81,18 +95,19 @@ impl Reactor {
         ph_rt::spawn(Share::now().hold(async move {
             let running = reactor.ahead();
             let running = running.at_once(&key, input, &batch, &direct);
-            let left = turn.clone().hold(running).await;
-            let waits = left.is_some();
-            let handle = match left {
-                None => Ok(WriteHandle {
+            let tried = turn.clone().hold(running).await;
+            let waits = matches!(tried, Tried::Left(..));
+            let handle = match tried {
+                Tried::NoRoom(error) => Err(error),
+                Tried::Ended => Ok(WriteHandle {
                     reactor: reactor.durable(),
                     id: batch.batch_job_ids[0].clone(),
                     key: key.clone(),
                     batch,
                 }),
                 // This process runs nothing else of the document meanwhile.
-                Some((input, lost)) => {
-                    let queued = reactor.queue_direct(input, batch, lost, &direct);
+                Tried::Left(input, lost) => {
+                    let queued = reactor.queue_direct(*input, batch, lost, &direct);
                     turn.hold(queued).await
                 }
             };
@@ -188,16 +203,26 @@ impl Reactor {
         mut input: Input,
         batch: &BatchMeta,
         direct: &Direct,
-    ) -> Option<Left> {
+    ) -> Tried {
         let done = self.run_unqueued(key, &mut input, batch, direct).await;
         input.head = None;
         match done {
-            Ok(Turn::Done) => None,
-            Ok(_) => Some((input, None)),
+            Ok(Turn::Done) => Tried::Ended,
+            Ok(_) => Tried::Left(Box::new(input), None),
             Err(error) => {
                 let unsure = self.0.scheduler.next_unsure(key);
-                let sent = unsure.is_some_and(|job| job.id == batch.batch_job_ids[0]);
-                Some((input, Some(error).filter(|e| sent && is_unknown(e))))
+                let own = unsure.filter(|job| job.id == batch.batch_job_ids[0]);
+                if has_no_room(&error) {
+                    // A new document stays hidden until somebody looks.
+                    if let Some(job) = own.filter(|job| job.created.is_none()) {
+                        self.0.scheduler.sure(key, &job.id);
+                    }
+                    return Tried::NoRoom(error);
+                }
+                Tried::Left(
+                    Box::new(input),
+                    Some(error).filter(|e| own.is_some() && is_unknown(e)),
+                )
             }
         }
     }

@@ -99,6 +99,29 @@ async fn a_renewal_waits_for_a_commit_on_its_way() -> Result<()> {
     Ok(())
 }
 
+/// The lease from before is still good for the commits meanwhile.
+#[tokio::test]
+async fn a_commit_does_not_wait_for_a_renewal_that_the_database_refuses() -> Result<()> {
+    let store = Outage::new();
+    // The first renewal is due after three seconds, and the lease must not end
+    // because the computer is busy.
+    let node = open_for(&store, 9000).await?;
+    let refusals = 1_000;
+    *store.refused.lock().unwrap() = ("$ph/lease", refusals);
+    // The third attempt comes after a pause.
+    let left = || store.refused.lock().unwrap().1;
+    until("the renewal fails", || left() < refusals).await;
+    let before = left();
+    put(&node, "during").await?;
+    assert!(node.store().writable());
+    until("the next attempt", || left() < before).await;
+    *store.refused.lock().unwrap() = ("$ph/lease", 0);
+    put(&node, "after").await?;
+    assert_eq!(stored(&store).await, "after");
+    node.close().await?;
+    Ok(())
+}
+
 /// The store can have such a commit, so it is no refusal.
 #[tokio::test]
 async fn a_commit_that_waits_when_the_lease_ends_stays_unknown() -> Result<()> {
