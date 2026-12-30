@@ -202,6 +202,9 @@ async function grow({ mib }) {
       [rows[0].n, mib * 640],
     );
   else await db.query("DELETE FROM ph_events WHERE ordinal<0");
+  // PostgreSQL marks each new row when somebody first reads it, and then writes
+  // its page once more. That is a cost of these rows, and not of a later edit.
+  await db.query("SELECT count(body) FROM ph_events WHERE ordinal<0");
   await db.exec("CHECKPOINT");
 }
 // The memory of the worker, and what it wrote since the last question.
