@@ -215,7 +215,11 @@ pub(crate) fn slot(document: &str, position: usize) -> String {
 }
 pub(crate) fn incoming_key(source: &DocumentKey, target: &str, kind: &str) -> String {
     let target = DocumentKey::new(target, &source.branch).storage_key();
-    format!("{target}:{}", hash(&json!([source.document_id, kind])))
+    format!("{target}:{}", pair_hash(&source.document_id, kind))
+}
+/// What the key of an incoming relationship tells of its source and its type.
+pub(crate) fn pair_hash(source: &str, kind: &str) -> String {
+    hash(&json!([source, kind]))
 }
 pub(crate) fn type_hash(document_type: &str) -> String {
     hash(&json!(document_type))
@@ -725,7 +729,7 @@ impl Reactor {
         for key in keys {
             let links = self.links_beside(key).await?;
             if links.is_none() {
-                let hash = hash(&json!([key.document_id, CHILD]));
+                let hash = pair_hash(&key.document_id, CHILD);
                 hashes.insert((hash, &key.branch), key);
             }
             let links = links.into_iter().flatten();
