@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Seek, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError, mpsc},
     time::Duration,
 };
 use web_time::Instant;
@@ -169,7 +170,39 @@ pub fn pack(manifest: &Path, path: &Path) -> Result<Receipt> {
     Ok(receipt)
 }
 
+/// How many files are on their way to the disk together. One after the other,
+/// the thousands of files of a large package take minutes.
+const SYNCS: usize = 8;
+
+/// The files are on the disk at the end. Otherwise some of them can be empty
+/// after a loss of power, although their folder has its name.
 fn extract(file: File, root: &Path) -> Result<BTreeSet<String>> {
+    let (written, files) = mpsc::sync_channel::<File>(SYNCS);
+    let files = Mutex::new(files);
+    let next = || files.lock().unwrap_or_else(PoisonError::into_inner).recv();
+    std::thread::scope(|scope| {
+        let sync = || {
+            let mut result = Ok(());
+            while let Ok(file) = next() {
+                result = result.and(file.sync_all());
+            }
+            result
+        };
+        let syncs: Vec<_> = (0..SYNCS).map(|_| scope.spawn(sync)).collect();
+        let names = write_files(file, root, &written);
+        drop(written);
+        for sync in syncs {
+            sync.join()
+                .map_err(|_| anyhow::anyhow!("a sync stopped"))??;
+        }
+        names
+    })
+}
+fn write_files(
+    file: File,
+    root: &Path,
+    written: &mpsc::SyncSender<File>,
+) -> Result<BTreeSet<String>> {
     let mut archive = ZipArchive::new(BufReader::new(file))?;
     ensure!(
         (1..=MAX_ENTRIES).contains(&archive.len()),
@@ -199,7 +232,8 @@ fn extract(file: File, root: &Path) -> Result<BTreeSet<String>> {
         let size = entry.size();
         let actual = io::copy(&mut std::io::Read::take(&mut entry, size + 1), &mut output)?;
         ensure!(actual == size, "archive length mismatch");
-        output.flush()?;
+        let output = output.into_inner().map_err(|error| error.into_error())?;
+        written.send(output)?;
         remaining -= size;
     }
     Ok(files)
@@ -260,31 +294,144 @@ pub fn rename_folder(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-impl Receipt {
-    /// Install once, then recheck the immutable package before each launch.
-    pub fn install(&self, archive: &Path, cache: &Path) -> Result<PathBuf> {
-        ensure!(
-            crate::manifest::valid_digest(&self.sha256),
-            "invalid archive pin"
-        );
-        let root = cache.join(&self.sha256);
-        let manifest = root.join(MANIFEST);
-        if !root.try_exists()? {
-            let installed =
-                unpack(archive, &root, &self.sha256).context("install desktop package")?;
-            ensure!(*self == installed, "wrong package receipt");
-        } else {
-            ensure!(
-                fs::symlink_metadata(&root)?.is_dir(),
-                "invalid package cache directory"
-            );
-            let verified = verify(&manifest)?;
-            ensure!(
-                verified.name == self.name && verified.digest()? == self.digest,
-                "desktop package changed"
-            );
+/// The packages of an app in the folder of a person. Another version of the app
+/// removes none of them while this value exists.
+#[derive(Debug, Default)]
+pub struct Installed {
+    cache: PathBuf,
+    /// The manifests, in the order of the receipts.
+    pub packages: Vec<PathBuf>,
+    /// What was wrong with each folder that this start replaced.
+    pub repaired: Vec<String>,
+    /// The digests in use, with their locks.
+    used: Vec<(String, File)>,
+}
+/// How long a folder stays that no lock tells about. The versions before the
+/// locks made such folders, and one of them can still run.
+const UNUSED: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// The last damaged folder, for a person who looks for the cause.
+const DAMAGED: &str = "damaged";
+
+fn open_lock(path: PathBuf) -> io::Result<File> {
+    let options = &mut File::options();
+    let options = options.read(true).write(true).create(true).truncate(false);
+    options.open(path)
+}
+/// Only one program at a time changes the folder. The locks of the packages
+/// are only opened, and removed, with this one.
+fn lock_cache(cache: &Path) -> Result<File> {
+    let lock = open_lock(cache.join("install.lock"))?;
+    lock.lock().context("cannot lock the installed packages")?;
+    Ok(lock)
+}
+fn remove_any(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(found) if found.is_file() => fs::remove_file(path),
+        Ok(_) => fs::remove_dir_all(path),
+    }
+}
+/// Windows keeps an earlier damaged folder while a program uses one of its
+/// files. That must not stop the start, so the next one gets a number.
+fn place_for_damaged(cache: &Path) -> Result<PathBuf> {
+    const MOST: usize = 100;
+    let numbered = (1..MOST).map(|n| format!("{DAMAGED}-{n}"));
+    let names = std::iter::once(DAMAGED.to_owned()).chain(numbered);
+    let mut free = names.map(|name| cache.join(name));
+    free.find(|path| remove_any(path).is_ok())
+        .context("cannot remove the earlier damaged packages")
+}
+
+impl Installed {
+    fn add(&mut self, receipt: &Receipt, archive: &Path) -> Result<()> {
+        let Self { cache, .. } = self;
+        let digest = &receipt.sha256;
+        let used = open_lock(cache.join(format!("{digest}.lock")))?;
+        used.lock_shared()?;
+        remove_any(&cache.join(format!("{digest}.unused")))?;
+        let root = cache.join(digest);
+        if fs::symlink_metadata(&root).is_ok()
+            && let Err(error) = receipt.check(&root)
+        {
+            let damaged = place_for_damaged(cache)?;
+            rename_folder(&root, &damaged)
+                .with_context(|| format!("cannot replace the damaged package ({error:#})"))?;
+            self.repaired.push(format!(
+                "the installed package {} was damaged and is unpacked again: {error:#}",
+                receipt.name
+            ));
         }
-        Ok(manifest)
+        if !root.try_exists()? {
+            let installed = unpack(archive, &root, digest).context("install desktop package")?;
+            ensure!(*receipt == installed, "wrong package receipt");
+        }
+        self.packages.push(root.join(MANIFEST));
+        self.used.push((digest.clone(), used));
+        Ok(())
+    }
+    /// Remove the folders of other versions after a successful start. The
+    /// folder of a version that runs stays. Gives the digests of the others. The
+    /// error names each folder that it could not remove.
+    pub fn clean(&self) -> Result<Vec<String>> {
+        let (mut removed, mut failed) = (vec![], vec![]);
+        if !self.cache.try_exists()? {
+            return Ok(removed);
+        }
+        let _alone = lock_cache(&self.cache)?;
+        for entry in fs::read_dir(&self.cache)? {
+            let Ok(name) = entry?.file_name().into_string() else {
+                continue;
+            };
+            if !crate::manifest::valid_digest(&name)
+                || self.used.iter().any(|(digest, _)| *digest == name)
+            {
+                continue;
+            }
+            match self.remove_unused(&name) {
+                Ok(true) => removed.push(name),
+                Ok(false) => {}
+                Err(error) => failed.push(format!("{name}: {error:#}")),
+            }
+        }
+        ensure!(failed.is_empty(), "{}", failed.join(", "));
+        Ok(removed)
+    }
+    fn remove_unused(&self, digest: &str) -> Result<bool> {
+        let [lock, unused] =
+            ["lock", "unused"].map(|kind| self.cache.join(format!("{digest}.{kind}")));
+        if lock.try_exists()? {
+            if open_lock(lock.clone())?.try_lock().is_err() {
+                return Ok(false);
+            }
+        } else if !unused.try_exists()? {
+            File::create(&unused)?;
+            return Ok(false);
+        } else if !fs::metadata(&unused)?
+            .modified()?
+            .elapsed()
+            .is_ok_and(|age| age > UNUSED)
+        {
+            return Ok(false);
+        }
+        remove_any(&self.cache.join(digest))?;
+        remove_any(&unused)?;
+        remove_any(&lock)?;
+        Ok(true)
+    }
+}
+impl Receipt {
+    fn check(&self, root: &Path) -> Result<()> {
+        ensure!(
+            fs::symlink_metadata(root)?.is_dir(),
+            "invalid package cache directory"
+        );
+        let verified = verify(&root.join(MANIFEST))?;
+        ensure!(
+            verified.name == self.name && verified.digest()? == self.digest,
+            "desktop package changed"
+        );
+        Ok(())
     }
 }
 
@@ -351,6 +498,25 @@ impl Application {
             );
         }
         Ok(())
+    }
+    /// Install each package once, and check it again before each launch. A
+    /// folder that differs is never loaded. The approved archive in `resources`
+    /// replaces it.
+    pub fn install(&self, resources: &Path, cache: &Path) -> Result<Installed> {
+        self.validate()?;
+        let mut installed = Installed {
+            cache: cache.into(),
+            ..Installed::default()
+        };
+        if self.packages.is_empty() {
+            return Ok(installed);
+        }
+        fs::create_dir_all(cache)?;
+        let _alone = lock_cache(cache)?;
+        for receipt in &self.packages {
+            installed.add(receipt, &resources.join(receipt.filename()))?;
+        }
+        Ok(installed)
     }
 }
 impl Receipt {

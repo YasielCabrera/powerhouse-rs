@@ -1,12 +1,13 @@
 //! The service of an app from `ph-rs run HOST build --tauri`, without its process.
 use crate::{Gate, Service, environment};
 use anyhow::{Context, Result, ensure};
-use ph_packages::archive::{Application, file_digest};
+use ph_packages::archive::{Application, Installed, file_digest};
 use ph_switchboard::{Config, runtime};
 use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 pub struct Stack {
@@ -15,6 +16,8 @@ pub struct Stack {
     pub resources: PathBuf,
     pub port: u16,
     gated: bool,
+    /// Another version of the app keeps these packages while this one runs.
+    installed: Mutex<Installed>,
 }
 impl Stack {
     pub fn open(app: Application, resources: PathBuf) -> Result<Self> {
@@ -40,6 +43,7 @@ impl Stack {
             resources,
             port,
             gated: gated.context("missing desktop identity policy")?,
+            installed: Mutex::default(),
         })
     }
     /// The settings of the local services. An app without them has no
@@ -55,10 +59,15 @@ impl Stack {
         node.examples &= !self.app.no_examples;
         node.directory()?;
         let cache = node.data_dir.join("installed");
-        for receipt in &self.app.packages {
-            let archive = self.resources.join(receipt.filename());
-            node.packages.push(receipt.install(&archive, &cache)?);
+        let installed = self.app.install(&self.resources, &cache)?;
+        for repaired in &installed.repaired {
+            eprintln!("Warning: {repaired}");
         }
+        node.packages.clone_from(&installed.packages);
+        *self
+            .installed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = installed;
         ensure!(node_binary.is_file(), "missing packaged node sidecar");
         node.node_binary = Some(node_binary);
         Ok(node)
@@ -94,7 +103,7 @@ impl Stack {
             }
             None => None,
         };
-        Service::start(
+        let service = Service::start(
             self.resources.join("connect.zip"),
             self.app.resources.get("connect.zip").cloned(),
             services,
@@ -102,6 +111,14 @@ impl Stack {
             self.port,
             gate,
         )
-        .await
+        .await?;
+        let installed = self
+            .installed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Err(error) = installed.clean() {
+            eprintln!("Warning: packages of other versions stay: {error:#}");
+        }
+        Ok(service)
     }
 }

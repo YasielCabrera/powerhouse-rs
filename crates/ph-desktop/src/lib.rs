@@ -476,6 +476,7 @@ impl Desktop {
                     }
                 };
                 initial.look().apply(&cc.egui_ctx);
+                rt.spawn_blocking(launch::clean);
                 rt.spawn(close_on_request(cc.egui_ctx.clone(), closed.clone()));
                 let (mut session, task) =
                     session::launch(rt.handle(), workspace, initial, cc.egui_ctx.clone());
