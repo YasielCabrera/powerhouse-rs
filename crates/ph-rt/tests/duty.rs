@@ -322,6 +322,26 @@ async fn a_duty_of_the_process_asks_for_no_turn() {
     assert!(duty.0.load(SeqCst));
 }
 
+#[test]
+async fn a_duty_is_idle_while_the_store_is_closed() {
+    let duty = Arc::new(Script::default());
+    let (changes, stop) = (Changes::default(), CancellationToken::new());
+    changes.closed_when(|| true);
+    let task = spawn({
+        let (duty, stop) = (duty.clone(), stop.clone());
+        async move { run(&*duty, &changes, &stop).await }
+    });
+    let idle = async {
+        while duty.idle.load(SeqCst) == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(SOON, idle).await.expect("it hears of the pause");
+    assert_eq!(duty.passes.load(SeqCst), 0);
+    stop.cancel();
+    timeout(SOON, task).await.unwrap().unwrap().unwrap();
+}
+
 /// Each call of another process is a commit.
 #[test]
 async fn a_duty_that_always_has_a_reason_does_not_call_all_the_time() {
