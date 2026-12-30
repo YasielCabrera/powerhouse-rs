@@ -29,9 +29,13 @@ export const HASHED = "powerhouse.hashed.json";
 // the rows that its box shows, but this box is as high as the whole list, and a
 // box around it scrolls. So the list has to look at that one, and has to know how
 // far below its top it starts. That box has more than the list, so the list must
-// never scroll it, and reads its place when it finds it. A row stays while the
-// person drags it or writes its new name, also outside of the window. The
-// Reactor of TypeScript in the page is not part of a site. "mode.mjs" says why.
+// never scroll it, and reads its place when it finds it. The library reports the
+// place once more 150 ms after a scroll, also when the person already opened
+// another folder, and this report must not count there. A row stays while the
+// person drags it, writes its new name or has its menu open, also outside of the
+// window. WebKit does not report that the field of the name lost its focus when
+// it goes away, so the list compares the field. The Reactor of TypeScript in the
+// page is not part of a site. "mode.mjs" says why.
 export const changes = {
   "../../../packages/powerhouse-vetra-packages/editors/generic-drive-explorer/components/file-content-view.tsx":
     [
@@ -67,21 +71,31 @@ export const changes = {
     scrollMargin,
     scrollToFn: () => {},
     observeElementOffset: (list, report) => {
+      let watched = true;
       report(list.scrollElement.scrollTop, false);
-      return observeElementOffset(list, report);
+      const stop = observeElementOffset(list, (...place) => {
+        if (watched) report(...place);
+      });
+      return () => {
+        watched = false;
+        stop?.();
+      };
     },
     rangeExtractor: (range) => {
       const { focused, dragged } = rowsInUse.current;
       const rows = new Set(defaultRangeExtractor(range));
-      for (const row of [focused, dragged]) if (row < range.count) rows.add(row);
+      if (focused?.field === document.activeElement && focused?.row < range.count)
+        rows.add(focused.row);
+      if (dragged < range.count) rows.add(dragged);
       return [...rows].sort((a, b) => a - b);
     },`,
       ],
       [
         "key={virtualColumn.key}",
         `key={virtualColumn.key}
-                onFocus={() => { rowsInUse.current.focused = virtualRow.index; }}
-                onBlur={() => { rowsInUse.current.focused = undefined; }}
+                onFocus={({ target }) => {
+                  rowsInUse.current.focused = { row: virtualRow.index, field: target };
+                }}
                 onDragStart={() => { rowsInUse.current.dragged = virtualRow.index; }}
                 onDragEnd={() => { rowsInUse.current.dragged = undefined; }}`,
       ],

@@ -628,6 +628,33 @@ try {
       );
     await route.fulfill({ response, json: answer });
   });
+  // The list also looks at its place 150 ms after a scroll. The test holds these
+  // reports, so that they come when another folder is open.
+  await page.evaluate(() => {
+    const { setTimeout: start, clearTimeout: stop } = window;
+    const held = new Map();
+    let holds = false;
+    window.setTimeout = (run, ms, ...rest) => {
+      const id = start(run, ms, ...rest);
+      if (holds && ms === 150) {
+        stop(id);
+        held.set(id, run);
+      }
+      return id;
+    };
+    window.clearTimeout = (id) => {
+      held.delete(id);
+      stop(id);
+    };
+    window.holdReports = () => (holds = true);
+    window.sendReports = () => {
+      holds = false;
+      const all = [...held.values()];
+      held.clear();
+      for (const report of all) report();
+      return all.length;
+    };
+  });
   await page.getByText("Team board").first().click();
   await page.getByText("Note 1001").waitFor();
   const list = () =>
@@ -671,6 +698,12 @@ try {
   await turn(1e6, end);
   assert((await list()).elements < 5000);
   await turn(-1e6, start);
+  const scroll = (top) =>
+    page.evaluate((top) => {
+      const all = [...document.querySelectorAll(".overflow-auto")];
+      const box = all.find((box) => box.scrollHeight > box.clientHeight);
+      box.scrollTop = top;
+    }, top);
   // A new name that is not finished yet stays, also out of sight.
   await start.hover();
   await page
@@ -684,6 +717,20 @@ try {
   await turn(-1e6, page.getByText("Note 1004"));
   assert.equal(await name.inputValue(), "A new name");
   await page.keyboard.press("Escape");
+  // So does an open menu, which is not a part of the list in the page.
+  await start.hover();
+  await page
+    .getByRole("link", { name: /Note 1001/ })
+    .getByRole("button")
+    .click();
+  await page.getByText("Rename").waitFor();
+  await scroll(1e6);
+  await end.waitFor();
+  await page.waitForTimeout(500);
+  assert.equal(await page.getByText("Rename").count(), 1);
+  await page.keyboard.press("Escape");
+  await scroll(0);
+  await start.waitFor();
   // The end of a drag reaches its row. If not, a file from the computer would
   // move this document.
   const dragged = page.locator(".opacity-60", { hasText: "Note 1001" });
@@ -691,12 +738,6 @@ try {
   await page.mouse.down();
   await page.mouse.move(600, 400, { steps: 5 });
   await dragged.waitFor();
-  const scroll = (top) =>
-    page.evaluate((top) => {
-      const all = [...document.querySelectorAll(".overflow-auto")];
-      const box = all.find((box) => box.scrollHeight > box.clientHeight);
-      box.scrollTop = top;
-    }, top);
   await scroll(1e6);
   await end.waitFor();
   await page.mouse.up();
@@ -707,6 +748,7 @@ try {
   await start.waitFor({ state: "detached" });
   await page.goBack();
   await start.waitFor();
+  await page.evaluate(() => window.holdReports());
   await scroll(5000);
   await start.waitFor({ state: "detached" });
   await page.goForward();
@@ -714,6 +756,8 @@ try {
   await end.waitFor({ state: "detached" });
   await page.getByText("Team board").last().click();
   await start.waitFor();
+  assert(await page.evaluate(() => window.sendReports()));
+  await page.waitForTimeout(500);
   await until(async () => {
     const { y } = await start.boundingBox({ timeout: 1000 });
     assert(y > 0 && y < page.viewportSize().height, "the list starts below");
