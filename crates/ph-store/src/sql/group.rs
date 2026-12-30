@@ -27,14 +27,19 @@ const GROUP_TIME: Duration = Duration::from_millis(250);
 /// A lease that ends sooner than this does not wait for the commits of others.
 const LEASE_ROOM: Duration = Duration::from_secs(1);
 /// PostgreSQL ends the transaction of a writer that stands still. After this
-/// time the next writer of this process tries it on another connection.
-const PATIENCE: Duration = Duration::from_secs(4);
+/// time the next writer of this process tries it on another connection. That
+/// one gets twice the time, and so on.
+pub(super) const PATIENCE: Duration = Duration::from_secs(4);
+/// How many others follow a writer that stands still. The remaining connections
+/// belong to those who read. The last writer refuses what waits too long.
+const FOLLOWERS: u32 = 2;
 
 /// The commits of this process that wait for its database, in their order.
 ///
 /// One task writes them, a group with one flush after the other, until none
 /// waits. With a task for each commit, those of a busy store would stand in the
-/// line for the turn long after their commits.
+/// line for the turn long after their commits. It runs in the runtime of the
+/// commit that started it, so a program uses a store in one runtime only.
 #[derive(Debug, Default)]
 pub struct Writers {
     /// SQLite has one writer at a time, and those that find it busy only ask
@@ -51,6 +56,13 @@ struct Waiting {
     count: u64,
     /// Whether a task writes them, or begins to.
     is_written: bool,
+}
+impl Waiting {
+    fn refuse(&mut self, reason: &str) {
+        for one in self.line.drain(..) {
+            let _ = one.answer.send(Err(StoreError::Unwritten(reason.into())));
+        }
+    }
 }
 #[derive(Debug)]
 struct Queued {
@@ -85,20 +97,26 @@ impl Writers {
         let starts = !std::mem::replace(&mut waiting.is_written, true);
         (result, starts)
     }
-    /// Whether the task that writes has more to do. If not, the next commit
-    /// starts another one.
-    fn goes_on(&self) -> bool {
+    /// The number of the first one that waits. If there is none, the task that
+    /// writes ends, and the next commit starts another one.
+    fn goes_on(&self) -> Option<u64> {
         let mut waiting = self.waiting();
-        waiting.is_written = !waiting.line.is_empty();
-        waiting.is_written
+        let first = waiting.line.front().map(|one| one.number);
+        waiting.is_written = first.is_some();
+        first
     }
-    /// Nobody can write them any more.
-    fn give_up(&self) {
+    /// The task that writes ended early, when `first` was the first one. Whether
+    /// another task can go on. If not, nobody writes those that wait.
+    fn goes_on_after(&self, first: Option<u64>) -> bool {
         let mut waiting = self.waiting();
-        waiting.is_written = false;
-        for one in waiting.line.drain(..) {
-            let _ = one.answer.send(Err(StoreError::Unwritten(STOPPED.into())));
+        let now = waiting.line.front().map(|one| one.number);
+        // It ended before it took one, and the next task would do the same.
+        let goes_on = first.is_some() && now != first;
+        if !goes_on {
+            waiting.is_written = false;
+            waiting.refuse(STOPPED);
         }
+        goes_on
     }
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
@@ -144,24 +162,28 @@ fn bytes(value: &Value) -> usize {
     }
 }
 
-/// Work as the only writer of this process. If it takes too long, `late` is
-/// called, and others can write beside it.
+/// Work as the only writer of this process. If it takes longer than `patience`,
+/// others can write beside it. `late` is called then, and again after each
+/// further time of this length.
 pub(super) async fn in_turn<B: Backend, T>(
     backend: &B,
     work: impl Future<Output = T>,
-    late: impl FnOnce(),
+    patience: Duration,
+    mut late: impl FnMut(),
 ) -> T {
-    let turn = backend.writers().turn().await;
+    let mut turn = Some(backend.writers().turn().await);
+    if !matches!(B::DIALECT, Dialect::Postgres) {
+        return work.await;
+    }
     let mut work = pin!(work);
-    if matches!(B::DIALECT, Dialect::Postgres) {
+    loop {
         // The network can also drop the connection without a word.
-        if let Ok(done) = tokio::time::timeout(PATIENCE, &mut work).await {
+        if let Ok(done) = tokio::time::timeout(patience, &mut work).await {
             return done;
         }
-        drop(turn);
+        turn.take();
         late();
     }
-    work.await
 }
 
 /// The task that writes the commits of a store. However it ends, another one
@@ -169,8 +191,9 @@ pub(super) async fn in_turn<B: Backend, T>(
 struct Writing<B: Backend> {
     /// None if it has nothing to do any more.
     backend: Option<B>,
-    begun: bool,
-    again: fn(B),
+    /// The first commit that waited at its last look. None before that.
+    first: Option<u64>,
+    again: fn(B, u32),
 }
 impl<B: Backend> Writing<B> {
     fn end(mut self) {
@@ -183,16 +206,19 @@ impl<B: Backend> Drop for Writing<B> {
             return;
         };
         // A runtime that ends takes no new task, and drops it at once.
-        if self.begun && tokio::runtime::Handle::try_current().is_ok() {
-            (self.again)(backend);
-        } else {
-            backend.writers().give_up();
+        let runs = tokio::runtime::Handle::try_current().is_ok();
+        let first = self.first.filter(|_| runs);
+        if backend.writers().goes_on_after(first) {
+            (self.again)(backend, 0);
         }
     }
 }
-/// Start the task that writes until no commit waits.
-pub(super) fn write_all<B: Backend<Db = DB> + Clone + 'static, DB: Database>(backend: B)
-where
+/// Start the task that writes until no commit waits. Before it, `followed`
+/// others in a row stood still.
+pub(super) fn write_all<B: Backend<Db = DB> + Clone + 'static, DB: Database>(
+    backend: B,
+    mut followed: u32,
+) where
     DB::Arguments: IntoArguments<DB>,
     usize: ColumnIndex<DB::Row>,
     for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
@@ -203,19 +229,26 @@ where
 {
     let mut writing = Writing {
         backend: Some(backend.clone()),
-        begun: false,
+        first: None,
         again: write_all::<B, DB>,
     };
     tokio::spawn(async move {
-        writing.begun = true;
-        while writing.backend.is_some() && backend.writers().goes_on() {
-            // Others who wait for the turn get it between two groups.
+        while writing.backend.is_some() {
+            writing.first = backend.writers().goes_on();
+            if writing.first.is_none() {
+                break;
+            }
             let late = || {
-                if let Some(backend) = writing.backend.take() {
-                    write_all(backend);
+                if followed == FOLLOWERS {
+                    backend.writers().waiting().refuse(BLOCKED);
+                } else if let Some(backend) = writing.backend.take() {
+                    write_all(backend, followed + 1);
                 }
             };
-            in_turn(&backend, write_waiting(&backend), late).await;
+            // Others who wait for the turn get it between two groups.
+            let patience = PATIENCE * 2_u32.pow(followed);
+            in_turn(&backend, write_waiting(&backend), patience, late).await;
+            followed = 0;
         }
         writing.end();
     });
@@ -229,6 +262,7 @@ struct Group {
     otherwise: StoreError,
 }
 const STOPPED: &str = "the work on a commit stopped";
+const BLOCKED: &str = "the database did not take a commit in time";
 impl Group {
     fn new() -> Self {
         Self {
@@ -427,10 +461,15 @@ mod tests {
         let _late = writers.queue(Commit::default());
         assert_eq!(from_fn(|| writers.next_until(last)).count(), 1);
         assert_eq!(writers.group(), 1);
-        assert!(writers.goes_on());
-        writers.give_up();
-        assert!(!writers.goes_on());
-        assert!(writers.queue(Commit::default()).1);
+        let first = writers.goes_on();
+        assert_eq!(first, Some(3));
         drop(seen);
+        // A task that took one can have a successor. One that took none cannot.
+        assert!(writers.goes_on_after(Some(2)));
+        assert!(!writers.goes_on_after(first));
+        assert_eq!(writers.goes_on(), None);
+        assert!(writers.queue(Commit::default()).1);
+        assert!(!writers.goes_on_after(None));
+        assert!(writers.queue(Commit::default()).1);
     }
 }
