@@ -9,7 +9,7 @@
 | `ph_store_object::ObjectStore` | `ph_store_object::open(storage)?` | The SQLite database inside a Cloudflare Durable Object, from its `ctx.storage`. Only for WebAssembly. |
 | `ph_store_pg::PgStore` | `PgStore::connect(url).await?` | A UTF-8 PostgreSQL database. `from_pool(pool)` accepts a SQLx pool with a consistent search path. |
 
-The SQL stores share one source for their statements, their guards and the order of their steps, in [engine.rs](src/engine.rs). SQLite in a file and in a Durable Object also share [the migrations](migrations/sqlite). So a change of the format reaches both, and both refuse a store of a later version and convert one of an earlier version in the same way.
+The SQL stores share one source for their statements, their guards and the order of their steps, in [engine.rs](src/engine.rs). SQLite in a file and in a Durable Object also share [the migrations](migrations/sqlite), except that only a file loses the index of the live keys. So a change of the format reaches both, and both refuse a store of a later version and convert one of an earlier version in the same way.
 
 The native adapters use Tokio and run migrations when they open. Give the application its own database or PostgreSQL schema. Use `sslmode=verify-full` with trusted roots for remote PostgreSQL connections.
 
@@ -70,6 +70,7 @@ SQLite in a file and PostgreSQL do not offer it. There the commits that wait at 
 - A commit whose caller goes away is written completely or not at all.
 - The database checks the time of a lease for each commit. A lease that ends within a second does not wait for more commits of others.
 - A commit that is alone has no savepoint, and nobody waits to collect a group.
+- A direct connection to PostgreSQL keeps one plan for each statement of a commit, so each statement must look up its rows one by one through an index. A plan for the values of each commit costs more than the statement itself. A plan of a join can be from the time when the tables were almost empty, and it would read them completely. The settings belong to the transaction, so a pooler may share the connection. Without kept statements, as behind a pooler in transaction mode, each statement still gets a plan each time.
 
 A Durable Object writes each commit in a transaction of its own.
 

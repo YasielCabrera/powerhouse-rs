@@ -122,6 +122,11 @@ impl Backend for PgStore {
             "0006_segments",
             include_str!("../migrations/0006_segments.sql"),
         ),
+        Migration::new(
+            "0007_no_live_keys",
+            include_str!("../migrations/0007_no_live_keys.sql"),
+        )
+        .readable_from(6),
     ];
     fn pool(&self) -> &PgPool {
         &self.pool

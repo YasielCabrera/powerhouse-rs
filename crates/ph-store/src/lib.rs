@@ -47,7 +47,7 @@ pub const MAX_JSON_DEPTH: u8 = 120;
 pub const SNAPSHOT_VERSION: u32 = 1;
 /// The version of the data in a store. Each migration of the tables is one, also
 /// if it changes only the records. A program reads the data of earlier versions.
-pub const LAYOUT: u32 = 6;
+pub const LAYOUT: u32 = 7;
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Clone, Debug, Error)]

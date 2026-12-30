@@ -20,8 +20,8 @@ pub struct SqliteStore {
 
 /// An import converts the records of an earlier version.
 const EXPORTED_CLOCK: &str = "CREATE TEMP VIEW ph_store_clock AS
-    SELECT singleton, 6 AS version, head FROM main.ph_store_clock";
-const _: () = assert!(ph_store::LAYOUT == 6);
+    SELECT singleton, 7 AS version, head FROM main.ph_store_clock";
+const _: () = assert!(ph_store::LAYOUT == 7);
 /// See `ph_store::embedded` for the name of the parts, such as `!7-9`.
 const EXPORTED_VALUES: &str = "
 CREATE TEMP VIEW ph_store_kv AS

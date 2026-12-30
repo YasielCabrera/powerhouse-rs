@@ -226,18 +226,24 @@ async fn newer_schema_fails_closed() -> Result<()> {
     let dir = scratch();
     let path = dir.path().join("v2.sqlite");
     let db = SqliteStore::open(&path).await?;
-    sqlx::query("UPDATE ph_store_clock SET version=7")
+    let later = i64::from(ph_store::LAYOUT) + 1;
+    // The record tells which versions can use the store.
+    sqlx::raw_sql("DELETE FROM ph_store_kv WHERE namespace='runtime.layout'")
+        .execute(db.pool())
+        .await?;
+    sqlx::query("UPDATE ph_store_clock SET version=$1")
+        .bind(later)
         .execute(db.pool())
         .await?;
     assert!(matches!(
         db.commit(Commit::default()).await,
-        Err(StoreError::Schema(7))
+        Err(StoreError::Schema(n)) if n == later
     ));
-    assert!(matches!(db.export().await, Err(StoreError::Schema(7))));
+    assert!(matches!(db.export().await, Err(StoreError::Schema(n)) if n == later));
     db.close().await;
     assert!(matches!(
         SqliteStore::open(path).await,
-        Err(StoreError::Schema(7))
+        Err(StoreError::Schema(n)) if n == later
     ));
     Ok(())
 }
@@ -290,6 +296,50 @@ async fn v1_store_upgrades_with_all_history_and_relocated_rows() -> Result<()> {
     .fetch_one(db.pool())
     .await?;
     assert_eq!(count, 1);
+    db.close().await;
+    Ok(())
+}
+
+/// Each write of a record would change it, and no statement here reads it.
+#[tokio::test]
+async fn a_file_loses_the_index_of_the_live_keys() -> Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("live-keys.sqlite");
+    let indexes = async |db: &SqliteStore| -> Result<i64> {
+        let found = "SELECT COUNT(*) FROM sqlite_schema WHERE name='ph_store_live_keys'";
+        Ok(sqlx::query_scalar(found).fetch_one(db.pool()).await?)
+    };
+    let db = SqliteStore::open(&path).await?;
+    assert_eq!(indexes(&db).await?, 0);
+    let mut write = Commit::default();
+    write.put("a", "live", json!(1)).put("a", "gone", json!(1));
+    db.commit(write).await?;
+    let mut write = Commit::default();
+    write.delete("a", "gone");
+    db.commit(write).await?;
+    let before = db.export().await?;
+
+    // The store as the version before this change left it.
+    sqlx::raw_sql(
+        "CREATE INDEX ph_store_live_keys ON ph_store_kv (namespace, entry_key)
+         WHERE payload IS NOT NULL;
+         DELETE FROM ph_store_kv WHERE namespace='runtime.layout';
+         UPDATE ph_store_clock SET version=6",
+    )
+    .execute(db.pool())
+    .await?;
+    db.close().await;
+    let db = SqliteStore::open(&path).await?;
+    assert_eq!(indexes(&db).await?, 0);
+    assert_eq!(db.export().await?, before);
+    assert_eq!(db.scan("a", "", None, 10).await?.len(), 1);
+    // That version can still use the store.
+    let (_, layout) = ph_store::Layout::read(&db).await?;
+    assert_eq!(layout.map(|layout| layout.reads), Some(6));
+    let earlier = migration::Earlier(db.clone());
+    ph_store::sql::migrate(&earlier).await?;
+    migration::used_by_both(&earlier, &db).await?;
+    ph_store::sql::migrate(&db).await?;
     db.close().await;
     Ok(())
 }

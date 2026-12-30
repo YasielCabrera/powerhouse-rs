@@ -5,7 +5,7 @@ use crate::{common, host::Host};
 use ph_store::{
     Commit, Import, Keys, Layout, MemoryStore, Moved, Moves, Result, Store, StoreError,
     embedded::{Cell, EmbeddedStore, Param, Sql},
-    sql::{Migration, SQLITE_MIGRATIONS},
+    sql::{EMBEDDED_MIGRATIONS, Migration},
     transfer::copy,
 };
 use serde_json::{Value, json};
@@ -211,14 +211,16 @@ async fn a_purge_deletes_pages_of_500_rows() -> Result<()> {
         left.push(host.count("ph_store_events"));
     }
     assert_eq!(left, [700, 200, 0]);
-    assert_eq!(host.count("ph_store_kv"), 0);
+    let records = "ph_store_kv WHERE namespace<>'runtime.layout'";
+    assert_eq!(host.count(records), 0);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_later_version_is_refused_and_kept() -> Result<()> {
     let (host, store) = open().await;
-    host.change("UPDATE ph_store_clock SET version=99");
+    // It has no record of a form that says who can read it.
+    host.change("UPDATE ph_store_clock SET version=99; DELETE FROM ph_store_kv");
     let mut batch = Commit::default();
     batch.put("job", "a", json!(1));
     let later = |result: Result<()>| matches!(result, Err(StoreError::Schema(99)));
@@ -248,7 +250,7 @@ async fn a_new_store_takes_only_the_move_that_it_waits_for() -> Result<()> {
         .commit(batch.moves_of_new(revision, &moves).clone())
         .await?;
     assert_eq!(store.import_moves().await?, None);
-    store.give_up(&["runtime.moved"]).await?;
+    store.give_up(&["runtime.moved", "runtime.layout"]).await?;
 
     let set = async |id: &str, wait: bool| {
         let store = EmbeddedStore::unfinished(host.clone());
@@ -295,12 +297,12 @@ async fn a_new_store_takes_only_the_move_that_it_waits_for() -> Result<()> {
 struct Later<const CHANGES: usize>(Host);
 impl<const CHANGES: usize> Sql for Later<CHANGES> {
     const MIGRATIONS: &'static [Migration] = {
-        const ALL: [Migration; SQLITE_MIGRATIONS.len() + 2] = {
-            let mut all = [SQLITE_MIGRATIONS[0]; SQLITE_MIGRATIONS.len() + 2];
-            let own = SQLITE_MIGRATIONS.len();
+        const ALL: [Migration; EMBEDDED_MIGRATIONS.len() + 2] = {
+            let mut all = [EMBEDDED_MIGRATIONS[0]; EMBEDDED_MIGRATIONS.len() + 2];
+            let own = EMBEDDED_MIGRATIONS.len();
             let mut at = 0;
             while at < own {
-                all[at] = SQLITE_MIGRATIONS[at];
+                all[at] = EMBEDDED_MIGRATIONS[at];
                 at += 1;
             }
             let slow = Migration::slow("slow", "CREATE TABLE test_slow (id INTEGER)");
@@ -308,7 +310,7 @@ impl<const CHANGES: usize> Sql for Later<CHANGES> {
             all[own + 1] = Migration::new("quick", "CREATE TABLE test_quick (id INTEGER)");
             all
         };
-        ALL.split_at(SQLITE_MIGRATIONS.len() + CHANGES).0
+        ALL.split_at(EMBEDDED_MIGRATIONS.len() + CHANGES).0
     };
     fn run(&self, text: &str, params: &[Param<'_>]) -> Result<Vec<Vec<Cell>>> {
         self.0.run(text, params)
@@ -332,11 +334,12 @@ async fn an_earlier_program_uses_only_a_store_that_it_can_read() -> Result<()> {
         batch.put("records", n.to_string(), json!(n)).clone()
     };
     first.commit(write(1)).await?;
-    // A store that never had another form says nothing about it.
-    assert_eq!(Layout::read(first.as_ref()).await?, (0, None));
+    // The last change of the form took only an index away.
+    let found = layout(first.as_ref()).await?;
+    assert_eq!((found.reads, found.slow.len()), (6, 0));
 
     let later = EmbeddedStore::open(Later::<1>(host.clone()))?;
-    let own = SQLITE_MIGRATIONS.len() as u32;
+    let own = EMBEDDED_MIGRATIONS.len() as u32;
     let found = layout(&later).await?;
     assert_eq!((found.reads, found.mixed), (own, false));
     assert_eq!(Vec::from_iter(&found.slow), ["slow"]);
@@ -421,6 +424,26 @@ async fn an_earlier_program_uses_only_a_store_that_it_can_read() -> Result<()> {
     Ok(())
 }
 
+/// Its scans name the index, because each marker of a deleted key costs money.
+#[tokio::test]
+async fn an_object_keeps_the_index_of_the_live_keys() -> Result<()> {
+    let (host, store) = open().await;
+    let mut write = Commit::default();
+    write.put("a", "live", json!(1));
+    store.commit(write).await?;
+    let index = "sqlite_master WHERE name='ph_store_live_keys'";
+    assert_eq!(host.count(index), 1);
+    host.change("UPDATE ph_store_clock SET version=6");
+    let store = EmbeddedStore::open(host.clone())?;
+    assert_eq!(host.count(index), 1);
+    assert_eq!(store.scan("a", "", None, 10).await?.len(), 1);
+    Ok(())
+}
+
+/// A store of the first version had none of these.
+const NO_PARTS: &str = "DROP TRIGGER ph_store_kv_parts; DROP TRIGGER ph_store_forgotten_parts;
+    DROP TRIGGER ph_store_event_parts; DROP TABLE ph_store_parts";
+
 #[tokio::test]
 async fn an_earlier_version_is_converted_in_one_transaction() -> Result<()> {
     let (host, store) = open().await;
@@ -431,7 +454,8 @@ async fn an_earlier_version_is_converted_in_one_transaction() -> Result<()> {
     let index = "sqlite_master WHERE name='ph_store_operation'";
 
     // The second step fails here, because its index is already there.
-    host.change("UPDATE ph_store_clock SET version=1; DROP TABLE ph_store_parts");
+    host.change("UPDATE ph_store_clock SET version=1");
+    host.change(NO_PARTS);
     assert!(EmbeddedStore::open(host.clone()).is_err());
     assert_eq!(host.count("ph_store_clock WHERE version=1"), 1);
     assert_eq!(host.count("sqlite_master WHERE name='ph_store_parts'"), 0);
@@ -458,9 +482,9 @@ async fn an_earlier_version_of_a_moved_store_stays_closed() -> Result<()> {
     // A program without this mark finds a version that is later than its own.
     assert_eq!(host.count("ph_store_clock WHERE version>1000000"), 1);
     host.change(
-        "UPDATE ph_store_clock SET version=1000001; DROP TABLE ph_store_parts;
-         DROP INDEX ph_store_operation; DROP TABLE ph_store_segments",
+        "UPDATE ph_store_clock SET version=1000001; DROP INDEX ph_store_operation; DROP TABLE ph_store_segments",
     );
+    host.change(NO_PARTS);
     let store = EmbeddedStore::open(host.clone())?;
     assert_eq!(store.moved_to().as_deref(), Some("https://new.example"));
     let mut write = Commit::default();
@@ -652,7 +676,7 @@ async fn a_later_program_goes_on_with_an_import() -> Result<()> {
             .is_err_and(|e| e.is_conflict())
     );
     assert_eq!(store.get("start", "key").await?.revision, 1);
-    store.give_up(&["other", "start"]).await?;
+    store.give_up(&["other", "start", "runtime.layout"]).await?;
     let refused = store.commit(Commit::default()).await;
     assert!(matches!(refused, Err(StoreError::Unfinished)));
     assert_eq!(store.import_note().await?, None);

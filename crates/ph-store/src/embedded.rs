@@ -1,8 +1,9 @@
 //! A store on a SQLite database that is a function and not a connection, such
 //! as the one inside a Durable Object.
 //!
-//! The SQL, the guards and the migrations are those of `ph-store-sqlite`. This
-//! module adds what such a host needs:
+//! The SQL, the guards and the migrations are those of `ph-store-sqlite`, except
+//! that this store keeps the index of the live keys. This module adds what such a
+//! host needs:
 //!
 //! - A row can have only a few megabytes there. A longer JSON text lies in
 //!   parts in a table of its own, and nobody above the store sees that.
@@ -24,7 +25,7 @@ pub use crate::engine::Param;
 use crate::{
     AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Moved, Moves, Receipt, Record,
     Result, Space, Store, StoreError, Stream, TextVisitor, Visitor, at_once,
-    engine::{self, Dialect, Migration, Reading, Row, SQLITE_MIGRATIONS, Session, Statement},
+    engine::{self, Dialect, EMBEDDED_MIGRATIONS, Migration, Reading, Row, Session, Statement},
     segments::{Files, Segments},
     transfer::{Checks, Line, Page},
     validation,
@@ -59,7 +60,7 @@ pub trait Sql: Send + Sync + 'static {
     /// Milliseconds since 1970. Leases compare it.
     fn now_ms(&self) -> u64;
     /// The changes of the form. Only a test has others.
-    const MIGRATIONS: &'static [Migration] = SQLITE_MIGRATIONS;
+    const MIGRATIONS: &'static [Migration] = EMBEDDED_MIGRATIONS;
     /// The size of the database, if the host limits it. It is asked often, so
     /// it must cost nothing.
     fn space(&self) -> Option<Space> {

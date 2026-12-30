@@ -4,7 +4,7 @@
 //! Git.
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
-use ph_store::sql::{Migration, SQLITE_MIGRATIONS, lowest_reader};
+use ph_store::sql::{EMBEDDED_MIGRATIONS, Migration, lowest_reader};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -35,7 +35,7 @@ struct Step {
 impl Form {
     /// The one of a server with the version of this program.
     pub fn own() -> Self {
-        Self::of(SQLITE_MIGRATIONS)
+        Self::of(EMBEDDED_MIGRATIONS)
     }
     fn of(all: &[Migration]) -> Self {
         let step = |step: &Migration| Step {
