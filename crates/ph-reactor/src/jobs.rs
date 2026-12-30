@@ -560,6 +560,9 @@ pub(crate) struct Known<'a> {
     pub lost: Option<anyhow::Error>,
     /// The attempt to run the only job without a queue.
     pub direct: Option<&'a Direct>,
+    /// The caller can go away. From the first commit on, the rest of the work
+    /// goes on without it.
+    pub begun: Option<ph_rt::Begun>,
 }
 impl Known<'_> {
     pub fn new(batch: BatchMeta) -> Self {
@@ -567,6 +570,7 @@ impl Known<'_> {
             batch,
             lost: None,
             direct: None,
+            begun: None,
         }
     }
 }
@@ -590,6 +594,7 @@ struct Offer<'a> {
     grouped: &'a BTreeMap<String, Vec<String>>,
     affected: &'a BTreeSet<String>,
     direct: Option<&'a Direct>,
+    begun: Option<&'a ph_rt::Begun>,
 }
 /// What the store said to new jobs. With an error in its place, it certainly
 /// does not have them.
@@ -831,6 +836,7 @@ impl Reactor {
             batch: meta,
             mut lost,
             direct,
+            begun,
         } = known.unwrap_or_else(|| {
             let ids = inputs.iter().map(|_| Uuid::now_v7().to_string());
             Known::new(BatchMeta::of(ids.collect()))
@@ -874,6 +880,13 @@ impl Reactor {
             grouped: &grouped,
             affected: &affected,
             direct,
+            begun: begun.as_ref(),
+        };
+        // Whoever goes on without a caller needs a place for its jobs. One that
+        // still waits for it, or for the queues, ends with its caller.
+        let _place = match begun {
+            Some(_) => Some(self.0.scheduler.detached.place(&inputs).await?),
+            None => None,
         };
         let sent = lost.is_some();
         let mut accepted = false;
@@ -996,6 +1009,7 @@ impl Reactor {
             grouped,
             affected,
             direct,
+            begun,
         } = offer;
         let mut batch = Commit::default();
         if let Some((id, index)) = index {
@@ -1049,6 +1063,9 @@ impl Reactor {
                 .guard(JOB, &job.id, 0)
                 .put(JOB, &job.id, json!(job))
                 .put(INPUT, &job.id, json!(input));
+        }
+        if let Some(begun) = begun {
+            begun.note();
         }
         match self.store().commit(batch).await {
             Ok(_) => Ok(Offered::Accepted),

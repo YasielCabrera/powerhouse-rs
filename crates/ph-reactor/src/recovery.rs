@@ -137,16 +137,19 @@ impl Reactor {
     /// Run what can run now, and then no more. Jobs that wait for another
     /// attempt stay in the store for the next start.
     pub async fn finish(&self) -> Result<usize> {
+        let writable = || self.store().writable();
+        self.0.scheduler.direct_ended(writable).await;
         if self.shares() {
             // The others go on with the rest.
-            while self.is_working() && self.store().writable() {
+            while self.is_working() && writable() {
                 wait(10).await;
             }
             self.pause_queue();
+            // One can have begun meanwhile. The store needs the right to write
+            // until its commit.
+            self.0.scheduler.direct_ended(writable).await;
             return Ok(0);
         }
-        let writable = || self.store().writable();
-        self.0.scheduler.direct_ended(writable).await;
         let mut recovery = Recovery {
             ends: true,
             ..Recovery::default()

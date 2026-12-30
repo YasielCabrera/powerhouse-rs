@@ -779,6 +779,7 @@ Some platforms give a server time only while it answers a request, and start and
 
 - **It ends the jobs that it accepted before it answers**, for at most 10 seconds. This is also true for a mutation that only returns the ID of a job. If several requests run, the one that ends last waits for the jobs of all. If it writes to a document that has jobs of a dead server, it ends those, too.
 - **It tells the background server about the rest**, such as a workflow run that the request started. That server begins with it after about a second.
+- **It does the same when the last client goes away before its answer**, but the platform sees no request then. If it stops the server at that moment, a stored job waits for a background server, as below.
 - **It does nothing else.** What a server leaves behind when it ends in the middle of a job waits for a background server, which goes on with it after 5 to 7 seconds, or for the next call of `run-due`. A task of an application [without duties](applications.md#call-the-background-work) runs only on servers with `all` or `background`.
 
 **Without a server for the background work, call `POST /operator/run-due` each minute**, with the timer of the platform. Put a token of at least 32 characters into `PH_RUN_DUE_TOKEN` on the servers with `requests`, and send it as `Authorization: Bearer <token>`. `GET` works as well, because some platforms call only with that. Without the token in the variable, the route is not there.

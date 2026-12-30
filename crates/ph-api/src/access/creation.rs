@@ -365,9 +365,11 @@ impl RequestContext {
             None
         };
         let host = self.host.clone();
+        let room = host.creating.place(&actions).await?;
         // Admission and local permission finalization survive loss of the HTTP
         // request. The ID stays hidden from readers until both commits finish.
         let work = async move {
+            let _room = room;
             if restricted {
                 ensure!(
                     host.hide_id(&key.document_id)?,
@@ -449,7 +451,9 @@ impl Host {
     async fn end_creation(&self, handle: &WriteHandle, done: Result<()>) -> Result<()> {
         if done.as_ref().is_err_and(is_outage) {
             let (host, handle) = (self.clone(), handle.clone());
-            ph_rt::spawn(async move {
+            // Whoever does it, the store has the document already. So this needs
+            // no duty of the caller, which can be over before the end.
+            ph_rt::spawn(Share::needed().hold(async move {
                 let pause = std::time::Duration::from_secs(1);
                 while let Some(()) = host
                     .shutdown
@@ -472,7 +476,7 @@ impl Host {
                         Ok(()) => return,
                     }
                 }
-            });
+            }));
         } else if done.is_err() {
             self.leave_creation(handle).await;
         }

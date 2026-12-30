@@ -46,7 +46,7 @@ mod scheduler;
 mod slugs;
 mod states;
 mod structure;
-pub use scheduler::WorkerStats;
+pub use scheduler::{Detached, WorkerStats};
 pub use structure::Looked;
 pub mod keyframes;
 mod links;
@@ -467,7 +467,10 @@ impl Builder {
                 growth: Default::default(),
                 projections: AtomicBool::new(true),
                 queue_paused: AtomicBool::new(false),
-                scheduler: scheduler::Scheduler::new(self.config.executors),
+                scheduler: scheduler::Scheduler::new(
+                    self.config.executors,
+                    self.config.max_job_bytes,
+                ),
                 config: self.config,
                 clock: links::Clock::default(),
                 profile_checked: AtomicBool::new(false),

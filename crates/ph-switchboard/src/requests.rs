@@ -54,11 +54,11 @@ pub(crate) struct Requests {
     /// The requests without a complete answer.
     active: AtomicUsize,
 }
-struct Active<'a>(Option<&'a Requests>);
-impl<'a> Active<'a> {
-    fn new(requests: &'a Requests) -> Self {
+struct Active(Option<Arc<Requests>>);
+impl Active {
+    fn new(requests: &Arc<Requests>) -> Self {
         requests.active.fetch_add(1, SeqCst);
-        Self(Some(requests))
+        Self(Some(requests.clone()))
     }
     /// True for the last one. Two that end together never both leave the rest
     /// to the other.
@@ -67,11 +67,15 @@ impl<'a> Active<'a> {
         requests.is_some_and(|requests| requests.active.fetch_sub(1, SeqCst) == 1)
     }
 }
-/// The client gave up.
-impl Drop for Active<'_> {
+/// The client gave up. What it wrote still ends, but the platform knows of no
+/// request that needs the server for it.
+impl Drop for Active {
     fn drop(&mut self) {
-        if let Some(requests) = self.0 {
-            requests.active.fetch_sub(1, SeqCst);
+        if let Some(requests) = self.0.take()
+            && requests.active.fetch_sub(1, SeqCst) == 1
+            && ph_rt::in_runtime()
+        {
+            ph_rt::spawn(async move { requests.hand_over().await });
         }
     }
 }
@@ -94,6 +98,11 @@ impl Requests {
         all.extend(self.duties.iter().cloned());
         all
     }
+    /// End the jobs of this server, and tell the others about the rest.
+    async fn hand_over(&self) {
+        self.reactor.settle_writes(JOBS).await;
+        self.crew.wake(&self.duties()).await;
+    }
     pub async fn answer(self: Arc<Self>, request: Request, next: Next) -> Response {
         if request.uri().path() == "/health" {
             return next.run(request).await;
@@ -107,8 +116,7 @@ impl Requests {
         // The platform keeps the server as long as another request runs, and
         // the last one looks after the jobs of all.
         if active.end() {
-            self.reactor.settle_writes(JOBS).await;
-            self.crew.wake(&self.duties()).await;
+            self.hand_over().await;
         }
         response
     }
