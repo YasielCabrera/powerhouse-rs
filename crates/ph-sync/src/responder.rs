@@ -140,6 +140,7 @@ impl SyncManager {
             manifest: Some(ph_wire::Manifest {
                 max_request_bytes: self.max_request,
                 older_copy: channel.notice().is_some(),
+                reads_ahead: channel.reads_ahead(),
                 ..self.manifest().clone()
             }),
         })
@@ -275,9 +276,13 @@ impl SyncManager {
             let letters = shown.iter().map(|place| &channel.dead_letters[*place]);
             result.dead_letters = letters.map(|letter| json!(letter)).collect();
         }
+        let received = match channel.reads_ahead() {
+            true => input.outbox_latest,
+            false => 0,
+        };
         // Only now, because a push can hold the channel for long.
         let work = async {
-            let outgoing = self.outgoing(&mut channel).await?;
+            let outgoing = self.outgoing(&mut channel, received).await?;
             // Only now the channel knows which documents are deleted.
             if later && !before.names_deleted(input.outbox_ack, &channel) {
                 // The confirmation alone is no reason for a commit.

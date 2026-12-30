@@ -225,7 +225,26 @@ pub struct Channel {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) listed: bool,
     #[serde(skip)]
+    pub(crate) ending: Ending,
+    #[serde(skip)]
     pub(crate) revision: u64,
+}
+
+/// The end of a page that waits for the commit of the next one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Ending {
+    /// Another page comes now, so the end of this one needs no commit.
+    pub follows: bool,
+    pub page: Option<Ended>,
+}
+/// All of it is applied. The store still has it in the inbox, and after a crash
+/// it finds that nothing of it is missing.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Ended {
+    pub name: String,
+    pub key: String,
+    /// What the store knows as processed.
+    pub stored: u64,
 }
 
 fn write_visible<S: Serializer>(visible: &Arc<Visible>, to: S) -> Result<S::Ok, S::Error> {
@@ -392,8 +411,19 @@ impl Channel {
             older_copy: None,
             opened_at: 0,
             listed: false,
+            ending: Ending::default(),
             revision: 0,
         })
+    }
+    /// What this side can confirm. The store knows that it is processed.
+    pub(crate) fn confirmable(&self) -> u64 {
+        let ended = self.ending.page.as_ref();
+        ended.map_or(self.progress.processed, |page| page.stored)
+    }
+    /// Whether the peer asks for a page, or gives one, before the last one is
+    /// confirmed.
+    pub(crate) fn reads_ahead(&self) -> bool {
+        self.peer.as_ref().is_some_and(|peer| peer.reads_ahead)
     }
     /// Hear what the peer supports. An older announcement than the held one is
     /// ignored, as in TypeScript. It can come from a server with a slow clock.
@@ -451,6 +481,7 @@ impl Channel {
         state.scanned_events = false;
         state.set_changed = false;
         state.tracked_letters.clear();
+        state.ending = Ending::default();
         state.revision = 0;
         state.epoch = None;
         state.pack();
@@ -570,6 +601,9 @@ impl SyncManager {
         if !listed {
             batch.put(DRIVES, state.drive_key(), json!(true));
         }
+        if let Some(page) = &state.ending.page {
+            batch.delete(INBOX, &page.key);
+        }
         batch
             .guard(STATE, &key, state.revision)
             .put(STATE, &key, state.state());
@@ -600,6 +634,7 @@ impl SyncManager {
             .revisions
             .last()
             .context("missing channel revision")?;
+        state.ending.page = None;
         state.set_changed = false;
         state.saved_exchange_at = state.last_exchange_at;
         state.unstored_acks = 0;

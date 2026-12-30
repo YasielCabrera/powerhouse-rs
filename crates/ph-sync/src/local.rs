@@ -221,7 +221,7 @@ impl LocalChannel {
         if next.peer.is_some() && next.in_flight.is_none() {
             let head = self.manager.reactor().store().head().await?;
             if outbound || next.scanned != Some(head) {
-                let (envelopes, more) = self.manager.outgoing(&mut ch).await?;
+                let (envelopes, more) = self.manager.outgoing(&mut ch, 0).await?;
                 next.scanned = (!more).then_some(head);
                 if !envelopes.is_empty() {
                     let last = envelopes

@@ -448,7 +448,15 @@ impl SyncManager {
         Ok(head)
     }
 
-    pub(crate) async fn outgoing(&self, ch: &mut Channel) -> Result<(Vec<Envelope>, bool)> {
+    /// The next page for the peer, without what it has received and not yet
+    /// confirmed. If an answer was lost, `received` is lower than what this side
+    /// sent, and the peer gets it again.
+    pub(crate) async fn outgoing(
+        &self,
+        ch: &mut Channel,
+        received: u64,
+    ) -> Result<(Vec<Envelope>, bool)> {
+        let waits = |p: &Pointer| !p.taken && !(p.sent && p.ordinal <= received);
         let mut fresh = Fresh::default();
         let head = self.derive(ch, &mut fresh).await?;
         let mut result = Vec::<Row>::new();
@@ -461,7 +469,14 @@ impl SyncManager {
                 accepted.map_or(PAGE_BYTES, page_within)
             }
         };
-        let mut pointers = ch.outbox.iter_mut().filter(|p| !p.taken);
+        // Counted now, because the page marks what it takes as sent.
+        let waiting: Vec<_> = ch
+            .outbox
+            .iter()
+            .filter(|p| waits(p))
+            .map(|p| p.source)
+            .collect();
+        let mut pointers = ch.outbox.iter_mut().filter(|p| waits(p));
         // Fetch exact source positions in bounded groups. Backfill and
         // per-peer ordering mean the ordinals need not be contiguous.
         'page: while result.len() < self.page_size {
@@ -487,7 +502,7 @@ impl SyncManager {
                             return Err(error);
                         }
                         if result.is_empty() {
-                            return Box::pin(self.outgoing(ch)).await;
+                            return Box::pin(self.outgoing(ch, received)).await;
                         }
                         break 'page;
                     }
@@ -540,7 +555,7 @@ impl SyncManager {
             }
         }
         ch.outbox.retain(|p| !retired.contains(&p.source));
-        let waiting = ch.outbox.iter().filter(|p| !p.taken).count();
+        let waiting = waiting.iter().filter(|at| !retired.contains(at)).count();
         // Not the end of the log now. Somebody can edit another drive of a busy
         // server at any time, and then no client would ever be up to date.
         let has_more =
