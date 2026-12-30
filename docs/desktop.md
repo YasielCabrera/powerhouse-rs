@@ -812,7 +812,9 @@ ph-rs --package target/journal/powerhouse.json bundle crates/ph-desktop \
   --node-license /path/to/node/LICENSE -o target/field-notes-install
 ```
 
-The application embeds the receipts for the approved package archives and optional Node executable. On launch it verifies the resources, installs each package into a digest-specific directory in the user profile and checks it again on subsequent launches. A changed cache fails startup. Preserve user data, inspect the change and restore from an approved release. Never repair a cache by changing its recorded digest.
+The application embeds the receipts for the approved package archives and optional Node executable. On launch it verifies the resources, installs each package into a digest-specific directory in the user profile and checks it again on subsequent launches. If one file of such a directory is changed, empty or gone, the app never loads the directory. It moves it to `installed/damaged`, which keeps only the last one, or to a name such as `installed/damaged-1` while a program still uses the one before. Then it unpacks the approved archive of the installation again and writes a warning to its log. If the archive itself does not match its receipt, the app does not start. Then install an approved release again. Never repair a directory by changing its recorded digest.
+
+After a successful start the app removes the directories of other versions. Each running version holds a lock on its own directories, and those stay. Versions from before these locks cannot show that they run, so the app removes their directories 30 days after it first finds them unused.
 
 | Host    | Default format | Other CLI choices    | Test coverage                                                                                                          |
 | ------- | -------------- | -------------------- | ---------------------------------------------------------------------------------------------------------------------- |
@@ -822,7 +824,7 @@ The application embeds the receipts for the approved package archives and option
 
 [The checks of the installers](qualification.md#installers) have the versions and dates.
 
-Without a certificate the macOS bundle has an ad hoc signature, which is for local use, and the Windows installer has none. [Sign the installer](#sign-an-installer) before you give it to other people, and review the licenses of the dependencies. The CLI does not publish the installer. Run `npm run test:bundles` on macOS or Debian with the packaging tools available. Windows and an installed Debian package need `--install` and a disposable computer. The [acceptance test](../scripts/verify-bundles.mjs) starts the apps outside the source tree with Node absent from the shell path, exercises sync and webview behavior, and checks that a modified installed file is refused.
+Without a certificate the macOS bundle has an ad hoc signature, which is for local use, and the Windows installer has none. [Sign the installer](#sign-an-installer) before you give it to other people, and review the licenses of the dependencies. The CLI does not publish the installer. Run `npm run test:bundles` on macOS or Debian with the packaging tools available. Windows and an installed Debian package need `--install` and a disposable computer. The [acceptance test](../scripts/verify-bundles.mjs) starts the apps outside the source tree with Node absent from the shell path, exercises sync and webview behavior, and checks that the app replaces a modified installed file and never loads it.
 
 ### Sign an installer
 

@@ -3,8 +3,26 @@
 use crate::Config;
 use anyhow::{Context, Result, bail};
 use cargo_packager_resource_resolver::{PackageFormat, resources_dir};
-use ph_packages::archive::Application;
-use std::path::{Path, PathBuf};
+use ph_packages::archive::{Application, Installed};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
+};
+
+/// The packages of this program. Another version keeps them until its end.
+static INSTALLED: Mutex<Option<Installed>> = Mutex::new(None);
+/// Remove the packages of other versions after a successful start.
+pub(crate) fn clean() {
+    let installed = INSTALLED.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(installed) = &*installed else {
+        return;
+    };
+    match installed.clean() {
+        Ok(removed) if removed.is_empty() => {}
+        Ok(removed) => tracing::info!(?removed, "removed packages of other versions"),
+        Err(error) => tracing::warn!("packages of other versions stay: {error:#}"),
+    }
+}
 
 /// Pass `option_env!("PH_DESKTOP_BUNDLE")` in the **application** crate so
 /// Cargo rebuilds the binary when its name, identifier or package pins change.
@@ -34,8 +52,9 @@ pub fn launch(
     config.app_name = bundle.product_name.clone();
     config.examples &= !bundle.no_examples;
     crate::start::describe(&bundle.product_name, &config);
+    let mut resources = PathBuf::new();
     if !bundle.packages.is_empty() || bundle.node_sha256.is_some() {
-        let resources = resource_directory(&bundle)?;
+        resources = resource_directory(&bundle)?;
         if let Some(digest) = &bundle.node_sha256 {
             let path = node_directory(&bundle.format, &resources)
                 .context("missing installation prefix")?
@@ -47,12 +66,13 @@ pub fn launch(
             config.node_binary = Some(path);
         }
         config.directory()?;
-        let cache = config.data_dir.join("installed");
-        for receipt in &bundle.packages {
-            let archive = resources.join(receipt.filename());
-            config.packages.push(receipt.install(&archive, &cache)?);
-        }
     }
+    let installed = bundle.install(&resources, &config.data_dir.join("installed"))?;
+    for repaired in &installed.repaired {
+        tracing::warn!("{repaired}");
+    }
+    config.packages.extend(installed.packages.iter().cloned());
+    *INSTALLED.lock().unwrap_or_else(PoisonError::into_inner) = Some(installed);
     Ok((config, bundle.product_name))
 }
 

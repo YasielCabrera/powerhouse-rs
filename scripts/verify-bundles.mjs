@@ -384,19 +384,13 @@ try {
   assert.equal(entry.digest, approved.digest);
   const manifest = join(data, "installed", entry.sha256, "powerhouse.json");
   const file = JSON.parse(readFileSync(manifest, "utf8")).extensions[0].path;
-  appendFileSync(
-    join(data, "installed", entry.sha256, file),
-    "\n/* changed */\n",
-  );
-  assert.throws(
-    () =>
-      invoke(studio.program, ["--data-dir", data, "--smoke-test", capture], {
-        cwd: root,
-        stdio: "pipe",
-        timeout: 180000,
-      }),
-    /digest mismatch/,
-  );
+  const installed = join(data, "installed", entry.sha256, file);
+  const approvedFile = readFileSync(installed);
+  appendFileSync(installed, "\n/* changed */\n");
+  launch();
+  assert.deepEqual(readFileSync(installed), approvedFile);
+  const damaged = readFileSync(join(data, "installed", "damaged", file));
+  assert.match(damaged.toString(), /changed \*\/\n$/);
   await studio.remove();
   const names = {
     app: "Signed local app bundles",
@@ -406,7 +400,7 @@ try {
     wix: "MSI installers",
   };
   console.log(
-    "PASS  %s, native sync, embedded Node, React, code-first TypeScript model, streamed attachments, second launch and changed package refusal",
+    "PASS  %s, native sync, embedded Node, React, code-first TypeScript model, streamed attachments, second launch and repair of a changed package",
     names[format],
   );
 } finally {
