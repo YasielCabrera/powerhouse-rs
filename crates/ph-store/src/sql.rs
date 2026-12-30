@@ -7,7 +7,8 @@ mod group;
 mod places;
 
 pub use crate::engine::{
-    Dialect, Migration, SEGMENTS, SQLITE_MIGRATIONS, lowest_reader, no_segments,
+    Dialect, EMBEDDED_MIGRATIONS, Migration, SEGMENTS, SQLITE_MIGRATIONS, lowest_reader,
+    no_segments,
 };
 use crate::{
     Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
@@ -197,10 +198,20 @@ impl Dialect {
             // that every other server needs. The database then ends the
             // transaction, before the leases of the others end. A server that
             // works leaves the lock much sooner, see `GROUP_TIME`.
+            //
+            // A plan for the values of each statement takes as long as the
+            // statement, and all others wait for the lock. So a connection makes
+            // one plan for each text and keeps it. It often makes it while the
+            // tables are empty, and then a read of the complete table looks
+            // cheap. The next statistics can be far away, so the plan has to use
+            // an index from the beginning. This also needs statements that ask
+            // for each key: a join can still read a complete index.
             Self::Postgres => {
                 "BEGIN ISOLATION LEVEL READ COMMITTED;
                  SET LOCAL synchronous_commit=on;
-                 SET LOCAL idle_in_transaction_session_timeout='3s'"
+                 SET LOCAL idle_in_transaction_session_timeout='3s';
+                 SET LOCAL plan_cache_mode=force_generic_plan;
+                 SET LOCAL enable_seqscan=off"
             }
         }
     }

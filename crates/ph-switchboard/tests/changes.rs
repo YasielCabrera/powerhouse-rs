@@ -181,8 +181,7 @@ impl Program {
 async fn a_store_changes_its_form_in_passes() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let file = folder.path().join("store.sqlite3");
-    // The first release does not know that a store can say something about its
-    // form.
+    // The first release has no slow change of the form.
     let store = Arc::new(SqliteStore::open(&file).await?);
     let first = Program::start(store.clone(), None).await?;
     let id = first.create("Release").await?;
@@ -193,7 +192,7 @@ async fn a_store_changes_its_form_in_passes() -> Result<()> {
     store.commit(batch).await?;
     first.work().await?;
     assert!(first.seen().is_empty());
-    assert!(Layout::read(store.as_ref()).await?.1.is_none());
+    assert!(first.slow().await?.is_empty());
     first.services.close().await?;
     first.runtime.close().await?;
     store.close().await;

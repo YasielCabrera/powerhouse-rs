@@ -31,7 +31,7 @@ pub struct Migration {
 }
 impl Migration {
     /// A quick change. The script runs before the first request, so it touches a
-    /// fixed number of rows, however large the store is.
+    /// fixed number of rows, however large the store is, or drops something.
     pub const fn new(name: &'static str, script: &'static str) -> Self {
         Self {
             name,
@@ -59,34 +59,43 @@ pub fn lowest_reader(all: &[Migration]) -> u32 {
     all.iter().enumerate().map(reads).max().unwrap_or(0)
 }
 
-/// The steps of each store in SQLite, in a file or in a Durable Object.
-pub const SQLITE_MIGRATIONS: &[Migration] = &[
-    Migration::new(
-        "0001_store",
-        include_str!("../migrations/sqlite/0001_store.sql"),
-    ),
-    Migration::new(
-        "0002_operation_lookup",
-        include_str!("../migrations/sqlite/0002_operation_lookup.sql"),
-    ),
-    Migration::new(
-        "0003_links_apart",
-        include_str!("../migrations/sqlite/0003_links_apart.sql"),
-    ),
-    Migration::new(
-        "0004_analytics_rows",
-        include_str!("../migrations/sqlite/0004_analytics_rows.sql"),
-    ),
-    Migration::new(
-        "0005_purges_in_pages",
-        include_str!("../migrations/sqlite/0005_purges_in_pages.sql"),
-    ),
-    Migration::new(
-        "0006_segments",
-        include_str!("../migrations/sqlite/0006_segments.sql"),
-    ),
-];
-const _: () = assert!(SQLITE_MIGRATIONS.len() == crate::LAYOUT as usize);
+/// The steps of a store in a SQLite file.
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+pub const SQLITE_MIGRATIONS: &[Migration] =
+    &in_sqlite(include_str!("../migrations/sqlite/0007_no_live_keys.sql"));
+/// The steps of a store in a Durable Object. Only its scans name the index of
+/// the live keys, see [`Dialect::live_keys`].
+pub const EMBEDDED_MIGRATIONS: &[Migration] = &in_sqlite("SELECT 1");
+const fn in_sqlite(no_live_keys: &'static str) -> [Migration; crate::LAYOUT as usize] {
+    [
+        Migration::new(
+            "0001_store",
+            include_str!("../migrations/sqlite/0001_store.sql"),
+        ),
+        Migration::new(
+            "0002_operation_lookup",
+            include_str!("../migrations/sqlite/0002_operation_lookup.sql"),
+        ),
+        Migration::new(
+            "0003_links_apart",
+            include_str!("../migrations/sqlite/0003_links_apart.sql"),
+        ),
+        Migration::new(
+            "0004_analytics_rows",
+            include_str!("../migrations/sqlite/0004_analytics_rows.sql"),
+        ),
+        Migration::new(
+            "0005_purges_in_pages",
+            include_str!("../migrations/sqlite/0005_purges_in_pages.sql"),
+        ),
+        Migration::new(
+            "0006_segments",
+            include_str!("../migrations/sqlite/0006_segments.sql"),
+        ),
+        // No earlier program needs the index.
+        Migration::new("0007_no_live_keys", no_live_keys).readable_from(6),
+    ]
+}
 
 // Each build has only some of the adapters.
 #[allow(dead_code)]
@@ -145,8 +154,11 @@ impl Dialect {
             Self::Embedded => None,
         }
     }
-    /// Deleted keys leave a marker. The planner prefers the primary key, which
-    /// reads all markers, and each of them costs money in a Durable Object.
+    /// Deleted keys leave a marker. The planner of SQLite prefers the primary
+    /// key, which reads all markers, and each of them costs money in a Durable
+    /// Object. In a file they cost less than the index, which each write of a
+    /// record changes. PostgreSQL reads a page of its table for each marker, and
+    /// finds the index by itself.
     fn live_keys(self) -> &'static str {
         match self {
             Self::Embedded => " INDEXED BY ph_store_live_keys",
@@ -292,6 +304,14 @@ impl<'a> Statement<'a> {
                 s.bind(column + "}").push("::").push(kind).push("[]");
             })
             .push(")")
+    }
+    /// ` IN (SELECT ...)`. PostgreSQL gets a list, so that it looks each value up,
+    /// however small it believes the table to be.
+    fn found_by(&mut self, dialect: Dialect, query: impl FnOnce(&mut Self)) -> &mut Self {
+        let is_list = dialect == Dialect::Postgres;
+        self.push(if is_list { "=ANY(ARRAY(" } else { " IN (" });
+        query(self);
+        self.push(if is_list { "))" } else { ")" })
     }
     /// ` IN (...)`
     fn within<T: Copy + Into<Param<'a>> + serde::Serialize>(
@@ -476,7 +496,8 @@ pub(crate) async fn migrate<S: Session>(s: &mut S) -> Result<()> {
         .first(Statement::new(
             "SELECT head FROM ph_store_clock, (SELECT COALESCE(MAX(ordinal),0) AS tail
              FROM ph_store_events) AS log
-             WHERE head < tail OR (head > tail AND NOT EXISTS (SELECT 1 FROM ph_store_purges))",
+             WHERE singleton=1 AND (head < tail
+                 OR (head > tail AND NOT EXISTS (SELECT 1 FROM ph_store_purges)))",
         ))
         .await?;
     if inconsistent.is_some() {
@@ -1022,9 +1043,21 @@ async fn read_inputs<S: Session>(
             q.push(",").push(time);
         }
         q.push(
-            " FROM wanted w LEFT JOIN ph_store_kv r
-             ON r.namespace=w.ns AND r.entry_key=w.k
-             ORDER BY w.pos",
+            // PostgreSQL keeps its plan, and a join with a table that it believes
+            // to be tiny reads all of it. The limit makes it look up each key.
+            match S::DIALECT {
+                Dialect::Postgres => {
+                    " FROM wanted w LEFT JOIN LATERAL (
+                         SELECT * FROM ph_store_kv k
+                         WHERE k.namespace=w.ns AND k.entry_key=w.k LIMIT 1
+                     ) r ON true ORDER BY w.pos"
+                }
+                _ => {
+                    " FROM wanted w LEFT JOIN ph_store_kv r
+                     ON r.namespace=w.ns AND r.entry_key=w.k
+                     ORDER BY w.pos"
+                }
+            },
         );
         let rows = s.rows(q).await?;
         if rows.len() != chunk.len() {
@@ -1049,13 +1082,14 @@ async fn read_inputs<S: Session>(
             ]
         });
         q.push(
-            ") SELECT p.document_id, COALESCE((
+            ") SELECT (
+                    SELECT p.document_id FROM ph_store_purges p WHERE p.document_id=w.doc
+                ), COALESCE((
                     SELECT e.stream_index FROM ph_store_events e
                     WHERE e.document_id=w.doc AND e.branch=w.branch AND e.scope=w.scope
                     ORDER BY e.stream_index DESC LIMIT 1
                 ),-1)
-                FROM wanted w LEFT JOIN ph_store_purges p ON p.document_id=w.doc
-                ORDER BY w.pos",
+                FROM wanted w ORDER BY w.pos",
         );
         let rows = s.rows(q).await?;
         if rows.len() != chunk.len() {
@@ -1190,6 +1224,12 @@ async fn add_forgotten<'a, S: Session>(
     for chunk in names.chunks(S::DIALECT.rows(2)) {
         let q = writes.next(s).await?;
         if S::DIALECT == Dialect::Postgres {
+            // The lists alone also lead to the rows. See `read_inputs`.
+            let first = q.params.len() + 1;
+            let lists = format!(
+                " AND k.namespace=ANY(${first}::text[]) AND k.entry_key=ANY(${}::text[])",
+                first + 1
+            );
             q.push("DELETE FROM ph_store_kv k USING (")
                 .table(S::DIALECT, ["text"; 2], chunk, |(namespace, key)| {
                     [(*namespace).into(), (*key).into()]
@@ -1197,7 +1237,8 @@ async fn add_forgotten<'a, S: Session>(
                 .push(
                     ") AS gone(namespace,entry_key)
                      WHERE k.namespace=gone.namespace AND k.entry_key=gone.entry_key",
-                );
+                )
+                .push(&lists);
             continue;
         }
         q.push("DELETE FROM ph_store_kv WHERE ");
@@ -1293,13 +1334,14 @@ async fn add_rows<'a, S: Session, V: Display>(
 /// may go only after their files are gone, see [`purge_segments`].
 async fn purge_page<S: Session>(s: &mut S, id: &str) -> Result<Left> {
     // The order of the index, so that a page reads only its own rows.
-    let page = Statement::fixed(
-        "DELETE FROM ph_store_events WHERE ordinal IN (
-             SELECT ordinal FROM ph_store_events WHERE document_id=$1
-             ORDER BY branch,ordinal LIMIT $2
-         ) RETURNING ordinal",
-        [id.into(), PURGE_PAGE.into()],
-    );
+    let mut page = Statement::new("DELETE FROM ph_store_events WHERE ordinal");
+    page.found_by(S::DIALECT, |q| {
+        q.push("SELECT ordinal FROM ph_store_events WHERE document_id=")
+            .bind(id)
+            .push(" ORDER BY branch,ordinal LIMIT ")
+            .bind(PURGE_PAGE);
+    })
+    .push(" RETURNING ordinal");
     let mut left = Left::Nothing;
     if s.rows(page).await?.len() == PURGE_PAGE as usize {
         left = Left::Rows;
@@ -1507,7 +1549,7 @@ async fn records<S: Session>(
         sizes
             .push(size(S::DIALECT))
             .push(
-                " FROM ph_store_kv WHERE namespace NOT IN ('store.purges','runtime.moved')
+                " FROM ph_store_kv WHERE namespace NOT IN ('store.purges','runtime.moved','runtime.layout')
                  AND (namespace,entry_key) > (",
             )
             .bind(at.record.0.as_str())
@@ -1523,7 +1565,7 @@ async fn records<S: Session>(
             let last = (row.name(0)?, row.name(1)?);
             let page = Statement::fixed(
                 "SELECT namespace,entry_key,revision,payload FROM ph_store_kv
-                 WHERE namespace NOT IN ('store.purges','runtime.moved')
+                 WHERE namespace NOT IN ('store.purges','runtime.moved','runtime.layout')
                  AND (namespace,entry_key) > ($1,$2) AND (namespace,entry_key) <= ($3,$4)
                  ORDER BY namespace,entry_key",
                 [
@@ -1685,16 +1727,16 @@ pub(crate) async fn import<S: Session>(
 async fn fence<S: Session>(s: &mut S, purges: &[String]) -> Result<()> {
     write_rows::<S, Text>(s, &[], &[], purges, None).await?;
     for chunk in purges.chunks(S::DIALECT.rows(2)) {
-        let mut q = Statement::new(
-            "DELETE FROM ph_store_events WHERE ordinal IN (
-             SELECT ordinal FROM ph_store_events WHERE document_id IN (",
-        );
-        q.separated(chunk, |q, id| {
-            q.bind(id.as_str());
-        });
-        q.push(") LIMIT ")
-            .bind(PURGE_PAGE)
-            .push(") RETURNING ordinal");
+        let mut q = Statement::new("DELETE FROM ph_store_events WHERE ordinal");
+        q.found_by(S::DIALECT, |q| {
+            q.push("SELECT ordinal FROM ph_store_events WHERE document_id IN (")
+                .separated(chunk, |q, id| {
+                    q.bind(id.as_str());
+                })
+                .push(") LIMIT ")
+                .bind(PURGE_PAGE);
+        })
+        .push(" RETURNING ordinal");
         if s.rows(q).await?.len() == PURGE_PAGE as usize {
             let mut q =
                 Statement::new("INSERT INTO ph_store_kv(namespace,entry_key,revision,payload) ");

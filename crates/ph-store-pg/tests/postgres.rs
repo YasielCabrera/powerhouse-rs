@@ -123,20 +123,29 @@ async fn postgres_contract() -> Result<()> {
     let copy = PgStore::connect(&url.replace("/postgres?", "/ph_store_copy?")).await?;
     copy.restore(local.export().await?).await?;
     assert_eq!(snapshot, copy.export().await?);
-    sqlx::query("UPDATE ph_store_clock SET version=7")
+    let earlier = migration::Earlier(copy.clone());
+    ph_store::sql::migrate(&earlier).await?;
+    migration::used_by_both(&earlier, &copy).await?;
+    ph_store::sql::migrate(&copy).await?;
+    let later = i64::from(ph_store::LAYOUT) + 1;
+    sqlx::raw_sql("DELETE FROM ph_store_kv WHERE namespace='runtime.layout'")
+        .execute(database.pool())
+        .await?;
+    sqlx::query("UPDATE ph_store_clock SET version=$1")
+        .bind(later)
         .execute(database.pool())
         .await?;
     assert!(matches!(
         database.commit(Commit::default()).await,
-        Err(StoreError::Schema(7))
+        Err(StoreError::Schema(n)) if n == later
     ));
     assert!(matches!(
         database.export().await,
-        Err(StoreError::Schema(7))
+        Err(StoreError::Schema(n)) if n == later
     ));
     assert!(matches!(
         PgStore::connect(&url).await,
-        Err(StoreError::Schema(7))
+        Err(StoreError::Schema(n)) if n == later
     ));
     copy.close().await;
     local.close().await;
@@ -225,6 +234,8 @@ async fn a_connection_knows_the_statement_for_any_number_of_rows() -> anyhow::Re
     let store = source.open(limits).await?;
     let texts = [r#"{"a", \"b\\", NULL}"#, "", "NULL", r"\", "速度⚡\n'"];
     let name = |n: usize, text: &str| format!("{text}{n}");
+    let count = "SELECT COUNT(*) FROM pg_prepared_statements WHERE statement LIKE 'WITH part%'";
+    let mut known: Vec<i64> = vec![];
     for rows in 1..=texts.len() {
         let mut batch = Commit::default();
         for (n, text) in texts.iter().take(rows).enumerate() {
@@ -234,6 +245,7 @@ async fn a_connection_knows_the_statement_for_any_number_of_rows() -> anyhow::Re
             batch.append(common::append(&document, "main", "global", 0));
         }
         store.commit(batch).await?;
+        known.push(sqlx::query_scalar(count).fetch_one(store.pool()).await?);
     }
     for (n, text) in texts.iter().enumerate() {
         let found = store.get("texts", &name(n, text)).await?;
@@ -245,9 +257,106 @@ async fn a_connection_knows_the_statement_for_any_number_of_rows() -> anyhow::Re
         assert_eq!(event.stream.document_id, format!("5{}", name(n, text)));
         assert_eq!(event.payload["nul"], "\0");
     }
-    let known = "SELECT COUNT(*) FROM pg_prepared_statements WHERE statement LIKE 'WITH part%'";
-    let known: i64 = sqlx::query_scalar(known).fetch_one(store.pool()).await?;
-    assert_eq!(known, 1);
+    assert!(
+        known[0] > 0 && known.iter().all(|n| *n == known[0]),
+        "{known:?}"
+    );
+    Ok(())
+}
+
+/// The database learns the size of a table only some time after it grew. A plan
+/// that reads all of it was cheap for a new store, also one over an index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn a_commit_of_a_connection_that_saw_a_tiny_store_reads_only_its_rows() -> anyhow::Result<()>
+{
+    const ROWS: i64 = 20_000;
+    let cluster = Cluster::start();
+    let pooler = pooler::Pooler::start(&cluster).await;
+    let limits = ph_store_pg::PoolLimits {
+        max_connections: 1,
+        ..Default::default()
+    };
+    let store = ph_store_pg::Source::parse(&cluster.url())?;
+    let store = store.open(limits).await?;
+    let pooled = ph_store_pg::Source::parse(pooler.url())?;
+    let pooled = pooled.open(limits).await?;
+    let stores = [("direct", &store), ("pooled", &pooled)];
+    let work = async |store: &PgStore, document: &str, n: u64| -> anyhow::Result<()> {
+        let mut edit = Commit::default();
+        for part in ["view", "head", "card"] {
+            edit.put(part, format!("{document}{n}"), json!(n));
+        }
+        edit.forget("job", format!("{document}{n}"))
+            .append(common::append(document, "main", "global", n));
+        store.commit(edit).await?;
+        let gone = format!("gone-{document}-{n}");
+        let mut new = Commit::default();
+        new.append(common::append(&gone, "main", "global", 0));
+        store.commit(new).await?;
+        let mut purge = Commit::default();
+        store.commit(purge.purge(gone).clone()).await?;
+        Ok(())
+    };
+    let sql = async |text: &'static str| sqlx::raw_sql(text).execute(store.pool()).await;
+    let tables = "relname IN ('ph_store_kv','ph_store_events','ph_store_purges')";
+    let read = async || -> anyhow::Result<i64> {
+        // The numbers of a connection arrive at its end or after a while.
+        for (_, store) in stores {
+            let mut own = store.pool().acquire().await?;
+            let mut tx = sqlx::Connection::begin(&mut *own).await?;
+            sqlx::raw_sql("SELECT pg_stat_force_next_flush()")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+        let rows = format!(
+            "SELECT (SUM(seq_tup_read) + (SELECT SUM(idx_tup_read)
+             FROM pg_stat_user_indexes WHERE {tables}))::bigint
+             FROM pg_stat_user_tables WHERE {tables}"
+        );
+        let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(rows));
+        Ok(rows.fetch_one(store.pool()).await?)
+    };
+    for table in ["kv", "events", "purges"] {
+        let text = format!("ALTER TABLE ph_store_{table} SET (autovacuum_enabled=off)");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(text))
+            .execute(store.pool())
+            .await?;
+    }
+    // Without statistics, and with those of tables that had one row.
+    let one_row = "UPDATE pg_class SET reltuples=1, relpages=GREATEST(1,
+         pg_relation_size(oid)/8192) WHERE relname LIKE 'ph_store_%'";
+    for (at, statistics) in ["SELECT 1", one_row].into_iter().enumerate() {
+        sql("DELETE FROM ph_store_kv WHERE namespace='other';
+             DELETE FROM ph_store_purges WHERE document_id LIKE 'other%'")
+        .await?;
+        sql(statistics).await?;
+        let first = at as u64 * 16;
+        for (document, store) in stores {
+            for n in first..first + 8 {
+                work(store, document, n).await?;
+            }
+        }
+        sql(
+            "INSERT INTO ph_store_kv(namespace,entry_key,revision,payload)
+             SELECT 'other', md5(n::text), 1, '1' FROM generate_series(1,20000) n;
+             INSERT INTO ph_store_purges SELECT 'other' || n FROM generate_series(1,20000) n",
+        )
+        .await?;
+        for (document, store) in stores {
+            let before = read().await?;
+            for n in first + 8..first + 16 {
+                work(store, document, n).await?;
+            }
+            let rows = read().await? - before;
+            assert!(rows < ROWS / 20, "{document}, {statistics}: {rows} rows");
+        }
+    }
+    let planned = "SELECT SUM(custom_plans)::bigint, SUM(generic_plans)::bigint
+         FROM pg_prepared_statements WHERE statement LIKE 'WITH%'";
+    let planned: (i64, i64) = sqlx::query_as(planned).fetch_one(store.pool()).await?;
+    assert!(planned.0 == 0 && planned.1 > 100, "{planned:?}");
     Ok(())
 }
 
