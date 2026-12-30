@@ -8,7 +8,7 @@ use crate::{
     damage::parse,
     execution::Head,
     files,
-    index::{CARD, Index, is_drive as is_drive_type},
+    index::{Index, is_drive as is_drive_type},
     links::{Linked, Published, difference, is_child},
     maintenance::Publication,
     over_limit,
@@ -497,6 +497,7 @@ impl Reactor {
                 self.purge_links(document, &mut batch).await?;
                 self.0.contents.forget(&slot);
                 index.purge(document, &mut batch).await?;
+                index.leave(&slot, keys);
                 batch
                     .guard(HEAD, &slot, revision)
                     .delete(HEAD, &slot)
@@ -510,9 +511,6 @@ impl Reactor {
                 }
             }
             index.finish(&mut batch).await?;
-            for key in keys.iter().filter(|key| key.document_id == id) {
-                batch.delete(CARD, key.storage_key());
-            }
             self.forget_files(id, &mut batch).await?;
             batch
                 .remove(id)

@@ -8,6 +8,7 @@ use ph_reactor::{
     Action, Config, Creation, DocumentKey, DriveLayout, DrivePages, Filter, Listed, MemoryStore,
     Page, Place, Reactor, Shown, Store, Subject, View, Window,
 };
+use ph_signing::Identity;
 use ph_store::Commit;
 use ph_wire::{AUTH, DOCUMENT, Fault, GLOBAL, Relationship, millis_iso, parse_millis, timestamp};
 use serde_json::{Value, json};
@@ -26,12 +27,16 @@ const FILE: &str = ph_examples::SPRINT;
 const CHILD: &str = ph_drive::CHILD;
 
 fn open(store: Arc<dyn Store>) -> Result<Reactor> {
+    open_as(store, Identity::ephemeral())
+}
+fn open_as(store: Arc<dyn Store>, identity: Identity) -> Result<Reactor> {
     let mut registry = ph_examples::registry()?;
     ph_system_models::register(&mut registry)?;
     if registry.latest(TREE).is_none() {
         registry.register(ph_system_models::document_drive::model()?)?;
     }
-    Reactor::builder(registry).store(store).build()
+    let builder = Reactor::builder(registry).store(store);
+    builder.identity(identity).build()
 }
 async fn create(r: &Reactor, kind: &str, name: &str) -> Result<DocumentKey> {
     let options = Creation {
@@ -73,7 +78,7 @@ async fn walk(drive: &DrivePages<'_>, page: Page<'_>) -> Result<Vec<Node>> {
         page.after = next;
     }
 }
-async fn compare(r: &Reactor, drive: &DocumentKey, hidden: &str) -> Result<Listing> {
+pub(crate) async fn compare(r: &Reactor, drive: &DocumentKey, hidden: &str) -> Result<Listing> {
     let view = r.local();
     let expected = complete(&view, drive, hidden).await?;
     let nodes = all(expected.list(None, None));
@@ -327,6 +332,57 @@ async fn a_drive_gets_its_parts_back() -> Result<()> {
     // No entry of the drive follows this name.
     let rename = Action::new("SET_NAME", json!({"name":"Plan"}));
     send(&r, &file, vec![rename]).await?;
+    send(&r, &drive, vec![refuse_rows(&r, now + 1000)?]).await?;
+    let nodes = compare(&r, &drive, "").await?;
+    assert_eq!(
+        nodes.get(&file.document_id).context("no file")?.name,
+        "Plan"
+    );
+    r.check().await?.passed()
+}
+
+/// The new name waits with a drive that has no parts, and the drive gets them
+/// back with the old name.
+#[tokio::test]
+async fn a_new_name_reaches_a_drive_that_gets_its_parts_back() -> Result<()> {
+    let inner = Arc::new(MemoryStore::default());
+    let held = Watched::new(inner.clone());
+    let r = open(held.clone())?;
+    let other = open_as(inner, r.identity().clone())?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let file = create(&r, FILE, "Notes").await?;
+    let same = create(&r, FILE, "Notes").await?;
+    let link = |file: &DocumentKey| {
+        let link = Relationship::new(&drive, &file.document_id, CHILD);
+        let link = link.metadata(ph_drive::metadata(FILE, None));
+        link.action("ADD_RELATIONSHIP")
+    };
+    send(&r, &drive, vec![link(&file)]).await?;
+    send(&r, &drive, vec![link(&same)]).await?;
+    let now = parse_millis(&timestamp())?;
+    let mut row = Action::scoped(DOCUMENT, "DELETE_NODE", json!({"id":"a"}));
+    row.timestamp_utc_ms = millis_iso(now + 2000)?;
+    send(&r, &drive, vec![row]).await?;
+
+    held.held.store(true, SeqCst);
+    let rename = tokio::spawn({
+        let (r, file) = (r.clone(), file.clone());
+        let rename = Action::new("SET_NAME", json!({"name":"Plan"}));
+        async move { send(&r, &file, vec![rename]).await }
+    });
+    held.waiting.notified().await;
+    send(&other, &drive, vec![refuse_rows(&other, now + 1000)?]).await?;
+    held.held.store(false, SeqCst);
+    rename.await??;
+    let nodes = compare(&r, &drive, "").await?;
+    for (file, name) in [(&file, "Plan"), (&same, "Notes (2)")] {
+        let node = nodes.get(&file.document_id).context("no file")?;
+        assert_eq!(node.name, name);
+    }
+    r.check().await?.passed()
+}
+/// Permissions that permit only reads from this time on.
+fn refuse_rows(r: &Reactor, time: i64) -> Result<Action> {
     let me = r.identity().user().address.clone();
     let read = |scope: &str| {
         json!({"id":scope,"effect":"allow","description":"",
@@ -334,14 +390,8 @@ async fn a_drive_gets_its_parts_back() -> Result<()> {
     };
     let grants = json!({"version":1,"grants":[read(DOCUMENT), read(AUTH), read(GLOBAL)]});
     let mut late = Action::scoped(AUTH, "INITIALIZE_AUTH", grants);
-    late.timestamp_utc_ms = millis_iso(now + 1000)?;
-    send(&r, &drive, vec![late]).await?;
-    let nodes = compare(&r, &drive, "").await?;
-    assert_eq!(
-        nodes.get(&file.document_id).context("no file")?.name,
-        "Plan"
-    );
-    r.check().await?.passed()
+    late.timestamp_utc_ms = millis_iso(time)?;
+    Ok(late)
 }
 
 /// No reducer refuses a file as the parent of a node.
