@@ -68,7 +68,7 @@ The log is the only record that cannot be lost. This table tells what the store 
 | `reactor.card` | The name, the earlier names, the type and the deletion of the document, and the drives that list it | Yes, by `rebuild` |
 | `reactor.recent` | An index: the documents of a type, the last changed one first. [The time when the change arrived in this store](differences.md#the-order-of-a-search) decides | Yes, by `rebuild`, with the time from `reactor.view`. `rebuild` also removes the entries that no document has any more |
 | `reactor.drive`, `reactor.drive-node` | How far the nodes of a drive are prepared, and one record for each file and folder | Yes, by `rebuild` |
-| `reactor.drive-order`, `reactor.drive-name` | Indexes: the nodes of a drive and of each folder in the order of a page, and the nodes that ever had an equal name, each with the times when it took a name or gave it back | Yes, by `rebuild` |
+| `reactor.drive-order`, `reactor.drive-name` | Indexes: the nodes of a drive and of each folder in the order of a page, and the nodes that ever had an equal name, each with the times when it took a name or gave it back. A rename writes only the entries that change, for the last name and the new one | Yes, by `rebuild` |
 | `reactor.group-members` | The revision of the members of a group. A change of the name does not raise it | Yes, by `rebuild` |
 | `reactor.group-change` | One record for each change of the members: its time and who came or left | Yes, by `rebuild` |
 | `reactor.auth-references`, `reactor.auth-references-apart` | Indexes: the documents that name a group. The second one has the documents on other branches, and groups | Yes, by `rebuild` |

@@ -8,11 +8,15 @@ use ph_reactor::{
     Action, Config, Creation, DocumentKey, DriveLayout, DrivePages, Filter, Listed, MemoryStore,
     Page, Place, Reactor, Shown, Store, Subject, View, Window,
 };
+use ph_store::Commit;
 use ph_wire::{AUTH, DOCUMENT, Fault, GLOBAL, Relationship, millis_iso, parse_millis, timestamp};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering::SeqCst},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
 };
 use watched::{Pause, Watched};
 
@@ -1170,6 +1174,111 @@ async fn equal_names_cost_the_same_as_different_ones() -> Result<()> {
         tokio::try_join!(reads_of_names(300, true), reads_of_names(300, false))?;
     assert_eq!(equal, different);
     Ok(())
+}
+
+/// The entries of the names that each commit since the last look changed.
+fn count_names(store: &Watched) -> Arc<AtomicUsize> {
+    let names = Arc::new(AtomicUsize::new(0));
+    let count = names.clone();
+    let _ = store.committing.set(Box::new(move |batch| {
+        let changes = batch.changes.iter();
+        let changes = changes.filter(|(namespace, ..)| namespace == NAMES);
+        count.fetch_add(changes.count(), SeqCst);
+    }));
+    names
+}
+const NAMES: &str = "reactor.drive-name";
+async fn name_entries(store: &Watched) -> Result<BTreeMap<String, Value>> {
+    let rows = store.export().await?.records.into_iter();
+    let rows = rows.filter(|row| row.namespace == NAMES);
+    Ok(rows.filter_map(|row| Some((row.key, row.value?))).collect())
+}
+
+/// Only the last name and the next one change, also after a file moved, after
+/// a name that arrives late, and in a server that starts again. The entries
+/// stay those that a rebuild gives.
+#[tokio::test]
+async fn a_rename_leaves_the_entries_of_the_earlier_names() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let names = count_names(&store);
+    let mut r = open(store.clone())?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    let folders = ["a", "b"].map(|id| ph_drive::add_folder(id, "Plan", None));
+    send(&r, &drive, folders.into()).await?;
+    let files = [
+        create(&r, FILE, "Plan").await?,
+        create(&r, FILE, "Plan").await?,
+    ];
+    let link = |kind: &str, file: &DocumentKey, folder| {
+        let link = Relationship::new(&drive, &file.document_id, CHILD);
+        let link = link.metadata(ph_drive::metadata(FILE, folder));
+        link.action(&format!("{kind}_RELATIONSHIP"))
+    };
+    let added = files.iter().map(|file| link("ADD", file, None)).collect();
+    send(&r, &drive, added).await?;
+    let mut now = parse_millis(&timestamp())? + 1000;
+    let mut rename = |name: &str, late: i64| -> Result<Action> {
+        now += 100;
+        let mut action = Action::new("SET_NAME", json!({"name":name}));
+        action.timestamp_utc_ms = millis_iso(now - late)?;
+        Ok(action)
+    };
+    for round in 0..4 {
+        for part in 0..3 {
+            let many = (0..20).map(|n| rename(&format!("Name {round} {part} {n}"), 0));
+            send(&r, &files[0], many.collect::<Result<_>>()?).await?;
+        }
+        let back = format!("Name {round} 2 18");
+        for (what, name, late) in [
+            ("new", "New", 0),
+            ("equal to another", "Plan", 0),
+            ("the same again", "Plan", 0),
+            ("back to an earlier one", back.as_str(), 0),
+            ("late", "Late", 250),
+        ] {
+            let action = rename(name, late)?;
+            names.store(0, SeqCst);
+            send(&r, &files[0], vec![action]).await?;
+            let count = names.load(SeqCst);
+            assert!((1..=3).contains(&count), "{what}: {count}");
+        }
+        // An edit without a name, and a change of the other file.
+        names.store(0, SeqCst);
+        let goal = Action::new("SET_GOAL", json!({"goal":"Goal"}));
+        send(&r, &files[0], vec![goal]).await?;
+        assert_eq!(names.load(SeqCst), 0);
+        send(&r, &files[1], vec![rename("Other", 0)?, rename("Plan", 0)?]).await?;
+        assert!(names.load(SeqCst) <= 3);
+
+        let folder = [Some("a"), Some("b"), None][round % 3];
+        let moved = [
+            link("REMOVE", &files[0], None),
+            link("ADD", &files[0], folder),
+        ];
+        send(&r, &drive, moved.into()).await?;
+        compare(&r, &drive, "").await?;
+        r = open(store.clone())?;
+    }
+    r.check().await?.passed()?;
+    let grown = name_entries(&store).await?;
+    assert!(grown.len() > 200, "{}", grown.len());
+    r.rebuild_all().await?;
+    assert_eq!(name_entries(&store).await?, grown);
+
+    // A repair corrects the entries of old names, which no rename changes: one
+    // is lost, one is wrong, and one cannot be read.
+    let keys: Vec<_> = grown.keys().take(3).cloned().collect();
+    let mut batch = Commit::default();
+    batch.delete(NAMES, &keys[0]);
+    batch.put(NAMES, &keys[1], json!({"always":[{"at":1,"name":"Wrong"}]}));
+    store.commit(batch).await?;
+    store.damage(NAMES, &keys[2]);
+    assert!(r.check().await?.passed().is_err());
+    r.rebuild_all().await?;
+    assert!(store.damaged.lock().unwrap().is_empty());
+    assert_eq!(name_entries(&store).await?, grown);
+    compare(&r, &drive, "").await?;
+    r.check().await?.passed()
 }
 
 /// A document with rules can be hidden, also when it gets them later. The
