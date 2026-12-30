@@ -285,7 +285,7 @@ pub struct Snapshot {
     pub operations: Vec<Operation>,
     /// Where the operations before these start. None if there are no others.
     pub older: Option<Older>,
-    pub(crate) editor_context: Option<serde_json::Value>,
+    pub(crate) editor_context: Option<Arc<crate::packet::Packet>>,
     pub undo: bool,
     pub redo: bool,
     pub head: u64,
@@ -535,7 +535,9 @@ impl Workspace {
             drive.as_ref(),
             catalog,
         )
-        .await?;
+        .await?
+        .map(Arc::new);
+        catalog.packet.clone_from(&editor_context);
         let mut operations = vec![];
         let mut older = None;
         let mut undo = false;

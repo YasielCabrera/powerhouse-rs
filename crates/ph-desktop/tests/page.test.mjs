@@ -114,3 +114,49 @@ test("a field and an editor keep their keys", () => {
   page.window.addEventListener("keydown", editor);
   assert.deepEqual(page.send("keydown", undo), KEPT);
 });
+
+test("a package gets everything from the parts that changed", () => {
+  const { window } = open(MAC);
+  const packets = [];
+  window.powerhouse = { render: (packet) => packets.push(packet) };
+  const next = (parts) => {
+    window.powerhouseParts(parts);
+    return packets.at(-1);
+  };
+  const file = (id) => ({ id, kind: "file" });
+  const document = { state: 1 };
+  const alone = next({ document, models: ["model"] });
+  assert.deepEqual(alone, { document, models: ["model"] });
+  const first = next({
+    drive: { name: "Studio" },
+    nodes: [
+      file("b"),
+      { id: "folder", kind: "folder" },
+      file("open"),
+      file("a"),
+    ],
+    driveDocuments: { a: { goal: "A" }, b: { goal: "B" } },
+  });
+  // In the order of the nodes, and without the open one.
+  assert.deepEqual(first.driveDocuments, [{ goal: "B" }, { goal: "A" }]);
+  assert.equal(first.document, document);
+
+  const second = next({ driveDocuments: { a: { goal: "New" } } });
+  assert.deepEqual(second.driveDocuments, [{ goal: "B" }, { goal: "New" }]);
+  // React sees by the identity what is the same.
+  assert.equal(second.models, first.models);
+  assert.equal(second.driveDocuments[0], first.driveDocuments[0]);
+  assert.equal(next({ document }).driveDocuments, second.driveDocuments);
+
+  const third = next({
+    nodes: [file("open"), file("a")],
+    driveDocuments: { b: null },
+  });
+  assert.deepEqual(third.driveDocuments, [{ goal: "New" }]);
+  const last = next({
+    drive: null,
+    nodes: null,
+    driveDocuments: { a: null },
+  });
+  assert.deepEqual(last, { document, models: ["model"] });
+});

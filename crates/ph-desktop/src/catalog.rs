@@ -2,6 +2,7 @@
 //! document and the tree of the open drive. It reads a document again only
 //! after a change and changes only its entries in the lists. A drive with very
 //! many documents then costs little memory, and an edit in it stays quick.
+use crate::packet::Packet;
 use crate::uploads::Question;
 use crate::workspace::{Folder, Item, is_drive};
 use anyhow::{Context, Result};
@@ -33,6 +34,8 @@ struct Entry {
     policy: Option<u32>,
     /// The revisions of a drive, which tell the place of its last write.
     revisions: BTreeMap<String, u32>,
+    /// As in `Catalog::version`.
+    version: u64,
 }
 impl Entry {
     fn new(doc: &Document) -> Result<Self> {
@@ -49,6 +52,7 @@ impl Entry {
             child: doc.child()?,
             policy: doc.revisions.get(AUTH).copied().filter(|_| live),
             revisions: revisions(doc),
+            version: 0,
         })
     }
     /// The same from the records of a list. A drive can have a picture too.
@@ -67,6 +71,7 @@ impl Entry {
             }),
             child,
             revisions: BTreeMap::new(),
+            version: 0,
         }
     }
     fn group(&self) -> bool {
@@ -111,6 +116,13 @@ pub(crate) struct Catalog {
     place: Option<Place>,
     /// The place of the last question, if it is not the open one.
     asked: Option<Place>,
+    /// The last version that an entry got.
+    last: u64,
+    /// The version of all entries that did not change since they were read
+    /// together.
+    first: u64,
+    /// What the open editor of a package shows.
+    pub packet: Option<Arc<Packet>>,
 }
 
 fn named_groups(doc: &Document) -> Option<Vec<String>> {
@@ -265,6 +277,10 @@ impl Catalog {
         fn item(entry: Option<&Entry>) -> Option<&Arc<Item>> {
             entry.and_then(|entry| entry.item.as_ref())
         }
+        self.last += 1;
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.version = self.last;
+        }
         let (old, new) = (item(before.as_ref()), item(self.entries.get(id)).cloned());
         patch(&mut self.documents, old, new.clone(), by_title);
         let drive = |item: &&Arc<Item>| is_drive(&item.model);
@@ -296,7 +312,7 @@ impl Catalog {
         }
     }
     /// Remember which document an event is about. None stands for events that
-    /// came too fast to receive them all.
+    /// came too fast to receive them all, and `Missed` for ones that never came.
     pub fn note(&mut self, event: Option<Event>) {
         match event {
             Some(Event::Document { key, .. }) if key.branch == "main" => {
@@ -305,8 +321,8 @@ impl Catalog {
             Some(Event::Purged { id, .. }) => {
                 self.changed.insert(id);
             }
+            None | Some(Event::Missed) => self.stale = true,
             Some(_) => {}
-            None => self.stale = true,
         }
     }
     pub async fn refresh(&mut self, view: &View) -> Result<()> {
@@ -352,6 +368,10 @@ impl Catalog {
             if !self.unsorted && same && all.drives.iter().all(|item| place(item).is_some()) {
                 Arc::make_mut(&mut all.drives).sort_by_cached_key(place);
             }
+            // Who can read a document can be different now.
+            all.last = self.last + 1;
+            all.first = all.last;
+            all.packet = self.packet.take();
             *self = all;
         } else if self.unsorted {
             self.sort_drives(view).await?;
@@ -450,6 +470,12 @@ impl Catalog {
             Some(Tree::Live(live)) => live.ids().filter_map(|id| live.node(id)).collect(),
         };
         cloned(&nodes)
+    }
+    /// It changes with the content of a document and with its readers. None for
+    /// a document that this catalog does not follow.
+    pub fn version(&self, key: &DocumentKey) -> Option<u64> {
+        let entry = self.entries.get(&key.document_id)?;
+        (key.branch == "main").then_some(entry.version.max(self.first))
     }
     fn child(&self, id: &str) -> Option<Child> {
         self.entries.get(id).map(|entry| entry.child.clone())

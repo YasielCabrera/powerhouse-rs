@@ -177,7 +177,7 @@ mod tests {
         .await?;
         let key = ws.prefs.selected.clone().unwrap();
         assert_eq!(
-            ws.snapshot().await?.editor_context.unwrap()["attachments"] == true,
+            ws.snapshot().await?.editor_context.unwrap().whole()["attachments"] == true,
             allow
         );
         Ok((ws, key))
