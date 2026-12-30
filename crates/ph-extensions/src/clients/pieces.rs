@@ -94,7 +94,7 @@ async fn answer(ctx: &RequestContext, op: &str, args: &Value, write: bool) -> Re
     if op.starts_with("drive.") {
         only_drive(ctx, args).await?;
     }
-    super::service(ctx, &json!(op), args, write).await
+    super::service(ctx, op, args, write).await
 }
 /// The error of a call if its run could not note the documents of the answer.
 /// The piece may not get the answer then.

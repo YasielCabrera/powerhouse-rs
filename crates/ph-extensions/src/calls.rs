@@ -105,7 +105,7 @@ impl<'a> Services<'a> {
         }
         let value = match self.of_piece {
             true => crate::clients::pieces::service(ctx, method, args, self.write).await,
-            false => crate::clients::service(ctx, &json!(method), args, self.write).await,
+            false => crate::clients::service(ctx, method, args, self.write).await,
         };
         let Some(host) = self.piece else {
             return value;

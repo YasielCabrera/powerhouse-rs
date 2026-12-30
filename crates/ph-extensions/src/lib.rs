@@ -46,3 +46,8 @@ pub use node::SharedProcess;
 use ph_api::RequestContext;
 pub use ph_model_js::{Crashed, NodeOptions, Output};
 pub use subgraph::{NodeGraph, NodeProcessor, NodeTask};
+
+/// The future of a function on the path from a package to the store. A caller
+/// that holds such a future itself needs stack for it, several times in a build
+/// without optimization, and a thread has only 2 MiB.
+type Boxed<'a, T> = futures::future::BoxFuture<'a, Result<T>>;
