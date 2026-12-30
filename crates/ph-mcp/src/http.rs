@@ -10,6 +10,7 @@ use axum::{
     http::{
         HeaderMap, HeaderValue, Method, StatusCode, Uri,
         header::{ACCEPT, ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST},
+        request::Parts,
         uri::Authority,
     },
     response::{IntoResponse, Response},
@@ -127,17 +128,15 @@ impl Endpoint {
         let message = Message::read(&bytes)
             .map_err(|error| (StatusCode::BAD_REQUEST, Json(error)).into_response())?;
         agree(&head.headers, &message)?;
-        let path = head.uri.path();
-        let _visit = self
-            .elsewhere(path, &head.headers, &bytes, &message)
-            .await?;
-        drop(bytes);
         let identity = identity.for_request(&head.headers);
+        // The search for the right object is work for this caller too.
+        let turn = self.host.turn(&head, &identity).await;
+        let _visit = self.elsewhere(&head, &identity, &bytes, &message).await?;
+        drop(bytes);
         if message.id.is_none() {
             return Ok(StatusCode::ACCEPTED.into_response());
         }
         let message = Arc::new(message);
-        let turn = self.host.turn(&head, &identity).await;
         let share = turn.share(writes(&message));
         let work = self.tools.answer(identity, &message, (place, turn));
         let result = share.hold(work).await;
@@ -150,8 +149,8 @@ impl Endpoint {
     /// documents that a tool names.
     async fn elsewhere(
         &self,
-        path: &str,
-        headers: &HeaderMap,
+        head: &Parts,
+        identity: &Identity,
         body: &[u8],
         message: &Message,
     ) -> Result<Option<ph_api::Visit>, Response> {
@@ -165,8 +164,8 @@ impl Endpoint {
         let answer = self
             .host
             .send_tool(
-                path,
-                headers,
+                head,
+                identity,
                 body,
                 named,
                 name == "addDrive",

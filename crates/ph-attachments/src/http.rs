@@ -115,10 +115,10 @@ impl Routes {
         Ok(ctx.subject.clone())
     }
     /// Only somebody who can add a reference to a document may store files.
-    async fn contributor(&self, headers: &HeaderMap) -> Result<Subject> {
-        let ctx = self.host.request(self.identity(headers).await?);
-        require_contributor(&ctx)?;
-        Ok(ctx.subject.clone())
+    async fn contributor(&self, headers: &HeaderMap) -> Result<Identity> {
+        let identity = self.identity(headers).await?;
+        require_contributor(&self.host.request(identity.clone()))?;
+        Ok(identity)
     }
     async fn grant(
         &self,
@@ -392,7 +392,8 @@ async fn reserve(
     headers: HeaderMap,
     body: std::result::Result<Json<Options>, JsonRejection>,
 ) -> Reply {
-    let subject = c.contributor(&headers).await?;
+    let identity = c.contributor(&headers).await?;
+    let subject = identity.subject();
     let mut opts = match body {
         Ok(Json(options)) => options,
         Err(JsonRejection::JsonDataError(_)) => return Err(Error::Invalid(BODY).into()),
@@ -409,7 +410,7 @@ async fn reserve(
     // The host in front can remember an earlier object of the document.
     let drive = headers.get("drive-id").and_then(|id| id.to_str().ok());
     let document = opts.document_id.as_deref().or(drive);
-    let visit = match c.host.visit(document, &headers).await {
+    let visit = match c.host.visit(document, &identity).await {
         Ok(visit) => visit,
         Err(answer) => return Ok(answer),
     };
@@ -451,7 +452,7 @@ async fn upload(
         if let Some(Extension(report)) = report {
             return reported(&c, &id, &headers, report).await;
         }
-        let user = c.contributor(&headers).await?;
+        let user = c.contributor(&headers).await?.subject();
         // The client went away, and the storage is fine.
         let body = body.into_data_stream();
         let body = body.map_err(|_| Error::Invalid("The file did not arrive completely").into());
@@ -467,7 +468,7 @@ async fn upload(
 async fn reported(c: &Routes, id: &str, headers: &HeaderMap, report: Report) -> Result<Response> {
     match report {
         Report::Ask { length } => {
-            let user = c.contributor(headers).await?;
+            let user = c.contributor(headers).await?.subject();
             let stall = c.host.request_timeout.unwrap_or(Duration::from_secs(60));
             let order = c.service.order_upload(&user, id, length, stall).await?;
             Ok((Extension(order), StatusCode::ACCEPTED).into_response())

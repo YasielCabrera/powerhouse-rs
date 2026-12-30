@@ -73,10 +73,12 @@ enum Question {
     /// Which of these things does the object have? The answer is for the route
     /// of a request, and never for a caller.
     Holds(Names),
-    /// Which of these things may the caller with this credential know about?
-    /// The object has them.
+    /// Which of these things may the caller with this credential, or for
+    /// `work`, know about? The object has them.
     Shows {
         authorization: Option<String>,
+        #[serde(default)]
+        work: Option<Work>,
         names: Names,
     },
     /// A part of a search for the caller with this credential, or for `work`.
@@ -114,7 +116,8 @@ enum Question {
 enum Work {
     /// It has the access of everybody.
     Anyone,
-    /// A workflow acts for this person.
+    /// A workflow acts for this person, or an object that checked the person
+    /// before it slept has no credential any more.
     Person(Subject),
     /// A processor sees every document.
     Processor,
@@ -471,8 +474,12 @@ impl Host {
             Question::Holds(names) => serde_json::to_string(&self.holds(&names).await?)?,
             Question::Shows {
                 authorization,
+                work,
                 names,
-            } => serde_json::to_string(&self.shows(authorization, &names).await?)?,
+            } => {
+                let ctx = self.asker(authorization, work).await?;
+                serde_json::to_string(&self.shows(&ctx, &names).await?)?
+            }
             Question::Find {
                 authorization,
                 work,
@@ -647,12 +654,15 @@ impl Host {
         Ok(held)
     }
 
-    /// Those of these names that the caller with this credential may know.
-    async fn shows(&self, authorization: Option<String>, names: &Names) -> Result<Names> {
-        let ctx = self.asker(authorization, None).await?;
+    /// Those of these names that the caller may know. It fails while nobody can
+    /// decide that.
+    async fn shows(&self, ctx: &crate::RequestContext, names: &Names) -> Result<Names> {
         let sees = async |key: &DocumentKey| -> Result<bool> {
+            if !ctx.authorize(&key.document_id, crate::Right::Read).await? {
+                return Ok(false);
+            }
             let scopes = unless_closed(ctx.view.access(key).await)?;
-            Ok(ctx.can_read(&key.document_id) && scopes.is_some_and(|scopes| !scopes.is_empty()))
+            Ok(scopes.is_some_and(|scopes| !scopes.is_empty()))
         };
         let mut shown = Names::default();
         for name in &names.documents {
@@ -692,7 +702,7 @@ impl Host {
         objects: &Objects,
         asked: &Asked,
         stays: bool,
-        authorization: Option<&str>,
+        identity: &crate::Identity,
     ) -> Result<Result<Place, Lost>> {
         let stays = stays || !objects.is_home();
         let there = |object: usize| match object == objects.own {
@@ -746,11 +756,13 @@ impl Host {
         }
         if owners.len() > 1 || owners.keys().any(|object| there(*object).is_err()) {
             let shown = owners.into_iter().map(async |(object, names)| {
-                let authorization = authorization.map(str::to_owned);
                 let shown = if object == objects.own {
-                    self.shows(authorization, &names).await
+                    self.shows(&self.request(identity.clone()), &names).await
                 } else {
+                    let authorization = identity.credential().map(str::to_owned);
+                    let person = || Some(Work::Person(identity.claims()?.subject()));
                     let question = Question::Shows {
+                        work: authorization.is_none().then(person).flatten(),
                         authorization,
                         names,
                     };
@@ -799,7 +811,7 @@ impl Host {
         if (asked.partial || asked.lists) && !addressed {
             return Ok(Err(UNNAMED));
         }
-        let place = self.place(objects, asked, true, identity.credential());
+        let place = self.place(objects, asked, true, identity);
         Ok(place.await?.map(|_| Some(visit)))
     }
     /// Let a request write about this document outside of GraphQL. The error is
@@ -807,7 +819,7 @@ impl Host {
     pub async fn visit(
         &self,
         document: Option<&str>,
-        headers: &HeaderMap,
+        identity: &crate::Identity,
     ) -> Result<Option<Visit>, Response> {
         let Some(objects) = &self.objects else {
             return Ok(None);
@@ -821,7 +833,7 @@ impl Host {
             writes: true,
             ..Default::default()
         };
-        let place = self.place(objects, &asked, true, shown_in(headers));
+        let place = self.place(objects, &asked, true, identity);
         match place.await.unwrap_or(Err(SILENT)) {
             Ok(_) => Ok(Some(visit)),
             Err(lost) => Err(lost.answer()),
@@ -846,10 +858,6 @@ impl Host {
         }
         Some(ids)
     }
-}
-/// The credential of a request that this server already checked.
-fn shown_in(headers: &HeaderMap) -> Option<&str> {
-    crate::http::authorization(headers).ok().flatten()
 }
 /// Whether the client named a drive. The host in front then selected the object.
 pub(crate) fn addressed(headers: &HeaderMap) -> bool {
@@ -1284,7 +1292,7 @@ pub(crate) async fn elsewhere(
     if asked.partial && !addressed {
         return Err(UNNAMED.answer());
     }
-    let place = host.place(objects, &asked, addressed, identity.credential());
+    let place = host.place(objects, &asked, addressed, identity);
     let object = match place.await {
         Ok(Ok(Place::Here)) => return Ok(Some(visit)),
         Ok(Ok(Place::There(object))) => object,
@@ -1333,12 +1341,12 @@ impl Objects {
 impl Host {
     /// Send the call of a tool to the object that has these documents. The
     /// visit is for a call that this one runs, because it has them or nobody
-    /// does. `new_drive` says that the tool makes one, and `body` is the whole
-    /// request.
+    /// does. `new_drive` says that the tool makes one, and `head` and `body`
+    /// are the whole request.
     pub async fn send_tool(
         &self,
-        path: &str,
-        headers: &HeaderMap,
+        head: &axum::http::request::Parts,
+        identity: &crate::Identity,
         body: &[u8],
         documents: impl IntoIterator<Item = String>,
         new_drive: bool,
@@ -1357,11 +1365,12 @@ impl Host {
             writes,
             ..Default::default()
         };
-        let place = self.place(objects, &asked, addressed(headers), shown_in(headers));
+        let place = self.place(objects, &asked, addressed(&head.headers), identity);
         match place.await.unwrap_or(Err(SILENT)) {
             Ok(Place::Here) => Ok(Ok(Some(visit))),
             Ok(Place::There(object)) => {
                 drop(visit);
+                let (path, headers) = (head.uri.path(), &head.headers);
                 let answer = objects.forward(object, path, headers, body.to_vec());
                 Ok(Err(answer.await))
             }

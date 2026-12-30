@@ -9,12 +9,16 @@ use axum::{
     http::{StatusCode, header},
     response::Response,
 };
-use ph_api::{Api, ApiBuilder, HOME, Host, ModelGraph, Peers, async_trait};
+use futures::StreamExt;
+use ph_api::{
+    Api, ApiBuilder, HOME, Host, ModelGraph, Peers, async_trait,
+    socket::{ByHost, Connection},
+};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_sdk::{
     Action, Admission, Client, Creation, DocumentKey, Filter, GLOBAL, Grant, Principal, Reactor,
 };
-use ph_store::{MemoryStore, Store as _};
+use ph_store::{Commit, MemoryStore, Store as _};
 use ph_system_models::DRIVE;
 use ph_wire::Fault;
 use serde_json::{Value, json};
@@ -45,8 +49,6 @@ struct Wire {
     questions: AtomicUsize,
     /// What the objects answered about groups.
     shared: Mutex<Vec<String>>,
-    /// A group that the home seems not to have.
-    lost: Mutex<Option<String>>,
 }
 impl Wire {
     fn api(&self, object: usize) -> Result<&Api> {
@@ -62,15 +64,8 @@ impl Wire {
 impl Peers for Wire {
     async fn ask(&self, object: usize, question: String) -> Result<String> {
         self.questions.fetch_add(1, Ordering::SeqCst);
-        let mut answer = self.api(object)?.host.answer_object(&question).await?;
+        let answer = self.api(object)?.host.answer_object(&question).await?;
         if question.contains(r#""kind":"shared""#) {
-            if let Some(lost) = &*self.lost.lock().unwrap() {
-                let mut changed: Value = serde_json::from_str(&answer)?;
-                if let Some(group) = changed["groups"].get_mut(lost) {
-                    *group = Value::Null;
-                }
-                answer = changed.to_string();
-            }
             self.shared.lock().unwrap().push(answer.clone());
         }
         Ok(answer)
@@ -184,6 +179,10 @@ impl Pair {
     }
     /// The status and the answer of a request to this object. `drive` is the
     /// address, as the host in front needs it.
+    fn bearer(&self) -> Result<String> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+        Ok(self.app.bearer(MEMBER, "eip155", 1, now, 120, None)?)
+    }
     async fn call(
         &self,
         object: usize,
@@ -199,9 +198,7 @@ impl Pair {
             request = request.header("Drive-Id", drive);
         }
         if signed {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
-            let bearer = self.app.bearer(MEMBER, "eip155", 1, now, 120, None)?;
-            request = request.header(header::AUTHORIZATION, bearer);
+            request = request.header(header::AUTHORIZATION, self.bearer()?);
         }
         let router = self.routers[object].clone();
         let answer = router.oneshot(request.body(Body::from(body))?).await?;
@@ -382,6 +379,35 @@ async fn a_hidden_document_of_another_object_looks_like_a_missing_one() -> Resul
         assert_eq!(unnamed(&over_socket(&hidden).await?), unnamed(&missing));
     }
     server.stop().await
+}
+
+/// An object that slept knows who is there, but has no credential any more.
+#[tokio::test]
+async fn a_connection_that_slept_still_finds_out_where_its_document_is() -> Result<()> {
+    let pair = Pair::made(2, true).await?;
+    pair.login().await?;
+    let group = pair.group().await?;
+    let id = pair.guarded(1, &group).await?.document_id;
+    let upgrade = Request::get("/subscriptions")
+        .header(header::SEC_WEBSOCKET_PROTOCOL, "graphql-ws")
+        .header(header::AUTHORIZATION, pair.bearer()?)
+        .extension(ByHost);
+    let router = pair.routers[HOME].clone();
+    let mut answer = router.oneshot(upgrade.body(Body::empty())?).await?;
+    let connection = answer.extensions_mut().remove::<Connection>();
+    let connection = connection.context("no connection")?;
+    let identity = connection.verify(Value::Null).await;
+    let identity = identity.map_err(|close| anyhow::anyhow!("{close:?}"))?;
+    let saved = serde_json::to_string(&connection.save(&identity))?;
+    let api = pair.wire.api(HOME)?;
+    let after = Connection::restore(api, serde_json::from_str(&saved)?)?;
+    for (connection, identity) in [(connection, identity), after] {
+        let query = format!("{{document(idOrSlug:\"{id}\"){{document{{id}}}}}}");
+        let answer = connection.run(&identity, query.into()).next().await;
+        let answer = serde_json::to_value(answer.context("no answer")?)?;
+        assert_eq!(answer["errors"][0]["extensions"]["code"], "WRONG_OBJECT");
+    }
+    Ok(())
 }
 
 /// The limits of a query come before the work to find its object.
@@ -647,10 +673,19 @@ async fn a_group_that_fails_does_not_stop_the_others() -> Result<()> {
     let hidden = pair.guarded(1, &bad).await?.document_id;
     let doc = pair.guarded(1, &good).await?.document_id;
     let pair = pair.again().await?;
-    *pair.wire.lost.lock().unwrap() = Some(bad.document_id);
+    let mut damaged = Commit::default();
+    damaged.put("reactor.head", bad.storage_key(), json!("damaged"));
+    pair.stores[HOME].commit(damaged).await?;
     assert!(pair.reads(1, &doc).await?);
-    // The question at the start of the request confirmed it.
-    assert_eq!(pair.wire.shared.lock().unwrap().len(), 2);
+    // The answer about the damaged one has the other one too.
+    let shared = std::mem::take(&mut *pair.wire.shared.lock().unwrap());
+    let shared = shared.iter().map(|answer| {
+        let answer: Value = serde_json::from_str(answer).unwrap();
+        answer["groups"]
+            .as_object()
+            .map_or(0, |groups| groups.len())
+    });
+    assert_eq!({ shared }.find(|count| *count > 0), Some(2));
     assert!(!pair.reads(1, &hidden).await?);
     Ok(())
 }
