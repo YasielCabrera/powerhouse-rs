@@ -11,12 +11,13 @@ use ph_reactor::{
     Action, Admission, Config, Creation, DocumentKey, Event, JobStatus, LoadPlan, MemoryStore,
     Observation, Observer, Plan, Reactor, Unanswered,
 };
+use ph_rt::duty::Holder;
 use ph_signing::Identity;
 use ph_store::Store;
-use ph_store_sqlite::SqliteStore;
 use ph_wire::Relationship;
 use serde_json::json;
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -207,9 +208,7 @@ async fn whoever_waits_for_the_writes_also_waits_for_an_awaited_one() -> Result<
 /// somebody has to run the job.
 #[tokio::test]
 async fn an_accepted_job_runs_although_its_caller_goes_away() -> Result<()> {
-    let folder = tempfile::tempdir()?;
-    let store = SqliteStore::open(folder.path().join("a.sqlite")).await?;
-    let store = Outage::over(store);
+    let store = Outage::new();
     let mut registry = ph_examples::registry()?;
     registry.register_all([ph_system_models::group()?])?;
     let source = Reactor::memory(registry.clone())?;
@@ -282,15 +281,13 @@ async fn an_accepted_job_runs_although_its_caller_goes_away() -> Result<()> {
         let slot = key.storage_key();
         let head = || reactor.store().get("reactor.head", &slot);
         let before = head().await?.revision;
-        let commits = store.commits.load(SeqCst);
+        let answer = [Arc::new(Notify::new()), Arc::default()];
+        *store.answer.lock().unwrap() = Some(answer.clone());
         let caller = tokio::spawn(write);
-        // This runtime has one thread, so the commit waits for the database now.
-        while store.commits.load(SeqCst) == commits {
-            assert!(!caller.is_finished(), "{way}");
-            tokio::task::yield_now().await;
-        }
+        answer[0].notified().await;
         caller.abort();
         assert!(caller.await.is_err_and(|end| end.is_cancelled()), "{way}");
+        answer[1].notify_one();
         let applied = async {
             while head().await?.revision == before {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -425,6 +422,68 @@ async fn a_stop_waits_for_an_awaited_edit() -> Result<()> {
     stop.await?;
     assert_eq!(goals(&reactor, &key).await?, ["1"]);
     writer.await??.ensure_applied()?;
+    Ok(())
+}
+
+/// A large edit gets into the queue at once.
+#[tokio::test]
+async fn a_stop_waits_for_a_job_that_the_store_does_not_have_yet() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let key = create(&reactor).await?;
+    let pause = Pause {
+        namespace: "reactor.queue",
+        read: Arc::default(),
+        resume: Arc::default(),
+    };
+    *store.gate.lock().unwrap() = Some(pause.clone());
+    let writer = tokio::spawn({
+        let (reactor, key) = (reactor.clone(), key.clone());
+        let edits = (0..101).flat_map(|n: usize| goal(&n.to_string())).collect();
+        async move { reactor.execute(&key, edits).await }
+    });
+    pause.read.notified().await;
+    let mut stop = std::pin::pin!(reactor.finish());
+    let early = tokio::time::timeout(Duration::from_millis(50), stop.as_mut());
+    assert!(early.await.is_err());
+    pause.resume.notify_one();
+    stop.await?;
+    assert_eq!(goals(&reactor, &key).await?.len(), 101);
+    writer.await??.ensure_applied()?;
+    Ok(())
+}
+
+/// The duty can be over before the jobs of others end.
+#[tokio::test]
+async fn a_queue_runs_without_the_duty_of_its_caller() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let key = create(&reactor).await?;
+    let seen = Arc::new(Mutex::new(BTreeSet::new()));
+    let noted = seen.clone();
+    let _ = store.committing.set(Box::new(move |batch| {
+        if Holder::now().turn::<()>().is_some() {
+            let names = batch.changes.iter().map(|change| change.0.clone());
+            noted.lock().unwrap().extend(names);
+        }
+    }));
+    let changed = || {
+        let changed = std::mem::take(&mut *seen.lock().unwrap());
+        ["reactor.queue", "reactor.head"].map(|name| changed.contains(name))
+    };
+    let duty = Holder::of(Arc::new(()));
+    let edit = |text| reactor.submit_awaited(&key, goal(text), Admission::Local);
+    duty.clone().hold(edit("1")).await?;
+    assert_eq!(changed(), [false, true]);
+    reactor.accept(&key, goal("2"), Admission::Local).await?;
+    duty.clone().hold(reactor.run(&key)).await?;
+    assert_eq!(changed(), [false, false]);
+    let handle = duty.hold(reactor.submit(&key, goal("3"))).await?;
+    handle.readable().await?.ensure_applied()?;
+    assert_eq!(changed(), [true, false]);
+    assert_eq!(goals(&reactor, &key).await?, ["1", "2", "3"]);
     Ok(())
 }
 

@@ -405,7 +405,7 @@ impl Service {
             }
             settled
         };
-        ph_rt::spawn(ph_store::Share::now().hold(work))
+        ph_rt::spawn(ph_sdk::reactor::handed(ph_store::Share::now(), work))
             .await
             .context("the check stopped")?
     }

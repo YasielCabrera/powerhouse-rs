@@ -26,8 +26,8 @@ const LIMIT: Duration = Duration::from_secs(5);
 const NO_HANDLE: &str = "missing write handle";
 
 /// A task that writes for its caller needs the duty of the caller, and a share of
-/// the connections. Give it the work like this. It must be nothing else, such as
-/// the queue of a document, because the duty can be over before that ends.
+/// the connections. Give it the work like this. The queue of a document runs
+/// without the duty, because it can have the jobs of others.
 pub fn handed<F: Future>(share: Share, work: F) -> impl Future<Output = F::Output> {
     share.hold(Holder::now().hold(work))
 }
@@ -104,7 +104,6 @@ impl Reactor {
             let more = waits || unsure || flight.again();
             let _ = tell.send(handle);
             if more {
-                // The queue can have the jobs of others, so not for the turn.
                 reactor.work(flight).await;
             }
         }));
@@ -148,8 +147,17 @@ impl Reactor {
     ) -> Result<Vec<WriteHandle>> {
         let reactor = self.clone();
         let keys: BTreeSet<_> = inputs.iter().map(|input| input.key.clone()).collect();
+        let new = || BatchMeta::of(inputs.iter().map(|_| Uuid::now_v7().to_string()).collect());
+        let batch = batch.unwrap_or_else(new);
         let work = async move {
-            let handles = reactor.enqueue(inputs, batch.map(Known::new)).await?;
+            // No queue shows the jobs before their commit, and a stop of this
+            // process waits for them.
+            let ids = batch.batch_job_ids.clone();
+            let _stored: Vec<_> = ids
+                .iter()
+                .map(|id| reactor.0.scheduler.direct(id))
+                .collect();
+            let handles = reactor.enqueue(inputs, Some(Known::new(batch))).await?;
             for key in keys {
                 reactor.start(key);
             }
