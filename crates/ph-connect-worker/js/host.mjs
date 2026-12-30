@@ -368,27 +368,36 @@ export class ReactorHost {
       (error) => error,
     );
     const held = /^StorageOwned/.test(failure?.message);
-    const kept = held ? [this.profileName] : [];
-    kept.push(...(await this.eraseOthers(!failure)));
+    const { kept, unknown } = await this.eraseOthers(!failure);
+    if (held) kept.unshift(this.profileName);
+    const texts = [];
     if (kept.length)
-      this.broadcast({
-        k: "storage-kept",
-        text: `The documents of ${kept.join(", ")} are still in this browser, because another tab uses them. Close the other tabs of this site and clear the storage again.`,
-      });
+      texts.push(
+        `The documents of ${kept.join(", ")} are still in this browser, because another tab uses them. Close the other tabs of this site and clear the storage again.`,
+      );
+    if (unknown)
+      texts.push(
+        "This browser can still have documents of an account that signed in earlier, because this site could not read whose documents they are. To delete them too, remove the data of this site in the settings of the browser.",
+      );
+    if (texts.length)
+      this.broadcast({ k: "storage-kept", text: texts.join(" ") });
     if (failure && !held) throw failure;
   }
-  // Returns the names of the stores that stay.
+  // Returns the names of the stores that stay, and whether there can be another
+  // one that nobody could read.
   async eraseOthers(ownErased) {
     const { storage } = this.options;
-    if (storage?.directory || storage?.db) return [];
+    if (storage?.directory || storage?.db) return { kept: [], unknown: false };
     const own = this.profile ?? this.namespace;
     const { stores, unlisted } = await accounts.find(this.namespace);
+    let unknown = false;
     // Without accounts of its own, a site has no such store. One without a
     // name can belong to another site at this address.
     for (const profile of this.wallet?.partitioned ? unlisted : []) {
-      const name = await this.nameOf(profile).catch((error) =>
-        console.warn("Nobody knows whose store this is", error),
-      );
+      const name = await this.nameOf(profile).catch((error) => {
+        console.warn("Nobody knows whose store this is", error);
+        unknown = true;
+      });
       if (name) stores.push({ profile, name });
     }
     const kept = [];
@@ -408,19 +417,15 @@ export class ReactorHost {
         kept.push(name);
       }
     }
-    return kept;
+    return { kept, unknown };
   }
   // An earlier version wrote no list of the accounts, but each store has its
   // account. This only reads the files, because opening the store would change
   // one that belongs to another site.
-  async nameOf(profile) {
-    const found = new Set();
-    const reading = readFiles(profileDirectory(profile), (bytes) => {
-      for (const account of accounts.named(bytes)) found.add(account);
-    });
-    // The browser waits with a database that it is about to delete.
-    await within(reading, 20000);
-    return accounts.owned(this.namespace, profile, found);
+  nameOf(profile) {
+    return accounts.ownerOf(this.namespace, profile, (visit) =>
+      readFiles(profileDirectory(profile), visit),
+    );
   }
   // Releases everything that the next owner of the profile needs.
   async shutdown({ erase = false, forget = false } = {}) {

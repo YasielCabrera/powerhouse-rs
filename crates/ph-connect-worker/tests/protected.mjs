@@ -262,6 +262,25 @@ async function clearsAccounts() {
   await page.goto(origin);
   await page.waitForFunction(() => typeof boot === "function");
   const guest = await hold(site);
+  // Nobody can read this store in time, so nobody knows whose it is.
+  const slow = await context.newPage();
+  await slow.goto(origin);
+  await slow.evaluate(
+    (name) =>
+      new Promise((started, reject) => {
+        const opening = indexedDB.open("/pglite/ph-rust-v1-" + name);
+        opening.onerror = () => reject(opening.error);
+        opening.onsuccess = () => {
+          const files = opening.result
+            .transaction("FILE_DATA", "readwrite")
+            .objectStore("FILE_DATA");
+          const go = () => (files.count().onsuccess = go);
+          go();
+          started();
+        };
+      }),
+    elsewhere[0],
+  );
   const waits = await page.evaluate(
     (site) =>
       new Promise((resolve) => {
@@ -282,6 +301,8 @@ async function clearsAccounts() {
   );
   assert.equal(waits.length, 1);
   assert.match(waits[0], /^The documents of the guest are still/);
+  assert.match(waits[0], /can still have documents of an account that/);
+  await slow.close();
   assert.deepEqual((await stores()).sort(), [site, ...elsewhere].sort());
   await guest.close();
   await context.close();

@@ -470,8 +470,9 @@ function answer(request) {
   });
 }
 const databaseName = (directory) => "/pglite/" + directory.slice(6);
-// Gives the bytes of each file of a database to `visit`, but not those of a
-// file in parts. Changes nothing, so another worker can have it open.
+// Gives the bytes of each file of a database to `visit`, or of each part of a
+// file, until it returns true. A page of PostgreSQL is never in two parts.
+// Changes nothing, so another worker can have it open.
 export async function readFiles(directory, visit) {
   const request = indexedDB.open(databaseName(directory));
   // Somebody deleted it just now. Do not create it again.
@@ -482,9 +483,9 @@ export async function readFiles(directory, visit) {
   try {
     const files = () => db.transaction("FILE_DATA").objectStore("FILE_DATA");
     for (const path of await answer(files().getAllKeys())) {
-      if (path.includes("\n")) continue;
       const file = await answer(files().get(path));
-      if (file?.contents) visit(file.contents);
+      const bytes = path.includes("\n") ? file : file?.contents;
+      if (bytes && (await visit(bytes))) return;
     }
   } finally {
     db.close();

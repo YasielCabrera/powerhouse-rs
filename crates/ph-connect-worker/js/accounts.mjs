@@ -1,6 +1,7 @@
 // The stores of the accounts in this browser. The name of such a store is a
 // hash, so only this list tells to which site and account it belongs.
 import { done, update } from "./lists.mjs";
+import { within } from "./retirement.mjs";
 import { accountId, accountNamespace } from "./session.mjs";
 
 const inside = (change) => update("ph-rust-v1-accounts", "profiles", change);
@@ -53,6 +54,27 @@ export async function owned(site, profile, found) {
   for (const account of found)
     if ((await accountNamespace(site, account)) === profile)
       return title(account);
+}
+
+/**
+ * The same for the files that `read` gives, one after the other, to the function
+ * in its argument. This function returns true when no other file is needed. Fails
+ * if the files are not read in time, because nobody knows the account then.
+ */
+export async function ownerOf(site, profile, read, ms = 20000) {
+  const seen = new Set();
+  let name;
+  let late = false;
+  const reading = read(async (bytes) => {
+    const others = new Set(named(bytes).filter((one) => !seen.has(one)));
+    for (const account of others) seen.add(account);
+    name ??= await owned(site, profile, others);
+    return late || Boolean(name);
+  }).then(() => true);
+  const complete = await within(reading, ms);
+  late = true;
+  if (!complete) throw Error(`The files were not read in ${ms / 1000} seconds`);
+  return name;
 }
 
 export async function find(site) {

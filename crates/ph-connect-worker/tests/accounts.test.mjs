@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { openJournal } from "../../ph-store-browser/js/pglite.mjs";
-import { choose, named, owned } from "../js/accounts.mjs";
+import { choose, named, owned, ownerOf } from "../js/accounts.mjs";
 import { profileNamespace } from "../js/session.mjs";
 
 const profile = (letter) => "account-" + letter.repeat(64);
@@ -73,4 +73,25 @@ test("the files of a store tell its account to a reader that does not open it", 
   assert.equal(await owned("two", name, found), undefined);
   assert.equal(await owned("one", profile("a"), found), undefined);
   assert.equal(await owned("one", name, new Set()), undefined);
+});
+
+test("a large store tells its account before all of it is read", async () => {
+  const user = { address: "0x" + "ab".repeat(20), chainId: 1 };
+  const name = await profileNamespace("one", { ...user, networkId: "eip155" });
+  const text = (address) => new TextEncoder().encode(account(address));
+  let read = 0;
+  // The rest of the store takes longer than anybody waits.
+  const store = async (visit) => {
+    for (const address of ["0x" + "cd".repeat(20), user.address]) {
+      read++;
+      if (await visit(text(address))) return;
+    }
+    await new Promise(() => {});
+  };
+  assert.match(await ownerOf("one", name, store, 5000), /^the account 0xabab/);
+  assert.equal(read, 2);
+  // Nobody knows whose this one is, which is not the same as another site.
+  await assert.rejects(ownerOf("two", name, store, 50), /were not read/);
+  const all = async (visit) => void (await visit(text(user.address)));
+  assert.equal(await ownerOf("two", name, all, 5000), undefined);
 });
