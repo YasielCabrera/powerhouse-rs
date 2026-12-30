@@ -83,6 +83,15 @@ const OPEN = 100;
  * can end a request without a word if its client leaves. */
 const open = new Map();
 const PATIENCE = 30_000;
+/** The same for the names that an object had, so that they do not wait for
+ * unknown ones. */
+const again = new Map();
+/** The names with an open question, and since when. Others with the same name
+ * wait for its answer. An isolate cannot use the promise of another request, so
+ * they look at it again and again, and ask themselves after a while. */
+const asking = new Map();
+const TURN = 1000;
+const LOOK = 20;
 
 /** `ph_wire::validate_name`: whether this can be an ID or a slug. */
 const CONTROL = /\p{Cc}/u;
@@ -165,7 +174,7 @@ const busy = () =>
   );
 
 /** The number of the object that says yes, or `BUSY`, or an answer, or nothing. */
-async function ask(objects, ids, question, has) {
+async function ask(objects, ids, question, has, open) {
   const now = Date.now();
   for (const [key, end] of open) {
     if (end > now) break;
@@ -197,10 +206,21 @@ async function ask(objects, ids, question, has) {
 }
 /** The same for a name, with what this isolate knows. */
 async function find(objects, ids, name, question, has) {
-  if (known.has(name)) return known.get(name);
-  if (missing.get(name) > Date.now()) return;
-  const before = made;
-  const found = await ask(objects, ids, question, has);
+  for (;;) {
+    if (known.has(name)) return known.get(name);
+    if (missing.get(name) > Date.now()) return;
+    const since = asking.get(name);
+    if (since === undefined || since + TURN <= Date.now()) break;
+    await new Promise((resolve) => setTimeout(resolve, LOOK));
+  }
+  const [before, turn] = [made, Date.now()];
+  asking.set(name, turn);
+  let found;
+  try {
+    found = await ask(objects, ids, question, has, open);
+  } finally {
+    if (asking.get(name) === turn) asking.delete(name);
+  }
   if (found === BUSY) return busy();
   if (typeof found === "number") {
     if (known.size >= KNOWN) known.clear();
@@ -277,9 +297,10 @@ export async function route(request, url, headers, objects, ids) {
  * has it now. The body of the request is gone, so the client sends it again. */
 export async function isMoved({ to, name }, status, objects, ids) {
   if (name === undefined || (status !== 421 && status !== 404)) return;
-  const now = await ask(objects, ids, holds(name), holding);
-  // The answer of the object is good enough then.
-  if (now === BUSY || now === to) return;
+  const now = await ask(objects, ids, holds(name), holding, again);
+  // Another object can have it, so the answer of this one can be wrong.
+  if (now === BUSY) return busy();
+  if (now === to) return;
   known.delete(name);
   if (now === undefined) return;
   if (now instanceof Response) return now;

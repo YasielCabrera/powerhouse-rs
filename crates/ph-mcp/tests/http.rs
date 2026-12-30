@@ -1,16 +1,24 @@
 //! `/mcp` takes one message in one request, for clients of each version of the
 //! protocol. It keeps nothing for the next one.
 use anyhow::Result;
+use async_trait::async_trait;
 use axum::{
     body::{Body, to_bytes},
     http::{Method, Request},
+    response::Response,
 };
 use futures::FutureExt;
-use ph_api::Host;
+use ph_api::{Host, Peers};
 use ph_mcp::{Options, router};
 use ph_sdk::{Client, Reactor, system_models};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    },
+    time::Duration,
+};
 use tower::ServiceExt;
 
 const NEWEST: &str = "2026-07-28";
@@ -400,5 +408,42 @@ async fn a_call_waits_for_the_other_requests_of_its_caller() -> Result<()> {
     }
     drop(running);
     assert_eq!(ping.await?.0, 200);
+    Ok(())
+}
+
+/// Another object that has nothing, and counts who asks.
+#[derive(Default)]
+struct Other(AtomicUsize);
+#[async_trait]
+impl Peers for Other {
+    async fn ask(&self, _: usize, _: String) -> Result<String> {
+        self.0.fetch_add(1, SeqCst);
+        Ok(json!({"documents":[],"jobs":[],"channels":[]}).to_string())
+    }
+    async fn send(&self, _: usize, _: axum::extract::Request) -> Result<Response> {
+        anyhow::bail!("it has nothing")
+    }
+}
+#[tokio::test]
+async fn a_caller_waits_for_its_turn_before_a_search_in_all_objects() -> Result<()> {
+    let mut host = Host::open(Reactor::memory(ph_examples::registry()?)?);
+    let other = Arc::new(Other::default());
+    host.join_objects(0, 2, other.clone()).await?;
+    let router = router(host.clone(), Options::default(), None, None);
+    let (parts, ()) = Request::new(()).into_parts();
+    let mut turns = vec![];
+    for _ in 0..host.limits.max_running_queries {
+        turns.push(host.turn(&parts, &Default::default()).await);
+    }
+    let read = json!({"name":"getDocument","arguments":{"id":"absent"}});
+    let mut answer = std::pin::pin!(send(&router, &[], call("tools/call", read)));
+    for _ in 0..1000 {
+        assert!(futures::poll!(&mut answer).is_pending());
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(other.0.load(SeqCst), 0);
+    turns.pop();
+    answer.await?;
+    assert_eq!(other.0.load(SeqCst), 1);
     Ok(())
 }

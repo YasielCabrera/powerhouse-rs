@@ -47,15 +47,16 @@ test("invented names leave room for the drives that the isolate knows", async ()
   );
   const known = await route("far");
   assert.equal(known.to, 1);
-  // It keeps the place, and the answer of the object is good enough.
-  assert.equal(await isMoved(known, 404), undefined);
-  assert.equal((await route("far")).to, 1);
+  // A question about it does not wait for the others, up to a limit of its own.
+  const checks = Array.from({ length: 101 }, () => isMoved(known, 404));
+  assert.equal((await checks.pop()).status, 503);
+  assert.equal(state.open, 400);
   go();
+  assert.deepEqual(await Promise.all(checks), Array(100).fill(undefined));
+  assert.equal((await route("far")).to, 1);
   const answers = await Promise.all(invented);
   const refused = answers.filter((answer) => answer instanceof Response);
   assert.equal(refused.length, 900);
-  // Each question goes to both objects.
-  assert.equal(state.most, 200);
   for (const answer of refused) {
     assert.equal(answer.status, 503);
     assert.equal(answer.headers.get("retry-after"), "1");
@@ -64,6 +65,17 @@ test("invented names leave room for the drives that the isolate knows", async ()
   }
   // Now there is room again.
   assert.equal((await route("near")).to, 0);
+});
+
+test("many clients of one drive cause one question", async () => {
+  const { route, state } = await isolate();
+  let go;
+  state.wait = new Promise((resolve) => (go = resolve));
+  const clients = Array.from({ length: 150 }, () => route("far"));
+  assert.equal(state.asked, 2);
+  go();
+  for (const place of await Promise.all(clients)) assert.equal(place.to, 1);
+  assert.equal(state.asked, 2);
 });
 
 test("a wrong name that comes again asks nobody, until it can be right", async () => {
