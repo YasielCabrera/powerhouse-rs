@@ -25,8 +25,11 @@ mod jemalloc {
     ///   processor.
     /// - A thread of jemalloc gives free pages back after a second, also when
     ///   no other thread works.
+    /// - A thread keeps free blocks of up to 4 KB for itself, and not of up to
+    ///   32 KB. It keeps them while it sleeps too, and each connection to SQLite
+    ///   has a thread.
     /// - No huge pages. One does not go back while a small part of it is in use.
-    const SETTINGS: &CStr = c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0,background_thread:true,max_background_threads:1,thp:never";
+    const SETTINGS: &CStr = c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0,background_thread:true,max_background_threads:1,tcache_max:4096,thp:never";
 
     /// jemalloc reads this before the first allocation. `MALLOC_CONF` in the
     /// environment is stronger.

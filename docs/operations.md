@@ -1331,6 +1331,15 @@ The heavy load needed 6.9 processors instead of 7.2, and 99 of 100 edits took at
 
 An idle server needs 55 MB although its Rust code uses 22 MB. About 10 MB more are in use by SQLite, and the rest is free blocks, the stacks of the threads and the program itself. To change the settings of the allocator, set `MALLOC_CONF`, for example to `dirty_decay_ms:10000`. The defaults are in [memory.rs](../crates/ph-switchboard/src/memory.rs). Other systems use their own allocator, which was not measured.
 
+**After a busy moment the server gives most of its memory back within a minute.** Earlier versions kept two parts of it: the connections to SQLite stayed open for 10 to 20 minutes, and each of their threads kept free blocks of up to 32 KB. A computer with more processors opens more connections, so it kept more. This is the memory after a soak of 15 minutes and one minute of rest, with 12 processors, for a server and for a process with 20 clients and 10 replicas:
+
+| | Server | Clients |
+| --- | --- | --- |
+| Before | 74 MB, 12 connections | 151 MB, 120 connections |
+| Now | 55 MB, 7 connections | 59 MB, 10 connections |
+
+At full speed, the server now takes about 1 % fewer edits and reads per second. The times at the rates of the soak are the same.
+
 **Programs for Linux arm64 work with memory pages of up to 64 KB**, because some systems have them. The allocator then keeps larger parts, and a server needs about 20 MB more. If all your systems have pages of 4 KB, build the server yourself with `JEMALLOC_SYS_WITH_LG_PAGE=12`. Set it to `16` if you build a program with `cargo` for a system with larger pages.
 
 To find a leak, watch the memory in use first. It does not have the memory of SQLite and of other libraries in C, so a process that grows for hours is also a reason to look. The caches had no part in the growth of earlier versions: with a limit of 1 MB for both of them, the process did not have less memory.
