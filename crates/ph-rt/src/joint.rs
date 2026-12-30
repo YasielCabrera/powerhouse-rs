@@ -8,9 +8,9 @@ use tokio::sync::watch;
 /// One look at a time for all who need its result, such as a read of the store.
 ///
 /// A task of its own does the look, so nobody who waits has to have a task, and
-/// a caller that goes away does not stop it. There is never more than one task,
-/// however many callers come and go while the look is slow. Nothing stays of a
-/// result after the last caller has it.
+/// a caller that goes away does not stop it. While a look is slow, there is one
+/// task, however many callers come and go. Nothing stays of a result after the
+/// last caller has it.
 #[derive(Debug)]
 pub struct Joint<T, E> {
     /// The task has the other end. It is gone as soon as the task ends.

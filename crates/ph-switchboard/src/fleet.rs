@@ -39,12 +39,71 @@ pub(crate) struct Others {
     remotes: Option<Arc<RemoteDrives>>,
     /// The revisions of the topics that this server has followed.
     seen: Mutex<BTreeMap<String, u64>>,
+    looks: Arc<Looks>,
+}
+/// Who looks now, and how the last look went.
+#[derive(Default)]
+struct Looks {
     /// Held by the one that looks.
     turn: tokio::sync::Mutex<()>,
     /// The look of all requests that wait for one.
     #[cfg(feature = "native")]
-    asked: ph_rt::Joint<(), Arc<anyhow::Error>>,
+    asked: ph_rt::Joint<(), ()>,
     last: Mutex<Option<Look>>,
+}
+#[cfg(feature = "native")]
+impl Looks {
+    /// Whether the last look is younger than `good`, or than `bad` if it failed.
+    fn within(&self, good: std::time::Duration, bad: std::time::Duration) -> bool {
+        let last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        last.as_ref().is_some_and(|look| {
+            let limit = if look.failed { bad } else { good };
+            look.began.elapsed().is_ok_and(|age| age < limit)
+        })
+    }
+    /// See [`Others::learn`].
+    async fn share<F>(self: &Arc<Self>, limit: std::time::Duration, look: impl Fn() -> F)
+    where
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        // An installation that takes longer holds up only the first requests.
+        if self.turn.try_lock().is_err() && !self.within(limit, limit) {
+            return;
+        }
+        let work = || {
+            let (looks, look) = (self.clone(), look());
+            async move {
+                let _turn = looks.turn.lock().await;
+                if !looks.within(FRESH, FAILED)
+                    && let Err(error) = looks.note(look).await
+                {
+                    tracing::warn!(target: crate::LOG, "a change of another server is not here yet: {error:#}");
+                }
+                Ok(())
+            }
+        };
+        let look = self.asked.ask(|()| self.within(FRESH, FAILED), work);
+        // What takes longer goes on without this caller.
+        let _ = ph_rt::time::timeout(limit, look).await;
+    }
+}
+impl Looks {
+    /// The caller has the turn.
+    async fn note(&self, look: impl Future<Output = Result<()>>) -> Result<()> {
+        let note = |look| {
+            let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            *last = Some(look);
+        };
+        let began = SystemTime::now();
+        note(Look {
+            began,
+            failed: false,
+        });
+        let result = look.await;
+        let failed = result.is_err();
+        note(Look { began, failed });
+        result
+    }
 }
 impl Others {
     /// None if only this server writes to the store.
@@ -59,42 +118,18 @@ impl Others {
             packages: packages.clone(),
             remotes: remotes.cloned(),
             seen: Mutex::default(),
-            turn: Default::default(),
-            #[cfg(feature = "native")]
-            asked: Default::default(),
-            last: Mutex::default(),
+            looks: Default::default(),
         })
     }
     /// Look at once, at most for `limit`, for a server that has no time between
     /// its requests. What takes longer goes on beside them.
     #[cfg(feature = "native")]
     pub async fn learn(self: &Arc<Self>, limit: std::time::Duration) {
-        // True until the last look is older than this.
-        let within = |others: &Self, good, bad| {
-            let last = others.last.lock().unwrap_or_else(PoisonError::into_inner);
-            last.as_ref().is_some_and(|look| {
-                let limit = if look.failed { bad } else { good };
-                look.began.elapsed().is_ok_and(|age| age < limit)
-            })
-        };
-        // An installation that takes longer holds up only the first requests.
-        if self.turn.try_lock().is_err() && !within(self, limit, limit) {
-            return;
-        }
         let look = || {
             let others = self.clone();
-            async move {
-                let _turn = others.turn.lock().await;
-                match within(&others, FRESH, FAILED) {
-                    true => Ok(()),
-                    false => others.look().await.map_err(Arc::new),
-                }
-            }
+            async move { others.look().await }
         };
-        let look = self.asked.ask(|()| within(self, FRESH, FAILED), look);
-        if let Ok(Ok(Err(error))) = ph_rt::time::timeout(limit, look).await {
-            tracing::warn!(target: crate::LOG, "a change of another server is not here yet: {error:#}");
-        }
+        self.looks.share(limit, look).await;
     }
     async fn follow(&self, topic: &str) -> Result<()> {
         match (topic, &self.remotes) {
@@ -113,28 +148,13 @@ impl Duty for Others {
         Place::Process
     }
     async fn pass(&self, _: &Budget) -> Result<Next> {
-        let _turn = self.turn.lock().await;
-        self.look().await?;
+        let _turn = self.looks.turn.lock().await;
+        self.looks.note(self.look()).await?;
         Ok(Next::Change(None))
     }
 }
 impl Others {
     async fn look(&self) -> Result<()> {
-        let note = |look| {
-            let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-            *last = Some(look);
-        };
-        let began = SystemTime::now();
-        note(Look {
-            began,
-            failed: false,
-        });
-        let result = self.look_now().await;
-        let failed = result.is_err();
-        note(Look { began, failed });
-        result
-    }
-    async fn look_now(&self) -> Result<()> {
         let topics = [PACKAGES, REMOTES];
         let rows = self.store.lookup(changes::NAMESPACE, &topics).await?;
         let mut result = Ok(());
@@ -154,5 +174,49 @@ impl Others {
             }
         }
         result
+    }
+}
+
+#[cfg(all(test, feature = "native"))]
+mod tests {
+    use super::*;
+    use futures::{future::join_all, poll};
+    use std::{
+        pin::pin,
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+        time::Duration,
+    };
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn requests_that_wait_for_a_slow_look_share_one_task() {
+        let tasks = tokio::runtime::Handle::current().metrics();
+        let (looks, turn) = (Arc::new(Looks::default()), Arc::new(Notify::new()));
+        let began = Arc::new(AtomicUsize::new(0));
+        let ask = || {
+            looks.share(Duration::from_secs(60), || {
+                let (turn, began) = (turn.clone(), began.clone());
+                async move {
+                    began.fetch_add(1, SeqCst);
+                    turn.notified().await;
+                    anyhow::bail!("the store does not answer")
+                }
+            })
+        };
+        {
+            let mut leaving = pin!(join_all((0..50).map(|_| ask())));
+            assert!(poll!(&mut leaving).is_pending());
+            while began.load(SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let mut staying = pin!(join_all((0..50).map(|_| ask())));
+        assert!(poll!(&mut staying).is_pending());
+        assert_eq!(tasks.num_alive_tasks(), 1);
+        turn.notify_one();
+        staying.await;
+        // It failed just now, so nobody tries it again at once.
+        ask().await;
+        assert_eq!(began.load(SeqCst), 1);
     }
 }
