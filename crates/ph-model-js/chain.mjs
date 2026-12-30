@@ -208,9 +208,12 @@ const heavy = 16 * 1024;
  * answers have more than `total` bytes. Before that, no state can be too large
  * for the answer to a single call. The next message begins with the first step
  * that has no answer, so that only a first step can be too large.
+ *
+ * It also ends when checks of scalars in a row took `checks` milliseconds. The
+ * server counts how long the ones about one state took, and can have enough.
  */
 export function chain(
-  { id, values, actions, steps, milliseconds, limit, large, total },
+  { id, values, actions, steps, milliseconds, checks, limit, large, total },
   call,
   send,
 ) {
@@ -219,6 +222,7 @@ export function chain(
   const foreign = new Set();
   let sent = 0;
   let over = false;
+  let checked = 0;
   // Zero and more is a value of the message, and less is the state after a step.
   const find = (place) => (place < 0 ? results[-1 - place] : values[place]);
   const until = performance.now() + milliseconds;
@@ -254,14 +258,21 @@ export function chain(
     send(line);
   };
   for (const [n, step] of steps.entries()) {
-    if (n && (over || performance.now() > until)) break;
+    if (n && (over || checked >= checks || performance.now() > until)) break;
     const whole =
       step.whole && (step.state >= 0 || foreign.has(-1 - step.state));
     if (step.method === "reduce") results[n] = find(step.state);
     if (whole) foreign.add(n);
     answer(n, () => {
       const request = requestOf(step, actions, find);
+      const started = performance.now();
       const result = call(request);
+      const took = performance.now() - started;
+      if (step.method === "validateScalars") {
+        checked += took;
+        return { value: result, milliseconds: took };
+      }
+      checked = 0;
       if (step.method !== "reduce") return { value: result };
       const { state, dispatches } = result;
       const some = dispatches.length ? dispatches : undefined;

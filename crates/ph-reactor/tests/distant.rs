@@ -26,6 +26,9 @@ struct Far {
     open: Semaphore,
 }
 impl Remote for Far {
+    fn timeout(&self) -> Duration {
+        Duration::from_secs(10)
+    }
     fn answer(&self, chain: RemoteChain) -> Replies<'_> {
         Box::pin(async move {
             let lost = |left: usize| left.checked_sub(1);

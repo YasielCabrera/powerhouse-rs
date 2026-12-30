@@ -2032,7 +2032,7 @@ A server with one executor has no free one, so the edits wait there. That is the
 
 | `node.modelLimits` | Variable | Default | Range | Applies to |
 | --- | --- | --- | --- | --- |
-| `callSeconds` | `PH_MODEL_CALL_SECONDS` | 10 in Node, 2 in QuickJS, 1 in WebAssembly | 1 to 3,600 | One call of a reducer, a validator or an upgrade. WebAssembly counts instructions, and one second stands for 100 million of them. A large state gets more, as described below. In QuickJS, [some functions can end later](packages.md#the-time-limit-in-quickjs) |
+| `callSeconds` | `PH_MODEL_CALL_SECONDS` | 10 in Node, 2 in QuickJS, 1 in WebAssembly | 1 to 3,600 | One call of a reducer, a validator or an upgrade. All questions to a package about one state share the time of one call. WebAssembly counts instructions, and one second stands for 100 million of them. A large state gets more, as described below. In QuickJS, [some functions can end later](packages.md#the-time-limit-in-quickjs) |
 | `workerMemoryMb` | `PH_MODEL_WORKER_MEMORY_MB` | 256 in Node, 64 in QuickJS and WebAssembly | 128 to 65,536 | The heap of the model |
 | `maxMessageBytes` | `PH_MODEL_MAX_MESSAGE_BYTES` | 16 MiB in Node, 8 MiB in QuickJS and WebAssembly | 1 MiB to 256 MiB | One message between the server and the model |
 

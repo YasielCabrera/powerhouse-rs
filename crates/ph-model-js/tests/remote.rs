@@ -9,6 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
+    time::Duration,
 };
 
 struct Process {
@@ -56,13 +57,19 @@ struct Far {
     process: Mutex<Process>,
     messages: AtomicUsize,
     most: AtomicUsize,
+    /// The most time for the checks of a message.
+    timeout: Duration,
 }
 impl Remote for Far {
     fn answer(&self, chain: RemoteChain) -> Replies<'_> {
         self.messages.fetch_add(1, Relaxed);
         let mut process = self.process.lock().unwrap();
         let limit = "\"milliseconds\":60000,\"limit\":1000000,\"large\":\"large\"";
-        process.send(&format!("{{\"id\":7,{limit},{}}}", chain.text));
+        let checks = self.timeout.as_millis();
+        process.send(&format!(
+            "{{\"id\":7,\"checks\":{checks},{limit},{}}}",
+            chain.text
+        ));
         let mut replies = vec![];
         loop {
             let line = process.line();
@@ -73,12 +80,20 @@ impl Remote for Far {
             }
             replies.push(line);
         }
-        assert_eq!(replies.len(), chain.steps);
+        assert!(replies.len() == chain.steps || self.timeout < MINUTE);
         replies.truncate(self.most.load(Relaxed));
         Box::pin(async { Ok(replies) })
     }
+    fn timeout(&self) -> Duration {
+        self.timeout
+    }
 }
+const MINUTE: Duration = Duration::from_secs(60);
+
 fn far(path: &str, export: &str) -> (Arc<Far>, Vec<Model>) {
+    far_within(MINUTE, path, export)
+}
+fn far_within(timeout: Duration, path: &str, export: &str) -> (Arc<Far>, Vec<Model>) {
     let mut process = Process::new();
     process.send(
         &json!({"id":1,"method":"open","specifier":path,"export":export,"args":[]}).to_string(),
@@ -89,6 +104,7 @@ fn far(path: &str, export: &str) -> (Arc<Far>, Vec<Model>) {
         process: process.into(),
         messages: AtomicUsize::new(0),
         most: AtomicUsize::new(usize::MAX),
+        timeout,
     });
     let models = bind_remote(opened["value"].take(), far.clone()).unwrap();
     (far, models)
@@ -238,4 +254,26 @@ fn a_state_with_the_name_of_a_placeholder_is_only_a_state() {
         let counts = now(Run::complete(work)).unwrap();
         assert_eq!(counts, [1, 1, 2], "{step}");
     }
+}
+
+/// The other side stops when the checks took too long, and says how long each of
+/// them took.
+#[test]
+fn all_questions_about_a_state_share_the_time_of_one_call() {
+    let time = Duration::from_millis(300);
+    let (far, models) = far_within(time, "./tests/fixtures/slow.ts", "SlowModel");
+    let validate = |rounds: u32, count: u32| {
+        let items = (0..count).map(|n| json!({"value":format!("wrong {rounds} {n}")}));
+        let state = json!({"items":items.collect::<Vec<_>>()});
+        far.messages.store(0, Relaxed);
+        now(Run::complete(|| models[0].validate("global", &state)))
+    };
+    let error = validate(20_000_000, 200).unwrap_err();
+    assert!(
+        matches!(&error, ModelError::TimedOut(text) if text.contains("callSeconds is 0.3 seconds")),
+        "{error}"
+    );
+    let messages = far.messages.load(Relaxed);
+    assert!(messages <= 3, "{messages}");
+    validate(1, 200).unwrap();
 }

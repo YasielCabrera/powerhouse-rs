@@ -106,6 +106,9 @@ pub(crate) struct Reply {
     pub dispatches: Vec<Value>,
     #[serde(default)]
     error: Option<Value>,
+    /// How long the check of scalars took.
+    #[serde(default)]
+    pub milliseconds: f64,
 }
 impl Reply {
     pub fn failure(&mut self) -> Result<()> {

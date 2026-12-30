@@ -122,6 +122,28 @@ pub fn limit(what: impl std::fmt::Display, setting: &str, value: impl std::fmt::
     format!("{what}. The limit node.modelLimits.{setting} is {value}")
 }
 
+/// What is left of the limit of one call, from 1 to 0. All questions to a package
+/// about one state share it, so that many of them take no longer than one call.
+/// Each host counts in its own way: the time, or the work if it has no clock.
+#[derive(Debug)]
+pub struct Allowance(std::cell::Cell<f64>);
+
+impl Default for Allowance {
+    fn default() -> Self {
+        Self(1.0.into())
+    }
+}
+impl Allowance {
+    /// The part of the limit that the next question has.
+    pub fn left(&self) -> f64 {
+        self.0.get()
+    }
+    /// Set what is left after a question.
+    pub fn keep(&self, left: f64) {
+        self.0.set(left.max(0.0));
+    }
+}
+
 /// The result of a model function.
 pub type Result<T> = std::result::Result<T, ModelError>;
 
@@ -405,10 +427,12 @@ impl Model {
     /// batches package-defined fields in one exchange, including nested lists.
     /// If it refuses a value inside of a union, and the model has no
     /// [state validator](Self::with_state_validator), each value of a union
-    /// gets exchanges of its own, one for each member that can fit.
+    /// gets exchanges of its own, one for each member that can fit. All
+    /// exchanges about one state have the same [`Allowance`], and a host that
+    /// used it up gives [`ModelError::TimedOut`].
     pub fn with_package_validator(
         mut self,
-        validate: impl Fn(&[(&str, &Value)]) -> Result<bool> + Send + Sync + 'static,
+        validate: impl Fn(&[(&str, &Value)], &Allowance) -> Result<bool> + Send + Sync + 'static,
     ) -> Result<Self> {
         Arc::make_mut(&mut self.contract).external = Some(Arc::new(validate));
         for scope in ["global", "local"] {
@@ -509,12 +533,15 @@ impl Model {
 
     fn check_schema(&self, scope: &str, state: &Value) -> Result<()> {
         let spec = self.specification();
+        let allowance = Allowance::default();
         match (
-            self.contract.judge_scope(spec, scope, state)?,
+            self.contract.judge_scope(spec, scope, state, &allowance)?,
             &self.state_validator,
         ) {
             (Verdict::Undecided, Some(validate)) => catch_host(|| validate(scope, state)),
-            (Verdict::Undecided, None) => self.contract.choose_members(spec, scope, state),
+            (Verdict::Undecided, None) => {
+                self.contract.choose_members(spec, scope, state, &allowance)
+            }
             (verdict, _) => verdict.accept(scope),
         }
     }

@@ -1,7 +1,7 @@
 //! The rules that every JavaScript host shares: which failures belong to a
 //! reducer, and when a host needs a new engine.
 use crate::batch::{Chain, edit};
-use ph_model::{DomainError, Edit, ModelError, Result, Value};
+use ph_model::{Allowance, DomainError, Edit, ModelError, Result, Value};
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak},
     time::Duration,
@@ -79,8 +79,13 @@ impl From<Fault> for ModelError {
 }
 
 pub(crate) trait Engine: Send + Sized {
-    /// Return the reply to one request, whether or not it holds an error.
-    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault>;
+    /// Return the reply to one request, whether or not it holds an error. The
+    /// request has the part of the time of a call that `allowance` says.
+    fn exchange(
+        &mut self,
+        request: &mut Value,
+        allowance: &Allowance,
+    ) -> std::result::Result<Value, Fault>;
     /// Whether it can reduce a chain.
     const CHAINS: bool = false;
     /// Add the answers to the first steps of a chain, at least to one. After a
@@ -196,8 +201,9 @@ impl<E: Engine + 'static> Host<E> {
         &self.models
     }
 
-    pub fn call(&self, mut request: Value) -> Result<Value> {
-        let (reply, _) = self.run(|engine| Ok((engine.exchange(&mut request)?, None)))?;
+    pub fn call(&self, mut request: Value, allowance: &Allowance) -> Result<Value> {
+        let exchange = |engine: &mut E| Ok((engine.exchange(&mut request, allowance)?, None));
+        let (reply, _) = self.run(exchange)?;
         decode_reply(reply)
     }
 
@@ -365,7 +371,7 @@ mod tests {
     /// Ends as soon as it gets a request, like a process that was killed.
     struct Stopped;
     impl Engine for Stopped {
-        fn exchange(&mut self, _: &mut Value) -> std::result::Result<Value, Fault> {
+        fn exchange(&mut self, _: &mut Value, _: &Allowance) -> std::result::Result<Value, Fault> {
             Err(Fault::Exited("stopped".into()))
         }
     }
@@ -393,10 +399,10 @@ mod tests {
         };
         assert_eq!(host.unavailable(), None);
         assert_eq!(starts.load(Ordering::Relaxed), 0);
-        assert!(host.call(json!({})).is_err());
+        assert!(host.call(json!({}), &Allowance::default()).is_err());
         assert_eq!(host.unavailable(), None);
         // The next attempt has to wait. Only the log has the cause.
-        let error = host.call(json!({})).unwrap_err();
+        let error = host.call(json!({}), &Allowance::default()).unwrap_err();
         assert!(
             matches!(&error, ModelError::Restarting(m) if m.contains("lab/a") && !m.contains("no node")),
             "{error}"
@@ -423,7 +429,10 @@ mod tests {
             count.fetch_add(1, Ordering::Relaxed);
         });
         for expected in 1..=2 {
-            assert!(matches!(host.call(json!({})), Err(ModelError::Stopped(_))));
+            assert!(matches!(
+                host.call(json!({}), &Allowance::default()),
+                Err(ModelError::Stopped(_))
+            ));
             assert_eq!(crashes.load(Ordering::Relaxed), expected);
         }
     }
@@ -431,7 +440,7 @@ mod tests {
     /// Answers one step of each chain, and then has a fault.
     struct Partly(fn(String) -> Fault);
     impl Engine for Partly {
-        fn exchange(&mut self, _: &mut Value) -> std::result::Result<Value, Fault> {
+        fn exchange(&mut self, _: &mut Value, _: &Allowance) -> std::result::Result<Value, Fault> {
             Err(self.0("stopped".into()))
         }
         fn chain(&mut self, _: &Chain, to: &mut Vec<Value>) -> std::result::Result<(), Fault> {
@@ -467,7 +476,7 @@ mod tests {
     #[test]
     fn a_changed_package_never_replaces_the_loaded_one() {
         let host = Host::new((Stopped, json!([1])), || Ok((Stopped, json!([2]))));
-        let error = host.call(json!({})).unwrap_err();
+        let error = host.call(json!({}), &Allowance::default()).unwrap_err();
         assert!(matches!(error, ModelError::Restarting(_)), "{error:?}");
         assert_eq!(host.slot.lock().unwrap().cause, "the package changed");
     }

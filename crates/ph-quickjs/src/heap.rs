@@ -102,7 +102,7 @@ mod tests {
             let watch = Watch::new(budget);
             let exhausted = Arc::default();
             let mut heap = Heap::new(1 << 20, exhausted, watch.clone());
-            watch.begin();
+            watch.begin(1.0);
             // A function had to stop, but the engine did not ask yet.
             watch.stops();
             while !watch.is_over() {
@@ -117,7 +117,7 @@ mod tests {
             }
             assert!(watch.step());
             assert_eq!(given(&mut heap), 0, "{budget:?}");
-            watch.begin();
+            watch.begin(1.0);
             assert!(!watch.grants(1));
         }
     }
@@ -126,7 +126,7 @@ mod tests {
     fn a_full_heap_has_space_for_the_error_of_a_stop() {
         let watch = Watch::new(Budget::Work(1_000_000));
         let mut heap = Heap::new(8192, Arc::default(), watch.clone());
-        watch.begin();
+        watch.begin(1.0);
         let full = heap.alloc(8000);
         assert!(!full.is_null() && heap.alloc(4096).is_null());
         while !watch.step() {

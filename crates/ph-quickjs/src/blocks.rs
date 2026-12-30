@@ -17,6 +17,10 @@ pub fn allow(blocks: u64) {
     LEFT.store(blocks.max(1), Relaxed);
 }
 
+pub fn left() -> u64 {
+    LEFT.load(Relaxed)
+}
+
 /// Whether the last trap came from here.
 pub fn used_up() -> bool {
     LEFT.load(Relaxed) == 0

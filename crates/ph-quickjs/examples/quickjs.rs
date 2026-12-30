@@ -20,7 +20,7 @@ enum Status {
 mod guest {
     use super::Status;
     use ph_quickjs::{Budget, Failure, Limits, Session};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     #[link(wasm_import_module = "env")]
     unsafe extern "C" {
@@ -31,6 +31,7 @@ mod guest {
     thread_local! {
         static BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+        static LEFT: Cell<f64> = const { Cell::new(0.0) };
     }
 
     fn fill(bytes: &mut [u8]) -> bool {
@@ -79,13 +80,21 @@ mod guest {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn call(time: f64) -> u32 {
-        answer(|request| {
+    pub extern "C" fn call(time: f64, mut part: f64) -> u32 {
+        let status = answer(|request| {
             SESSION.with_borrow(|session| match session {
-                Some(session) => session.call(request, time),
+                Some(session) => session.call_within(request, time, &mut part),
                 None => Err(Failure::Broken("no bundle".into())),
             })
-        }) as u32
+        });
+        LEFT.set(part);
+        status as u32
+    }
+
+    /// The part of the work that the last call left over.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn left() -> f64 {
+        LEFT.get()
     }
 
     /// After a trap: whether the call had used up its work.

@@ -265,8 +265,9 @@ impl Host {
         let message = |id: u64| {
             let large = json!(large("the answer of the model is too large"));
             let time = CHAIN.as_millis();
+            let checks = self.options.timeout.as_millis();
             format!(
-                r#"{{"id":{id},"milliseconds":{time},"limit":{most},"large":{large},{}}}"#,
+                r#"{{"id":{id},"milliseconds":{time},"checks":{checks},"limit":{most},"large":{large},{}}}"#,
                 chain.text
             )
         };
@@ -322,6 +323,9 @@ impl Host {
 impl Remote for Host {
     fn answer(&self, chain: RemoteChain) -> Replies<'_> {
         Box::pin(self.send(chain))
+    }
+    fn timeout(&self) -> Duration {
+        self.options.timeout
     }
 }
 

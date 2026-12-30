@@ -677,7 +677,9 @@ fn a_package_decides_about_a_union_in_the_initial_state() {
                 true => Ok(()),
                 false => Err(ModelError::Invalid("no member".into())),
             })?
-            .with_package_validator(|checks| Ok(checks.iter().all(|(_, value)| *value != "other")))
+            .with_package_validator(|checks, _| {
+                Ok(checks.iter().all(|(_, value)| *value != "other"))
+            })
     };
     assert!(host(true).is_ok());
     assert!(host(false).is_err());
@@ -685,7 +687,7 @@ fn a_package_decides_about_a_union_in_the_initial_state() {
     let alone = Model::new(native.definition().clone(), 1, |_, _, _| unreachable!()).unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
-    let alone = alone.with_package_validator(move |checks| {
+    let alone = alone.with_package_validator(move |checks, _| {
         count.fetch_add(1, Ordering::Relaxed);
         Ok(checks.iter().all(|(_, value)| *value != "other"))
     });
@@ -697,6 +699,45 @@ fn a_package_decides_about_a_union_in_the_initial_state() {
     alone.validate("global", &tag(json!("other"))).unwrap();
     assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
     assert!(alone.validate("global", &tag(json!(7))).is_err());
+}
+
+/// The host of a package gets all questions about one state with one allowance.
+#[test]
+fn all_questions_about_a_state_share_one_limit() {
+    let even = |value: &Value| value.as_f64().is_some_and(|n| n % 2.0 == 0.0);
+    let native = ModelBuilder::new("test/tree", "Tree", 1, Tree::default())
+        .scalar(Scalar::new("EvenNumber", Representation::Number, even))
+        .scalar(Scalar::new("SmallNumber", Representation::Number, |_| true))
+        .build()
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let host = Model::new(native.definition().clone(), 1, |_, _, _| unreachable!())
+        .unwrap()
+        .with_package_validator(move |checks, allowance| {
+            count.fetch_add(1, Ordering::Relaxed);
+            if allowance.left() == 0.0 {
+                return Err(ModelError::TimedOut("late".into()));
+            }
+            allowance.keep(allowance.left() - 0.125);
+            Ok(checks
+                .iter()
+                .all(|(scalar, n)| *scalar != "EvenNumber" || even(n)))
+        })
+        .unwrap();
+    let validate = |odd: usize| {
+        calls.store(0, Ordering::Relaxed);
+        let items = (0..odd).map(|n| json!({"n":2 * n + 1,"child":null,"last":null}));
+        let result = host.validate(
+            "global",
+            &json!({"root":null,"more":items.collect::<Vec<_>>()}),
+        );
+        (result, calls.load(Ordering::Relaxed))
+    };
+    let late = Err(ModelError::TimedOut("late".into()));
+    assert_eq!(validate(1000), (late, 9));
+    // The next state has an allowance of its own.
+    assert_eq!(validate(3).0, Ok(()));
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, ModelType)]
@@ -740,7 +781,7 @@ fn a_package_decides_about_unions_inside_of_unions() {
     let count = calls.clone();
     let host = Model::new(native.definition().clone(), 1, |_, _, _| unreachable!())
         .unwrap()
-        .with_package_validator(move |checks| {
+        .with_package_validator(move |checks, _| {
             count.fetch_add(1, Ordering::Relaxed);
             Ok(checks.iter().all(|(scalar, value)| match *scalar {
                 "EvenNumber" => even(value),
@@ -781,7 +822,7 @@ fn a_package_decides_about_unions_inside_of_unions() {
     let asked = script.clone();
     let far = Model::new(native.definition().clone(), 1, |_, _, _| unreachable!())
         .unwrap()
-        .with_package_validator(move |checks| {
+        .with_package_validator(move |checks, _| {
             let question = json!(checks).to_string();
             let (script, at) = &mut *asked.lock().unwrap();
             if script.get(*at).is_none_or(|(other, _)| *other != question) {

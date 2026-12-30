@@ -22,7 +22,7 @@ pub use secrets::Secrets;
 
 use batch::Chain;
 use host::{Engine, Host};
-use ph_model::{Edit, Model, ModelError, Registry, Result, Transition, Value, json};
+use ph_model::{Allowance, Edit, Model, ModelError, Registry, Result, Transition, Value, json};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -230,7 +230,7 @@ fn host_models<E: Engine + 'static>(host: Arc<Host<E>>) -> Result<Vec<Model>> {
     let calls = host.clone();
     let chains = host.clone();
     let calls = Direct {
-        call: move |request| calls.call(request),
+        call: move |request, allowance: &Allowance| calls.call(request, allowance),
         chain: E::CHAINS.then(|| Box::new(move |chain: &Chain| chains.chain(chain)) as _),
     };
     let models = bind_calls(host.models().clone(), Arc::new(calls))?;
@@ -269,7 +269,12 @@ trait Calls: Send + Sync + 'static {
     ) -> Result<Transition>;
     /// `creator` is the name of the function that makes the action.
     fn validate_input(&self, index: usize, creator: &Value, input: &Value) -> Result<()>;
-    fn validate_scalars(&self, index: usize, checks: &[(&str, &Value)]) -> Result<bool>;
+    fn validate_scalars(
+        &self,
+        index: usize,
+        checks: &[(&str, &Value)],
+        allowance: &Allowance,
+    ) -> Result<bool>;
     fn upgrade(&self, index: usize, document: &Value, action: &Value) -> Result<Value>;
     /// Whether `reduce_batch` has answers.
     fn takes_batch(&self) -> bool {
@@ -287,7 +292,13 @@ struct Direct<F> {
     call: F,
     chain: Option<Box<RunChain>>,
 }
-impl<F: Fn(Value) -> Result<Value> + Send + Sync + 'static> Calls for Direct<F> {
+impl<F: Fn(Value, &Allowance) -> Result<Value> + Send + Sync + 'static> Direct<F> {
+    /// A call with a limit of its own.
+    fn ask(&self, request: Value) -> Result<Value> {
+        (self.call)(request, &Allowance::default())
+    }
+}
+impl<F: Fn(Value, &Allowance) -> Result<Value> + Send + Sync + 'static> Calls for Direct<F> {
     fn reduce(
         &self,
         index: usize,
@@ -297,7 +308,7 @@ impl<F: Fn(Value) -> Result<Value> + Send + Sync + 'static> Calls for Direct<F> 
     ) -> Result<Transition> {
         let scopes = other_scopes(context, action);
         let scopes = scopes.map(|(name, state)| (name.clone(), state.clone()));
-        let response = (self.call)(json!({
+        let response = self.ask(json!({
             "method": "reduce", "index": index, "state": state, "action": action,
             "context": {"state": Value::Object(scopes.collect())}
         }))?;
@@ -305,17 +316,21 @@ impl<F: Fn(Value) -> Result<Value> + Send + Sync + 'static> Calls for Direct<F> 
             .map_err(|e| ModelError::Host(format!("invalid reducer response: {e}")))
     }
     fn validate_input(&self, index: usize, creator: &Value, input: &Value) -> Result<()> {
-        valid_input((self.call)(json!({
+        valid_input(self.ask(json!({
             "method":"validateInput", "index":index, "creator":creator, "input":input
         }))?)
     }
-    fn validate_scalars(&self, index: usize, checks: &[(&str, &Value)]) -> Result<bool> {
-        valid_scalars((self.call)(json!({
-            "method":"validateScalars", "index":index, "checks":checks
-        }))?)
+    fn validate_scalars(
+        &self,
+        index: usize,
+        checks: &[(&str, &Value)],
+        allowance: &Allowance,
+    ) -> Result<bool> {
+        let request = json!({"method":"validateScalars", "index":index, "checks":checks});
+        valid_scalars((self.call)(request, allowance)?)
     }
     fn upgrade(&self, index: usize, document: &Value, action: &Value) -> Result<Value> {
-        (self.call)(json!({
+        self.ask(json!({
             "method": "upgrade", "index": index, "document": document, "action": action
         }))
     }
@@ -347,6 +362,7 @@ pub fn bind(
     call: impl Fn(Value) -> Result<Value> + Send + Sync + 'static,
 ) -> Result<Vec<Model>> {
     let chain = None;
+    let call = move |request, _: &Allowance| call(request);
     bind_calls(descriptions, Arc::new(Direct { call, chain }))
 }
 
@@ -372,7 +388,9 @@ fn bind_calls(descriptions: Value, calls: Arc<impl Calls>) -> Result<Vec<Model>>
         .with_input_validator(move |operation, input| {
             validation.validate_input(index, &operation["creatorKey"], input)
         })
-        .with_package_validator(move |checks| scalars.validate_scalars(index, checks))?;
+        .with_package_validator(move |checks, allowance| {
+            scalars.validate_scalars(index, checks, allowance)
+        })?;
         if calls.takes_batch() {
             let batch = calls.clone();
             model =

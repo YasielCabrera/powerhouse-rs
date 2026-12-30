@@ -1,4 +1,4 @@
-use crate::{Change, ModelError, Result, Value, catch_host, equals, json, types::runs};
+use crate::{Allowance, Change, ModelError, Result, Value, catch_host, equals, json, types::runs};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use unicode_normalization::is_nfc;
@@ -224,7 +224,8 @@ impl Verdict {
         }
     }
 }
-pub(crate) type PackageValidator = dyn Fn(&[(&str, &Value)]) -> Result<bool> + Send + Sync;
+pub(crate) type PackageValidator =
+    dyn Fn(&[(&str, &Value)], &Allowance) -> Result<bool> + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct Contract {
@@ -716,7 +717,9 @@ impl Contract {
             let mut checks = Checks::default();
             let value = text.as_ref().unwrap_or(value);
             self.validate_value(ty, value, &Path::Root("value"), 0, &mut checks)?;
-            return self.ask_package(&checks)?.accept("value");
+            return self
+                .ask_package(&checks, &Allowance::default())?
+                .accept("value");
         };
         let Some(object) = value.as_object() else {
             return Err(invalid(format!("{value} is not an object for {target}")));
@@ -784,10 +787,17 @@ impl Contract {
     }
 
     pub fn validate_scope(&self, spec: &Value, scope: &str, state: &Value) -> Result<()> {
-        self.judge_scope(spec, scope, state)?.accept(scope)
+        self.judge_scope(spec, scope, state, &Allowance::default())?
+            .accept(scope)
     }
     /// As `validate_scope`, for a caller that decides about unions itself.
-    pub fn judge_scope(&self, spec: &Value, scope: &str, state: &Value) -> Result<Verdict> {
+    pub fn judge_scope(
+        &self,
+        spec: &Value,
+        scope: &str,
+        state: &Value,
+        allowance: &Allowance,
+    ) -> Result<Verdict> {
         if !matches!(scope, "global" | "local") || !state.is_object() {
             return Err(invalid(format!("expected {scope} object state")));
         }
@@ -797,15 +807,21 @@ impl Contract {
         }
         let mut checks = Checks::default();
         self.validate_value(root, state, &Path::Root(scope), 0, &mut checks)?;
-        self.ask_package(&checks)
+        self.ask_package(&checks, allowance)
     }
     /// Decide about an undecided state with the scalars of the package alone. That
     /// needs a call for each different value that the package refuses, or that
     /// comes together with one.
     ///
     /// The calls of a round do not depend on each other, so that a package on
-    /// another computer can answer them together.
-    pub fn choose_members(&self, spec: &Value, scope: &str, state: &Value) -> Result<()> {
+    /// another computer can answer them together. All of them share `allowance`.
+    pub fn choose_members(
+        &self,
+        spec: &Value,
+        scope: &str,
+        state: &Value,
+        allowance: &Allowance,
+    ) -> Result<()> {
         let root = &spec["state"][scope]["root"];
         let mut answers = Answers::default();
         // The package has refused all values of the first round together.
@@ -825,12 +841,12 @@ impl Contract {
                 });
             }
             let open = std::mem::take(&mut answers.open);
-            if open.is_empty() || asked && self.package_accepts(&open)? {
+            if open.is_empty() || asked && self.package_accepts(&open, allowance)? {
                 return Ok(());
             }
             for one in &open {
                 // One alone is the one that the package refused.
-                if open.len() == 1 || !self.package_accepts(std::slice::from_ref(one))? {
+                if open.len() == 1 || !self.package_accepts(std::slice::from_ref(one), allowance)? {
                     answers.known.insert((one.0, one.1.to_string()), false);
                 }
             }
@@ -866,16 +882,16 @@ impl Contract {
             _ => whole(ty, value),
         }
     }
-    fn ask_package(&self, checks: &Checks) -> Result<Verdict> {
-        Ok(match self.package_accepts(&checks.values)? {
+    fn ask_package(&self, checks: &Checks, allowance: &Allowance) -> Result<Verdict> {
+        Ok(match self.package_accepts(&checks.values, allowance)? {
             true => Verdict::Accepted,
             false if checks.choice => Verdict::Undecided,
             false => Verdict::Refused,
         })
     }
-    fn package_accepts(&self, values: &[(&str, &Value)]) -> Result<bool> {
+    fn package_accepts(&self, values: &[(&str, &Value)], allowance: &Allowance) -> Result<bool> {
         match &self.external {
-            Some(validate) if !values.is_empty() => catch_host(|| validate(values)),
+            Some(validate) if !values.is_empty() => catch_host(|| validate(values, allowance)),
             _ => Ok(true),
         }
     }
@@ -894,7 +910,8 @@ impl Contract {
             return Err(invalid(message));
         }
         result?;
-        self.ask_package(&checks)?.accept("input")
+        self.ask_package(&checks, &Allowance::default())?
+            .accept("input")
     }
     fn validate_record<'a>(
         &'a self,
@@ -1046,7 +1063,7 @@ impl Contract {
         if let Some(validate) = &self.external
             && self.scalars.contains_key(n)
         {
-            return catch_host(|| validate(&[(n, v)]));
+            return catch_host(|| validate(&[(n, v)], &Allowance::default()));
         }
         Ok(true)
     }
