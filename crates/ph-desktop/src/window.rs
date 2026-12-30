@@ -59,6 +59,8 @@ enum Event {
     Failed(String),
     /// Another start asked for this window.
     Raised(Raised),
+    /// The number of frames until now, for a test.
+    Frames(u64),
     /// The page can take documents now.
     Ready,
     /// A document for the page, or why the page does not get it.
@@ -75,6 +77,7 @@ impl Event {
             Self::Raised(Raised { focused, minimized }) => {
                 json!({"raised":{"focused":focused,"minimized":minimized}})
             }
+            Self::Frames(count) => json!({"frames":count}),
             Self::Document(Ok(document)) => json!({"document":document.name}),
             Self::Document(Err(message)) => json!({"message":message}),
             Self::Ready => return None,
@@ -442,6 +445,10 @@ impl Shell {
                     };
                     if report["ready"].is_boolean() {
                         let _ = tx.try_send(message.into_body());
+                        events.wake();
+                    } else if report["frames"] == true {
+                        let frames = events.context.cumulative_frame_nr();
+                        events.send(Event::Frames(frames));
                     } else if report["minimize"] == true {
                         let minimize = egui::ViewportCommand::Minimized(true);
                         events.context.send_viewport_cmd(minimize);
@@ -600,15 +607,16 @@ impl Shell {
                 events.send(Event::Document(document));
             });
         }
+        // Whoever has something for the window wakes it, so it needs no timer.
         let Some(probe) = &self.config.probe else {
-            ctx.request_repaint_after(Duration::from_millis(200));
             return Ok(None);
         };
-        ctx.request_repaint_after(Duration::from_millis(40));
+        let left = Duration::from_secs(90).saturating_sub(self.started.elapsed());
         ensure!(
-            self.started.elapsed() < Duration::from_secs(90),
+            !left.is_zero(),
             "Connect did not become ready within 90 seconds"
         );
+        ctx.request_repaint_after(left);
         if self.reply.is_none()
             && let Ok(message) = child.replies.try_recv()
         {
@@ -629,7 +637,9 @@ impl Shell {
         let Some((at, report)) = &self.reply else {
             return Ok(None);
         };
-        if at.elapsed() < Duration::from_millis(850) {
+        let left = Duration::from_millis(850).saturating_sub(at.elapsed());
+        if !left.is_zero() {
+            ctx.request_repaint_after(left);
             return Ok(None);
         }
         #[cfg(target_os = "macos")]
@@ -644,7 +654,10 @@ impl Shell {
             };
             match receiver.try_recv() {
                 Ok(result) => result?.save(path)?,
-                Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                    return Ok(None);
+                }
                 Err(mpsc::TryRecvError::Disconnected) => bail!("webview capture failed"),
             }
         }
