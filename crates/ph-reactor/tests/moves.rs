@@ -1,5 +1,6 @@
 //! A drive moves to another server of the same installation and back. The
 //! operations stay as they were, and everything else follows from them.
+use crate::pages::compare;
 use anyhow::{Context, Result};
 use ph_reactor::{
     Action, Creation, DocumentKey, Filter, MemoryStore, NewNames, Reactor, Reserve, Sent, Store,
@@ -219,6 +220,66 @@ async fn a_move_takes_nothing_from_another_drive() -> Result<()> {
     let also = BTreeSet::from([file.document_id.clone()]);
     assert_eq!(r.documents_of_drive(&one.document_id, &also).await?, [one]);
     Ok(())
+}
+
+/// The second drive removed the file before the first one took it away. When
+/// it is back and the second drive adds it again, its names there are complete.
+#[tokio::test]
+async fn a_file_that_was_away_keeps_its_name_in_another_drive() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let away = open(Arc::new(MemoryStore::default()))?;
+    let (one, two) = (
+        create(&r, DRIVE, "one").await?,
+        create(&r, DRIVE, "two").await?,
+    );
+    let (file, other) = (
+        create(&r, FILE, "file").await?,
+        create(&r, FILE, "other").await?,
+    );
+    for key in [&file, &other] {
+        send(&r, key, rename("Plan", 0)?).await?;
+        link(&r, &two, &key.document_id, "ADD").await?;
+    }
+    link(&r, &two, &file.document_id, "REMOVE").await?;
+    link(&r, &one, &file.document_id, "ADD").await?;
+    let none = BTreeSet::new();
+    let keys = r.documents_of_drive(&one.document_id, &none).await?;
+    assert_eq!(keys, [file.clone(), one]);
+    send_all(&r, &away, &keys, false).await?;
+    forget(&r, &keys).await?;
+    // Earlier versions also removed what tells the drives of the file.
+    let mut batch = Commit::default();
+    batch.delete("reactor.card", file.storage_key());
+    r.store().commit(batch).await?;
+    send_all(&away, &r, &keys, false).await?;
+    let folder = ph_drive::add_folder("a", "Folder", None);
+    send(&r, &two, folder).await?;
+    let link = Relationship::new(&two, &file.document_id, ph_drive::CHILD);
+    let link = link.metadata(ph_drive::metadata(FILE, Some("a")));
+    send(&r, &two, link.action("ADD_RELATIONSHIP")).await?;
+    compare(&r, &two, "").await?;
+    r.check().await?.passed()
+}
+
+/// A drive lists the document all the time, as with the copy of a group that
+/// starts again.
+#[tokio::test]
+async fn a_drive_lists_a_document_that_was_away() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let away = open(Arc::new(MemoryStore::default()))?;
+    let drive = create(&r, DRIVE, "drive").await?;
+    let file = create(&r, FILE, "file").await?;
+    link(&r, &drive, &file.document_id, "ADD").await?;
+    let keys = std::slice::from_ref(&file);
+    send_all(&r, &away, keys, false).await?;
+    forget(&r, keys).await?;
+    r.check().await?.passed()?;
+    send(&away, &file, rename("Plan", 0)?).await?;
+    send_all(&away, &r, keys, false).await?;
+    let nodes = compare(&r, &drive, "").await?;
+    let node = nodes.get(&file.document_id).context("no file")?;
+    assert_eq!(node.name, "Plan");
+    r.check().await?.passed()
 }
 
 #[tokio::test]

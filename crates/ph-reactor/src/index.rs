@@ -277,14 +277,31 @@ impl Part {
         id: &str,
         card: Option<&Card>,
     ) -> Result<BTreeMap<String, Turns>> {
-        let (node, turns) = self.placed(drive, model, id, card)?;
+        let (node, turns) = self.derived(drive, model, id, card)?;
         self.created = node.as_ref().map(|node| node.created);
         self.node = node.map(|node| full(&node, "", "", 0));
         self.names = turns.keys().cloned().collect();
         Ok(turns)
     }
+    /// What the stored entries of its names have, if this card tells it. A
+    /// card that does not list the drive never changed them.
+    fn stored_turns(
+        &self,
+        name: &str,
+        drive: &str,
+        model: &str,
+        id: &str,
+        card: Option<&Card>,
+    ) -> Result<BTreeMap<String, Turns>> {
+        let is_file = self.rows.is_file();
+        let card = card.filter(|card| is_file && card.drives.contains(name));
+        if self.names.is_empty() || (is_file && card.is_none()) {
+            return Ok(BTreeMap::new());
+        }
+        Ok(self.derived(drive, model, id, card)?.1)
+    }
     /// The node and its turns. Only a file has a card.
-    fn placed(
+    fn derived(
         &self,
         drive: &str,
         model: &str,
@@ -606,9 +623,13 @@ impl<'a> Index<'a> {
     }
     async fn load_drive(&mut self, name: &str) -> Result<()> {
         if !self.drives.contains_key(name) {
-            let drive = self.stored(DRIVE, &[name]).await?.remove(name);
-            let drive = drive.and_then(|(_, drive)| drive);
-            self.drives.insert(name.into(), Staged::new(None, drive));
+            let drive = self.stored::<Drive>(DRIVE, &[name]).await?.remove(name);
+            let (revision, drive) = drive.unwrap_or_default();
+            // The entries of a whole drive do not follow this commit. If the
+            // drive gets its entries back meanwhile, they need this change.
+            let whole = drive.as_ref().is_some_and(|drive| drive.whole);
+            let guard = whole.then_some(revision);
+            self.drives.insert(name.into(), Staged::new(guard, drive));
         }
         Ok(())
     }
@@ -940,6 +961,18 @@ impl<'a> Index<'a> {
         Ok(())
     }
 
+    /// After [`Self::purge`], when the drives in `gone` leave the store too. The
+    /// other ones still need the card if the document comes back.
+    pub fn leave(&mut self, name: &str, gone: &[DocumentKey]) {
+        if let Some(staged) = self.cards.get_mut(name) {
+            staged.new = staged.new.take().and_then(|mut card| {
+                let gone = |drive: &String| gone.iter().any(|key| key.storage_key() == *drive);
+                card.drives.retain(|drive| !gone(drive));
+                (!card.drives.is_empty()).then_some(card)
+            });
+        }
+    }
+
     /// Find the new result of each node whose rows or document changed.
     async fn derive(&mut self) -> Result<()> {
         let mut nodes = BTreeMap::<String, BTreeSet<String>>::new();
@@ -981,26 +1014,18 @@ impl<'a> Index<'a> {
                     continue;
                 }
                 let mut entry = self.cards.get_mut(&card(&id));
-                // Most names of a node stay as they are.
-                let before = match &staged.old {
-                    Some(old) if !stale => {
-                        let card = entry.as_ref().filter(|_| old.rows.is_file());
-                        let card = card.and_then(|entry| entry.old.as_ref());
-                        // Without its card, nothing tells what the entries of a
-                        // file have.
-                        let known = card.is_some() || !old.rows.is_file();
-                        let before = known.then(|| old.placed(&key.document_id, &model, &id, card));
-                        before.transpose()?.map(|(_, turns)| turns)
-                    }
-                    _ => None,
-                };
-                let before = before.unwrap_or_default();
+                let mut before = BTreeMap::new();
+                if let Some(old) = staged.old.as_ref().filter(|_| !stale) {
+                    let card = entry.as_ref().and_then(|entry| entry.old.as_ref());
+                    before = old.stored_turns(&name, &key.document_id, &model, &id, card)?;
+                }
                 let mut own = None;
                 if let Some(entry) = entry.as_mut().filter(|_| part.rows.is_file()) {
                     let known = entry.new.get_or_insert_default();
                     entry.write |= known.drives.insert(name.clone()) || staged.old.is_none();
                     own = Some(&*known);
                 }
+                // Most names of a node stay as they are.
                 for (group, turns) in part.place(&key.document_id, &model, &id, own)? {
                     let entry = name_entry(&prefix, &group, &id);
                     match before.get(&group) == Some(&turns) {
