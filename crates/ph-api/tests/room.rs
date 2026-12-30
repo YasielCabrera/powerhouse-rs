@@ -21,11 +21,45 @@ use std::{
     },
     time::Duration,
 };
+use tokio::{sync::Notify, task::yield_now};
 use tower::ServiceExt;
 
 /// Each answer has a text of 3 MiB. It counts the texts that are written.
 #[derive(Default)]
-struct Texts(Arc<AtomicUsize>);
+struct Texts(Arc<AtomicUsize>, Arc<Rows>);
+/// The rows of `many` that wait. A query pauses after a few milliseconds, so on
+/// a slow computer the first rows could be done before the last ones begin. The
+/// room can refuse some of them, so nobody knows how many come.
+#[derive(Default)]
+struct Rows {
+    waiting: AtomicUsize,
+    all: Notify,
+}
+impl Rows {
+    /// Wait until no other row comes. Only the first one looks for them.
+    async fn meet(&self) {
+        let all = self.all.notified();
+        if self.waiting.fetch_add(1, SeqCst) > 0 {
+            return all.await;
+        }
+        let _first = First(self);
+        let (mut known, mut turns) = (0, 0);
+        while turns < 100 {
+            yield_now().await;
+            let waiting = self.waiting.load(SeqCst);
+            turns = if waiting == known { turns + 1 } else { 0 };
+            known = waiting;
+        }
+    }
+}
+/// The other rows go on when the first one ends, also with its request.
+struct First<'a>(&'a Rows);
+impl Drop for First<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.store(0, SeqCst);
+        self.0.all.notify_waiters();
+    }
+}
 const SIZE: usize = 3 << 20;
 #[async_trait]
 impl Subgraph for Texts {
@@ -46,8 +80,7 @@ impl Subgraph for Texts {
     }
     async fn resolve(&self, _: &RequestContext, field: FieldRequest) -> Result<Value> {
         if field.field == "slow" {
-            // All rows wait at the same time.
-            tokio::task::yield_now().await;
+            self.1.meet().await;
             return Ok(json!({"id": "3"}));
         }
         if field.field == "lists" {
