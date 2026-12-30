@@ -99,9 +99,21 @@ export const changes = {
   "utils/registerServiceWorker.ts": [
     [
       "import { connectConfig }",
-      `import { quiet } from ${JSON.stringify(resolve("crates/ph-connect/js/quiet.mjs"))};\nimport { connectConfig }`,
+      `import { quiet } from ${JSON.stringify(resolve("crates/ph-connect/js/quiet.mjs"))};\nimport { install } from ${JSON.stringify(resolve("crates/ph-connect/js/install.mjs"))};\nimport { connectConfig }`,
     ],
     ["this.#register()", "quiet().then(() => this.#register())"],
+    // Another tab can still install it, and lose it.
+    ["if (existing) {", "if (existing?.active) {"],
+    [
+      `const registration = await navigator.serviceWorker.register(
+          serviceWorkerScriptPath,
+        );
+        this.#handleRegistration(registration);`,
+      `await install(
+          () => navigator.serviceWorker.register(serviceWorkerScriptPath),
+          (registration) => this.#handleRegistration(registration),
+        );`,
+    ],
   ],
   "connect.config.ts": [
     ["runtime.app?.workflowsEnabled ?? false", "globalThis.__PH_WORKFLOWS__"],

@@ -180,15 +180,30 @@ async function open(profile = "profile") {
   return page;
 }
 /** Counts what reaches the server when somebody opens the site for the first
- * time. The routes of `open` turn off the cache of the browser, so this visit
- * has a browser of its own. */
+ * time, and one file of the offline copy does not arrive at once. The routes of
+ * `open` turn off the cache of the browser, so this visit has a browser of its
+ * own. */
 async function firstVisit() {
+  // One of the last files. Only the service worker loads it.
+  const late = "/pwa-512x512-maskable.png";
+  const asked = Promise.withResolvers();
+  const reloaded = Promise.withResolvers();
+  // What the browser loads after that file did not arrive.
+  let again;
   const counts = new Map();
   let bytes = 0;
-  const front = createServer((request, response) => {
+  const front = createServer(async (request, response) => {
     const target = new URL(request.url, origin);
     const { pathname } = target;
     counts.set(pathname, (counts.get(pathname) ?? 0) + 1);
+    again?.add(pathname);
+    if (pathname === late && counts.get(late) === 1) {
+      asked.resolve();
+      await reloaded.promise;
+      again = new Set();
+      // Every browser then gives up the installation and forgets the worker.
+      return response.writeHead(503).end();
+    }
     const { method, headers } = request;
     const forward = ask(target, { method, headers }, (answer) => {
       response.writeHead(answer.statusCode, answer.headers);
@@ -205,7 +220,28 @@ async function firstVisit() {
   });
   try {
     const page = await visitor.newPage();
+    await page.addInitScript(() => {
+      const { serviceWorker } = navigator;
+      const look = serviceWorker.getRegistration.bind(serviceWorker);
+      serviceWorker.getRegistration = async () => {
+        const found = await look();
+        window.looked = !!found?.installing;
+        return found;
+      };
+    });
     await page.goto("http://127.0.0.1:" + front.address().port);
+    await Promise.race([
+      asked.promise,
+      wait(60000, undefined, { ref: false }).then(() => {
+        throw Error("The service worker did not ask for " + late);
+      }),
+    ]);
+    // The next page finds the installation of this one, and then loses it.
+    await page.reload();
+    await page.waitForFunction(() => window.looked, undefined, {
+      timeout: 60000,
+    });
+    reloaded.resolve();
     // The service worker then has all files.
     await page.waitForFunction(
       () => !!navigator.serviceWorker.controller,
@@ -221,11 +257,15 @@ async function firstVisit() {
     // The program, its WebAssembly, and the program and data of the database.
     assert.equal(worker.length, 4, "the large files of the worker");
     assert(hashed.length > 4, "the page has no file with a hash");
-    const again = hashed.filter(([, count]) => count > 1);
-    assert.deepEqual(again, [], "the browser asked again for these files");
+    const repeated = hashed.filter(([, count]) => count > 1);
+    assert.deepEqual(repeated, [], "the browser asked again for these files");
+    // The second attempt loads the file that did not arrive, and none that the
+    // first one stored.
+    assert(again.has(late));
+    assert(!again.has("/main.js"), "the browser loaded a stored file again");
     const all = [...counts.values()].reduce((sum, count) => sum + count, 0);
     console.log(
-      `PASS a first visit makes ${all} requests with ${(bytes / 1e6).toFixed(1)} MB, and one for each of the ${hashed.length} files with a hash`,
+      `PASS a first visit makes ${all} requests with ${(bytes / 1e6).toFixed(1)} MB, and one for each of the ${hashed.length} files with a hash, although the offline copy needed two attempts`,
     );
   } finally {
     await visitor.close();
