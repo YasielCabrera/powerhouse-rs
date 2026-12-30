@@ -134,6 +134,8 @@ export class ReactorHost {
     this.arrivals = [];
     this.patience = FIRST_LOOK;
     this.stopping = false;
+    // What waits for the network or another worker ends with this one.
+    this.ending = new AbortController();
     this.tasks = Promise.resolve();
     this.user = options.user ?? null;
     // Whose documents the profile has, for a person.
@@ -269,13 +271,12 @@ export class ReactorHost {
     this.profileName = this.wallet?.partitioned
       ? accounts.title(accountId(this.user))
       : "this site";
-    this.opening = new AbortController();
     this.fault = undefined;
     try {
       if (this.retirement) throw retiredError(this.retirement.reason);
       this.journal = await openJournal({
         namespace: this.profile,
-        signal: this.opening.signal,
+        signal: this.ending.signal,
         // The tab knows the namespace of the site, not that of an account.
         onWait: () => announceWait(this.namespace),
         onFault: (error) => this.poison(error),
@@ -297,8 +298,6 @@ export class ReactorHost {
       const opened = Boolean(this.journal) && !this.fault;
       await this.shutdown().catch((e) => console.error("Worker cleanup", e));
       throw Object.assign(error, { opened });
-    } finally {
-      this.opening = undefined;
     }
   }
   // A commit failed, so nobody knows which edits are on the disk. A new worker
@@ -314,7 +313,7 @@ export class ReactorHost {
   retire(reason, workerGen, { erase = false } = {}) {
     if (this.retirement) return this.retired;
     this.retirement = { reason, workerGen };
-    this.opening?.abort(retiredError(reason));
+    this.ending.abort(retiredError(reason));
     const leave = () => {
       this.reloadSent = true;
       this.broadcast({ k: "reload", ...this.retirement });
@@ -483,6 +482,7 @@ export class ReactorHost {
               user,
               journal: this.journal,
               appKey: this.options.WorkerReactor.appKey(key),
+              signal: this.ending.signal,
             })
           : null;
       if (old) {

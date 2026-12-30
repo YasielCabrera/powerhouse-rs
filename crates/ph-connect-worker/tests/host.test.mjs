@@ -44,6 +44,43 @@ test("a worker that cannot open its Reactor again gives up the profile", async (
   assert.equal(messages.at(-1).reason, "storage session poisoned");
 });
 
+test("a worker that retires does not wait for a lookup of a later sign-in", async () => {
+  const WorkerReactor = {
+    appKey: () => "did:key:app",
+    open: async () => ({
+      info: () => JSON.stringify({ models: [] }),
+      call: async () => "[]",
+      listen() {},
+      indexFiles: async () => false,
+      erasedFiles: async () => '{"unused":[],"waits":false}',
+      async drain() {},
+      resume() {},
+      free() {},
+    }),
+  };
+  const host = new ReactorHost({
+    WorkerReactor,
+    autoSync: false,
+    keyProvider: async () => new Uint8Array(32),
+    storage: { directory: "memory://", lock: false },
+  });
+  await host.start();
+  const asks = Promise.withResolvers();
+  // A service that does not answer.
+  host.wallet = {
+    prepare: ({ signal }) =>
+      new Promise((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason));
+        asks.resolve();
+      }),
+  };
+  const update = host.serial(() => host.reconfigure([], { address: "a" }));
+  update.catch(() => {});
+  await asks.promise;
+  await host.retire("admin restart", "next");
+  await assert.rejects(update, /admin restart/);
+});
+
 test("the files of erased documents go, one search for many erasures", async () => {
   let listener;
   let erased = ["left by the last worker"];
