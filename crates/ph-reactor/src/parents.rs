@@ -34,19 +34,19 @@ const BELOW: usize = 1024;
 /// Only a live document on the main branch passes grants on.
 fn is_live(document: &Value) -> bool {
     let branch = document["header"]["branch"].as_str();
-    passes_on(branch.unwrap_or_default(), &document["state"])
+    has_children(branch.unwrap_or_default(), &document["state"])
 }
-fn passes_on(branch: &str, state: &Value) -> bool {
+fn has_children(branch: &str, state: &Value) -> bool {
     let state = &state["document"];
     branch == "main" && state["isDeleted"] != true && state["version"].as_u64().unwrap_or(0) > 0
 }
 /// Whether a document has the same place among the parents after a commit as
 /// before it, apart from the links that the commit adds and removes. The other
 /// processes then need no word about the commit, see [`State::follow`].
-pub(crate) fn passes_the_same(old: &Head, new: &Head) -> bool {
+pub(crate) fn same_place(old: &Head, new: &Head) -> bool {
     let place = |head: &Head| {
         let Document { header, state, .. } = &head.document;
-        (head.links.generation, passes_on(&header.branch, state))
+        (head.links.generation, has_children(&header.branch, state))
     };
     place(old) == place(new)
 }
@@ -735,8 +735,8 @@ impl Reactor {
     ) -> ph_store::Result<Receipt> {
         self.commit_heads_with(batch, told, &[]).await
     }
-    /// Like `commit_heads`. The heads with these names pass on the same rights
-    /// as the ones before them, see [`passes_the_same`].
+    /// Like `commit_heads`. The heads with these names have the same place among
+    /// the parents as the ones before them, see [`same_place`].
     pub(crate) async fn commit_heads_with(
         &self,
         batch: Commit,
@@ -783,8 +783,8 @@ impl Reactor {
         let apply = async move {
             let shares = reactor.shares();
             if shares {
-                // This also has the commit that made each head of the batch, so
-                // the comparison below is right.
+                // This also has the last commit that gave each document of the
+                // batch another place, so the comparison below is right.
                 let latest = reactor.renew().await;
                 latest.map_err(|error| StoreError::Backend(error.to_string()))?;
             }
