@@ -63,6 +63,10 @@ pub trait Duty: Send + Sync + 'static {
     async fn settle(&self, _stop: &CancellationToken) -> bool {
         false
     }
+    /// The host begins no pass for now: another process has the duty, the store
+    /// is closed, or a call that ran it ended. What the duty keeps in memory
+    /// for the next pass can go.
+    fn idle(&self) {}
     /// The host stops the duty. Another pass can only follow if the host begins
     /// again.
     async fn close(&self) -> Result<()> {
@@ -473,6 +477,7 @@ async fn run_in_turn(
                 work.await
             }
         };
+        duty.idle();
         // Without the turn the store refuses what the pass still had to write.
         // The next turn does it.
         if !over.is_cancelled() {
@@ -491,6 +496,7 @@ async fn run_here(
     let mut news = changes.listen();
     while !stop.is_cancelled() {
         if changes.holds(duty) {
+            duty.idle();
             stop.run_until_cancelled(sleep(CLOSED)).await;
             continue;
         }

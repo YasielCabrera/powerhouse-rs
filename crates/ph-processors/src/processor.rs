@@ -1110,8 +1110,7 @@ impl Duty for Runner {
         let (mut air, calls) = Air::new(Some(PATIENCE));
         let rounds = Box::pin(self.rounds(budget, &mut air));
         let next = calls.during(rounds).await;
-        // Without a budget, nobody knows when this server gets the next pass.
-        if matches!(next, Ok(Next::Now | Next::At(_))) && !budget.spent() {
+        if matches!(next, Ok(Next::Now | Next::At(_))) {
             *lock(&self.states) = Some(states);
         }
         match &next {
@@ -1122,8 +1121,11 @@ impl Duty for Runner {
             Ok(_) => next,
         }
     }
-    async fn close(&self) -> Result<()> {
+    fn idle(&self) {
         *lock(&self.states) = None;
+    }
+    async fn close(&self) -> Result<()> {
+        self.idle();
         // The lease ends by itself if the store is closed already.
         if let Err(error) = self.end_rest().await {
             tracing::debug!(processor = self.name(), %error, "the lease ends later");

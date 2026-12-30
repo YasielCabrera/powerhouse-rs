@@ -11,7 +11,7 @@ use ph_extensions::{
 };
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials};
 use ph_processors::{CancellationToken, Priority, stored_processors};
-use ph_rt::duty::{self, Budget};
+use ph_rt::duty::{self, Budget, Duty, Next};
 use ph_sdk::{Action, Client, Document, Propagation, Reactor, system_models};
 use ph_store::{MemoryStore, Store};
 use std::{
@@ -866,10 +866,26 @@ async fn a_long_commit_costs_each_operation_once_with_several_servers() -> Resul
     let action = |goal: &String| Action::new("SET_GOAL", json!({"goal":goal}));
     let (key, actions) = (file.key(), goals.iter().map(action).collect());
     b.reactor.execute(&key, actions).await?.ensure_applied()?;
+    // Whether the state in the middle is still there for a second question.
+    let view = b.reactor.local().unrestricted();
+    let middle = b.reactor.store().head().await? - COUNT as u64 / 2;
+    let is_kept = async || -> Result<bool> {
+        view.processor_state(&key, Some(middle)).await?;
+        store.take();
+        view.processor_state(&key, Some(middle)).await?;
+        Ok(store.take().read < 10)
+    };
     store.take();
+    assert_eq!(runner.pass(&Budget::new(100, 2000)).await?, Next::Now);
+    let first = store.take().read;
+    assert!(is_kept().await?);
+    // Another server has the work now, and this one goes on later.
+    runner.idle();
+    assert!(!is_kept().await?);
     settle().await?;
-    let read = store.take().read;
+    let read = first + store.take().read;
     assert_eq!(b.goals(&drive, "all"), goals);
+    assert!(!is_kept().await?);
     // The feed, the state and a few records for each of them.
     assert!(read < COUNT * 10, "{read} rows for {COUNT} operations");
     node.close().await

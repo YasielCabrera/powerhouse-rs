@@ -28,6 +28,7 @@ struct Script {
     wake: Notify,
     fails: AtomicBool,
     closed: AtomicBool,
+    idle: AtomicUsize,
 }
 #[async_trait]
 impl Duty for Script {
@@ -50,6 +51,9 @@ impl Duty for Script {
     }
     async fn woken(&self) {
         self.wake.notified().await
+    }
+    fn idle(&self) {
+        self.idle.fetch_add(1, SeqCst);
     }
     async fn close(&self) -> Result<()> {
         self.closed.store(true, SeqCst);
@@ -278,9 +282,11 @@ async fn a_duty_of_the_store_runs_only_in_its_turn() {
     first.woken.notify_one();
     duty.reaches(2).await;
     assert_eq!(first.passes.load(SeqCst), 2);
+    assert_eq!(duty.idle.load(SeqCst), 0);
     first.over.cancel();
     let second = row.next();
     duty.reaches(3).await;
+    assert_eq!(duty.idle.load(SeqCst), 1);
     assert_eq!(second.passes.load(SeqCst), 1);
     assert!(!duty.closed.load(SeqCst));
 
