@@ -10,7 +10,7 @@ use ph_sdk::{Client, Reactor};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -188,7 +188,10 @@ async fn the_end_of_a_package_waits_for_its_pass() -> Result<()> {
 
 /// Work that goes on after its pass, like the run of a workflow.
 #[derive(Default)]
-struct Runs(Mutex<Option<JoinHandle<()>>>);
+struct Runs {
+    run: Mutex<Option<JoinHandle<()>>>,
+    idle: AtomicBool,
+}
 #[ph_rt::async_trait]
 impl Duty for Runs {
     fn name(&self) -> &str {
@@ -197,11 +200,14 @@ impl Duty for Runs {
     async fn pass(&self, budget: &Budget) -> Result<Next> {
         let stop = budget.stop().clone();
         let run = tokio::spawn(async move { stop.cancelled().await });
-        *self.0.lock().await = Some(run);
+        *self.run.lock().await = Some(run);
         Ok(Next::Change(None))
     }
+    fn idle(&self) {
+        self.idle.store(true, SeqCst);
+    }
     async fn close(&self) -> Result<()> {
-        if let Some(run) = self.0.lock().await.take() {
+        if let Some(run) = self.run.lock().await.take() {
             run.await?;
         }
         Ok(())
@@ -211,13 +217,15 @@ impl Duty for Runs {
 async fn the_end_stops_work_that_goes_on_after_its_pass() -> Result<()> {
     let passes = Passes::default();
     let mut tasks = Supervisor::on(Background::Host(passes.clone()));
-    tasks.start(Duties::new(
-        "runs",
-        &Default::default(),
-        vec![Arc::new(Runs::default())],
-    ))?;
+    let runs = Arc::new(Runs::default());
+    let duties = vec![runs.clone() as _];
+    tasks.start(Duties::new("runs", &Default::default(), duties))?;
     let duty = passes.duties().pop().context("one duty")?;
     duty.pass(&Budget::new(10, 10)).await?;
+    // It hears of a pause of the host too.
+    assert!(!runs.idle.load(SeqCst));
+    duty.idle();
+    assert!(runs.idle.load(SeqCst));
     tasks.stop(Duration::from_secs(20)).await
 }
 

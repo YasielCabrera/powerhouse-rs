@@ -5,10 +5,11 @@
 //!
 //! Another process that shares the store tells nobody here when it erases a
 //! document. So with such a store, states stay only while a processor catches
-//! up, and the writers leave none. The state after an operation is the same in
-//! every process, so the operations of the others need no check. Only
-//! `name_signers` changes it later, and no process with a shared store has a
-//! signer without a name.
+//! up, and the writers leave none. Until then, content that another process
+//! erased can still be here, but nobody can read it. The state after an
+//! operation is the same in every process, so the operations of the others need
+//! no check. Only `name_signers` changes it later, and no process with a shared
+//! store has a signer without a name.
 use crate::{Document, DocumentKey, Reactor, Targets, execution::Head, links::Linked};
 use ph_history::{Checkpoint, Contents, SubjectBindings};
 use serde_json::Value;
@@ -49,7 +50,14 @@ impl Kept {
     fn bytes(&self) -> usize {
         let doc = &self.document;
         let nodes = doc.contents().map_or(0, Contents::bytes);
-        2048 + self.targets.len() * 256 + size(&doc.state) + size(&doc.initial_state) + nodes
+        let header = [
+            &doc.header.meta,
+            &doc.header.sig,
+            &doc.header.protocol_versions,
+        ];
+        let values = [&doc.state, &doc.initial_state].into_iter().chain(header);
+        // The maps by scope need about half of the fixed part.
+        4096 + self.targets.len() * 256 + values.map(size).sum::<usize>() + nodes
     }
 }
 /// About what a value needs in memory.
@@ -57,7 +65,11 @@ fn size(value: &Value) -> usize {
     32 + match value {
         Value::String(text) => text.len(),
         Value::Array(items) => items.iter().map(size).sum(),
-        Value::Object(fields) => fields.iter().map(|(k, v)| 32 + k.len() + size(v)).sum(),
+        Value::Object(fields) if !fields.is_empty() => {
+            let fields = fields.iter().map(|(k, v)| 32 + k.len() + size(v));
+            // Also an object with one field has a node with room for eleven.
+            600 + fields.sum::<usize>()
+        }
         _ => 0,
     }
 }
