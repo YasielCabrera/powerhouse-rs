@@ -106,7 +106,7 @@ impl View {
     /// may still be behind this description.
     pub async fn describe(&self, key: &DocumentKey) -> Result<WriteTargetDescription> {
         let missing = Fault::not_found(&key.document_id);
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         let Some(head) = self.reactor.head(&key).await?.1 else {
             anyhow::bail!(missing)
         };
@@ -147,7 +147,7 @@ impl View {
 
     pub async fn is_served(&self, key: &DocumentKey, scopes: Option<&[String]>) -> Result<bool> {
         let deleted = self.reactor.config().replay.document_decisions;
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         Ok(self.read(&key, scopes, deleted).await?.is_some())
     }
 
@@ -216,7 +216,7 @@ impl View {
                 most
             ))
         );
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         ensure!(self.permitted(&key.document_id), Fault::DOCUMENT_NOT_FOUND);
         let doc = self
             .reactor

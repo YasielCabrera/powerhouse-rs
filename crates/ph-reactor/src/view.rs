@@ -725,7 +725,7 @@ impl View {
         scopes: Option<&[String]>,
         deleted: bool,
     ) -> Result<Option<Document>> {
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         for _ in 0..MAX_TRIES {
             let Some((mut doc, links)) = self.read(&key, scopes, deleted).await? else {
                 return Ok(None);
@@ -743,7 +743,7 @@ impl View {
     }
     /// Like `get_bare`. The caller selects whether to see a deleted document.
     pub async fn bare(&self, key: &DocumentKey, deleted: bool) -> Result<Option<Document>> {
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         // Boxed, because callers with a deep stack read documents.
         Box::pin(self.bare_scopes(&key, None, deleted)).await
     }
@@ -794,7 +794,7 @@ impl View {
         scopes: Option<&[String]>,
         deleted: bool,
     ) -> Result<Option<Document>> {
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         Ok(self.read(&key, scopes, deleted).await?.map(|(doc, _)| doc))
     }
     /// A document and the links that its caller has not read. Without a
@@ -805,7 +805,7 @@ impl View {
         key: &DocumentKey,
         seen: Option<LinkPosition>,
     ) -> Result<Option<Followed>> {
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         for _ in 0..MAX_TRIES {
             let Some((doc, at)) = self.read(&key, None, false).await? else {
                 return Ok(None);
@@ -830,7 +830,8 @@ impl View {
         Ok(Self::filtered(view, &allowed, scopes))
     }
     async fn shown(&self, key: &DocumentKey, deleted: bool) -> Result<Option<Published>> {
-        let (_, view) = self.reactor.published(&key.storage_key()).await?;
+        let view = self.reactor.published(&key.storage_key()).await;
+        let view = self.unless_hidden(key, view.map(|(_, view)| view)).await?;
         Ok(view.filter(|view| view.document.ready() && (deleted || !view.document.deleted())))
     }
     /// Like `read` for all scopes. True if no newer links are stored.
@@ -941,7 +942,7 @@ impl View {
         scope: &str,
         index: u32,
     ) -> Result<Option<Document>> {
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         if !self.access(&key).await?.contains(scope) {
             return Ok(None);
         }
@@ -1142,7 +1143,7 @@ impl View {
         key: &DocumentKey,
         filter: &OperationFilter,
     ) -> Result<Vec<Row>> {
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         let allowed = self.access(&key).await?;
         if allowed.is_empty() {
             return Ok(vec![]);
@@ -1193,7 +1194,7 @@ impl View {
         }
     }
     pub async fn targets(&self, key: &DocumentKey, scope: &str) -> Result<Targets> {
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         ensure!(
             self.access(&key).await?.contains(scope),
             Fault::DOCUMENT_NOT_FOUND
@@ -1213,7 +1214,7 @@ impl View {
         scope: &str,
         redo: bool,
     ) -> Result<Vec<String>> {
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         ensure!(
             self.access(&key).await?.contains(scope),
             Fault::DOCUMENT_NOT_FOUND

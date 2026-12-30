@@ -511,7 +511,7 @@ impl RequestContext {
                 plan.branch.as_deref().unwrap_or("main"),
             );
             let named = |error| crate::access::as_asked(error, &asked);
-            let k = ctx.host.reactor.resolve(&asked).await.map_err(named)?;
+            let k = ctx.view.resolve(&asked).await.map_err(named)?;
             let admission = ctx.admission(&k, &plan.actions).await.map_err(named)?;
             let is_signed = matches!(admission, Admission::Client(_));
             ensure!(

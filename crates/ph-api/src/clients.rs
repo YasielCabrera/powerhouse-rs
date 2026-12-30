@@ -189,16 +189,30 @@ impl RequestContext {
     ) -> Result<ph_sdk::Document> {
         self.valid()?;
         key.validate()?;
-        let mut doc = self.one(key, scopes).await?;
+        let mut doc = self.shown(key, scopes).await?;
         if doc.is_none() {
             // Most callers name the ID.
-            let named = self.host.reactor.resolve(key).await?;
+            let named = self.view.resolve(key).await?;
             if named != *key {
-                doc = self.one(&named, scopes).await?;
+                doc = self.shown(&named, scopes).await?;
             }
         }
+        // The rights can end during the read.
         doc.filter(|doc| self.can_read(&doc.header.id))
             .with_context(|| Fault::not_found(&key.document_id))
+    }
+    /// The same with an exact ID. Damage is an error only for somebody who may
+    /// see the document.
+    async fn shown(
+        &self,
+        key: &DocumentKey,
+        scopes: Option<&[String]>,
+    ) -> Result<Option<ph_sdk::Document>> {
+        if !self.can_read(&key.document_id) {
+            return Ok(None);
+        }
+        let found = self.one(key, scopes).await;
+        self.view.unless_hidden(key, found).await
     }
     pub async fn get_many(
         &self,
@@ -231,7 +245,7 @@ impl RequestContext {
         key: &DocumentKey,
         actions: &[Action],
     ) -> Result<Vec<(usize, String)>> {
-        let key = self.host.reactor.resolve(key).await?;
+        let key = self.view.resolve(key).await?;
         let mut reasons = vec![None; actions.len()];
         for (action, reason) in actions.iter().zip(&mut reasons) {
             let target = action.write_key(&key);
@@ -275,7 +289,7 @@ impl RequestContext {
     /// The nodes of a drive that the caller may see. A command on a few nodes
     /// and a page read only these. `None` if the drive is hidden or missing.
     pub async fn drive_pages(&self, key: &DocumentKey) -> Result<Option<DrivePages<'_>>> {
-        let key = self.host.reactor.resolve(key).await?;
+        let key = self.view.resolve(key).await?;
         self.leased()?;
         if !self.can_read(&key.document_id) {
             return Ok(None);

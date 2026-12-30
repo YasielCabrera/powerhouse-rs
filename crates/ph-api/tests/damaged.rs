@@ -7,7 +7,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
-use ph_api::{Api, Host, RequestContext, Right, router};
+use ph_api::{Api, ApiBuilder, DriveGraph, Host, RequestContext, Right, router};
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
 use ph_model::Registry;
 use ph_reactor::{Config, MemoryStore, Reactor};
@@ -26,9 +26,14 @@ use tower::ServiceExt;
 const ADMIN: &str = "0x00000000000000000000000000000000000000ad";
 const MEMBER: &str = "0x0000000000000000000000000000000000000001";
 
-/// GraphQL has no place for the second drive beside the examples.
-fn with_drives() -> Result<Registry> {
+fn with_system() -> Result<Registry> {
     let mut models = ph_examples::registry()?;
+    ph_system_models::register(&mut models)?;
+    Ok(models)
+}
+/// GraphQL has no place for the drive of TypeScript beside the examples.
+fn with_drives() -> Result<Registry> {
+    let mut models = with_system()?;
     models.register(document_drive::model()?)?;
     Ok(models)
 }
@@ -399,8 +404,184 @@ async fn a_damaged_link_to_a_parent_is_no_outage() -> Result<()> {
     let host = open(&tree.store, Some(8)).await?;
     let member = login(&host, MEMBER)?;
     assert_eq!(rights(&member, &tree.file).await?, (false, false));
+    // The next question does not look at the relationships again.
+    tree.store.take_reads();
+    assert_eq!(rights(&member, &tree.file).await?, (false, false));
+    assert_eq!(tree.store.take_reads(), 0);
     host.reactor.rebuild(&tree.folder).await?;
     assert_eq!(rights(&member, &tree.file).await?, (true, true));
+    Ok(())
+}
+
+/// The records about the parents of the file are damaged, and so are those of
+/// drives that have nothing to do with it.
+#[tokio::test]
+async fn damage_of_other_documents_does_not_hide_the_parents() -> Result<()> {
+    let tree = Tree::new().await?;
+    let host = open(&tree.store, None).await?;
+    let admin = login(&host, ADMIN)?;
+    let client = Client::from(host.reactor.clone());
+    // The search meets some of them before the folder.
+    let mut drives = vec![];
+    for _ in 0..4 {
+        let drive = admin.create(ph_examples::DRIVE, Creation::default());
+        let drive = drive.await?.key();
+        let link = Relationship::new(&drive, &tree.other.document_id, "child");
+        client
+            .apply(&drive, link.action("ADD_RELATIONSHIP"))
+            .await?;
+        drives.push(drive);
+    }
+    // Another kind of relationship to the file does not count.
+    let link = Relationship::new(&drives[0], &tree.file.document_id, "mentions");
+    let link = link.action("ADD_RELATIONSHIP");
+    client.apply(&drives[0], link).await?;
+
+    let prefix = format!("{}:", tree.file.storage_key());
+    let own = tree.store.scan("reactor.link-incoming", &prefix, None, 9);
+    let own = own.await?;
+    assert_eq!(own.len(), 2);
+    for row in own {
+        tree.store.damage("reactor.link-incoming", &row.key);
+    }
+    for drive in &drives {
+        let record = format!("{}:0000000000", drive.storage_key());
+        tree.store.damage("reactor.link", &record);
+    }
+    let host = open(&tree.store, Some(8)).await?;
+    let member = login(&host, MEMBER)?;
+    assert_eq!(rights(&member, &tree.file).await?, (true, true));
+    let stranger = host.request(Default::default());
+    assert_eq!(rights(&stranger, &tree.file).await?, (false, false));
+
+    // The search is over also after the index forgot the document.
+    host.reactor.load_parents().await?;
+    tree.store.take_namespaces();
+    assert_eq!(rights(&member, &tree.file).await?, (true, true));
+    let read = tree.store.take_namespaces();
+    assert_eq!(read.get("reactor.link"), Some(&1), "{read:?}");
+    Ok(())
+}
+
+/// The answers of both graphs to somebody without rights.
+async fn answers(host: &Host, id: &str) -> Result<Vec<String>> {
+    let stranger = host.request(Default::default());
+    let (key, names) = (DocumentKey::main(id), [id.to_owned()]);
+    let all = Filter::default();
+    let mut found = vec![];
+    let mut note = |name: &str, answer: Result<String>| {
+        let answer = answer.unwrap_or_else(|error| format!("{error:#}"));
+        found.push(format!("{name}: {}", answer.replace(id, "ID")));
+    };
+    let doc = stranger.read_document(&key, None).await;
+    note("read", doc.map(|doc| doc.header.id));
+    let doc = stranger.require(&key).await;
+    note("require", doc.map(|doc| doc.header.id));
+    let named = stranger.find_named(&all, &names, false, 0..1).await;
+    note("named", named.map(|(docs, _)| docs.len().to_string()));
+    for incoming in [false, true] {
+        let edges = stranger.edge_page(&key, incoming, None, false, 0..9).await;
+        note("edges", edges.map(|(edges, _)| edges.len().to_string()));
+    }
+    let mut api = ApiBuilder::new(host.clone());
+    api.mount(Arc::new(DriveGraph))?;
+    let api = api.build()?;
+    for (graph, query) in [
+        (
+            "r",
+            "query($id:String!){document(idOrSlug:$id){document{id}}}",
+        ),
+        (
+            "reactor-drive-nodes",
+            "query($id:ID!){reactorDrive(id:$id){id rootNodes(paging:{limit:9}){hasMore}}}",
+        ),
+        (
+            "reactor-drive-nodes",
+            "query($id:ID!){reactorDriveNode(driveId:$id,id:$id){__typename}}",
+        ),
+    ] {
+        let variables = async_graphql::Variables::from_json(json!({"id": id}));
+        let request = ph_api::Request::new(query).variables(variables);
+        let answer = api.execute(graph, Default::default(), request).await?;
+        note(graph, Ok(json!(answer).to_string()));
+    }
+    Ok(found)
+}
+/// Somebody with rights hears that it is damaged.
+#[tokio::test]
+async fn a_damaged_document_stays_hidden() -> Result<()> {
+    let files = Files::new(ph_system_models::DRIVE).await?;
+    let host = open_with(with_system()?, &files.store, None).await?;
+    host.edit_permissions(|all| {
+        for key in [&files.drive, &files.first] {
+            all.set_protected(&key.document_id, true);
+        }
+    })
+    .await?;
+    let write = ph_identity::PermissionLevel::Write;
+    let admin = login(&host, ADMIN)?;
+    for key in [&files.drive, &files.first] {
+        admin.grant(&key.document_id, MEMBER, write).await?;
+    }
+    let unknown = answers(&host, "unknown").await?;
+    for key in [&files.drive, &files.first] {
+        let mut errors = 0;
+        for (namespace, record) in files.records_of(key).await? {
+            files.store.damage(&namespace, &record);
+            for limit in [None, Some(8)] {
+                let host = open_with(with_system()?, &files.store, limit).await?;
+                let found = answers(&host, &key.document_id).await?;
+                assert_eq!(found, unknown, "{limit:?} {namespace} {record}");
+                let member = login(&host, MEMBER)?;
+                match member.read_document(key, None).await {
+                    Ok(_) => {}
+                    Err(error) if ph_reactor::damage(&error).is_some() => errors += 1,
+                    // Without its parents nobody can decide about the file.
+                    Err(error) => {
+                        assert!(ph_wire::Fault::DOCUMENT_NOT_FOUND.caused(&error));
+                        assert!(namespace.starts_with("reactor.head"), "{namespace}");
+                    }
+                }
+            }
+            files.store.damaged.lock().unwrap().clear();
+        }
+        assert!(errors > 0);
+    }
+    Ok(())
+}
+
+/// The key of a record in the index of types has all that a list needs.
+#[tokio::test]
+async fn a_list_does_not_depend_on_the_text_in_the_index_of_types() -> Result<()> {
+    let files = Files::new(ph_examples::DRIVE).await?;
+    let id = &files.first.document_id;
+    let rows = files.store.scan("reactor.type", "", None, 99).await?;
+    let row = rows
+        .into_iter()
+        .find(|row| row.value == files.first.storage_key());
+    let row = row.context("no record of the type")?;
+    for value in [json!("other text"), json!(null), json!({})] {
+        let mut batch = Commit::default();
+        batch.put("reactor.type", &row.key, value.clone());
+        files.store.commit(batch).await?;
+        let host = open(&files.store, None).await?;
+        let kind = Filter {
+            document_type: Some(ph_examples::SPRINT.into()),
+            ..Default::default()
+        };
+        let member = login(&host, MEMBER)?;
+        for include_deleted in [false, true] {
+            let filter = Filter {
+                include_deleted,
+                ..kind.clone()
+            };
+            let found = member.find(&filter).await?;
+            assert!(found.iter().any(|doc| doc.header.id == *id), "{value}");
+        }
+        let local = host.reactor.local();
+        let page = local.find_after(&kind, None, 10, &|_: &str| true).await?;
+        assert!(page.0.iter().any(|doc| doc.header.id == *id), "{value}");
+    }
     Ok(())
 }
 
@@ -462,8 +643,11 @@ impl Files {
     /// The records of the first file. Its ID is in their keys, or it is their
     /// value. The order is the same each time, also when a key moves.
     async fn records(&self) -> Result<Vec<(String, String)>> {
-        let id = &self.first.document_id;
-        let name = self.first.storage_key();
+        self.records_of(&self.first).await
+    }
+    async fn records_of(&self, key: &DocumentKey) -> Result<Vec<(String, String)>> {
+        let id = &key.document_id;
+        let name = key.storage_key();
         let names = [json!(id), json!(name)];
         let records = self.store.export().await?.records.into_iter();
         // The rights of the file are in its permissions, so a server does not

@@ -3,7 +3,7 @@
 //! the first one keeps the text in its header. TypeScript counts the arrival.
 //! Here the time of the claim counts, so that all peers agree.
 use crate::{
-    DocumentKey, HEAD, Reactor, SLUG,
+    DocumentKey, HEAD, Reactor, SLUG, View,
     damage::{parse, unless_damaged},
     execution::Head,
 };
@@ -25,6 +25,27 @@ fn slug_key(slug: &str, key: &DocumentKey) -> String {
     DocumentKey::new(slug, &key.branch).storage_key()
 }
 
+impl View {
+    /// The document that this reader means with an ID or a slug. If the record
+    /// of the slug is damaged, somebody who may not see the document with this
+    /// ID hears no more about it than about its other records.
+    pub async fn resolve(&self, key: &DocumentKey) -> Result<DocumentKey> {
+        let named = self.reactor.resolve(key).await;
+        if let Err(error) = &named
+            && crate::damage(error).is_some()
+            && Box::pin(self.hides(key)).await
+        {
+            return Ok(key.clone());
+        }
+        named
+    }
+    /// Whether there is a document with this ID that the reader may not see.
+    async fn hides(&self, key: &DocumentKey) -> bool {
+        let head = self.reactor.latest(HEAD, &key.storage_key()).await;
+        head.map_or(true, |head| head.value.is_some())
+            && self.access(key).await.is_ok_and(|scopes| scopes.is_empty())
+    }
+}
 impl Reactor {
     /// The document with this ID or slug. If one document has it as its ID and
     /// another one as its slug, nobody knows which one the caller wants.

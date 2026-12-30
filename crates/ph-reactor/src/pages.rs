@@ -693,7 +693,7 @@ impl View {
         let mut read = self.read_now(&key).await?;
         if read.is_none() {
             // Most callers name the ID.
-            let named = self.reactor.resolve(&key).await?;
+            let named = self.resolve(&key).await?;
             if named != key {
                 key = named;
                 read = self.read_now(&key).await?;

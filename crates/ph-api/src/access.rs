@@ -1576,7 +1576,7 @@ impl RequestContext {
             && permissions.is_supreme_admin(self.subject.address.as_deref()))
     }
     pub async fn get(&self, key: &DocumentKey) -> Result<Option<Document>> {
-        let k = self.host.reactor.resolve(key).await?;
+        let k = self.view.resolve(key).await?;
         self.leased()?;
         if !self.can_read(&k.document_id) {
             return Ok(None);
@@ -1593,7 +1593,7 @@ impl RequestContext {
     }
     /// Like `get`, without the relationships and the folders of the document.
     pub async fn get_bare(&self, key: &DocumentKey) -> Result<Option<Document>> {
-        let k = self.host.reactor.resolve(key).await?;
+        let k = self.view.resolve(key).await?;
         self.leased()?;
         if !self.can_read(&k.document_id) {
             return Ok(None);
@@ -1607,7 +1607,7 @@ impl RequestContext {
     /// Like `get_bare`, for a caller that does not use the content of a drive.
     /// The state of a document-drive has no `nodes` here.
     pub async fn get_outline(&self, key: &DocumentKey) -> Result<Option<Document>> {
-        let k = self.host.reactor.resolve(key).await?;
+        let k = self.view.resolve(key).await?;
         self.leased()?;
         if !self.can_read(&k.document_id) {
             return Ok(None);
@@ -1881,7 +1881,7 @@ impl RequestContext {
     ) -> Result<WriteHandle> {
         let submitted = async {
             let reactor = &self.host.reactor;
-            let key = reactor.resolve(key).await?;
+            let key = self.view.resolve(key).await?;
             let admission = self.admission(&key, &actions).await?;
             if actions.iter().any(|a| a.kind == "CREATE_DOCUMENT") {
                 return self.submit_creation(key, actions, admission).await;

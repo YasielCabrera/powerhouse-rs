@@ -265,7 +265,7 @@ pub(super) async fn operations(
         key(filter, &["documentIdOrSlug", "documentId"])?
     };
     let asked = key.document_id.clone();
-    let key = ctx.host.reactor.resolve(&key).await?;
+    let key = ctx.view.resolve(&key).await?;
     ensure!(ctx.can_read(&key.document_id), Fault::not_found(&asked));
     let opts = if filter.is_null() {
         OperationFilter::default()
