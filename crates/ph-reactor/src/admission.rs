@@ -799,15 +799,9 @@ impl Reactor {
             !actions.is_empty(),
             "invalid action count: a job needs an action"
         );
-        let most = self.config().max_actions;
-        ensure!(
-            checks.import || actions.len() <= most,
-            self.exceeded(
-                format!("invalid action count: a job has {} actions", actions.len()),
-                "maxActions",
-                most
-            )
-        );
+        if !checks.import {
+            self.check_action_count(actions.len())?;
+        }
         if !matches!(admission, Admission::Peer { .. }) {
             actions.iter().try_for_each(crate::refusal::check_new)?;
         }

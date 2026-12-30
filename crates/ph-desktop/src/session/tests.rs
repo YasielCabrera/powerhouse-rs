@@ -811,6 +811,135 @@ fn an_edit_does_not_wait_for_the_history_of_an_editor() -> Result<()> {
     window.close().map(drop)
 }
 
+#[test]
+fn an_edit_does_not_wait_for_a_copy() -> Result<()> {
+    let store = Watched::new(Arc::new(ph_store::MemoryStore::default()));
+    let builder = ph_runtime::Builder::new(Config::in_memory()).store(store.clone());
+    let mut folder = None;
+    let window = Window::with(builder, async |ws| {
+        let drive = studio(ws).await?;
+        let made = drive.mkdir("Plans", None).await?;
+        for name in ["One", "Two", "Three"] {
+            let model = ph_examples::SPRINT;
+            drive.create(model, name, Some(&made.id)).await?;
+        }
+        folder = Some(made.id);
+        ws.apply(sprint("Open")).await
+    })?;
+    let data = window.session.initial.clone();
+    let key = data.prefs.selected.clone().context("no document")?;
+    let all = |include_deleted| {
+        let read = window.session.client.read();
+        let filter = ph_sdk::Filter {
+            include_deleted,
+            ..Default::default()
+        };
+        let found = window.runtime.block_on(read.find(&filter));
+        anyhow::Ok(found?.len())
+    };
+    let count = || all(false);
+    let before = count()?;
+    let start = |name: &str| {
+        let pause = Pause {
+            namespace: "reactor.view",
+            read: Default::default(),
+            resume: Default::default(),
+        };
+        *store.gate.lock().unwrap() = Some(pause.clone());
+        window.send(Command::Copy {
+            id: folder.clone().unwrap(),
+            name: name.into(),
+        });
+        let paused = pause.read.notified();
+        let paused = async { tokio::time::timeout(SOON, paused).await };
+        window.runtime.block_on(paused).context("no copy")?;
+        anyhow::Ok(pause)
+    };
+
+    let pause = start("Second")?;
+    let jobs = window.jobs("the copy", 1)?;
+    assert_eq!(jobs[0].name, "Copying \"Second\"…");
+    window.send(goal(&key, "Ready"));
+    let shown = window.snapshot("the edit", |data| has_goal(data, "Ready"))?;
+    assert!(!shown.folders.iter().any(|folder| folder.name == "Second"));
+    pause.resume.notify_one();
+    window.snapshot("the copy", |data| {
+        data.folders.iter().any(|folder| folder.name == "Second")
+    })?;
+    assert_eq!(count()?, before + 3);
+
+    // A cancelled one takes back what it stored.
+    let ever = all(true)?;
+    let pause = start("Third")?;
+    let jobs = window.jobs("the copy", 1)?;
+    window.send(Command::Cancel(jobs[0].id));
+    window.jobs("no copy", 0)?;
+    pause.resume.notify_one();
+    let end = Instant::now() + SOON;
+    // First it stores the document that was on its way, and then deletes it.
+    while count()? != before + 3 || all(true)? != ever + 1 {
+        anyhow::ensure!(Instant::now() < end, "parts of the copy stay");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    window.close().map(drop)
+}
+
+/// The app and an account end only after a copy took back its documents. The
+/// person learns about those that it could not delete.
+#[tokio::test]
+async fn a_copy_ends_after_its_cleanup() -> Result<()> {
+    for locked in [false, true] {
+        let store = Watched::new(Arc::new(ph_store::MemoryStore::default()));
+        let builder = ph_runtime::Builder::new(Config::in_memory()).store(store.clone());
+        let mut ws = Workspace::open(builder.open().await?).await?;
+        let drive = studio(&mut ws).await?;
+        let folder = drive.mkdir("Plans", None).await?.id;
+        let client = ws.runtime.client.clone();
+        for name in ["One", "Two"] {
+            let place = Some(folder.as_str());
+            let made = drive.create(ph_examples::SPRINT, name, place).await?;
+            if locked {
+                let grants = ["global", "local", "document", "auth"].map(|scope| {
+                    json!({"id": scope, "description": "", "effect": "allow",
+                        "principal": {"anyone": true},
+                        "capability": {"can": "read", "scope": scope}})
+                });
+                let init = json!({"version": 1, "grants": grants});
+                let init = Action::scoped("auth", "INITIALIZE_AUTH", init);
+                let init = client.execute(&made.key(), vec![init]).await?;
+                init.readable().await?.ensure_applied()?;
+            }
+        }
+        let count = async || anyhow::Ok(client.read().find(&Default::default()).await?.len());
+        let before = count().await?;
+        let pause = Pause {
+            namespace: "reactor.view",
+            read: Default::default(),
+            resume: Default::default(),
+        };
+        *store.gate.lock().unwrap() = Some(pause.clone());
+        let copy = Command::Copy {
+            id: folder,
+            name: "Copy".into(),
+        };
+        let Step::Later(work) = ws.begin(copy)? else {
+            bail!("a copy is slow");
+        };
+        let mut jobs = Jobs::default();
+        jobs.start(work, None);
+        let stored = tokio::time::timeout(SOON, pause.read.notified());
+        stored.await.context("the copy stores nothing")?;
+        let resumed = async { pause.resume.notify_one() };
+        let (errors, ()) = tokio::join!(jobs.cancel_all(), resumed);
+        assert_eq!(count().await?, before + usize::from(locked));
+        assert_eq!(errors.len(), usize::from(locked), "{errors:?}");
+        let named = |error: &anyhow::Error| error.to_string().contains("without a place");
+        assert!(errors.iter().all(named), "{errors:?}");
+        ws.close().await?;
+    }
+    Ok(())
+}
+
 /// The work of a slow command, and its result.
 async fn later(ws: &mut Workspace, command: Command) -> Result<Finished> {
     match ws.begin(command)? {

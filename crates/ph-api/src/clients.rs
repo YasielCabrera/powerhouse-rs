@@ -113,12 +113,7 @@ impl RequestContext {
 
     pub async fn duplicate_draft(&self, key: &DocumentKey) -> Result<Value> {
         let doc = self.require(key).await?;
-        ensure!(
-            ["document", "auth", "global", "local"]
-                .iter()
-                .all(|scope| doc.state.get(scope).is_some()),
-            "cannot copy a partial view"
-        );
+        crate::access::check_complete(&doc)?;
         let copy = self.draft(
             &doc.header.document_type,
             Some(doc.version()),

@@ -84,11 +84,11 @@ impl Creation {
         let mut upgrade = Action::scoped(
             DOCUMENT,
             "UPGRADE_DOCUMENT",
-            json!({
-                "documentId":id, "model":model.id(),"fromVersion":0,"toVersion":model.version(),
-                "initialState":self.initial_state.unwrap_or_else(||initial_snapshot(model))
-            }),
+            json!({"documentId":id, "model":model.id(),"fromVersion":0,"toVersion":model.version()}),
         );
+        // `json!` would copy it, and it can be large.
+        let state = self.initial_state;
+        upgrade.input["initialState"] = state.unwrap_or_else(|| initial_snapshot(model));
         upgrade
             .timestamp_utc_ms
             .clone_from(&create.timestamp_utc_ms);

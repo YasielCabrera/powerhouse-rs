@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use futures::{TryStreamExt, future::BoxFuture};
 use ph_attachments::{Options, Service, parse_ref};
 use ph_runtime::{PackageChange, Peer};
-use ph_sdk::{Action, CancellationToken, Client, Document, DocumentKey, Subject};
+use ph_sdk::{Action, CancellationToken, Client, Document, DocumentKey, Subject, Unplaced};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -41,6 +41,9 @@ pub(crate) struct Work {
     pub quiet: bool,
     /// It changes the account, and ends an earlier one that still waits.
     account: bool,
+    /// It takes back what it did, and ends itself after this. Without it, the
+    /// task just stops.
+    stop: Option<CancellationToken>,
     pub task: BoxFuture<'static, Result<Finished>>,
 }
 /// The dialog that asked for a task closed and so cancelled it.
@@ -247,6 +250,7 @@ impl Workspace {
         let mut network = false;
         let mut quiet = false;
         let mut account = false;
+        let mut stop = None;
         let (name, task): (String, BoxFuture<'static, _>) = match command {
             Command::Connect(peer) => {
                 network = true;
@@ -299,6 +303,22 @@ impl Workspace {
                 let name = format!("Saving {}", file_name(&path));
                 let task = download(client, files, key, reference, path);
                 (name, Box::pin(task))
+            }
+            Command::Copy { id, name } => {
+                let drive = self.drive()?;
+                let folder = self.prefs.folder.clone();
+                let title = format!("Copying \"{name}\"…");
+                let ended = stop.insert(CancellationToken::new()).clone();
+                let task = async move {
+                    let copy = drive.put_copy(&id, folder.as_deref(), &name, &ended);
+                    match copy.await {
+                        // Whoever stopped it knows that, unless a part is left.
+                        Err(error) if ended.is_cancelled() && !error.is::<Unplaced>() => {}
+                        copied => drop(copied?),
+                    }
+                    Ok(Finished::Nothing)
+                };
+                (title, Box::pin(task))
             }
             Command::Export(key, path) => {
                 let name = format!("Exporting {}", file_name(&path));
@@ -423,6 +443,7 @@ impl Workspace {
             network,
             quiet,
             account,
+            stop,
             task,
         }))
     }
@@ -486,6 +507,9 @@ impl Workspace {
 
 /// The name of the job that asks where to save a document and writes it.
 pub(crate) const DOWNLOADING: &str = "Downloading a document";
+/// How long the end of the app, or of an account, waits for a copy that takes
+/// back its documents.
+const CLEANUP: Duration = Duration::from_secs(10);
 /// The tasks that run now.
 #[derive(Default)]
 pub(crate) struct Jobs {
@@ -501,6 +525,8 @@ struct Running {
     account: bool,
     /// It has no answer if the person cancels the job.
     answer: Option<Answered>,
+    /// As in [`Work`].
+    stop: Option<CancellationToken>,
     task: AbortHandle,
 }
 impl Jobs {
@@ -509,6 +535,7 @@ impl Jobs {
             self.stop(|job| job.account);
         }
         let left = answer.as_ref().and_then(Answered::left);
+        let left = left.filter(|_| work.stop.is_none());
         let task = self.tasks.spawn(async move {
             let Some(left) = left else {
                 return work.task.await;
@@ -526,6 +553,7 @@ impl Jobs {
             quiet: work.quiet,
             account: work.account,
             answer,
+            stop: work.stop,
             task: task.clone(),
         };
         self.running.insert(task.id(), running);
@@ -544,11 +572,17 @@ impl Jobs {
     }
     fn stop(&mut self, which: impl Fn(&Running) -> bool) {
         self.running.retain(|_, job| {
-            let stop = which(job);
-            if stop {
-                job.task.abort();
+            if !which(job) {
+                return true;
             }
-            !stop
+            let Some(stop) = &job.stop else {
+                job.task.abort();
+                return false;
+            };
+            stop.cancel();
+            // Only an error is of interest now.
+            (job.name, job.answer) = (None, None);
+            true
         });
     }
     pub fn cancel(&mut self, id: u64) {
@@ -557,12 +591,32 @@ impl Jobs {
     pub fn cancel_network(&mut self) {
         self.stop(|job| job.network);
     }
-    pub fn cancel_all(&mut self) {
+    /// End all of them, and wait until they took back what they have to. It
+    /// gives what they could not.
+    pub async fn cancel_all(&mut self) -> Vec<anyhow::Error> {
         self.stop(|_| true);
+        let mut errors = vec![];
+        let all = async {
+            while !self.running.is_empty() {
+                let Some((.., result)) = self.next().await else {
+                    break;
+                };
+                errors.extend(result.err());
+            }
+        };
+        if tokio::time::timeout(CLEANUP, all).await.is_err() {
+            errors.push(anyhow::anyhow!(
+                "A copy took too long to stop. Its documents can be without a place in the drive"
+            ));
+        }
+        errors
     }
     /// End all of them. A task that is busy with a computation, for example for a
     /// large import, does not delay the window.
     pub async fn close(&mut self) {
+        for error in self.cancel_all().await {
+            tracing::warn!("a task did not end well: {error:#}");
+        }
         self.running.clear();
         let end = self.tasks.shutdown();
         let _ = tokio::time::timeout(Duration::from_millis(500), end).await;

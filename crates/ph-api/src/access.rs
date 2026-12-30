@@ -25,7 +25,8 @@ mod moves;
 mod rows;
 mod stored;
 pub use caller::Right;
-pub(crate) use creation::New;
+pub use creation::Copy;
+pub(crate) use creation::{Link, New, check_complete};
 use stored::{POLICY, Reach, Stored};
 
 /// A narrow request-scoped service for package hosts. Implementations must

@@ -517,7 +517,11 @@ async fn actor(
                     resumed.stop().await;
                 }
                 if account {
-                    jobs.cancel_all();
+                    for error in jobs.cancel_all().await {
+                        ui.send(Update::Error(format!(
+                            "In the data of the earlier account: {error}. When you use that account again, these documents are in Settings, All documents"
+                        )));
+                    }
                     uploads.clear();
                     ui.send(Update::Uploads(vec![]));
                     catalog.forget();

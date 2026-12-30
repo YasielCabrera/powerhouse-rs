@@ -1146,6 +1146,25 @@ impl Kept {
             None => error,
         }
     }
+    /// The answer for a copy that stopped. It keeps its code, and names the
+    /// documents that can be without a place in the drive.
+    pub fn unplaced(error: anyhow::Error) -> anyhow::Error {
+        let kept = error.downcast_ref::<Self>();
+        let Some(kept) = kept.filter(|kept| !kept.created.is_empty()) else {
+            return error;
+        };
+        // This answer has them already.
+        if unconfirmed(&error).is_some() {
+            return error;
+        }
+        let mut refusal = Refusal::of(&error);
+        refusal.message = format!(
+            "{}. These documents of the copy can be without a place in the drive: {}",
+            refusal.message.trim_end_matches('.'),
+            kept.created.join(", ")
+        );
+        error.context(refusal)
+    }
     fn add(mut error: anyhow::Error, change: impl FnOnce(&mut Self)) -> anyhow::Error {
         if let Some(kept) = error.downcast_mut::<Self>() {
             change(kept);

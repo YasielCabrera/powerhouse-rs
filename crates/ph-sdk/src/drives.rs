@@ -8,6 +8,7 @@ use ph_wire::Fault;
 mod drafts;
 mod tree;
 pub use ph_reactor::{DriveLayout, detach_file};
+pub use tree::Unplaced;
 
 /// The nodes of a drive that the reader may see, named and ordered as
 /// TypeScript does. A file whose document is hidden or missing is left out.

@@ -1,5 +1,8 @@
 use super::*;
-use crate::{Kept, access::New};
+use crate::{
+    Kept,
+    access::{Link, New},
+};
 use anyhow::bail;
 use ph_reactor::{Action, Admission, Creation, Job, Plan};
 use ph_sdk::{Relationship, WriteHandle};
@@ -182,8 +185,18 @@ async fn create(ctx: &RequestContext, args: &Value) -> Result<Value> {
                     key: key.clone(),
                     actions,
                     admission,
+                    source: None,
                 };
-                let (link, _) = ctx.create_linked(parent, changes, vec![new]).await?;
+                let (link, _) = ctx
+                    .create_linked(
+                        Link {
+                            parent,
+                            folder: None,
+                            changes,
+                        },
+                        vec![new],
+                    )
+                    .await?;
                 link.readable().await?.ensure_applied()?;
             }
             None => {
