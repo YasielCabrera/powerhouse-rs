@@ -86,6 +86,9 @@ impl Unsaved {
     pub fn note(&mut self) {
         self.changed = true;
     }
+    pub fn is_changed(&self) -> bool {
+        self.changed
+    }
     fn is_large(&self) -> bool {
         self.bytes >= SAVED.0 || self.parts.len() >= SAVED.1
     }

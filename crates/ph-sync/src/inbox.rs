@@ -2,6 +2,7 @@ use crate::{
     Channel, DeadLetter, Envelope, EnvelopeType, INBOX, Role, Row, STATE, SyncManager,
     quarantine::{Failure, PEER_UNSUPPORTED, UNCLASSIFIED, UNSUPPORTED, Unsaved, temporary},
     received::{pack, unpack},
+    state::Ended,
     undecided,
 };
 use anyhow::{Result, anyhow, ensure};
@@ -639,7 +640,8 @@ impl SyncManager {
             rows.filter_map(|(row, kept)| kept.then_some(row)).collect()
         });
         let groups = group_page(&staged.order, rows.collect());
-        self.clear_inbox(&state.storage_key(), state.revision, None)
+        let ended = state.ending.page.as_ref().map(|page| page.name.as_str());
+        self.clear_inbox(&state.storage_key(), state.revision, ended)
             .await?;
         let page = Stored::new(state.revision);
         let mut batch = Commit::default();
@@ -662,7 +664,7 @@ impl SyncManager {
     }
     /// Remove the parts that no state names, now or later. A page that another
     /// server stores at this revision of the channel can still get its state.
-    /// `named` is the page of the state at this revision.
+    /// `named` is the page of the state at this revision, also one that has ended.
     pub(crate) async fn clear_inbox(
         &self,
         channel: &str,
@@ -891,10 +893,24 @@ impl SyncManager {
             }
             Err(error) => return self.save_all(state, unsaved, Err(error)).await,
         };
+        let known = state.confirmable();
         state.progress.processed = state.progress.processed.max(processed);
         state.parts = state.parts.saturating_sub(1);
         if state.parts == 0 {
-            (state.staged, state.inbox) = (0, None);
+            state.staged = 0;
+            let page = state.inbox.take();
+            if let Some(page) = page.filter(|_| state.ending.follows)
+                && failures.is_empty()
+                && !unsaved.is_changed()
+            {
+                state.ending.page = Some(Ended {
+                    name: page.name,
+                    key: stored,
+                    stored: known,
+                });
+                self.crowds.forget(&state.storage_key());
+                return Ok(());
+            }
         } else {
             state.staged = state.staged.saturating_sub(staged);
             if let Some(page) = &mut state.inbox {

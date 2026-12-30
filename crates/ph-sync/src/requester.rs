@@ -7,8 +7,7 @@ use ph_rt::async_trait;
 use ph_rt::duty::{Budget, CancellationToken};
 use ph_rt::time::{Instant, SystemTime, UNIX_EPOCH};
 use ph_store::{Commit, StoreError};
-use ph_wire::Fault;
-use ph_wire::protocols;
+use ph_wire::{Fault, Weight, protocols};
 use serde::{Deserialize, Serialize};
 use std::{sync::PoisonError, time::Duration};
 
@@ -190,6 +189,9 @@ fn is_unknown_channel(error: &anyhow::Error) -> bool {
 /// How long a peer can take to apply what it received, before the channel looks
 /// for a document that the peer holds back.
 const PATIENCE: Duration = Duration::from_secs(8);
+/// A larger page is stored before this side asks for the next one, because the
+/// memory has both.
+const AHEAD_BYTES: usize = 1 << 20;
 /// The most refusals of one poll, as `MAX_POLLED_REFUSALS` in TypeScript. A
 /// TypeScript server drops the ones after it.
 const MAX_POLLED_REFUSALS: usize = 100;
@@ -314,6 +316,7 @@ impl SyncManager {
         touch.id = ch.transport_id().to_owned();
         if let Some(manifest) = &mut touch.manifest {
             manifest.positions = Some(ch.positions());
+            manifest.reads_ahead = true;
         }
         let mut reply = transport.touch(touch.clone()).await?;
         ensure!(reply.success, "TouchChannelError");
@@ -339,7 +342,10 @@ impl SyncManager {
             );
             ensure!(ch.staged == 0, "UnprocessedInbox");
             touch.id = uuid::Uuid::new_v4().to_string();
-            touch.manifest = Some(self.manifest().clone());
+            touch.manifest = Some(Manifest {
+                reads_ahead: true,
+                ..self.manifest().clone()
+            });
             let fresh = transport.touch(touch.clone()).await?;
             ensure!(
                 fresh.success && fresh.ack_ordinal == 0 && key(&fresh.manifest) == announced,
@@ -504,9 +510,22 @@ impl SyncManager {
         let mut sessions = sessions.unwrap_or_else(PoisonError::into_inner);
         sessions.insert(id.to_owned(), session);
     }
+    /// The next question to the peer, which has sent everything up to
+    /// `received`. It confirms only what the store knows as processed.
+    fn question(&self, ch: &Channel, received: u64) -> Poll {
+        let refusals = ch.refusals.iter().take(MAX_POLLED_REFUSALS);
+        Poll {
+            channel_id: ch.transport_id().to_owned(),
+            outbox_ack: ch.confirmable(),
+            outbox_latest: received,
+            manifest_revision: Some(self.manifest().revision.clone()),
+            refusals: Some(refusals.cloned().collect()),
+        }
+    }
     /// Save the channel if anything changed.
     async fn keep(&self, ch: &mut Channel, stored: &mut Stored) -> Result<()> {
-        let known = (stored.revision == ch.revision).then_some(&stored.state);
+        let is_known = stored.revision == ch.revision && ch.ending.page.is_none();
+        let known = is_known.then_some(&stored.state);
         self.save_request(ch, known).await?;
         *stored = Stored::of(ch);
         Ok(())
@@ -562,29 +581,30 @@ impl SyncManager {
         // Whether own edits left, so that a part with a small limit has some
         // progress too.
         let mut pushed = false;
+        // The next page, if it came while this side stored the last one.
+        let mut ahead = None;
         loop {
             ensure!(moved.elapsed() < timeout, "SyncTimeoutError");
             // The wait for a confirmation has its own limit, and it finds the
             // document that the peer never confirms. It begins after the last
             // page.
             let waits = !between && awaiting > ch.progress.acknowledged;
-            if heard && !waits && budget.spent() {
+            if ahead.is_none() && heard && !waits && budget.spent() {
                 break;
             }
-            let poll = Poll {
-                channel_id: ch.transport_id().to_owned(),
-                outbox_ack: ch.progress.processed,
-                outbox_latest: ch.progress.seen,
-                manifest_revision: Some(self.manifest().revision.clone()),
-                refusals: Some(
-                    ch.refusals
-                        .iter()
-                        .take(MAX_POLLED_REFUSALS)
-                        .cloned()
-                        .collect(),
-                ),
+            // A question ahead has no refusals, and none that came since.
+            let told = match ahead {
+                Some(_) => 0,
+                None => ch.refusals.len().min(MAX_POLLED_REFUSALS),
             };
-            let page = match transport.poll(poll).await {
+            let answer = match ahead.take() {
+                Some(answer) => answer,
+                None => {
+                    let question = self.question(&ch, ch.progress.seen);
+                    transport.poll(question).await
+                }
+            };
+            let page = match answer {
                 // The server removed the channel while nobody used it.
                 Err(error) if session.take().is_some() && is_unknown_channel(&error) => {
                     announced = self.handshake(&mut ch, remote, transport, false).await?;
@@ -592,7 +612,14 @@ impl SyncManager {
                     awaiting = 0;
                     continue;
                 }
-                page => page?,
+                Err(error) => {
+                    // Without this, the next exchange applies the last page again.
+                    if ch.ending.page.is_some() {
+                        self.save(&mut ch, Commit::default()).await?;
+                    }
+                    return Err(error);
+                }
+                Ok(page) => page,
             };
             // The work for this page is no time that the peer needed.
             let mut waited = progress.elapsed();
@@ -622,8 +649,7 @@ impl SyncManager {
             }
             heard = true;
             // A server reads nothing of a poll that it answers with a new manifest.
-            let n = ch.refusals.len().min(MAX_POLLED_REFUSALS);
-            ch.refusals.drain(..n);
+            ch.refusals.drain(..told);
             ch.last_exchange_at = Some(ph_wire::parse_millis(&ph_wire::timestamp())?);
             let before = ch.progress.acknowledged;
             ch.confirm(page.ack_ordinal)?;
@@ -680,7 +706,31 @@ impl SyncManager {
             budget.rows(count);
             if count > 0 {
                 let known = ch.progress.processed;
-                let receipt = self.accept_page(&mut ch, page.envelopes.into()).await?;
+                let high = page.envelopes.iter().flat_map(|e| e.rows());
+                let high = high.map(|row| row.context.ordinal).max().unwrap_or(0);
+                // Own edits that are due go before the next page.
+                let is_quiet = awaiting > ch.progress.acknowledged || Instant::now() < look;
+                let follows = page.has_more
+                    && is_quiet
+                    && ch.reads_ahead()
+                    && ch.refusals.is_empty()
+                    && !budget.spent()
+                    && Weight::measure(&page.envelopes)?.bytes() <= AHEAD_BYTES;
+                let question = self.question(&ch, high.max(ch.progress.seen));
+                ch.ending.follows = follows;
+                let accepted = self.accept_page(&mut ch, page.envelopes.into());
+                let receipt = if follows {
+                    // Both go on to their end. The peer can have the same store.
+                    let (receipt, answer) = tokio::join!(accepted, transport.poll(question));
+                    ahead = Some(answer);
+                    receipt?
+                } else {
+                    accepted.await?
+                };
+                ch.ending.follows = false;
+                if ch.ending.page.is_none() {
+                    stored = Stored::of(&mut ch);
+                }
                 // A peer can send the same page again and again.
                 if ch.progress.processed > known || receipt.applied > 0 {
                     moved = Instant::now();
@@ -698,7 +748,10 @@ impl SyncManager {
                 progress = Instant::now();
             }
             if between && (awaiting > ch.progress.acknowledged || Instant::now() < look) {
-                self.keep(&mut ch, &mut stored).await?;
+                // The commit of the next page has the end of this one.
+                if ahead.is_none() {
+                    self.keep(&mut ch, &mut stored).await?;
+                }
                 if count == 0 {
                     delay(15).await;
                 }
@@ -731,7 +784,7 @@ impl SyncManager {
             // Somebody can edit here all the time too.
             let (envelopes, more) = match !between && rounds >= ROUNDS {
                 true => (vec![], false),
-                false => self.outgoing(&mut ch).await?,
+                false => self.outgoing(&mut ch, 0).await?,
             };
             self.keep(&mut ch, &mut stored).await?;
             if envelopes.is_empty() {

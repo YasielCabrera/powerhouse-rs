@@ -487,7 +487,7 @@ mod tests {
                     crate::Transport::touch(&peer, remote.touch(&hub)).await?;
                 }
                 let mut ch = hub.load(Role::Serve, &remote.id).await?;
-                hub.outgoing(&mut ch).await?;
+                hub.outgoing(&mut ch, 0).await?;
                 hub.save(&mut ch, Commit::default()).await?;
                 let known = hub.known.lock().expect("a memory");
                 assert!(known.queued <= known.most);

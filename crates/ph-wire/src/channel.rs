@@ -30,6 +30,11 @@ pub struct Manifest {
     /// answer to a touch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub older_copy: bool,
+    /// In a touch: the client asks for a page before it confirms the last one.
+    /// In the answer: the server then leaves out what the client has received.
+    /// Like the ones before, it is not part of the revision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_ahead: bool,
 }
 /// The last position that a client received, and the last one that the server
 /// confirmed to it.
@@ -48,6 +53,7 @@ impl Manifest {
             max_request_bytes: None,
             positions: None,
             older_copy: false,
+            reads_ahead: false,
             revision: String::new(),
             protocols: Supports::from([
                 ("base-reducer".into(), vec![3]),
