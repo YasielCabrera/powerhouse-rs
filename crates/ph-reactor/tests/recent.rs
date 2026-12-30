@@ -1,9 +1,10 @@
 //! The history from the newest operation back, in pages.
 use anyhow::Result;
 use ph_reactor::{
-    Action, Creation, DocumentKey, MemoryStore, Operation, OperationFilter, Reactor, View,
+    Action, Creation, DocumentKey, Effective, MemoryStore, Operation, OperationFilter, Reactor,
+    Subject, View,
 };
-use ph_wire::GLOBAL;
+use ph_wire::{AUTH, DOCUMENT, GLOBAL, HEADER};
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -148,5 +149,108 @@ async fn the_newest_page_of_a_long_history_reads_only_its_own_rows() -> Result<(
     assert_eq!(after.state["global"]["goal"], "0");
     assert_eq!(after.revisions[GLOBAL], 101);
     assert!(view.document_after(&key, GLOBAL, 5000).await?.is_none());
+    Ok(())
+}
+
+/// All pages of what this filter finds.
+async fn effective(
+    view: &View,
+    key: &DocumentKey,
+    filter: &OperationFilter,
+    kept: &mut Option<Effective>,
+) -> Result<Vec<Operation>> {
+    let mut all = vec![];
+    loop {
+        let page = view.effective_page(key, filter, all.len(), 7, kept);
+        let page = page.await?;
+        assert!(page.items.len() <= 7);
+        let end = page.items.is_empty();
+        all.extend(page.items);
+        assert!(all.len() <= page.total);
+        if end {
+            assert_eq!(all.len(), page.total);
+            return Ok(all);
+        }
+    }
+}
+
+/// The document has a new revision after each edit, and other rows after a
+/// change of the rights.
+#[tokio::test]
+async fn all_pages_of_one_revision_need_one_replay() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = Reactor::builder(ph_examples::registry()?)
+        .store(store.clone())
+        .build()?;
+    let made = r.create(ph_examples::SPRINT, Creation::default()).await?;
+    let key = made.document().await?.key();
+    let goals = (0..30).map(|i| goal(&i.to_string())).collect();
+    r.execute(&key, goals).await?.ensure_applied()?;
+    let undo = r.local().undo_redo_availability(&key, GLOBAL).await?;
+    assert!(undo.can_undo);
+    let filters = [
+        OperationFilter {
+            effective: true,
+            ..Default::default()
+        },
+        OperationFilter {
+            effective: true,
+            action_types: Some(vec!["SET_GOAL".into()]),
+            ..Default::default()
+        },
+    ];
+    let view = r.local();
+    let mut kept = None;
+    for text in ["first", "second"] {
+        r.execute(&key, vec![goal(text)]).await?.ensure_applied()?;
+        store.take_logs();
+        view.operations(&key, &filters[0]).await?;
+        let one_replay = store.take_logs();
+        assert!(!one_replay.is_empty());
+        let mut found = vec![];
+        for filter in &filters {
+            found.push(effective(&view, &key, filter, &mut kept).await?);
+        }
+        assert_eq!(store.take_logs(), one_replay);
+        for (filter, found) in filters.iter().zip(found) {
+            let rows = view.operations(&key, filter).await?;
+            let rows = rows.iter().map(|row| &row.operation);
+            assert!(rows.eq(found.iter()));
+            assert_eq!(found.last().unwrap().action.input["goal"], text);
+        }
+    }
+
+    // Another person reads all of it, and then only a part, and then nothing.
+    const READER: &str = "0x000000000000000000000000000000000000aaaa";
+    let grant = |scope: &str| {
+        json!({"id": scope, "description": "", "effect": "allow",
+            "principal": {"address": READER}, "capability": {"can": "read", "scope": scope}})
+    };
+    let scopes = [GLOBAL, DOCUMENT, AUTH, HEADER];
+    let mut init = json!({"version": 1, "grants": scopes.map(grant)});
+    let owner = json!({"id": "owner", "description": "", "effect": "allow",
+        "principal": {"anyone": true}, "capability": {"can": "execute", "scope": AUTH}});
+    init["grants"].as_array_mut().unwrap().push(owner);
+    let auth = |kind, input| vec![Action::scoped(AUTH, kind, input)];
+    let init = r.execute(&key, auth("INITIALIZE_AUTH", init)).await?;
+    init.ensure_applied()?;
+    let reader = r.view(Subject {
+        address: Some(READER.into()),
+        key: None,
+    });
+    let mut kept = None;
+    let goals = |rows: &[Operation]| {
+        rows.iter()
+            .filter(|op| op.action.kind == "SET_GOAL")
+            .count()
+    };
+    let page = reader.effective_page(&key, &filters[0], 0, 5, &mut kept);
+    assert!(page.await?.total > 30);
+    let found = effective(&reader, &key, &filters[0], &mut kept).await?;
+    assert_eq!(goals(&found), 32);
+    let remove = auth("REMOVE_GRANT", json!({"id": GLOBAL}));
+    r.execute(&key, remove).await?.ensure_applied()?;
+    let page = reader.effective_page(&key, &filters[1], 7, 7, &mut kept);
+    assert!(page.await.is_ok_and(|page| page.total == 0));
     Ok(())
 }

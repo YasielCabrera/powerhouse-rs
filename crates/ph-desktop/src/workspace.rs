@@ -300,6 +300,7 @@ pub struct Workspace {
     pub sync: SyncManager,
     pub attachments: Service,
     pub(crate) transfers: crate::editor_files::Transfers,
+    pub(crate) history: crate::editor_bridge::History,
     pub prefs: Preferences,
     pub(crate) save_dialog: crate::work::SaveDialog,
     /// Opens a page in the browser of the system.
@@ -381,6 +382,7 @@ impl Workspace {
             sync,
             attachments,
             transfers: Default::default(),
+            history: Default::default(),
             prefs,
             save_dialog: crate::work::save_dialog(),
             browser: crate::external::browse_server,
@@ -1123,6 +1125,9 @@ impl Workspace {
     /// Leave a drive or folder that the snapshot no longer found, for example
     /// because another person deleted it.
     pub(crate) fn stay(&mut self, snapshot: &Snapshot) {
+        if snapshot.editor_context.is_none() {
+            self.history = Default::default();
+        }
         self.prefs.drive.clone_from(&snapshot.prefs.drive);
         self.prefs.folder.clone_from(&snapshot.prefs.folder);
         self.prefs.selected.clone_from(&snapshot.prefs.selected);
