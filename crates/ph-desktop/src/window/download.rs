@@ -114,14 +114,13 @@ impl Downloads {
     }
     /// Show one dialog at a time. `ask` opens it on the main thread.
     pub fn step(&mut self, ask: impl FnOnce(&str) -> Answer) {
-        if let Some(saving) = &mut self.saving {
+        // Only the last stage wakes the window, so take all that are there.
+        while let Some(saving) = &mut self.saving {
             match saving.stages.try_recv() {
-                Ok(stage) => {
-                    let Some(event) = saving.update(stage) else {
-                        return;
-                    };
-                    self.events.send(event);
-                }
+                Ok(stage) => match saving.update(stage) {
+                    Some(event) => self.events.send(event),
+                    None => continue,
+                },
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {}
             }
@@ -347,6 +346,22 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(folder.join(name)).unwrap(), text);
         }
+    }
+
+    /// The window draws one frame for both stages of a small file.
+    #[test]
+    fn one_look_takes_all_stages_of_a_file() {
+        let mut case = Case::new();
+        let (tx, stages) = mpsc::channel();
+        case.downloads.saving = Some(Saving {
+            stages,
+            chosen: false,
+        });
+        let saved = Event::Saved("Notes.sprint.phd".into());
+        tx.send(Stage::Chosen).unwrap();
+        tx.send(Stage::Done(saved.clone())).unwrap();
+        case.downloads.step(|_| unreachable!());
+        assert_eq!(case.events.try_recv(), Ok(saved));
     }
 
     #[test]

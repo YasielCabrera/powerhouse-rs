@@ -750,7 +750,10 @@ The same computer ran the Connect site of `examples/field-notes` in [`ph-window`
 | Size of the program                     | 30.1 MB          | 60.8 MB, and 19.6 MB for the site                                                         |
 | Second start until it is ready          | 0.3 s            | 4.3 s (4.1 to 6.3)                                                                        |
 | Memory after the start                  | 122 MB           | 1,036 MB (1,012 to 1,040) in four processes: 424 MB for the program and 612 MB for WebKit |
-| Processor during a minute without input | 0.03 % of a core | 1.1 % of a core (0.9 to 3.1)                                                              |
+| Processor without input                 | 0.03 % of a core | 0.13 % of a core (0.13 to 0.27)                                                           |
+| Frames without input                    | 0                | 0 (0 to 8)                                                                                |
+
+The last two numbers of `ph-window` are from 2026-12-30, from three runs of 30 seconds. A few frames can come from the system. A timer drew five frames in a second before, and the same runs needed 0.53 % of a core with it.
 
 The app stays small for these reasons. Keep them in mind when you write an editor or a window:
 

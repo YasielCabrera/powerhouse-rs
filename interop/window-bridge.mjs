@@ -343,6 +343,30 @@ try {
     "PASS  Exports, a replaced file, an attachment and a large download, with no file after a cancel or a failure",
   );
 
+  // The page draws by itself, so the window has nothing to do.
+  const idle = await run(
+    "idle",
+    `
+    const frames = async () => {
+      const before = count("frames");
+      window.ipc.postMessage('{"frames":true}');
+      await until(() => count("frames") > before, "number of frames");
+      return events.findLast((event) => "frames" in event).frames;
+    };
+    await frames();
+    await pause(500);
+    const before = await frames();
+    await pause(3000);
+    return (await frames()) - before;
+    `,
+  );
+  const frames = idle.report.result;
+  // On Linux the page gets its turns from the window.
+  if (process.platform !== "linux") assert(frames <= 5, String(frames));
+  console.log(
+    `PASS  A window without input drew ${frames} frames in 3 seconds`,
+  );
+
   // A minimized window draws no frames. Its page goes on, and a stop from
   // outside ends the window in the normal way.
   const signal = (child) => child.kill("SIGTERM");
@@ -351,7 +375,11 @@ try {
     ...(process.platform === "win32" ? [] : [["SIGTERM", signal, []]]),
     ["the end of the parent", parent, ["--parent"]],
   ]) {
-    const works = new Promise((done) => (hidden = done));
+    const works = new Promise((done, fail) => {
+      hidden = done;
+      const stops = Error("the page of a minimized window stopped");
+      setTimeout(fail, 30000, stops).unref();
+    });
     let asked;
     await run(
       "stop",
