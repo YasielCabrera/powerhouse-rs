@@ -94,7 +94,7 @@ An edit in the `global` or `local` scope continues from the checkpoint in the he
 
 **Who may use a document depends on its ancestors.** [`ParentIndex`](../crates/ph-reactor/src/parents.rs) has the links from a document to its parents, and [the access module](../crates/ph-api/src/access.rs) has the permissions of each document. Both work in one of two ways:
 
-- A native server has all of them in memory. With several servers for one store, each server follows the changes of the others.
+- A native server has all of them in memory. With several servers for one store, each server follows the changes of the others. A commit tells them about a document that is new, or whose links, deletion or replay changed. All other edits tell nothing, so edits of different documents do not compete for one record.
 - With `Config::access_cache`, both keep [the ones that were used last](../crates/ph-reactor/src/parents/limited.rs) and read the others while they decide. This needs a store that answers without a wait, see `Store::at_once`, and that nobody else writes to. For other stores the setting has no effect.
 
 The rules are the same code for both. [Generated trees and changes](../crates/ph-api/tests/generated.rs) compare the answers. A decision about a document whose parents a commit changes at that moment waits for the end of the commit.

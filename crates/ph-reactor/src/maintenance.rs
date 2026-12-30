@@ -5,7 +5,7 @@ use crate::{
     check::{SavedRows, rebuilt_through},
     conflict,
     damage::{explained, parse, unless_damaged},
-    execution::{Added, Head, Log, append_rows},
+    execution::{Added, Head, Log, Made, append_rows},
     index::{CARD, Card, DRIVE, Index, NODE, RECENT, part_of},
     links::{Arrival, ChangedEdges, Published, difference},
     news::Told,
@@ -237,10 +237,10 @@ impl Reactor {
     /// and none of its links. Every other job needs a second commit.
     pub(crate) async fn publication(
         &self,
-        made: &[(usize, Head)],
+        made: &[Made],
         arrived: Option<Arrival>,
     ) -> Result<Option<(Publication, Commit)>> {
-        let [(_, head)] = made else {
+        let [Made { head, .. }] = made else {
             return Ok(None);
         };
         let document = &head.document;

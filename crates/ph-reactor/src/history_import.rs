@@ -5,6 +5,7 @@ use crate::{
     Action, Admission, DocumentKey, Event, JobStatus, Observation, PROJECT, Reactor, WriteHandle,
     admission::{Checks, Input},
     conflict,
+    execution::Made,
     jobs::{BatchMeta, Finished, Job, Unanswered, give_way},
     refusal::{failure, is_down, is_unknown},
     scheduler::Unsure,
@@ -135,6 +136,7 @@ impl Reactor {
         } else {
             commit.put(PROJECT, &id, json!(input.key));
         }
+        let quiet = Made::quiet(&made);
         drop(made);
         // The models can have changed since the beginning. A change waits only
         // for the commit, and not for the replay.
@@ -150,6 +152,7 @@ impl Reactor {
             key,
             queues: &queues,
             seen: &[],
+            quiet: &quiet,
         };
         if let Err(error) = self.store_finished(&finished, &job, commit).await {
             if !is_down(&error) {

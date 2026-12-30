@@ -25,6 +25,7 @@ mod one_look;
 #[path = "../../ph-runtime/tests/common/outage.rs"]
 mod outage;
 mod pages;
+mod parents;
 mod protocol;
 mod reactor;
 mod receipts;

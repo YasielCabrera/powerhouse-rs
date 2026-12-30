@@ -1,4 +1,4 @@
-use crate::execution::Head;
+use crate::execution::{Head, Made};
 use crate::{
     Action, BATCH, Boxed, ConsistencyToken, Document, DocumentKey, Event, HEAD, INPUT, JOB,
     MAX_TRIES, Operation, PROJECT, QUEUE, Reactor, State, Subject,
@@ -375,6 +375,8 @@ pub(crate) struct Finished<'a> {
     pub key: &'a DocumentKey,
     pub queues: &'a BTreeMap<String, DocumentKey>,
     pub seen: &'a [Guard],
+    /// See [`Made::quiet`].
+    pub quiet: &'a [String],
 }
 /// The namespace and the key of a record, and its revision.
 type Guard = (String, String, u64);
@@ -1454,12 +1456,14 @@ impl Reactor {
         if let Some(answers) = &self.3 {
             answers.leave_engine();
         }
+        let quiet = Made::quiet(&made);
         let finished = Finished {
             id: &id,
             revision: job_revision,
             key,
             queues: &queues,
             seen: &seen,
+            quiet: &quiet,
         };
         let (mut wake, ordinals) = match self.store_finished(&finished, &job, batch).await {
             // The result does not fit in the store. The failure always does.
@@ -1492,7 +1496,7 @@ impl Reactor {
             self.adopt_creation(document).await;
         }
         if let Some(generation) = followed {
-            for (last, head) in made {
+            for Made { last, head, .. } in made {
                 let kept = Arc::new(Kept::new(head));
                 self.0.states.keep(generation, ordinals[last], &kept);
             }
@@ -1638,6 +1642,7 @@ impl Reactor {
             key: &job.key(),
             queues: &queues,
             seen: &[],
+            quiet: &[],
         };
         self.store_finished(&finished, &job, Commit::default())
             .await?;
@@ -1675,6 +1680,7 @@ impl Reactor {
             key,
             queues,
             seen,
+            quiet,
         } = finished;
         let receipt = job.receipt(&batch)?;
         batch.guard(JOB, *id, *revision).put(JOB, *id, receipt);
@@ -1683,7 +1689,7 @@ impl Reactor {
             self.stage_admission(&documents.collect(), &mut batch)
                 .await?;
             batch.guards.extend(seen.iter().cloned());
-            let receipt = self.commit_heads(batch, &[]).await?;
+            let receipt = self.commit_heads_with(batch, &[], quiet).await?;
             return Ok((BTreeSet::new(), receipt.ordinals));
         }
         batch.forget(INPUT, *id);
@@ -1712,7 +1718,7 @@ impl Reactor {
                 }
             }
         }
-        let receipt = self.commit_heads(batch, &[]).await?;
+        let receipt = self.commit_heads_with(batch, &[], quiet).await?;
         Ok((wake, receipt.ordinals))
     }
 
