@@ -1301,7 +1301,7 @@ impl Host {
                 None => host.permissions.install(current),
             }
         };
-        ph_rt::spawn(Share::needed().hold(update))
+        ph_rt::spawn(ph_reactor::handed(Share::needed(), update))
             .await
             .context("permission update stopped")??;
         Ok(result)

@@ -5,7 +5,7 @@ use crate::support;
 use anyhow::{Result, ensure};
 use futures::future::{join_all, try_join_all};
 use outage::Outage;
-use ph_reactor::{Event, JobStatus};
+use ph_reactor::{DocumentKey, Event, JobStatus, Reactor};
 use ph_rt::duty::{self, Budget, CancellationToken, Duty, Next};
 use ph_runtime::{AppKey, Builder, Config, DutyState, IdentityStore, Instances, Role, Runtime};
 use ph_sdk::{Action, Admission};
@@ -497,8 +497,16 @@ async fn an_instance_that_was_away_changes_nothing_of_a_duty_it_lost() -> Result
         .await?
         .key();
 
-    /// Reads, waits for the end of the outage, and then writes.
-    struct Slow(Arc<dyn Store>, tokio::sync::Semaphore, AtomicUsize);
+    /// Reads, waits for the end of the outage, and then writes a record and edits
+    /// the document. A job of its own stores the edit.
+    struct Slow(
+        Arc<dyn Store>,
+        tokio::sync::Semaphore,
+        AtomicUsize,
+        Reactor,
+        DocumentKey,
+        AtomicUsize,
+    );
     #[ph_rt::async_trait]
     impl Duty for Slow {
         fn name(&self) -> &str {
@@ -509,13 +517,27 @@ async fn an_instance_that_was_away_changes_nothing_of_a_duty_it_lost() -> Result
             self.1.acquire().await?.forget();
             let mut batch = Commit::default();
             batch.put("test", "slow", json!("late"));
-            self.0.commit(batch).await?;
+            let written = self.0.commit(batch).await;
+            let small = vec![Action::new("SET_GOAL", json!({"goal":"late"}))];
+            let large = small.iter().cycle().take(101).cloned();
+            let large = large.map(|action| Action::new(&action.kind, action.input));
+            for edits in [small.clone(), large.collect()] {
+                let edited = self.3.execute(&self.4, edits).await;
+                assert!(edited.is_err(), "{edited:?}");
+            }
+            let submitted = self.3.submit(&self.4, small).await;
+            assert!(submitted.is_err());
+            self.5.fetch_add(1, SeqCst);
+            written?;
             Ok(Next::Change(None))
         }
     }
     let slow = Arc::new(Slow(
         away.store().clone(),
         tokio::sync::Semaphore::new(0),
+        0.into(),
+        away.reactor().clone(),
+        key.clone(),
         0.into(),
     ));
     let stop = CancellationToken::new();
@@ -557,10 +579,12 @@ async fn an_instance_that_was_away_changes_nothing_of_a_duty_it_lost() -> Result
     assert_ne!(away.store().shared(), term);
     assert!(!away.lost().is_cancelled());
     slow.1.add_permits(1);
-    // Its own requests work again, and the late commit of the duty did not.
+    until("the late pass ends", async || Ok(slow.5.load(SeqCst) > 0)).await;
+    // Its own requests work again, and the late commits of the duty did not.
     away.client.rename(&key, "Back").await?;
     assert_eq!(stays.client.read().require(&key).await?.header.name, "Back");
-    sleep(Duration::from_millis(200)).await;
+    let goal = &stays.client.read().require(&key).await?.state["global"]["goal"];
+    assert_ne!(goal, "late");
     assert!(stays.store().get("test", "slow").await?.value.is_none());
     for stop in [&stop, &end] {
         stop.cancel();

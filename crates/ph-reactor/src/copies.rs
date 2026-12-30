@@ -316,9 +316,7 @@ impl Reactor {
             head: None,
             import: false,
         };
-        let handle = self.enqueue(vec![input], None).await?.pop();
-        self.start(key);
-        let handle = handle.ok_or_else(over_limit)?;
+        let handle = self.submit_input(input, None).await?;
         handle.written().await?.ensure_success()
     }
     /// Whether this server has this document as the copy of a group.

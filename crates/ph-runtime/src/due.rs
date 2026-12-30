@@ -8,13 +8,13 @@
 //! has the times, so any server can answer the next call.
 use crate::{
     Reactor,
-    fleet::{self, ABSENT, CLAIM, Claim, Fleet, WAKE},
+    fleet::{self, ABSENT, Claim, Fleet, WAKE},
 };
 use anyhow::Result;
 use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
 use ph_rt::{
     JoinHandle,
-    duty::{Budget, CancellationToken, Duty, Next, Place},
+    duty::{Budget, CancellationToken, Duty, Holder, Next, Place},
 };
 use ph_store::{Commit, Store, changes};
 use serde::{Deserialize, Serialize};
@@ -451,7 +451,7 @@ async fn run(
     let next = loop {
         passes += 1;
         let budget = Budget::new(ITEMS, ROWS).stopped_by(stop.clone());
-        let pass = CLAIM.scope(claim.clone(), duty.pass(&budget));
+        let pass = Holder::of(claim.clone()).hold(duty.pass(&budget));
         let pass = AssertUnwindSafe(pass).catch_unwind().await;
         let pass = pass.unwrap_or_else(|_| Err(anyhow::anyhow!("it panicked")));
         let ends = stop.is_cancelled() || claim.is_over() || passes >= PASSES;

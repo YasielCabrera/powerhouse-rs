@@ -711,7 +711,7 @@ impl Reactor {
             result
         };
         // As below, a caller that goes away must not split the two.
-        ph_rt::spawn(Share::needed().hold(apply))
+        ph_rt::spawn(crate::handed(Share::needed(), apply))
             .await
             .map_err(|_| unavailable())?
     }
@@ -823,7 +823,7 @@ impl Reactor {
         };
         // Caller cancellation must not split the durable change and cache
         // publication. The authorized host registers the index on native.
-        ph_rt::spawn(Share::needed().hold(apply))
+        ph_rt::spawn(crate::handed(Share::needed(), apply))
             .await
             .map_err(|_| unavailable())?
     }

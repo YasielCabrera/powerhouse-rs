@@ -8,6 +8,7 @@ mod absent;
 mod admission;
 mod ahead;
 mod at_once;
+pub use at_once::handed;
 mod careful;
 pub use careful::{Crashes, Ending, Restarts, SetAside};
 mod catalog;
