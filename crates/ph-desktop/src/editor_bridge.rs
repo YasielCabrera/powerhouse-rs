@@ -1,12 +1,14 @@
 //! The editor sees authorized snapshots. Private keys, credentials, storage
 //! handles and network clients remain in the native process.
-use crate::{catalog::Catalog, workspace::Preferences};
+use crate::{
+    catalog::Catalog,
+    packet::{Packet, Reading},
+    workspace::Preferences,
+};
 use anyhow::{Result, ensure};
 use ph_drive::{Kind, Node};
 use ph_runtime::Runtime;
-use ph_sdk::{
-    Action, ActionCandidate, Client, Document, DocumentKey, OperationFilter, reactor::unless_closed,
-};
+use ph_sdk::{Action, ActionCandidate, Client, Document, DocumentKey, OperationFilter};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,67 +63,39 @@ pub(crate) async fn snapshot(
     selected: Option<&Document>,
     drive: Option<&Document>,
     catalog: &Catalog,
-) -> Result<Option<Value>> {
+) -> Result<Option<Packet>> {
     let Some(doc) = selected else { return Ok(None) };
     let ty = &doc.header.document_type;
     let Some(editor) = active(&rt.packages, &prefs.editors, ty) else {
         return Ok(None);
     };
-    let mut packet = json!({"document": doc.as_ph_document()});
+    let mut packet = Reading::new(catalog);
+    packet.put("document", &doc.as_ph_document())?;
     // The toolbar of an editor asks for it. The address stays in the app.
     if drive.is_some_and(|d| prefs.peers.iter().any(|peer| peer.drive == d.header.id)) {
-        packet["switchboard"] = json!(true);
+        packet.put("switchboard", &true)?;
     }
     if editor.options["attachments"] == true {
-        packet["attachments"] = json!(true);
+        packet.put("attachments", &true)?;
     }
-    let mut types = BTreeSet::from([doc.header.document_type.clone()]);
-    let file = |node: &&Node| node.kind == Kind::File;
+    let mut types = BTreeSet::from([ty.clone()]);
+    let open = |node: &Node| node.kind == Kind::File && node.id == doc.header.id;
     if editor.options["readDrive"] == true
         && let Some(drive) = drive
         && drive.header.branch == doc.header.branch
         && let nodes = catalog.nodes()
-        && nodes.iter().filter(file).any(|n| n.id == doc.header.id)
-        && let view = rt.client.read()
-        // Only such an editor gets the links of the drive.
-        && let Some(drive) = unless_closed(view.get(&drive.key()).await)?.flatten()
+        && nodes.iter().any(open)
     {
-        let mut allowed = BTreeSet::new();
-        let mut siblings = vec![];
-        types.insert(drive.header.document_type.clone());
-        for node in nodes.iter().filter(file) {
-            let key = DocumentKey::new(&node.id, &drive.header.branch);
-            let Some(found) = unless_closed(view.get(&key).await)?.flatten() else {
-                continue;
-            };
-            types.insert(found.header.document_type.clone());
-            allowed.insert(&node.id);
-            if found.header.id != doc.header.id {
-                siblings.push(found.as_ph_document());
-            }
-        }
-        packet["drive"] = drive.as_ph_document();
-        packet["folderId"] = json!(prefs.folder);
-        packet["nodes"] = json!(
-            nodes
-                .iter()
-                .filter(|n| n.kind == Kind::Folder || allowed.contains(&n.id))
-                .collect::<Vec<_>>()
-        );
-        packet["driveDocuments"] = json!(siblings);
+        let (view, drive) = (rt.client.read(), drive.key());
+        let reading = packet.drive(&view, prefs, &drive, &doc.header.id, &nodes);
+        types.extend(reading.await?);
     }
-    packet["models"] = json!(
-        rt.reactor()
-            .registry()
-            .iter()
-            .filter(|m| types.contains(m.id()))
-            .map(|m| json!({"version":m.version(), "definition":m.definition(), "from":m.upgrade_from()}))
-            .collect::<Vec<_>>()
-    );
     if rt.account.expires_at.is_some() {
-        packet["user"] = json!({"address":rt.account.address, "chainId":rt.account.chain_id, "networkId":rt.account.network_id});
+        let account = &rt.account;
+        let user = json!({"address": account.address, "chainId": account.chain_id, "networkId": account.network_id});
+        packet.put("user", &user)?;
     }
-    Ok(Some(packet))
+    packet.end(rt, types).map(Some)
 }
 
 /// Read operations for the current document. The caller cannot supply a
@@ -272,6 +246,7 @@ mod tests {
                 .await?
                 .editor_context
                 .unwrap()
+                .whole()
                 .get("drive")
                 .is_some()
         );
@@ -284,6 +259,7 @@ mod tests {
                 .await?
                 .editor_context
                 .unwrap()
+                .whole()
                 .get("drive")
                 .is_none()
         );
@@ -319,6 +295,7 @@ mod tests {
                 .await?
                 .editor_context
                 .unwrap()
+                .whole()
                 .get("drive")
                 .is_none()
         );
@@ -352,7 +329,7 @@ mod tests {
                 .client
                 .create_named("lab/sprint", "Outside the drive")
                 .await?;
-            let packet = workspace.snapshot().await?.editor_context.unwrap();
+            let packet = workspace.snapshot().await?.editor_context.unwrap().whole();
             assert_eq!(packet.get("drive").is_some(), read_drive);
             assert_eq!(packet.get("nodes").is_some(), read_drive);
             assert_eq!(packet.get("driveDocuments").is_some(), read_drive);
@@ -365,12 +342,12 @@ mod tests {
                     .any(|m| m["definition"]["model"]["documentType"] == "lab/sprint")
             );
             if read_drive {
-                assert_eq!(packet["driveDocuments"].as_array().unwrap().len(), 2);
+                assert_eq!(packet["driveDocuments"].as_object().unwrap().len(), 2);
             } else {
                 assert_eq!(packet["models"].as_array().unwrap().len(), 1);
             }
             workspace.apply(Command::Select(external.key())).await?;
-            let packet = workspace.snapshot().await?.editor_context.unwrap();
+            let packet = workspace.snapshot().await?.editor_context.unwrap().whole();
             assert!(packet.get("drive").is_none());
             workspace.close().await?;
         }

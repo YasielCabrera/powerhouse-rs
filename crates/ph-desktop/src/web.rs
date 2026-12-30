@@ -387,7 +387,7 @@ mod native {
         booted: bool,
         started: Instant,
         visible: bool,
-        sent: Option<std::sync::Weak<Snapshot>>,
+        sent: crate::packet::Page,
         requests: Vec<Request>,
     }
     impl Child {
@@ -435,7 +435,7 @@ mod native {
                 booted: false,
                 started: Instant::now(),
                 visible: true,
-                sent: None,
+                sent: Default::default(),
                 requests: vec![],
             })
         }
@@ -516,15 +516,11 @@ mod native {
                 self.reply(id, v)?;
             }
             if self.ready {
-                let view = Arc::downgrade(snapshot);
-                if self.sent.as_ref().is_none_or(|sent| !sent.ptr_eq(&view)) {
-                    let packet = snapshot
-                        .editor_context
-                        .as_ref()
-                        .context("editor permission disappeared")?;
-                    let encoded = serde_json::to_string(&packet.to_string())?;
-                    self.run(&format!("window.powerhouse.render(JSON.parse({encoded}))"))?;
-                    self.sent = Some(view);
+                let packet = snapshot.editor_context.as_ref();
+                let packet = packet.context("editor permission disappeared")?;
+                if let Some(parts) = self.sent.next(packet) {
+                    let encoded = serde_json::to_string(&parts)?;
+                    self.run(&format!("window.powerhouseParts(JSON.parse({encoded}))"))?;
                 }
             } else {
                 ensure!(

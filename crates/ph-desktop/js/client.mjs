@@ -11,7 +11,13 @@ import { DriveCollectionId } from "@powerhousedao/reactor";
 import { SWITCHBOARD, ask } from "./host.mjs";
 import { materializeHostModels } from "../../ph-model-wasm/js/materialize.mjs";
 
+const compiled = new WeakMap();
+/** The app sends the models again only when they are different ones. */
 function metadata(models) {
+  if (!compiled.has(models)) compiled.set(models, compile(models));
+  return compiled.get(models);
+}
+function compile(models) {
   // Reuse the same compiler as the Wasm and Node hosts to generate real
   // action builders and module metadata. A synchronous reducer cannot call
   // through async IPC. The authoritative reduction happens on write.

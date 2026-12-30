@@ -40,5 +40,28 @@
     },
     true,
   );
+
+  // The app sends only what the page does not have, and `null` for what is
+  // gone. The package gets everything, with the same objects as before for
+  // the parts that did not change.
+  const parts = new Map();
+  const documents = new Map();
+  const take = (target, changes) => {
+    for (const [name, value] of Object.entries(changes))
+      if (value === null) target.delete(name);
+      else target.set(name, value);
+  };
+  let siblings;
+  window.powerhouseParts = ({ driveDocuments, ...changes }) => {
+    take(parts, changes);
+    take(documents, driveDocuments ?? {});
+    if (driveDocuments || changes.nodes) {
+      const files = (parts.get("nodes") ?? []).map(({ id }) => id);
+      siblings = files.flatMap((id) => documents.get(id) ?? []);
+    }
+    const packet = Object.fromEntries(parts);
+    if (parts.has("drive")) packet.driveDocuments = siblings;
+    window.powerhouse.render(packet);
+  };
   post({ type: "boot" });
 }
