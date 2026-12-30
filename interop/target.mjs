@@ -306,8 +306,7 @@ export class Native extends Target {
   /** All settings of the program. */
   complete() {
     const { node, server, ...rest } = this.settings;
-    // A start after a kill waits for the end of the lease.
-    const own = { dataDir: "data", leaseMs: 3000, catalog: this.catalog };
+    const own = { dataDir: "data", catalog: this.catalog };
     return {
       node: { ...node, ...own },
       server: { ...server, port: this.port ?? 0 },
