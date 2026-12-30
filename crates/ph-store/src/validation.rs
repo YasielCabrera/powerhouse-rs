@@ -174,6 +174,19 @@ fn operation(stream: &Stream, index: u64, id: &str, source: Option<&str>) -> Res
 pub(crate) struct Inputs<'a> {
     pub records: BTreeMap<(&'a str, &'a str), Record>,
     pub streams: BTreeMap<&'a Stream, u64>,
+    /// The documents of these streams that are purged.
+    #[cfg(any(feature = "embedded", feature = "sql"))]
+    pub purged: BTreeSet<String>,
+}
+#[cfg(any(feature = "embedded", feature = "sql"))]
+impl Inputs<'_> {
+    pub(crate) fn none_purged(&self) -> Result<()> {
+        let ids = self.streams.keys().map(|stream| &stream.document_id);
+        match { ids }.find(|id| self.purged.contains(*id)) {
+            Some(id) => Err(StoreError::Purged(id.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Commit {
@@ -184,6 +197,19 @@ impl Commit {
     }
     pub(crate) fn requires_time(&self) -> bool {
         !self.fences.is_empty() || self.changes.iter().any(|(ns, _, _)| ns == NAMESPACE)
+    }
+
+    /// Whether it changes only records and adds operations. Then one read, one
+    /// decision and one write are enough for several of them.
+    #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+    pub(crate) fn is_plain(&self) -> bool {
+        let changed = self.changes.iter().map(|(ns, ..)| ns);
+        let mut names = changed.chain(self.forgotten.iter().map(|(ns, _)| ns));
+        names.all(|ns| ns != NAMESPACE)
+            && self.closes().is_none()
+            && self.purges.is_empty()
+            && self.removals.is_empty()
+            && self.marker_after.is_none()
     }
 
     /// The milliseconds until the first lease of this commit ends.
