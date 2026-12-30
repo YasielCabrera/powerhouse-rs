@@ -9,8 +9,9 @@ use super::{Links, unavailable};
 use crate::{
     Changed, DocumentKey, HEAD, LastUsed,
     damage::{Reported, parse},
-    links::{INCOMING, Incoming, LINKS, Slot},
+    links::{INCOMING, Incoming, LINKS, Slot, pair_hash},
 };
+use ph_rt::time::{Duration, Instant};
 use ph_store::{Around, AtOnce, Commit, Damage, Result, Store, StoreError, scan_around};
 use serde_json::Value;
 use std::{
@@ -20,6 +21,10 @@ use std::{
 
 /// How many changed documents `touches` looks at.
 const LOOKS: usize = 256;
+/// How long nobody looks again for the parents of a document that has too many
+/// damaged records. A commit that writes one of them ends it earlier.
+const PAUSE: Duration = Duration::from_secs(60);
+const CHILD: &str = "child";
 
 /// What a head says about the grants that its document passes on.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -60,6 +65,11 @@ struct State {
     /// deleted or have no version yet.
     named: LastUsed<Vec<String>>,
     parents: LastUsed<Parent>,
+    /// The documents whose parents nobody can find, and why.
+    lost: LastUsed<(Damage, Instant)>,
+    /// The source and the type of a relationship by the hash in the key of its
+    /// record. It has the damaged ones only, and none of them ever changes.
+    sources: BTreeMap<String, (String, String)>,
     /// The documents whose relationships a commit changes now.
     pending: BTreeMap<String, usize>,
     /// The documents that a commit deletes, brings back or replays now.
@@ -68,6 +78,9 @@ struct State {
     changed: Changed,
 }
 impl State {
+    fn lose(&mut self, id: &str, damage: &Damage) {
+        self.lost.insert(id, (damage.clone(), Instant::now()), 1);
+    }
     fn moved(&mut self, children: &BTreeSet<String>, changing: &BTreeSet<String>) {
         children.iter().for_each(|id| self.changed.note(id));
         if !changing.is_empty() {
@@ -76,6 +89,22 @@ impl State {
         }
     }
 }
+/// Why there is no answer yet.
+enum Missing {
+    Store(StoreError),
+    /// Nobody knows the sources of these damaged records about a document.
+    Sources {
+        id: String,
+        damaged: Vec<Damage>,
+    },
+}
+impl From<StoreError> for Missing {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+type Asked<T> = std::result::Result<T, Missing>;
+
 pub(super) struct Limited {
     store: Arc<dyn Store>,
     state: Mutex<State>,
@@ -104,6 +133,10 @@ fn uncount(counts: &mut BTreeMap<String, usize>, ids: &BTreeSet<String>) {
         }
     }
 }
+/// The end of the key of a record in [`INCOMING`], see [`pair_hash`].
+fn hash_of(key: &str) -> Option<&str> {
+    Some(key.rsplit_once(':')?.1)
+}
 /// The ID of a document on the main branch.
 fn main(key: &str) -> Option<String> {
     let key = DocumentKey::from_storage_key(key).ok()?;
@@ -118,6 +151,8 @@ impl Limited {
             state: Mutex::new(State {
                 named: LastUsed::new(limit),
                 parents: LastUsed::new(limit),
+                lost: LastUsed::new(limit),
+                sources: BTreeMap::new(),
                 pending: BTreeMap::new(),
                 changing: BTreeMap::new(),
                 changed: Changed::default(),
@@ -163,33 +198,62 @@ impl Limited {
         let mut state = self.state()?;
         state.named.clear();
         state.parents.clear();
+        state.lost.clear();
         state.changed.doubt();
         Ok(())
     }
     /// The parents of a document and of each of its ancestors. `None` while a
     /// commit changes one of them.
     pub fn ancestors(&self, id: &str) -> Result<Option<Links>> {
-        let mut state = self.state()?;
-        let mut links = Links::new();
-        let mut done = BTreeSet::new();
-        let mut todo = vec![id.to_owned()];
-        while let Some(id) = todo.pop() {
-            if !done.insert(id.clone()) {
-                continue;
+        self.ask(|state| {
+            let mut links = Links::new();
+            let mut done = BTreeSet::new();
+            let mut todo = vec![id.to_owned()];
+            while let Some(id) = todo.pop() {
+                if !done.insert(id.clone()) {
+                    continue;
+                }
+                let Some(parents) = self.parents_of(state, &id)? else {
+                    return Ok(None);
+                };
+                if !parents.is_empty() {
+                    todo.extend(parents.iter().cloned());
+                    links.insert(id, parents);
+                }
             }
-            let Some(parents) = self.parents_of(&mut state, &id)? else {
-                return Ok(None);
-            };
-            if !parents.is_empty() {
-                todo.extend(parents.iter().cloned());
-                links.insert(id, parents);
-            }
-        }
-        Ok(Some(links))
+            Ok(Some(links))
+        })
     }
     /// The live parents of one document.
     pub fn parents(&self, id: &str) -> Result<Option<BTreeSet<String>>> {
-        self.parents_of(&mut *self.state()?, id)
+        self.ask(|state| self.parents_of(state, id))
+    }
+    /// Repeat a question until it has all it needs. The search for a source is
+    /// long, so other decisions go on meanwhile.
+    fn ask<T>(&self, question: impl Fn(&mut State) -> Asked<T>) -> Result<T> {
+        loop {
+            let (id, damaged, since) = {
+                let mut state = self.state()?;
+                match question(&mut state) {
+                    Ok(answer) => return Ok(answer),
+                    Err(Missing::Store(error)) => return Err(error),
+                    Err(Missing::Sources { id, damaged }) => (id, damaged, state.changed.now()),
+                }
+            };
+            let hashes = damaged.iter().filter_map(|one| hash_of(&one.key));
+            let found = self.search(hashes.collect())?;
+            let known = |one: &&Damage| hash_of(&one.key).is_some_and(|h| found.contains_key(h));
+            let unknown = damaged.iter().find(|one| !known(one)).cloned();
+            let mut state = self.state()?;
+            state.sources.extend(found);
+            if let Some(damage) = unknown {
+                // A commit can have repaired it during the search.
+                if state.changed.now() == since {
+                    state.lose(&id, &damage);
+                }
+                return Err(damage.into());
+            }
+        }
     }
     /// The live documents of the main branch, by a look at every head.
     pub async fn documents(&self) -> Result<Vec<String>> {
@@ -255,8 +319,8 @@ impl Limited {
                 let parents = match self.parents(&id) {
                     // The links are there, but nobody can decide with them.
                     Err(StoreError::Damaged(_)) => {
-                        let named = self.named(&mut *self.state()?, &id)?;
-                        Some(named.into_iter().collect())
+                        let named = self.ask(|state| self.named(state, &id))?;
+                        named.map(|named| named.into_iter().collect())
                     }
                     parents => parents?,
                 };
@@ -270,11 +334,10 @@ impl Limited {
             }
         }
     }
-    fn parents_of(&self, state: &mut State, id: &str) -> Result<Option<BTreeSet<String>>> {
-        if state.pending.contains_key(id) {
+    fn parents_of(&self, state: &mut State, id: &str) -> Asked<Option<BTreeSet<String>>> {
+        let Some(named) = self.named(state, id)? else {
             return Ok(None);
-        }
-        let named = self.named(state, id)?;
+        };
         if named.iter().any(|id| state.changing.contains_key(id)) {
             return Ok(None);
         }
@@ -313,78 +376,142 @@ impl Limited {
         }
         read
     }
-    fn named(&self, state: &mut State, id: &str) -> Result<Vec<String>> {
+    /// `None` while a commit changes them.
+    fn named(&self, state: &mut State, id: &str) -> Asked<Option<Vec<String>>> {
+        if state.pending.contains_key(id) {
+            return Ok(None);
+        }
         if let Some(named) = state.named.get(id) {
-            return Ok(named.clone());
+            return Ok(Some(named.clone()));
+        }
+        if let Some((damage, at)) = state.lost.get(id)
+            && at.elapsed() < PAUSE
+        {
+            return Err(StoreError::from(damage.clone()).into());
         }
         // Somebody can ask about any text, and the store refuses some.
         if ph_wire::validate_name(id).is_err() {
-            return Ok(vec![]);
+            return Ok(Some(vec![]));
         }
-        let named = match self.named_by_target(id) {
-            Err(StoreError::Damaged(damage)) => {
-                self.reported.report(&damage);
-                self.named_by_source(id, *damage)?
-            }
-            named => named?,
+        let (mut named, damaged) = self.named_by_target(id)?;
+        let source = |one: &Damage| state.sources.get(hash_of(&one.key)?).cloned();
+        let sources: Option<Vec<_>> = damaged.iter().map(source).collect();
+        let Some(sources) = sources else {
+            return Err(Missing::Sources {
+                id: id.into(),
+                damaged,
+            });
         };
+        for ((source, kind), damage) in sources.into_iter().zip(damaged) {
+            if kind != CHILD {
+                continue;
+            }
+            // Its relationships can move from one page to another.
+            if state.changing.contains_key(&source) {
+                return Ok(None);
+            }
+            match self.has_child(&source, id)? {
+                Some(true) => named.push(source),
+                Some(false) => {}
+                None => {
+                    state.lose(id, &damage);
+                    return Err(StoreError::from(damage).into());
+                }
+            }
+        }
         state.named.insert(id, named.clone(), 1 + named.len());
-        Ok(named)
+        Ok(Some(named))
     }
-    fn named_by_target(&self, id: &str) -> Result<Vec<String>> {
+    /// The parents, and the records that nobody can read.
+    fn named_by_target(&self, id: &str) -> Result<(Vec<String>, Vec<Damage>)> {
         let prefix = format!("{}:", DocumentKey::main(id).storage_key());
-        let (mut named, mut after) = (vec![], None);
+        let (mut named, mut damaged, mut after) = (vec![], vec![], None);
         loop {
             let page = self.page(INCOMING, &prefix, after.as_deref())?;
-            if let Some(damage) = page.damaged.into_iter().next() {
-                return Err(damage.into());
-            }
+            damaged.extend(page.damaged);
             for row in page.entries {
-                let row = parse::<Incoming>(INCOMING, &row.key, row.revision, row.value)?;
-                if row.kind == "child" && row.edge.is_some() {
-                    named.push(row.source.document_id);
+                match parse::<Incoming>(INCOMING, &row.key, row.revision, row.value) {
+                    Ok(row) if row.kind == CHILD && row.edge.is_some() => {
+                        named.push(row.source.document_id);
+                    }
+                    Err(StoreError::Damaged(damage)) => {
+                        self.reported.report(&damage);
+                        damaged.push(*damage);
+                    }
+                    row => drop(row?),
                 }
             }
             after = page.next;
             if after.is_none() {
-                return Ok(named);
+                return Ok((named, damaged));
             }
         }
     }
-    /// The same out of the other record of each relationship, which belongs to
-    /// the parent. This reads the relationships of all documents, so it is only
-    /// for a document with a damaged record. If one of these is damaged too,
-    /// nobody knows the parents.
-    fn named_by_source(&self, id: &str, damage: Damage) -> Result<Vec<String>> {
-        let (mut named, mut after) = (BTreeSet::new(), None);
+    /// The same out of the other record of the relationship, which belongs to
+    /// the parent. `None` if one of its records is damaged too.
+    fn has_child(&self, source: &str, id: &str) -> Result<Option<bool>> {
+        let prefix = format!("{}:", DocumentKey::main(source).storage_key());
+        let (mut present, mut after) = (false, None);
         loop {
-            let page = self.page(LINKS, "", after.as_deref())?;
+            let page = self.page(LINKS, &prefix, after.as_deref())?;
             if !page.damaged.is_empty() {
-                return Err(damage.into());
+                return Ok(None);
             }
             for row in page.entries {
-                let source = row.key.rsplit_once(':').and_then(|(key, _)| main(key));
-                let Ok(slot) = parse::<Slot>(LINKS, &row.key, row.revision, row.value) else {
-                    return Err(damage.into());
+                let Ok(slot) = serde_json::from_value::<Slot>(row.value) else {
+                    return Ok(None);
                 };
-                let (Some(source), Some(change)) = (source, slot.link.edge) else {
-                    continue;
-                };
-                let edge = change.edge();
-                if edge.target_id != id || edge.relationship_type != "child" {
-                    continue;
-                }
                 // The records of a document are in their order.
-                match change.present() {
-                    Some(_) => named.insert(source),
-                    None => named.remove(&source),
-                };
+                if let Some(change) = slot.link.edge
+                    && change.edge().target_id == id
+                    && change.edge().relationship_type == CHILD
+                {
+                    present = change.present().is_some();
+                }
             }
             after = page.next;
             if after.is_none() {
-                return Ok(named.into_iter().collect());
+                return Ok(Some(present));
             }
         }
+    }
+    /// The sources and types with these hashes. This looks at the relationships
+    /// of all documents, but a damaged record of another document does not
+    /// matter, because its key has the document.
+    fn search(&self, mut hashes: BTreeSet<&str>) -> Result<BTreeMap<String, (String, String)>> {
+        let (mut found, mut after) = (BTreeMap::new(), None);
+        // The last document with the types of its relationships.
+        let (mut last, mut kinds) = (String::new(), BTreeSet::new());
+        while !hashes.is_empty() {
+            let page = self.page(LINKS, "", after.as_deref())?;
+            let damaged = page.damaged.into_iter().map(|row| (row.key, None));
+            let rows = page.entries.into_iter();
+            for (key, value) in rows.map(|row| (row.key, Some(row.value))).chain(damaged) {
+                let Some(source) = key.rsplit_once(':').and_then(|(key, _)| main(key)) else {
+                    continue;
+                };
+                if source != last {
+                    (last, kinds) = (source, BTreeSet::new());
+                }
+                let slot = value.and_then(|value| serde_json::from_value::<Slot>(value).ok());
+                let kind = slot.and_then(|slot| slot.link.edge);
+                let kind = kind.map(|change| change.edge().relationship_type.clone());
+                for kind in [Some(CHILD.to_owned()), kind].into_iter().flatten() {
+                    if !kinds.insert(kind.clone()) {
+                        continue;
+                    }
+                    let hash = pair_hash(&last, &kind);
+                    if hashes.remove(hash.as_str()) {
+                        found.insert(hash, (last.clone(), kind));
+                    }
+                }
+            }
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        Ok(found)
     }
     /// Call this before a commit. Until `end`, nobody gets an answer about the
     /// documents whose parents the commit changes.
@@ -440,6 +567,7 @@ impl Limited {
         }
         for id in &marked.children {
             state.named.remove(id);
+            state.lost.remove(id);
         }
         uncount(&mut state.pending, &marked.children);
         uncount(&mut state.changing, &marked.changing);
