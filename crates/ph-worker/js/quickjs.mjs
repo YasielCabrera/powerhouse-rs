@@ -51,8 +51,13 @@ class Engine {
   start(bundle, work, heap, stack) {
     return this.#run(bundle, (it) => it.start(BigInt(work), heap, stack));
   }
-  call(request, time) {
-    return this.#run(request, (it) => it.call(time));
+  /** `part` is how much of the work of a call it may use, from 1 to 0. */
+  call(request, time, part) {
+    return this.#run(request, (it) => it.call(time, part));
+  }
+  /** What the last call left over. */
+  left() {
+    return this.#exports?.left() ?? 0;
   }
   #run(input, work) {
     const it = this.#exports;

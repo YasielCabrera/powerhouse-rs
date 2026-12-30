@@ -34,7 +34,9 @@ extern "C" {
         stack: usize,
     ) -> Result<u32, JsValue>;
     #[wasm_bindgen(method, catch)]
-    fn call(this: &Engine, request: &Uint8Array, time: f64) -> Result<u32, JsValue>;
+    fn call(this: &Engine, request: &Uint8Array, time: f64, part: f64) -> Result<u32, JsValue>;
+    #[wasm_bindgen(method)]
+    fn left(this: &Engine) -> f64;
     /// The answer of the last call.
     #[wasm_bindgen(method)]
     fn output(this: &Engine) -> Vec<u8>;
@@ -79,8 +81,14 @@ impl QuickJsInstance for Instance {
         let status = self.0.start(&bundle, work as f64, heap_bytes, stack_bytes);
         self.answer(status)
     }
-    fn call(&mut self, request: &[u8], time: f64) -> Result<QuickJsAnswer, String> {
-        self.answer(self.0.call(&Uint8Array::from(request), time))
+    fn call(&mut self, request: &[u8], time: f64, left: &mut f64) -> Result<QuickJsAnswer, String> {
+        let status = self.0.call(&Uint8Array::from(request), time, *left);
+        let answer = self.answer(status)?;
+        // Another status ends the engine, or it did not run.
+        if answer.status == 0 {
+            *left = self.0.left();
+        }
+        Ok(answer)
     }
 }
 impl Drop for Instance {

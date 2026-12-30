@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { copyFileSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { folder } from "../js/build.mjs";
+import { Engines } from "../js/quickjs.mjs";
 import { check, finish, OPEN } from "./harness.mjs";
 import { cargo, files, lock, script } from "./packed.mjs";
 
@@ -161,6 +163,28 @@ await check("Hashes, bytes and the clock", without, async (host) => {
   const digest = createHash("sha256").update("añ€").digest("hex");
   const bytes = Buffer.from("añ€").toString("base64");
   assert.equal((await host.read(id)).text, `${digest} ${bytes} ${time}`);
+});
+
+await check("Calls that share the work of one", without, async () => {
+  const file = readFileSync(join(folder(true), "quickjs.wasm"));
+  const engine = new Engines(new WebAssembly.Module(file)).open();
+  const bytes = (text) => new TextEncoder().encode(text);
+  const bundle = `globalThis.PowerhouseCodeFirst = { descriptions: "[]",
+    call(rounds) { let n = Number(rounds); while (n--); return rounds; } }`;
+  const [heap, stack] = [32 * 2 ** 20, 512 * 2 ** 10];
+  assert.equal(engine.start(bytes(bundle), 20_000_000, heap, stack), 0);
+  let calls = 0;
+  let status;
+  for (let part = 1; ; part = engine.left()) {
+    status = engine.call(bytes("500000"), 0, part);
+    if (status) break;
+    assert(engine.left() < part);
+    calls++;
+    assert(calls < 41, "the calls have no common end");
+  }
+  assert.equal(status, 2);
+  assert(calls > 1, `${calls} calls`);
+  return `${calls} calls`;
 });
 
 await check("Engines that make room", without, async (host) => {

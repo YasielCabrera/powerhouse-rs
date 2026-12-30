@@ -721,7 +721,7 @@ fn embedded(guest: Arc<Guest>, description: Value) -> Result<Vec<Model>> {
             };
             fault(format!("invalid {scope} reducer output: {error}"))
         })
-        .with_package_validator(move |checks| {
+        .with_package_validator(move |checks, _| {
             let accepted = scalars.invoke(json!({
                 "method":"validateScalars", "index":index, "checks":checks
             }))?;

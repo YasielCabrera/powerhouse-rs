@@ -3,12 +3,12 @@ use crate::{
     batch::Chain,
     host::{Engine, Fault, decode_reply},
 };
-use ph_model::{ModelError, Result, Value, json, limit};
+use ph_model::{Allowance, ModelError, Result, Value, json, limit};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, ExitStatus, Stdio},
     sync::mpsc::{self, Sender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Runs the models of one package, and reduces [chains](Chain).
@@ -301,8 +301,17 @@ impl Worker {
 impl Engine for Worker {
     const CHAINS: bool = true;
 
-    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
-        self.request(request, self.timeout, self.late())
+    fn exchange(
+        &mut self,
+        request: &mut Value,
+        allowance: &Allowance,
+    ) -> std::result::Result<Value, Fault> {
+        let left = self.timeout.mul_f64(allowance.left());
+        let started = Instant::now();
+        let answer = self.request(request, left, self.late());
+        let left = left.saturating_sub(started.elapsed());
+        allowance.keep(left.as_secs_f64() / self.timeout.as_secs_f64());
+        answer
     }
 
     fn chain(&mut self, chain: &Chain, answers: &mut Vec<Value>) -> std::result::Result<(), Fault> {

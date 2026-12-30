@@ -15,7 +15,7 @@ use crate::{
     bind_calls, other_scopes, valid_input, valid_scalars,
 };
 use ph_model::{
-    Model, ModelError, Result, Transition, Value, json,
+    Allowance, Model, ModelError, Result, Transition, Value, json, limit,
     run::{Answers, Run, Script},
 };
 use serde_json::Map;
@@ -27,6 +27,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
+    time::Duration,
 };
 
 /// The program for the other side. It is the one of a native server.
@@ -47,6 +48,8 @@ pub trait Remote: Send + Sync + 'static {
     /// possible. The rest comes with another chain. An error means that the
     /// first step has no answer.
     fn answer(&self, chain: RemoteChain) -> Replies<'_>;
+    /// The most time for one step.
+    fn timeout(&self) -> Duration;
 }
 
 /// Bind the models that a remote described. This calls nobody, so the caller
@@ -84,11 +87,11 @@ impl Distant {
             .unwrap_or_else(|| Err(no_answer()))
     }
     /// A call without a state. Until its answer is there, it is `guess`.
-    fn ask<T>(&self, call: Value, guess: T, read: impl FnOnce(Value) -> Result<T>) -> Result<T> {
+    fn ask<T>(&self, call: Value, guess: T, read: impl FnOnce(Reply) -> Result<T>) -> Result<T> {
         self.play(|chain| {
             let (digest, _) = chain.seed.digest(&call);
             if let Some(reply) = chain.next(digest, &[])? {
-                return read(reply.value()?);
+                return read(reply);
             }
             chain.add(digest, vec![], |_| call)?;
             Ok(guess)
@@ -418,14 +421,29 @@ impl Calls for Distant {
     }
     fn validate_input(&self, index: usize, creator: &Value, input: &Value) -> Result<()> {
         let call = json!({"method":"validateInput","index":index,"creator":creator,"input":input});
-        self.ask(call, (), valid_input)
+        self.ask(call, (), |reply| valid_input(reply.value()?))
     }
-    fn validate_scalars(&self, index: usize, checks: &[(&str, &Value)]) -> Result<bool> {
+    fn validate_scalars(
+        &self,
+        index: usize,
+        checks: &[(&str, &Value)],
+        allowance: &Allowance,
+    ) -> Result<bool> {
         if !self.bound.load(Relaxed) {
             return Ok(true);
         }
+        let seconds = self.remote.timeout().as_secs_f64();
+        if allowance.left() == 0.0 {
+            let seconds = format!("{seconds} seconds");
+            let text = limit("the process of the model timed out", "callSeconds", seconds);
+            return Err(ModelError::TimedOut(text));
+        }
         let call = json!({"method":"validateScalars","index":index,"checks":checks});
-        self.ask(call, true, valid_scalars)
+        self.ask(call, true, |reply| {
+            // The time on the way there and back does not count.
+            allowance.keep(allowance.left() - reply.milliseconds / 1000.0 / seconds);
+            valid_scalars(reply.value()?)
+        })
     }
     fn upgrade(&self, index: usize, document: &Value, action: &Value) -> Result<Value> {
         self.play(|chain| {

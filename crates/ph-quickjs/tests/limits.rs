@@ -67,3 +67,42 @@ fn the_clock_stands_at_the_time_of_the_call() {
     let expected = r#"[1000000000000,1000000000000,"2001-09-09T01:46:40.000Z"]"#;
     assert_eq!(answer, expected);
 }
+
+/// Several calls can share the budget of one, with a clock and without.
+#[test]
+fn calls_can_share_a_budget() {
+    let bundle = "globalThis.PowerhouseCodeFirst = {descriptions: '[]',
+        call(rounds) { let n = Number(rounds); while (n--); return rounds; }}";
+    for budget in [
+        Budget::Work(4_000_000),
+        Budget::Time(std::time::Duration::from_millis(200)),
+    ] {
+        let limits = Limits {
+            budget,
+            heap_bytes: 32 * 1024 * 1024,
+            stack_bytes: ph_quickjs::STACK,
+        };
+        let session = || Session::start(bundle, limits, system_random).unwrap().0;
+        let shared = session();
+        let mut left = 1.0;
+        let mut calls = 0;
+        let end = loop {
+            let before = left;
+            if let Err(end) = shared.call_within("500000", 0.0, &mut left) {
+                break end;
+            }
+            assert!(left < before, "{left}");
+            calls += 1;
+            assert!(calls < 1000, "{budget:?}");
+        };
+        assert_eq!(end, Failure::Interrupted);
+        if matches!(budget, Budget::Work(_)) {
+            assert!((6..9).contains(&calls), "{calls}");
+        }
+        // Each call has a budget of its own again.
+        let own = session();
+        for _ in 0..3 {
+            own.call("1000", 0.0).unwrap();
+        }
+    }
+}

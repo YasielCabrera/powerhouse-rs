@@ -2,7 +2,7 @@
 //! engine inside. Another one, such as a Worker, starts it as a WebAssembly
 //! module of its own and gives it as [`QuickJsModule`].
 use crate::host::{Engine, Fault, Host};
-use ph_model::{Model, ModelError, Result, Value, limit};
+use ph_model::{Allowance, Model, ModelError, Result, Value, limit};
 #[cfg(not(target_arch = "wasm32"))]
 use ph_quickjs::{Budget, Failure, Limits, STACK, Session};
 use std::{sync::Arc, time::Duration};
@@ -26,7 +26,14 @@ pub trait QuickJsInstance: Send {
         stack_bytes: usize,
     ) -> std::result::Result<QuickJsAnswer, String>;
     /// `time` is what the clock of the model shows, in milliseconds since 1970.
-    fn call(&mut self, request: &[u8], time: f64) -> std::result::Result<QuickJsAnswer, String>;
+    /// `left` is the part of the work for this call, from 1 to 0, and after an
+    /// answer what is left of it.
+    fn call(
+        &mut self,
+        request: &[u8],
+        time: f64,
+        left: &mut f64,
+    ) -> std::result::Result<QuickJsAnswer, String>;
 }
 
 /// The status of a call, and its answer or the reason of the failure. The
@@ -212,7 +219,11 @@ fn time(request: &Value) -> f64 {
 }
 
 impl Engine for Loaded {
-    fn exchange(&mut self, request: &mut Value) -> std::result::Result<Value, Fault> {
+    fn exchange(
+        &mut self,
+        request: &mut Value,
+        allowance: &Allowance,
+    ) -> std::result::Result<Value, Fault> {
         const LATE: &str = "QuickJS: the model timed out";
         let max = self.options.max_frame_bytes;
         let too_large = |what: &str, size: usize| {
@@ -224,17 +235,23 @@ impl Engine for Loaded {
             return Err(too_large("a call", line.len()));
         }
         let time = time(request);
+        let mut left = allowance.left();
+        // A short call could end before the engine asks for the time.
+        if left == 0.0 {
+            return Err(self.options.interrupted(LATE));
+        }
         let answer = match &mut self.running {
             #[cfg(not(target_arch = "wasm32"))]
             Running::Linked(session) => session
-                .call(&line, time)
+                .call_within(&line, time, &mut left)
                 .map(String::into_bytes)
                 .map_err(|failure| self.options.failed(failure, LATE))?,
             Running::Module(instance) => {
-                let answer = instance.call(line.as_bytes(), time);
+                let answer = instance.call(line.as_bytes(), time, &mut left);
                 self.options.answered(answer, LATE)?
             }
         };
+        allowance.keep(left);
         if answer.len() > max {
             return Err(too_large("an answer", answer.len()));
         }

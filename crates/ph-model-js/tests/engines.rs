@@ -2,8 +2,19 @@
 //! states and errors.
 #![cfg(feature = "quickjs")]
 use ph_model::{Model, ModelError, Value, json};
-use ph_model_js::{QuickJsOptions, bundle, load};
-use std::{fs, path::Path, time::Duration};
+use ph_model_js::{
+    NodeOptions, QuickJsAnswer, QuickJsInstance, QuickJsModule, QuickJsOptions, bundle, load,
+};
+use ph_quickjs::{Budget, Failure, Limits, Session, system_random};
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 fn here() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -200,6 +211,98 @@ fn a_union_takes_a_value_that_the_package_refuses_for_one_member() {
             "um92PnzvxH6oEYEkUAFJXcO2qlk="
         ]
     );
+}
+
+/// QuickJS as a Worker has it: in a module of its own, which only counts work.
+struct Counting(Arc<AtomicUsize>);
+struct Counted(Option<Session>, Arc<AtomicUsize>);
+impl QuickJsModule for Counting {
+    fn instance(&self) -> Result<Box<dyn QuickJsInstance>, String> {
+        Ok(Box::new(Counted(None, self.0.clone())))
+    }
+}
+fn answer(result: Result<String, Failure>) -> Result<QuickJsAnswer, String> {
+    let (status, text) = match result {
+        Ok(text) => (0, text),
+        Err(Failure::OutOfMemory) => (1, String::new()),
+        Err(Failure::Interrupted) => (2, String::new()),
+        Err(Failure::Broken(reason)) => (3, reason),
+    };
+    let text = text.into_bytes();
+    Ok(QuickJsAnswer { status, text })
+}
+impl QuickJsInstance for Counted {
+    fn start(
+        &mut self,
+        bundle: &[u8],
+        work: u64,
+        heap_bytes: usize,
+        stack_bytes: usize,
+    ) -> Result<QuickJsAnswer, String> {
+        let limits = Limits {
+            budget: Budget::Work(work),
+            heap_bytes,
+            stack_bytes,
+        };
+        let bundle = std::str::from_utf8(bundle).unwrap();
+        answer(
+            Session::start(bundle, limits, system_random).map(|(session, models)| {
+                self.0 = Some(session);
+                models
+            }),
+        )
+    }
+    fn call(&mut self, line: &[u8], time: f64, left: &mut f64) -> Result<QuickJsAnswer, String> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        let session = self.0.as_ref().ok_or("no bundle")?;
+        answer(session.call_within(std::str::from_utf8(line).unwrap(), time, left))
+    }
+}
+
+/// After a refusal, a value of a union has a question of its own. All of them
+/// together take no longer than one call, also in an engine without a clock.
+#[test]
+fn all_questions_about_a_state_share_the_limit_of_one_call() {
+    let file = "./tests/fixtures/slow.ts";
+    let bundle = bundled(file, "SlowModel").unwrap();
+    let timeout = Duration::from_millis(500);
+    let node = NodeOptions {
+        project_root: here().into(),
+        timeout,
+        ..Default::default()
+    };
+    let linked = QuickJsOptions {
+        timeout,
+        ..Default::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counting = QuickJsOptions {
+        module: Some(Arc::new(Counting(calls.clone()))),
+        ..linked.clone()
+    };
+    let check = |model: &Model, rounds: u32| {
+        let validate = |rounds: u32| {
+            let items = (0..40).map(|n| json!({"value":format!("wrong {rounds} {n}")}));
+            model.validate("global", &json!({"items":items.collect::<Vec<_>>()}))
+        };
+        validate(1).unwrap();
+        calls.store(0, Ordering::Relaxed);
+        let started = Instant::now();
+        let error = validate(rounds).unwrap_err();
+        assert!(
+            matches!(&error, ModelError::TimedOut(text) if text.contains("callSeconds is 0.5 seconds")),
+            "{error}"
+        );
+        assert!(started.elapsed() < 5 * timeout, "{:?}", started.elapsed());
+        // The next state has all of the time.
+        validate(1).unwrap();
+    };
+    check(&node.load(file, "SlowModel").unwrap()[0], 100_000_000);
+    check(&linked.load(&bundle).unwrap()[0], 4_000_000);
+    let model = &counting.load(&bundle).unwrap()[0];
+    check(model, 2_000_000);
+    let calls = calls.load(Ordering::Relaxed);
+    assert!(calls < 12 + 41, "{calls}");
 }
 
 const HEADER: &str = r#"

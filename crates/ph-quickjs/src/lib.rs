@@ -103,7 +103,7 @@ struct Watch {
     budget: Budget,
     #[cfg(not(target_arch = "wasm32"))]
     started: Instant,
-    /// The end of the call, in milliseconds or work.
+    /// The end of the call, in nanoseconds or work.
     end: Arc<AtomicU64>,
     work: Arc<AtomicU64>,
     /// Whether a function had to stop. JavaScript can catch this and go on, so
@@ -133,25 +133,37 @@ impl Watch {
     fn now(&self) -> u64 {
         match self.budget {
             #[cfg(not(target_arch = "wasm32"))]
-            Budget::Time(_) => self.started.elapsed().as_millis() as u64,
+            Budget::Time(_) => self.started.elapsed().as_nanos() as u64,
             Budget::Work(_) => self.work.load(Ordering::Relaxed),
         }
     }
-    fn begin(&self) {
-        let end = self.now().saturating_add(match self.budget {
+    /// The budget of a whole call.
+    fn whole(&self) -> u64 {
+        match self.budget {
             #[cfg(not(target_arch = "wasm32"))]
-            Budget::Time(time) => u64::try_from(time.as_millis()).unwrap_or(u64::MAX),
+            Budget::Time(time) => u64::try_from(time.as_nanos()).unwrap_or(u64::MAX),
             Budget::Work(work) => work,
-        });
+        }
+    }
+    /// Begin a call that has this part of the budget.
+    fn begin(&self, part: f64) {
+        let budget = (self.whole() as f64 * part) as u64;
+        let end = self.now().saturating_add(budget);
         self.end.store(end, Ordering::Relaxed);
         self.stopped.store(false, Ordering::Relaxed);
         self.ending.store(false, Ordering::Relaxed);
         self.grant.store(0, Ordering::Relaxed);
         self.grants.store(ERRORS, Ordering::Relaxed);
         #[cfg(target_arch = "wasm32")]
-        blocks::allow(match self.budget {
-            Budget::Work(work) => work.saturating_mul(blocks::IN_A_STEP),
-        });
+        blocks::allow(budget.saturating_mul(blocks::IN_A_STEP));
+    }
+    /// The part of the budget that the call did not use.
+    fn left(&self) -> f64 {
+        let end = self.end.load(Ordering::Relaxed);
+        let left = end.saturating_sub(self.now());
+        #[cfg(target_arch = "wasm32")]
+        let left = left.min(blocks::left() / blocks::IN_A_STEP);
+        left as f64 / self.whole().max(1) as f64
     }
     /// Outside of a call nothing may end the engine.
     fn end(&self) {
@@ -317,10 +329,10 @@ impl Engine {
         }
     }
     /// A next call begins with a short row.
-    fn begin(&self) {
+    fn begin(&self, part: f64) {
         self.rows.store(0, Ordering::Relaxed);
         self.stops.store(0, Ordering::Relaxed);
-        self.watch.begin();
+        self.watch.begin(part);
     }
 }
 
@@ -343,7 +355,7 @@ impl Session {
     ) -> Result<(Self, String)> {
         let exhausted = Arc::new(AtomicBool::new(false));
         let watch = Watch::new(limits.budget);
-        watch.begin();
+        watch.begin(1.0);
         let heap = Heap::new(limits.heap_bytes, exhausted.clone(), watch.clone());
         let runtime = Runtime::new_with_alloc(heap).map_err(broken)?;
         runtime.set_max_stack_size(limits.stack_bytes);
@@ -357,7 +369,7 @@ impl Session {
             exhausted,
             stack_bytes: limits.stack_bytes,
         };
-        let descriptions = session.run(|ctx| {
+        let descriptions = session.run(&mut 1.0, |ctx| {
             primitives(&ctx, random).catch(&ctx).map_err(broken)?;
             evaluate::<()>(&ctx, include_str!("prelude.js"))?;
             search::define(&ctx, &watch, limits.heap_bytes)
@@ -373,7 +385,13 @@ impl Session {
     /// Give the bundle one request as JSON, and get its answer. `time` is what
     /// the clock of the model shows, in milliseconds since 1970.
     pub fn call(&self, request: &str, time: f64) -> Result<String> {
-        self.run(|ctx| {
+        self.call_within(request, time, &mut 1.0)
+    }
+
+    /// As `call`, for several calls that share the budget of one. `left` is the
+    /// part of it for this call, from 1 to 0, and then what the call left over.
+    pub fn call_within(&self, request: &str, time: f64, left: &mut f64) -> Result<String> {
+        self.run(left, |ctx| {
             let set: Function = evaluate(&ctx, "PowerhouseClock")?;
             set.call::<_, ()>((time,)).catch(&ctx).map_err(broken)?;
             let call: Function = evaluate(&ctx, "PowerhouseCodeFirst.call")?;
@@ -381,13 +399,14 @@ impl Session {
         })
     }
 
-    fn run<T>(&self, work: impl FnOnce(Ctx) -> Result<T>) -> Result<T> {
+    fn run<T>(&self, left: &mut f64, work: impl FnOnce(Ctx) -> Result<T>) -> Result<T> {
         let watch = &self.engine.watch;
-        self.engine.begin();
+        self.engine.begin(*left);
         self.exhausted.store(false, Ordering::Relaxed);
         let runtime = self.context.runtime();
         runtime.set_max_stack_size(self.stack_bytes);
         let answer = with_stack(self.stack_bytes, || self.context.with(work));
+        *left = watch.left();
         watch.end();
         // JavaScript can catch this one and go on, so the answer means nothing.
         if self.exhausted.load(Ordering::Relaxed) {
