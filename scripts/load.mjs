@@ -259,12 +259,22 @@ function family(pid) {
     .flatMap((text) => text.split(" ").filter(Boolean));
   return [pid, ...children.flatMap(family)];
 }
-/** Memory in MB, processor time in seconds, open files and threads. */
+/**
+ * Memory in MB, processor time in seconds, open files, threads and connections
+ * to SQLite.
+ */
 function observe(pid) {
   if (platform() === "darwin")
     return { memory: Number(run("ps", ["-o", "rss=", "-p", pid])) / 1024 };
   if (platform() !== "linux") return {};
-  const sum = { memory: 0, resident: 0, cpu: 0, files: 0, threads: 0 };
+  const sum = {
+    memory: 0,
+    resident: 0,
+    cpu: 0,
+    files: 0,
+    threads: 0,
+    sqlite: 0,
+  };
   for (const id of family(pid)) {
     const memory = read(`/proc/${id}/smaps_rollup`);
     const status = read(`/proc/${id}/status`);
@@ -279,6 +289,11 @@ function observe(pid) {
     sum.cpu += (Number(times[11] ?? 0) + Number(times[12] ?? 0)) / 100;
     sum.threads += field(status, "Threads");
     try {
+      // Each connection to SQLite has a thread with this name. Its files can
+      // stay open after it.
+      for (const thread of readdirSync(`/proc/${id}/task`))
+        if (read(`/proc/${id}/task/${thread}/comm`).startsWith("sqlx-sqlite"))
+          sum.sqlite++;
       sum.files += readdirSync(`/proc/${id}/fd`).length;
     } catch {
       // The process ended, or it belongs to somebody else.
@@ -667,6 +682,7 @@ try {
         processors: busy(name),
         files: now[name].files,
         threads: now[name].threads,
+        sqlite: now[name].sqlite,
       };
     if (requests?.used) line.clients.usedMb = round(requests.used / MB);
     last = now;
@@ -812,19 +828,17 @@ try {
   if (!stopped) {
     const at = (samples.at(-1)?.at ?? 0) + size["quiet-seconds"];
     const line = await sample({ at, ...(await ask({ op: "memory" })) });
+    const idle = (name, usedMb) => ({
+      usedMb,
+      memoryMb: line[name].memoryMb,
+      threads: line[name].threads,
+      // Each open connection to SQLite can keep 2 MB of pages.
+      pagesMb: 2 * line[name].sqlite,
+      peakMb: result.memory[name]?.peakMb ?? 0,
+    });
     result.idle = {
-      // Each connection to SQLite can keep 2 MB of pages. A store has four.
-      server: {
-        usedMb: line.usedMb,
-        memoryMb: line.server.memoryMb,
-        threads: line.server.threads,
-        pagesMb: pg ? 0 : 8,
-      },
-      clients: {
-        usedMb: line.clients.usedMb,
-        memoryMb: line.clients.memoryMb,
-        pagesMb: 8 * size.replicas,
-      },
+      server: idle("server", line.usedMb),
+      clients: idle("clients", line.clients.usedMb),
     };
     for (const [name, { memoryMb, usedMb }] of Object.entries(result.idle))
       progress(`the idle ${name}: ${memoryMb} MB with ${usedMb} in use`);

@@ -55,14 +55,15 @@ test("the process may keep free blocks, but not grow for ever", () => {
 });
 
 test("an idle program gives its free memory back", () => {
-  const server = { usedMb: 24, memoryMb: 53, pagesMb: 8 };
+  const server = { usedMb: 9, memoryMb: 50, pagesMb: 12, peakMb: 66 };
   assert.equal(hoards(server), false);
   assert.equal(hoards({ ...server, memoryMb: 147 }), true);
   assert.equal(hoards({ ...server, usedMb: undefined }), true);
-  // Ten replicas.
-  const clients = { usedMb: 14, memoryMb: 110, pagesMb: 80 };
+  // Ten replicas. All of their connections closed, or 60 are still open.
+  const clients = { usedMb: 9, memoryMb: 47, pagesMb: 0, peakMb: 126 };
   assert.equal(hoards(clients), false);
-  assert.equal(hoards({ ...clients, memoryMb: 201 }), true);
+  assert.equal(hoards({ ...clients, memoryMb: 94 }), true);
+  assert.equal(hoards({ ...clients, memoryMb: 94, pagesMb: 120 }), false);
 });
 
 test("each kind of damage fails the run", () => {
@@ -93,8 +94,8 @@ test("each kind of damage fails the run", () => {
       clients: { grows: false },
     },
     idle: {
-      server: { usedMb: 24, memoryMb: 53, pagesMb: 8 },
-      clients: { usedMb: 14, memoryMb: 60, pagesMb: 80 },
+      server: { usedMb: 9, memoryMb: 50, pagesMb: 12, peakMb: 66 },
+      clients: { usedMb: 9, memoryMb: 47, pagesMb: 0, peakMb: 126 },
     },
   });
   assert.deepEqual(failures(good()), []);
