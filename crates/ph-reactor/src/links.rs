@@ -230,14 +230,12 @@ pub(crate) fn type_prefix(branch: &str, document_type: Option<&str>) -> String {
     prefix
 }
 /// The names of the documents in a page of the index of types, by their places
-/// in it. The key of a damaged entry has the name too.
+/// in it. They are from the keys, because an entry can be damaged and still have
+/// some text.
 pub(crate) fn typed_owners(page: Around) -> Result<BTreeMap<String, String>> {
-    let sound = page.entries.into_iter().map(|row| (row.key, row.value));
-    let damaged = page.damaged.into_iter().map(|row| (row.key, Value::Null));
-    let names = sound.chain(damaged).map(|(key, name)| {
-        if let Value::String(name) = name {
-            return Ok((key, name));
-        }
+    let sound = page.entries.into_iter().map(|row| row.key);
+    let keys = sound.chain(page.damaged.into_iter().map(|row| row.key));
+    let names = keys.map(|key| {
         let (branch, place) = key.split_once(':').context("invalid type index")?;
         let (_, id) = place.split_once(':').context("invalid type index")?;
         let name = format!("{branch}:{id}");

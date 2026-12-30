@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use ph_history::{Projection, grouped_targets, recent_targets};
 use ph_policy::{Groups, ReadGate, reads_on_state, referenced_group_ids};
 use ph_rt::time::Instant;
-use ph_store::{Damage, StoreError};
+use ph_store::{Damage, StoreError, scan_around};
 use ph_wire::Fault;
 use ph_wire::{AUTH, DOCUMENT, GLOBAL, LOCAL, parse_millis};
 use serde::{Deserialize, Serialize};
@@ -347,41 +347,47 @@ impl View {
     pub fn hears_of(&self, audience: Option<&Audience>) -> bool {
         self.permissions.is_none() || audience.is_none_or(|one| one.includes(&self.subject))
     }
+    /// Whether this reader may see a document that names the group. A damaged
+    /// one counts only if no other document tells it.
     async fn serves_roster(&self, group: &str) -> Result<bool> {
         let prefix = crate::execution::reference_key(group, "");
-        let sources = self
-            .reactor
-            .store()
-            .scan(
-                crate::REFERENCES,
-                &prefix,
-                None,
-                ph_policy::MAX_AUTH_GRANTS as u32,
-            )
-            .await?;
-        for source in sources {
-            let id = source.value.as_str().context("invalid group reference")?;
-            if !self.permitted(id) {
-                continue;
-            }
-            let (_, Some(head)) = self.reactor.head(&DocumentKey::main(id)).await? else {
-                continue;
-            };
-            if head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
-                || head.document.deleted()
-                || !head.groups.contains(group)
-            {
-                continue;
-            }
-            let groups = self.reactor.groups(&head.document.state).await;
-            let Some(groups) = unless_closed(groups)? else {
-                continue;
-            };
-            if self.gate(&groups).visible(&head.document.state) {
-                return Ok(true);
+        let store = self.reactor.store().as_ref();
+        let limit = ph_policy::MAX_AUTH_GRANTS as u32;
+        let page = scan_around(store, crate::REFERENCES, &prefix, None, limit).await?;
+        // The key of a damaged reference has its document too.
+        let sound = page.entries.into_iter().map(|row| row.key);
+        let keys = sound.chain(page.damaged.into_iter().map(|row| row.key));
+        let mut damaged = None;
+        for key in keys {
+            let id = key.strip_prefix(&prefix);
+            let id = id.context("invalid group reference")?;
+            match self.serves_group(id, group).await {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(error) if crate::damage(&error).is_some() => {
+                    damaged.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
             }
         }
-        Ok(false)
+        damaged.map_or(Ok(false), Err)
+    }
+    async fn serves_group(&self, id: &str, group: &str) -> Result<bool> {
+        if !self.permitted(id) {
+            return Ok(false);
+        }
+        let (_, Some(head)) = self.reactor.head(&DocumentKey::main(id)).await? else {
+            return Ok(false);
+        };
+        if head.document.header.document_type == ph_policy::GROUP_DOCUMENT_TYPE
+            || head.document.deleted()
+            || !head.groups.contains(group)
+        {
+            return Ok(false);
+        }
+        let groups = self.reactor.groups(&head.document.state).await;
+        let groups = unless_closed(groups)?;
+        Ok(groups.is_some_and(|groups| self.gate(&groups).visible(&head.document.state)))
     }
 
     /// Filtering a materialized view must not obscure a private scope in

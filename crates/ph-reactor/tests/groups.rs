@@ -514,6 +514,42 @@ async fn a_present_change_of_a_group_reads_no_other_document() -> Result<()> {
     Ok(())
 }
 
+/// The members of a group can read it through each document that names it.
+#[tokio::test]
+async fn a_damaged_document_does_not_hide_its_group() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let owner = lab.owner.user().address.clone();
+    let group = lab.create(GROUP_DOCUMENT_TYPE, "main").await?;
+    let join = vec![
+        lab.member("ADD_MEMBER", &owner)?,
+        lab.member("ADD_MEMBER", "0xguest")?,
+    ];
+    lab.send(&group, join).await?;
+    let own = json!({"version":1,"grants":grants(&json!({"address":owner}))});
+    let own = lab.stamp(Action::scoped(AUTH, "INITIALIZE_AUTH", own))?;
+    lab.send(&group, vec![own]).await?;
+    let mut keys = vec![];
+    for _ in 0..2 {
+        keys.push(lab.guarded(&group, "main").await?);
+    }
+    // The first one that a look at the references finds.
+    keys.sort_by(|a, b| a.document_id.cmp(&b.document_id));
+    let guest = lab.r.view(subject(&person("0xguest")));
+    assert!(guest.access(&group).await?.contains(GLOBAL));
+    for (n, key) in keys.iter().enumerate() {
+        let mut damage = Commit::default();
+        damage.put("reactor.head", key.storage_key(), json!({}));
+        lab.store.commit(damage).await?;
+        match guest.access(&group).await {
+            Ok(scopes) => assert!(n == 0 && scopes.contains(GLOBAL)),
+            Err(error) => {
+                assert!(n == 1 && ph_reactor::damage(&error).is_some(), "{error:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A guest edits and then leaves with a time before the edits.
 async fn left_early(lab: &mut Lab, branch: &str) -> Result<(DocumentKey, DocumentKey, Action)> {
     let owner = lab.owner.user().address.clone();
