@@ -51,6 +51,7 @@ if (existsSync(target) && statSync(target).isFile()) {
         : fileURLToPath(import.meta.resolve(target));
   }
 }
+const TRANSFORM = "--experimental-transform-types";
 const argv = [];
 if (/\.(?:[cm]?tsx?|jsx)$/.test(entry)) {
   // Use the package's runtime if it has one. A desktop SDK checkout also
@@ -69,7 +70,9 @@ if (/\.(?:[cm]?tsx?|jsx)$/.test(entry)) {
     }
   }
   if (loader) argv.push("--import", loader);
-  else argv.push("--experimental-transform-types");
+  else if (process.allowedNodeEnvironmentFlags.has(TRANSFORM))
+    // Node 26 removes types without an option, and refuses this one.
+    argv.push(TRANSFORM);
 }
 const child = spawn(process.execPath, [...argv, entry, ...args], {
   stdio: "inherit",

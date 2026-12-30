@@ -141,6 +141,17 @@ function resolveEntry(specifier, models) {
   return import.meta.resolve(specifier);
 }
 
+// Node 26 can only remove types. There, syntax that needs other code, such as
+// an `enum`, is an error that names it.
+function withoutTypes(text, sourceUrl) {
+  try {
+    return stripTypeScriptTypes(text, { mode: "transform", sourceUrl });
+  } catch (error) {
+    if (error.code !== "ERR_INVALID_ARG_VALUE") throw error;
+    return stripTypeScriptTypes(text, { mode: "strip", sourceUrl });
+  }
+}
+
 // Node does not strip types inside node_modules. Support source packages and
 // tsc-style .js specifiers without precompiling the package or writing files.
 function installSourceLoader(entry, approvedSources) {
@@ -227,7 +238,7 @@ function installSourceLoader(entry, approvedSources) {
             jsx: "automatic",
             loader: url.endsWith(".tsx") ? "tsx" : "jsx",
           }).code
-        : stripTypeScriptTypes(text, { mode: "transform", sourceUrl: url });
+        : withoutTypes(text, url);
       return {
         format: url.endsWith(".cts") ? "commonjs" : "module",
         source,
