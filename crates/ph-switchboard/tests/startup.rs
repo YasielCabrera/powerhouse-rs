@@ -417,7 +417,8 @@ async fn reads_without_a_lease_end_before_another_process_writes() -> Result<()>
     let first = ph_runtime::Runtime::open(config.clone()).await?;
     let store = first.store();
     // The disk has room for everybody but this process.
-    let owner = std::fs::read_to_string(folder.path().join("reactor.lock"))?;
+    let owner = store.lease("runtime/writer").await?;
+    let owner = owner.expect("the server has the lease").owner;
     let file = folder.path().join("reactor.sqlite3");
     let disk = SqlitePool::connect_with(SqliteConnectOptions::new().filename(file)).await?;
     let sql = format!(
