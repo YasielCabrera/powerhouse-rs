@@ -254,10 +254,12 @@ async function asEarlier({ files }) {
   for (const { hash } of rows) {
     const { header, content } = await journal.binary({ method: "get", hash });
     await journal.transaction(async (tx) => {
-      await tx.query("INSERT INTO ph_binary VALUES ($1,$2,$3)", [
+      // PGlite makes a text for each byte of an array. With that, WebKit needs
+      // up to 6 GB here and then ends the worker without a word.
+      await tx.query("INSERT INTO ph_binary VALUES ($1,$2,decode($3,'hex'))", [
         hash,
         JSON.stringify(header),
-        content,
+        content.toHex(),
       ]);
       await tx.query("DELETE FROM ph_files WHERE hash=$1", [hash]);
     });
