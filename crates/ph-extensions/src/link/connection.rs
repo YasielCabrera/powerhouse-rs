@@ -6,6 +6,7 @@ use super::{
     *,
 };
 use crate::{
+    Boxed,
     calls::{Services, has_caller},
     clients::pieces::ReactorError,
 };
@@ -470,7 +471,10 @@ impl Connection {
             queued: self.queued.clone(),
         }
     }
-    pub(crate) async fn exchange_in(&self, mut request: Value, scope: Scope<'_>) -> Result<Value> {
+    pub(crate) fn exchange_in<'a>(&'a self, request: Value, scope: Scope<'a>) -> Boxed<'a, Value> {
+        Box::pin(self.talk(request, scope))
+    }
+    async fn talk(&self, mut request: Value, scope: Scope<'_>) -> Result<Value> {
         // The other answers are data that the package returns on purpose.
         let method = request["method"].as_str().unwrap_or_default();
         let reports = !matches!(method, "resolve" | "next" | "invoke");

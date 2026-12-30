@@ -76,7 +76,7 @@ impl Site {
             self.store.take_documents();
             let paging = json!({"cursor":cursor,"limit":limit});
             let args = json!({"search":search,"paging":paging});
-            let page = service(who, &json!("find"), &args, false).await?;
+            let page = service(who, "find", &args, false).await?;
             most = most.max(self.store.take_documents().len());
             let found = page["results"].as_array().context("no list")?;
             let id = |doc: &Value| doc["header"]["id"].as_str().map(str::to_owned);

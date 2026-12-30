@@ -97,18 +97,26 @@ impl Reactor {
     /// ask this server again. Only the answers of a distant model are possible,
     /// because the turn is free until they come.
     ///
+    /// The work is on the heap, once. An `async fn` keeps its argument twice,
+    /// and every caller up to the request has room for that.
+    ///
     /// [`Config::page_weight`]: crate::Config::page_weight
-    pub async fn in_turn<T>(&self, work: impl Future<Output = T>) -> T {
-        let Some(turn) = self.turn().await else {
-            return work.await;
-        };
-        let held = Arc::new(Held(Some(turn).into()));
-        let mut work = std::pin::pin!(work);
-        std::future::poll_fn(|cx| {
-            let _outer = Outer(HELD.replace(Some(held.clone())));
-            work.as_mut().poll(cx)
-        })
-        .await
+    pub fn in_turn<'a, T>(
+        &'a self,
+        work: impl Future<Output = T> + Send + 'a,
+    ) -> impl Future<Output = T> + Send + 'a {
+        let mut work = Box::pin(work);
+        async move {
+            let Some(turn) = self.turn().await else {
+                return work.await;
+            };
+            let held = Arc::new(Held(Some(turn).into()));
+            std::future::poll_fn(|cx| {
+                let _outer = Outer(HELD.replace(Some(held.clone())));
+                work.as_mut().poll(cx)
+            })
+            .await
+        }
     }
     async fn turn(&self) -> Option<OwnedSemaphorePermit> {
         self.config().page_weight?;

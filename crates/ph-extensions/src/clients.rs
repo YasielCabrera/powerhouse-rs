@@ -1,4 +1,4 @@
-use crate::{Result, Value, json};
+use crate::{Boxed, Result, Value, json};
 use anyhow::{Context, bail, ensure};
 use ph_api::{FailedJob, Kept, RequestContext};
 use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle, reactor::Unanswered};
@@ -222,17 +222,31 @@ pub(crate) async fn documents(
 }
 /// One call of package code. Its error names what the store already has for the
 /// whole request, also if this call only reads.
-pub(crate) async fn service(
-    ctx: &RequestContext,
-    op: &Value,
-    args: &Value,
+pub(crate) fn service<'a>(
+    ctx: &'a RequestContext,
+    op: &'a str,
+    args: &'a Value,
     write: bool,
-) -> Result<Value> {
-    let ctx = ctx.within_request();
-    let done = perform(&ctx, op, args, write).await;
-    done.map_err(|error| ctx.with_accepted(error))
+) -> Boxed<'a, Value> {
+    Box::pin(async move {
+        let ctx = ctx.within_request();
+        let done = perform(&ctx, op, args, write).await;
+        done.map_err(|error| ctx.with_accepted(error))
+    })
 }
-async fn perform(ctx: &RequestContext, op: &Value, args: &Value, write: bool) -> Result<Value> {
+/// The calls that have a module of their own.
+fn apart<'a>(
+    ctx: &'a RequestContext,
+    op: &'a str,
+    args: &'a Value,
+    write: bool,
+) -> Boxed<'a, Value> {
+    match op.starts_with("drive.") {
+        true => Box::pin(drives::service(ctx, op, args, write)),
+        false => Box::pin(writes::service(ctx, op, args)),
+    }
+}
+async fn perform(ctx: &RequestContext, op: &str, args: &Value, write: bool) -> Result<Value> {
     ctx.valid()?;
     if let Some(token) = args.get("consistencyToken").filter(|v| !v.is_null()) {
         ctx.consistent(&serde_json::from_value(token.clone())?)
@@ -244,7 +258,7 @@ async fn perform(ctx: &RequestContext, op: &Value, args: &Value, write: bool) ->
         "historical revision requires the history API"
     );
     let paging = &args["paging"];
-    match op.as_str().context("invalid service request")? {
+    match op {
         "queryIndex" => {
             ctx.query_index(
                 required(args, "subgraph")?,
@@ -477,8 +491,7 @@ async fn perform(ctx: &RequestContext, op: &Value, args: &Value, write: bool) ->
             receipt(ctx, args, handle).await
         }
         "taken" if write => Ok(json!(ctx.is_taken(&key(args)?).await?)),
-        method if method.starts_with("drive.") => drives::service(ctx, method, args, write).await,
-        other if write => writes::service(ctx, other, args).await,
+        op if write || op.starts_with("drive.") => apart(ctx, op, args, write).await,
         _ => bail!(Fault::FORBIDDEN.because("unsupported service or operation outside a mutation")),
     }
 }
@@ -504,14 +517,14 @@ mod tests {
         let mut errors = vec![];
         for fate in [Fate::Refused, Fate::Last] {
             store.judge("SET_GOAL", fate);
-            let done = service(&ctx, &json!("execute"), &args, true).await;
+            let done = service(&ctx, "execute", &args, true).await;
             store.heal();
             errors.push(done.err().context("an answer without a store")?);
         }
         assert_eq!(ph_api::unconfirmed(&errors[0]), None);
         let known = ph_api::unconfirmed(&errors[1]).context("not named")?;
         let job = known.job_id.context("no job")?;
-        let known = service(&ctx, &json!("getJobStatus"), &json!({"id":job}), false).await?;
+        let known = service(&ctx, "getJobStatus", &json!({"id":job}), false).await?;
         assert_eq!(known["documentId"], json!(id));
         Ok(())
     }

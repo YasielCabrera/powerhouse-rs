@@ -88,6 +88,9 @@ impl Probe {
                     .iter()
                     .filter_map(|name| Some((name, std::env::var_os(name)?))),
             )
+            // Half the stack of a real server, so that a path that needs too
+            // much fails here each time and not once in many runs.
+            .env("RUST_MIN_STACK", (1024 * 1024).to_string())
             .envs(self.env.iter().map(|(name, value)| (name, value)))
             .arg("--config")
             .arg(settings);
@@ -149,7 +152,10 @@ impl Server {
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        Ok(request.send().await?.json().await?)
+        // The end of the server is in its log.
+        let answer = request.send().await;
+        let answer = answer.with_context(|| format!("{query}: {}", self.log()))?;
+        Ok(answer.json().await?)
     }
     /// Run one action of the probe subgraph of `@team/<package>`.
     #[allow(dead_code)]
