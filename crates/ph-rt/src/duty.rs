@@ -29,9 +29,12 @@ use crate::{
     yield_now,
 };
 use anyhow::Result;
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicU64, Ordering::Relaxed},
+use std::{
+    any::Any,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
 };
 use tokio::sync::watch;
 pub use tokio_util::sync::CancellationToken;
@@ -117,6 +120,37 @@ pub trait Turn: Send + Sync + 'static {
     async fn woken(&self);
     /// Another process can have the duty at once.
     async fn give_back(&self);
+}
+
+tokio::task_local! {
+    static HOLDER: Holder;
+}
+/// The turn that some work belongs to. The store of the host looks at it, and
+/// takes no commit of a turn that is over.
+///
+/// It belongs to the task. A task that another one spawns has none, and its
+/// commits then count without the turn. So each task that writes for its caller
+/// gets it with [`Holder::now`] and [`Holder::hold`]. A task that does the work of
+/// others, such as their accepted writes, must not have it.
+#[derive(Clone, Default)]
+pub struct Holder(Option<Arc<dyn Any + Send + Sync>>);
+impl Holder {
+    /// What the host knows about the turn.
+    pub fn of<T: Any + Send + Sync>(turn: Arc<T>) -> Self {
+        Self(Some(turn))
+    }
+    /// That of this task.
+    pub fn now() -> Self {
+        HOLDER.try_with(Clone::clone).unwrap_or_default()
+    }
+    /// What the host gave to [`Holder::of`].
+    pub fn turn<T: Any + Send + Sync>(self) -> Option<Arc<T>> {
+        self.0?.downcast().ok()
+    }
+    /// Do this work for the turn.
+    pub fn hold<F: Future>(self, work: F) -> impl Future<Output = F::Output> {
+        HOLDER.scope(self, work)
+    }
 }
 
 /// When a duty is due again. [`Duty::woken`] can always be earlier.

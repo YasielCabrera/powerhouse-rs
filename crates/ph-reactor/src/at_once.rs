@@ -11,13 +11,26 @@ use crate::{
     scheduler::Direct,
 };
 use anyhow::{Context, Result};
+use ph_rt::duty::Holder;
 use ph_store::Share;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 use uuid::Uuid;
 
 /// A job that needs longer gets into the queue, so that its caller has an ID
 /// that others know before the time of the request ends.
 const LIMIT: Duration = Duration::from_secs(5);
+
+const NO_HANDLE: &str = "missing write handle";
+
+/// A task that writes for its caller needs the duty of the caller, and a share of
+/// the connections. Give it the work like this. It must be nothing else, such as
+/// the queue of a document, because the duty can be over before that ends.
+pub fn handed<F: Future>(share: Share, work: F) -> impl Future<Output = F::Output> {
+    share.hold(Holder::now().hold(work))
+}
 
 /// The job did not end. With an error, the store can have it.
 type Left = (Input, Option<anyhow::Error>);
@@ -45,16 +58,17 @@ impl Reactor {
         let batch = BatchMeta::of(vec![Uuid::now_v7().to_string()]);
         // With grouped writes, a job costs no write of its own. In careful mode
         // the store has to know a job before it runs.
-        let waits = self.0.ahead.is_some() || self.is_careful() || self.queue_paused();
+        // One attempt here, and another one in the queue after the limit, would
+        // run the model of a large job twice.
+        let waits =
+            self.0.ahead.is_some() || self.is_careful() || self.queue_paused() || input.is_large();
         let flight = match waits {
             true => None,
             false => self.0.scheduler.only(key),
         };
         let Some(mut flight) = flight else {
             drop(seen);
-            let handle = self.enqueue_one(input, Known::new(batch)).await?;
-            self.start(key.clone());
-            return Ok(handle);
+            return self.submit_input(input, Some(batch)).await;
         };
         input.head = seen;
         let id = batch.batch_job_ids[0].clone();
@@ -63,8 +77,11 @@ impl Reactor {
         let (tell, told) = tokio::sync::oneshot::channel();
         let (reactor, key) = (self.clone(), key.clone());
         // A caller that goes away does not stop it in the middle.
+        let turn = Holder::now();
         ph_rt::spawn(Share::now().hold(async move {
-            let left = reactor.ahead().at_once(&key, input, &batch, &direct).await;
+            let running = reactor.ahead();
+            let running = running.at_once(&key, input, &batch, &direct);
+            let left = turn.clone().hold(running).await;
             let waits = left.is_some();
             let handle = match left {
                 None => Ok(WriteHandle {
@@ -74,7 +91,10 @@ impl Reactor {
                     batch,
                 }),
                 // This process runs nothing else of the document meanwhile.
-                Some((input, lost)) => reactor.queue_direct(input, batch, lost, &direct).await,
+                Some((input, lost)) => {
+                    let queued = reactor.queue_direct(input, batch, lost, &direct);
+                    turn.hold(queued).await
+                }
             };
             drop(direct);
             // The queue has the job, or a stored one needs its publication, or
@@ -84,6 +104,7 @@ impl Reactor {
             let more = waits || unsure || flight.again();
             let _ = tell.send(handle);
             if more {
+                // The queue can have the jobs of others, so not for the turn.
                 reactor.work(flight).await;
             }
         }));
@@ -103,15 +124,46 @@ impl Reactor {
             direct: Some(direct),
             ..Known::new(batch)
         };
-        let queued = self.enqueue_one(input, known).await;
+        let queued = self.enqueue_one(input, Some(known)).await;
         queued.map_err(|error| match sent && !error.is::<Unanswered>() {
             true => error.context(Unanswered { job }),
             false => error,
         })
     }
-    async fn enqueue_one(&self, input: Input, known: Known<'_>) -> Result<WriteHandle> {
-        let handle = self.enqueue(vec![input], Some(known)).await?.pop();
-        handle.context("missing write handle")
+    pub(crate) async fn enqueue_one(
+        &self,
+        input: Input,
+        known: Option<Known<'_>>,
+    ) -> Result<WriteHandle> {
+        let handle = self.enqueue(vec![input], known).await?.pop();
+        handle.context(NO_HANDLE)
+    }
+    /// Store new jobs and start their queues. The store can have the jobs
+    /// although the caller goes away during the commit, and nobody would run
+    /// them before the next write. So then the rest goes on without the caller.
+    pub(crate) async fn submit_inputs(
+        &self,
+        inputs: Vec<Input>,
+        batch: Option<BatchMeta>,
+    ) -> Result<Vec<WriteHandle>> {
+        let reactor = self.clone();
+        let keys: BTreeSet<_> = inputs.iter().map(|input| input.key.clone()).collect();
+        let work = async move {
+            let handles = reactor.enqueue(inputs, batch.map(Known::new)).await?;
+            for key in keys {
+                reactor.start(key);
+            }
+            Ok(handles)
+        };
+        ph_rt::finish(handed(Share::now(), work)).await
+    }
+    pub(crate) async fn submit_input(
+        &self,
+        input: Input,
+        batch: Option<BatchMeta>,
+    ) -> Result<WriteHandle> {
+        let handle = self.submit_inputs(vec![input], batch).await?.pop();
+        handle.context(NO_HANDLE)
     }
     /// How long a job can run without a place in a queue.
     pub(crate) fn at_once_limit(&self) -> Duration {
@@ -159,9 +211,6 @@ impl Reactor {
         batch: &BatchMeta,
         direct: &Direct,
     ) -> Result<Turn> {
-        if input.is_large() {
-            return Ok(Turn::Idle);
-        }
         self.settle_held().await?;
         // Both see no queue with this job, so they have to wait for its end.
         let _admission = self.0.model_gate.read().await;

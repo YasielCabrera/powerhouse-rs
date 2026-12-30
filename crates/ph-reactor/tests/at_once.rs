@@ -5,11 +5,11 @@ use crate::{
     watched::{Pause, Watched},
 };
 use anyhow::{Context, Result};
-use futures::FutureExt;
+use futures::{FutureExt, future::BoxFuture};
 use ph_model::{Model, Registry};
 use ph_reactor::{
-    Action, Admission, Config, Creation, DocumentKey, Event, JobStatus, MemoryStore, Observation,
-    Observer, Plan, Reactor, Unanswered,
+    Action, Admission, Config, Creation, DocumentKey, Event, JobStatus, LoadPlan, MemoryStore,
+    Observation, Observer, Plan, Reactor, Unanswered,
 };
 use ph_signing::Identity;
 use ph_store::Store;
@@ -203,34 +203,104 @@ async fn whoever_waits_for_the_writes_also_waits_for_an_awaited_one() -> Result<
     Ok(())
 }
 
-/// A large edit gets into the queue at once. The store ends that commit although
-/// its caller goes away in the middle, and then somebody has to run the job.
+/// The store ends a commit although its caller goes away in the middle, and then
+/// somebody has to run the job.
 #[tokio::test]
-async fn a_large_edit_runs_although_its_caller_goes_away() -> Result<()> {
+async fn an_accepted_job_runs_although_its_caller_goes_away() -> Result<()> {
     let folder = tempfile::tempdir()?;
     let store = SqliteStore::open(folder.path().join("a.sqlite")).await?;
     let store = Outage::over(store);
-    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
-    let reactor = reactor.build()?;
-    let key = create(&reactor).await?;
-    let commits = store.commits.load(SeqCst);
-    let writer = tokio::spawn({
-        let (reactor, key) = (reactor.clone(), key.clone());
-        let edits = (0..101).flat_map(|n: usize| goal(&n.to_string())).collect();
-        async move { reactor.execute(&key, edits).await }
-    });
-    // This runtime has one thread, so the commit waits for the database now.
-    while store.commits.load(SeqCst) == commits {
-        tokio::task::yield_now().await;
-    }
-    writer.abort();
-    let applied = async {
-        while goals(&reactor, &key).await?.len() < 101 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        Ok(())
+    let mut registry = ph_examples::registry()?;
+    registry.register_all([ph_system_models::group()?])?;
+    let source = Reactor::memory(registry.clone())?;
+    let reactor = Reactor::builder(registry).store(store.clone()).build()?;
+    let registry = reactor.registry();
+    let sprint = registry.latest(ph_examples::SPRINT).context("no model")?;
+    let author = Identity::ephemeral();
+    let draft = || Creation::default().prepare(sprint, &author);
+    let plan = |key: &DocumentKey| Plan {
+        key: "edit".into(),
+        document_id_or_slug: key.document_id.clone(),
+        scope: "global".into(),
+        branch: None,
+        actions: goal("1"),
+        depends_on: vec![],
     };
-    tokio::time::timeout(Duration::from_secs(30), applied).await?
+
+    let mut ways: Vec<(&str, DocumentKey, BoxFuture<'static, Result<()>>)> = vec![];
+    let to = reactor.clone();
+    let key = create(&reactor).await?;
+    let on = key.clone();
+    let write = async move { to.submit(&on, goal("1")).await.map(drop) };
+    ways.push(("submit", key, write.boxed()));
+
+    let (to, key) = (reactor.clone(), create(&reactor).await?);
+    let (on, version) = (key.clone(), ph_model::ModelVersion::of(sprint)?);
+    let write = async move { to.submit_bound(&on, version, goal("1")).await.map(drop) };
+    ways.push(("submit_bound", key, write.boxed()));
+
+    let (to, new) = (reactor.clone(), draft()?);
+    let key = new.key.clone();
+    let write = async move { to.submit_creation(&new.key, new.actions).await.map(drop) };
+    ways.push(("submit_creation", key, write.boxed()));
+
+    let (to, key) = (reactor.clone(), create(&reactor).await?);
+    let plans = vec![plan(&key)];
+    let write = async move { to.submit_batch(plans, Admission::Local).await.map(drop) };
+    ways.push(("submit_batch", key, write.boxed()));
+
+    let (to, key) = (reactor.clone(), create(&source).await?);
+    let rows = source.history(&key).await?;
+    let loads = vec![LoadPlan {
+        key: "load".into(),
+        document_id: key.document_id.clone(),
+        document_type: None,
+        scope: "document".into(),
+        branch: key.branch.clone(),
+        operations: rows.stream("document").to_vec(),
+        depends_on: vec![],
+        external_deps: vec![],
+    }];
+    let write = async move { to.load_batch("inbox", loads).await.map(drop) };
+    ways.push(("load_batch", key, write.boxed()));
+
+    let group = source.create(ph_policy::GROUP_DOCUMENT_TYPE, Creation::default());
+    let (to, key) = (reactor.clone(), group.await?.document().await?.key());
+    let page = source.group_page(&key.document_id, Default::default());
+    let (id, page) = (key.document_id.clone(), page.await?.context("no group")?);
+    let write = async move { to.copy_group(&id, page).await.map(drop) };
+    ways.push(("copy_group", key, write.boxed()));
+
+    // It is large, so it gets into the queue at once.
+    let (to, key) = (reactor.clone(), create(&reactor).await?);
+    let on = key.clone();
+    let edits = (0..101).flat_map(|n: usize| goal(&n.to_string())).collect();
+    let write = async move { to.execute(&on, edits).await.map(drop) };
+    ways.push(("execute", key, write.boxed()));
+
+    for (way, key, write) in ways {
+        let slot = key.storage_key();
+        let head = || reactor.store().get("reactor.head", &slot);
+        let before = head().await?.revision;
+        let commits = store.commits.load(SeqCst);
+        let caller = tokio::spawn(write);
+        // This runtime has one thread, so the commit waits for the database now.
+        while store.commits.load(SeqCst) == commits {
+            assert!(!caller.is_finished(), "{way}");
+            tokio::task::yield_now().await;
+        }
+        caller.abort();
+        assert!(caller.await.is_err_and(|end| end.is_cancelled()), "{way}");
+        let applied = async {
+            while head().await?.revision == before {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            anyhow::Ok(())
+        };
+        let applied = tokio::time::timeout(Duration::from_secs(30), applied).await;
+        applied.with_context(|| format!("{way} does not run"))??;
+    }
+    Ok(())
 }
 
 /// The caller must not send an edit again that the store has.

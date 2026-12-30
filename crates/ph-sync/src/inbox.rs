@@ -1166,7 +1166,7 @@ impl SyncManager {
             let run = run_rows(&reactor, &channel, &rows, readable, None, arrived).await?;
             anyhow::Ok((rows, run))
         };
-        ph_rt::spawn(ph_store::Share::now().hold(run)).await?
+        ph_rt::spawn(ph_reactor::handed(ph_store::Share::now(), run)).await?
     }
     fn record(
         &self,

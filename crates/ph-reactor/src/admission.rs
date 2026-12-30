@@ -596,11 +596,8 @@ impl Reactor {
             !self.is_document_id_taken(&key.document_id).await?,
             Fault::DOCUMENT_ALREADY_EXISTS
         );
-        let handle = self
-            .accept_creation(key, actions, Admission::Local, None)
-            .await?;
-        self.start(key.clone());
-        Ok(handle)
+        let prepared = self.prepare_creation(key, actions, Admission::Local, None);
+        self.submit_input(prepared.await?.0, None).await
     }
     /// A typed application must not send a command under a different version
     /// if an upgrade wins the race before the durable job executes.
@@ -610,9 +607,8 @@ impl Reactor {
         expected: ph_model::ModelVersion,
         actions: Vec<Action>,
     ) -> Result<WriteHandle> {
-        let handle = self.accept_bound(key, expected, actions).await?;
-        self.start(key.clone());
-        Ok(handle)
+        let input = self.prepare_bound(key, expected, actions).await?;
+        self.submit_input(input, None).await
     }
     pub async fn accept_bound(
         &self,
@@ -620,6 +616,15 @@ impl Reactor {
         expected: ph_model::ModelVersion,
         actions: Vec<Action>,
     ) -> Result<WriteHandle> {
+        let input = self.prepare_bound(key, expected, actions).await?;
+        self.enqueue_one(input, None).await
+    }
+    async fn prepare_bound(
+        &self,
+        key: &DocumentKey,
+        expected: ph_model::ModelVersion,
+        actions: Vec<Action>,
+    ) -> Result<Input> {
         let registry = self.registry();
         let model = expected.resolve(&registry)?;
         for action in &actions {
@@ -633,10 +638,7 @@ impl Reactor {
         }
         let mut input = self.prepare_input(key, actions, Admission::Local).await?;
         input.model_version = Some(expected);
-        self.enqueue(vec![input], None)
-            .await?
-            .pop()
-            .context("missing write handle")
+        Ok(input)
     }
     pub async fn submit_as(
         &self,
@@ -644,9 +646,8 @@ impl Reactor {
         actions: Vec<Action>,
         admission: Admission,
     ) -> Result<WriteHandle> {
-        let handle = self.accept(key, actions, admission).await?;
-        self.start(key.clone());
-        Ok(handle)
+        let input = self.prepare_input(key, actions, admission).await?;
+        self.submit_input(input, None).await
     }
     /// Commit the durable input only. An external executor may call `run` or
     /// `recover` later, even from a new process.
@@ -657,10 +658,7 @@ impl Reactor {
         admission: Admission,
     ) -> Result<WriteHandle> {
         let input = self.prepare_input(key, actions, admission).await?;
-        self.enqueue(vec![input], None)
-            .await?
-            .pop()
-            .context("missing write handle")
+        self.enqueue_one(input, None).await
     }
 
     /// Atomically require a fresh document at execution and, on success,
@@ -674,10 +672,7 @@ impl Reactor {
         receipt: Option<Value>,
     ) -> Result<WriteHandle> {
         let prepared = self.prepare_creation(key, actions, admission, receipt);
-        self.enqueue(vec![prepared.await?.0], None)
-            .await?
-            .pop()
-            .context("missing write handle")
+        self.enqueue_one(prepared.await?.0, None).await
     }
     /// Like [`Reactor::accept_creation`], for a caller that waits for the end of
     /// the job, see [`Reactor::submit_awaited`]. The document and its receipt

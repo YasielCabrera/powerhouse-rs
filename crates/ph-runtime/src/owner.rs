@@ -6,7 +6,7 @@
 //! still the same after an outage.
 use crate::{
     Role,
-    fleet::{self, CLAIM},
+    fleet::{self, Claim},
     lock::Lock,
     records::Records,
     writer::Writer,
@@ -944,7 +944,7 @@ impl Store for GuardedStore {
             let lease = lease.map_err(|_| lost())?;
             batch.fence(&lease);
             // Work of a duty counts only while this instance has the duty.
-            let claim = CLAIM.try_with(Arc::clone).ok();
+            let claim = ph_rt::duty::Holder::now().turn::<Claim>();
             if let Some(claim) = &claim {
                 claim.guard(&mut batch)?;
             }

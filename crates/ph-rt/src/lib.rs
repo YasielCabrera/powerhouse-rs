@@ -41,6 +41,8 @@ extern crate self as ph_rt;
 pub use ph_rt_macros::async_trait;
 
 pub mod duty;
+mod finish;
+pub use finish::{Finishing, finish};
 
 /// For the attribute only.
 #[doc(hidden)]

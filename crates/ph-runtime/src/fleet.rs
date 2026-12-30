@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::Result;
 use ph_reactor::Reactor;
-use ph_rt::duty::{CancellationToken, Pass, Turn, Turns};
+use ph_rt::duty::{CancellationToken, Holder, Pass, Turn, Turns};
 use ph_store::{Commit, Lease, Receipt, Store, StoreError, changes, stored_lease};
 use serde_json::{Value, json};
 use std::{
@@ -291,11 +291,8 @@ pub(crate) async fn free(store: &GuardedStore, name: &str) -> ph_store::Result<(
     }
 }
 
-tokio::task_local! {
-    /// The duty that this task works for.
-    pub(crate) static CLAIM: Arc<Claim>;
-}
-/// This instance has a duty.
+/// This instance has a duty. The tasks that work for it have this as their
+/// [`Holder`].
 pub(crate) struct Claim {
     duty: String,
     /// The name of the lease of this instance.
@@ -690,7 +687,7 @@ impl Turn for Mine {
         self.0.over.clone()
     }
     fn pass<'a>(&'a self, work: Pass<'a>) -> Pass<'a> {
-        Box::pin(CLAIM.scope(self.0.clone(), work))
+        Box::pin(Holder::of(self.0.clone()).hold(work))
     }
     async fn woken(&self) {
         self.0.woken.notified().await

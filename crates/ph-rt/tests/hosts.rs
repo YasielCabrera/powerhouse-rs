@@ -1,7 +1,8 @@
 //! The same promises on both hosts. `hosts.mjs` runs these tests as
 //! WebAssembly in Node.
 use ph_rt::{
-    in_runtime, spawn, spawn_blocking,
+    duty::Holder,
+    finish, in_runtime, spawn, spawn_blocking,
     time::{
         Duration, Instant, MissedTickBehavior, SystemTime, UNIX_EPOCH, interval, interval_at,
         sleep, sleep_until, timeout,
@@ -45,6 +46,34 @@ async fn a_task_goes_on_without_its_handle() {
     })
     .await
     .expect("the task ended");
+}
+
+#[test]
+async fn begun_work_ends_although_its_caller_goes_away() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let work = |holder: Holder| {
+        let count = count.clone();
+        send(finish(holder.hold(async move {
+            sleep(ms(20)).await;
+            // It still belongs to the turn of its caller.
+            let turn = Holder::now().turn::<usize>().unwrap();
+            count.fetch_add(*turn, SeqCst)
+        })))
+    };
+    let turn = || Holder::of(Arc::new(1_usize));
+    assert_eq!(work(turn()).await, 0);
+    // Nobody waited for this one, so it did not begin.
+    drop(work(turn()));
+    assert!(timeout(ms(1), work(turn())).await.is_err());
+    let ended = async {
+        while count.load(SeqCst) < 2 {
+            sleep(ms(5)).await;
+        }
+    };
+    timeout(ms(20_000), ended).await.unwrap();
+    sleep(ms(40)).await;
+    assert_eq!(count.load(SeqCst), 2);
+    assert!(Holder::now().turn::<usize>().is_none());
 }
 
 #[test]

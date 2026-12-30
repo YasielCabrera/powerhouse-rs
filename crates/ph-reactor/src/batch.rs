@@ -1,5 +1,6 @@
 use crate::{
     Action, Admission, DocumentKey, Job, Reactor, WriteHandle,
+    admission::Input,
     jobs::{BatchMeta, Known},
 };
 use anyhow::{Context, Result, ensure};
@@ -66,6 +67,24 @@ impl LoadPlan {
     }
 }
 
+/// The jobs of a batch before their commit.
+struct Planned {
+    keys: Vec<String>,
+    inputs: Vec<Input>,
+    meta: BatchMeta,
+}
+impl Planned {
+    async fn accept(self, reactor: &Reactor) -> Result<Batch> {
+        let known = Known::new(self.meta);
+        let handles = reactor.enqueue(self.inputs, Some(known)).await?;
+        Ok(Batch::of(self.keys, handles))
+    }
+    async fn submit(self, reactor: &Reactor) -> Result<Batch> {
+        let submitted = reactor.submit_inputs(self.inputs, Some(self.meta));
+        Ok(Batch::of(self.keys, submitted.await?))
+    }
+}
+
 struct Import {
     channel: String,
     types: BTreeMap<DocumentKey, String>,
@@ -87,6 +106,11 @@ pub struct Batch {
     pub jobs: Vec<(String, WriteHandle)>,
 }
 impl Batch {
+    fn of(keys: Vec<String>, handles: Vec<WriteHandle>) -> Self {
+        Self {
+            jobs: keys.into_iter().zip(handles).collect(),
+        }
+    }
     /// Jobs are independently committed. Failed dependencies unblock their
     /// successors just like successful ones.
     pub async fn wait(&self) -> Result<BTreeMap<String, Job>> {
@@ -145,19 +169,10 @@ fn order(plans: &[Plan]) -> Result<Vec<usize>> {
 
 impl Reactor {
     pub async fn submit_batch(&self, plans: Vec<Plan>, admission: Admission) -> Result<Batch> {
-        let batch = self.accept_batch(plans, admission).await?;
-        Ok(self.start_batch(batch))
-    }
-    fn start_batch(&self, batch: Batch) -> Batch {
-        for key in batch
-            .jobs
-            .iter()
-            .map(|(_, h)| h.key.clone())
-            .collect::<BTreeSet<_>>()
-        {
-            self.start(key);
-        }
-        batch
+        self.prepare_plans(plans, Some(admission), None)
+            .await?
+            .submit(self)
+            .await
     }
     fn check_batch(&self, jobs: usize) -> Result<()> {
         let most = self.config().max_actions;
@@ -166,11 +181,18 @@ impl Reactor {
         Ok(())
     }
     pub async fn accept_batch(&self, plans: Vec<Plan>, admission: Admission) -> Result<Batch> {
-        self.accept_plans(plans, Some(admission), None).await
+        self.prepare_plans(plans, Some(admission), None)
+            .await?
+            .accept(self)
+            .await
+    }
+    pub async fn accept_load_batch(&self, peer: &str, jobs: Vec<LoadPlan>) -> Result<Batch> {
+        let planned = self.prepare_load_batch(peer, jobs).await?;
+        planned.accept(self).await
     }
     /// Resolve existing dependencies to a terminal write before admission.
     /// Persist the remaining dependencies in the same commit as the jobs.
-    pub async fn accept_load_batch(&self, peer: &str, jobs: Vec<LoadPlan>) -> Result<Batch> {
+    async fn prepare_load_batch(&self, peer: &str, jobs: Vec<LoadPlan>) -> Result<Planned> {
         validate_name(peer)?;
         self.check_batch(jobs.len())?;
         let mut types = BTreeMap::new();
@@ -215,7 +237,7 @@ impl Reactor {
             // This check is final, so do not attach it to a pending job.
             self.handle(&id).await?.wait_status(false).await?;
         }
-        self.accept_plans(
+        self.prepare_plans(
             plans,
             None,
             Some(Import {
@@ -230,19 +252,19 @@ impl Reactor {
         peer: &str,
         jobs: Vec<LoadPlan>,
     ) -> Result<BTreeMap<String, Job>> {
-        let batch = self.accept_load_batch(peer, jobs).await?;
-        let completed = self.start_batch(batch).wait().await?;
+        let planned = self.prepare_load_batch(peer, jobs).await?;
+        let completed = planned.submit(self).await?.wait().await?;
         for info in completed.values() {
             info.ensure_success()?;
         }
         Ok(completed)
     }
-    async fn accept_plans(
+    async fn prepare_plans(
         &self,
         plans: Vec<Plan>,
         admission: Option<Admission>,
         import: Option<Import>,
-    ) -> Result<Batch> {
+    ) -> Result<Planned> {
         self.check_batch(plans.len())?;
         let sorted = order(&plans)?;
         let ids: BTreeMap<_, _> = plans
@@ -295,16 +317,7 @@ impl Reactor {
         for (input, targets) in inputs.iter_mut().zip(targets) {
             input.successors = targets.into_iter().collect();
         }
-        let handles = self
-            .enqueue(
-                inputs,
-                Some(Known::new(BatchMeta::of(
-                    keys.iter().map(|key| ids[key].clone()).collect(),
-                ))),
-            )
-            .await?;
-        Ok(Batch {
-            jobs: keys.into_iter().zip(handles).collect(),
-        })
+        let meta = BatchMeta::of(keys.iter().map(|key| ids[key].clone()).collect());
+        Ok(Planned { keys, inputs, meta })
     }
 }

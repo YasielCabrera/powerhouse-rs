@@ -3,7 +3,7 @@
 //! in its own transaction. No network import can mint a host receipt.
 use super::*;
 use opentelemetry::context::FutureExt;
-use ph_reactor::{Batch, CREATED, Plan, is_outage};
+use ph_reactor::{Batch, CREATED, Plan, handed, is_outage};
 use ph_store::Share;
 use ph_wire::DOCUMENT;
 use ph_wire::Fault;
@@ -183,7 +183,7 @@ impl RequestContext {
             let link = link.map_err(|error| Kept::with_created(error, &created))?;
             Ok((link, hidden))
         };
-        ph_rt::spawn(Share::now().hold(work).with_current_context())
+        ph_rt::spawn(handed(Share::now(), work).with_current_context())
             .await
             .context("creation task interrupted")?
     }
@@ -414,7 +414,7 @@ impl RequestContext {
             host.end_creation(&handle, done).await?;
             Ok(handle)
         };
-        let work = Share::now().hold(work).with_current_context();
+        let work = handed(Share::now(), work).with_current_context();
         let stored: Result<WriteHandle> = ph_rt::spawn(work)
             .await
             .context("creation task interrupted")?;
