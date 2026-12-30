@@ -34,6 +34,7 @@ mod distant;
 mod drives;
 mod effective;
 mod execution;
+mod executors;
 pub mod files;
 mod history_import;
 mod index;

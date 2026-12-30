@@ -154,6 +154,11 @@ impl Answers {
     pub fn leave_engine(&self) {
         self.kept().places = None;
     }
+    /// Whether other jobs can wait for a place that this one has.
+    pub fn has_places(&self) -> bool {
+        let kept = self.kept();
+        kept.places.is_some() || kept.large.is_some()
+    }
     /// The job ended, or waits for another one. It needs none of its places.
     pub fn leave_all(&self) {
         let mut kept = self.kept();

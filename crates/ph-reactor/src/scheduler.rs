@@ -2,6 +2,7 @@
 //! authority when a second process takes over or a worker is cancelled.
 use crate::{
     DocumentKey, Event, JobStatus, QUEUE, Reactor,
+    executors::{Caller, Executor, Executors},
     jobs::{MAX_RETRY_DELAY, Queue},
     refusal::{has_no_room, is_short},
     wait,
@@ -83,12 +84,20 @@ impl Detached {
     }
 }
 
+/// What a worker has to know about its document.
+struct Asked {
+    /// Somebody asked for the document again.
+    again: bool,
+    /// Whoever gave it its last job. Its turns are for all jobs of the document.
+    caller: Caller,
+}
+
 /// The newest time for each queue of a job.
 type Newest = BTreeMap<String, i64>;
 
 pub(crate) struct Scheduler {
     limit: usize,
-    pub permits: Semaphore,
+    pub executors: Arc<Executors>,
     /// The executors that large jobs can have at once. Such a job can run for
     /// minutes, and the others stay free for the small ones.
     pub large: Arc<Semaphore>,
@@ -101,7 +110,7 @@ pub(crate) struct Scheduler {
     projection: Arc<Semaphore>,
     /// For the commits of new jobs whose callers can go away.
     pub detached: Detached,
-    pending: Mutex<BTreeMap<DocumentKey, bool>>,
+    pending: Mutex<BTreeMap<DocumentKey, Asked>>,
     /// The numbers of the executors that work now.
     busy: Mutex<BTreeSet<usize>>,
     /// The jobs that run now. The store has them as pending, because a job
@@ -130,6 +139,8 @@ pub(crate) struct Scheduler {
 pub struct WorkerStats {
     pub executors: usize,
     pub active: usize,
+    /// The jobs that wait for an executor.
+    pub waiting: usize,
     pub projection_worker: bool,
     pub projecting: bool,
     pub scheduled_keys: usize,
@@ -201,11 +212,12 @@ impl Drop for HeldJob<'_> {
 }
 
 impl Scheduler {
-    /// `memory` is for the jobs whose commits go on without their callers.
+    /// `memory` is for the jobs whose commits go on without their callers. A
+    /// quarter as much again is for the edits that wait for an executor.
     pub fn new(limit: usize, memory: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
-            permits: Semaphore::new(limit),
+            executors: Executors::new(limit, memory / 4),
             large: Arc::new(Semaphore::new(large_places(limit))),
             reductions: Arc::new(Semaphore::new(limit)),
             engines: Part::of(limit, 1),
@@ -347,6 +359,18 @@ impl Scheduler {
     pub fn unsure_documents(&self) -> Vec<DocumentKey> {
         self.unsure_now().keys().cloned().collect()
     }
+    /// For whom the worker of this document takes its next turn.
+    pub fn caller(&self, key: &DocumentKey) -> Option<Caller> {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.get(key).map(|asked| asked.caller.clone())
+    }
+    /// This caller gave the document a job.
+    fn ask(&self, key: &DocumentKey, caller: &Caller) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(asked) = pending.get_mut(key) {
+            asked.caller = caller.clone();
+        }
+    }
     /// Whether a worker of this process looks after this document now.
     pub fn follows(&self, key: &DocumentKey) -> bool {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -408,23 +432,27 @@ impl Scheduler {
         }
         guards
     }
-    fn request(self: &Arc<Self>, key: &DocumentKey) -> Option<Flight> {
-        let flight = self.only(key);
+    fn request(self: &Arc<Self>, key: &DocumentKey, caller: &Caller) -> Option<Flight> {
+        let flight = self.only(key, caller);
         if flight.is_none() {
             self.merged.fetch_add(1, Relaxed);
         }
         flight
     }
     /// The work on this document, if nobody has it.
-    pub fn only(self: &Arc<Self>, key: &DocumentKey) -> Option<Flight> {
+    pub fn only(self: &Arc<Self>, key: &DocumentKey, caller: &Caller) -> Option<Flight> {
         let mut requests = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(again) = requests.get_mut(key) {
+        if let Some(asked) = requests.get_mut(key) {
             // The worker may have just observed an empty queue. It must
             // check again, even if no further jobs are submitted.
-            *again = true;
+            asked.again = true;
             return None;
         }
-        requests.insert(key.clone(), false);
+        let asked = Asked {
+            again: false,
+            caller: caller.clone(),
+        };
+        requests.insert(key.clone(), asked);
         Some(Flight {
             pool: self.clone(),
             key: key.clone(),
@@ -488,7 +516,8 @@ pub(crate) struct Flight {
 impl Flight {
     pub fn again(&mut self) -> bool {
         let mut requests = self.pool.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if requests.get_mut(&self.key).is_some_and(std::mem::take) {
+        let asked = requests.get_mut(&self.key);
+        if asked.is_some_and(|asked| std::mem::take(&mut asked.again)) {
             return true;
         }
         requests.remove(&self.key);
@@ -585,7 +614,8 @@ impl Reactor {
         let pool = &self.0.scheduler;
         WorkerStats {
             executors: pool.limit,
-            active: pool.limit - pool.permits.available_permits(),
+            active: pool.executors.active(),
+            waiting: pool.executors.waiting(),
             projection_worker: self.config().projection_worker,
             projecting: pool.projection.available_permits() == 0,
             scheduled_keys: pool.pending.lock().unwrap_or_else(|e| e.into_inner()).len(),
@@ -599,12 +629,12 @@ impl Reactor {
     pub(crate) async fn publish_committed(
         &self,
         id: &str,
-        permit: tokio::sync::SemaphorePermit<'_>,
+        executor: Executor,
     ) -> anyhow::Result<()> {
         if !self.config().projection_worker {
             return self.project(id).await;
         }
-        drop(permit);
+        drop(executor);
         let writer = self.0.scheduler.projection.clone().acquire_owned().await?;
         let r = self.clone();
         let id = id.to_owned();
@@ -621,7 +651,13 @@ impl Reactor {
         self.start(key.clone());
     }
     pub(crate) fn start(&self, key: DocumentKey) {
-        if let Some(flight) = self.0.scheduler.request(&key) {
+        let caller = Caller::now();
+        self.0.scheduler.ask(&key, &caller);
+        self.wake(key, &caller);
+    }
+    /// A job of this caller has ended, and one of this document can wait for that.
+    pub(crate) fn wake(&self, key: DocumentKey, caller: &Caller) {
+        if let Some(flight) = self.0.scheduler.request(&key, caller) {
             ph_rt::spawn(self.clone().work(flight));
         }
     }

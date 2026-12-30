@@ -6,6 +6,7 @@ use crate::{
     admission::{Checks, Input},
     conflict,
     execution::Made,
+    executors::Caller,
     jobs::{BatchMeta, Finished, Job, Unanswered, give_way},
     refusal::{failure, is_down, is_unknown},
     scheduler::Unsure,
@@ -63,7 +64,10 @@ impl Reactor {
         let started = Instant::now();
         let mut flight = loop {
             let free = !reactor.queue_paused();
-            if let Some(flight) = free.then(|| reactor.0.scheduler.only(key)).flatten() {
+            if let Some(flight) = free
+                .then(|| reactor.0.scheduler.only(key, &Caller::now()))
+                .flatten()
+            {
                 break flight;
             }
             ensure!(
@@ -189,7 +193,7 @@ impl Reactor {
         if let Some((change, duration)) = published {
             self.announce(&job, duration, vec![change]);
         } else if self.projections_enabled() {
-            let turn = self.0.scheduler.permits.acquire().await?;
+            let turn = self.0.scheduler.executors.turn(&Caller::now(), false).await;
             if let Err(error) = self.publish_committed(&id, turn).await {
                 // The store has the document. Its worker publishes it.
                 tracing::warn!(document = key.document_id, "an import waits: {error:#}");
