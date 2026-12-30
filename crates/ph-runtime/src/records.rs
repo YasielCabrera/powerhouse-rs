@@ -246,6 +246,43 @@ impl Records {
         reading.keep([(key, record.revision, record.value.as_ref())].into_iter());
         Ok(record)
     }
+    /// Bring the ones that are not here with one question. They get in at once,
+    /// also those that the store does not have.
+    pub async fn expect<E>(
+        &self,
+        names: &[(&str, &str)],
+        purges: &[&str],
+        read: impl AsyncFnOnce(&[(&str, &str)], &[&str]) -> Result<(Vec<Record>, Vec<bool>), E>,
+    ) -> Result<(), E> {
+        let names: BTreeSet<_> = names.iter().copied().collect();
+        let names = names.into_iter().filter(|n| !n.0.starts_with(INTERNAL));
+        let purges: BTreeSet<_> = purges.iter().map(|id| (PURGED, *id)).collect();
+        let mut missing = [vec![], vec![]];
+        let mut asked = vec![];
+        for (part, (namespace, key)) in names
+            .map(|name| (0, name))
+            .chain(purges.into_iter().map(|name| (1, name)))
+        {
+            let (found, reading) = self.ask(namespace, vec![name(namespace, key)]);
+            if found[0].is_none() {
+                missing[part].push((namespace, key));
+                asked.push(reading);
+            }
+        }
+        if asked.is_empty() {
+            return Ok(());
+        }
+        let purges: Vec<_> = missing[1].iter().map(|(_, id)| *id).collect();
+        let (records, purged) = read(&missing[0], &purges).await?;
+        let purged = purged.into_iter().map(|purged| Record {
+            revision: 0,
+            value: Some(Value::Bool(purged)),
+        });
+        for (reading, record) in asked.iter().zip(records.into_iter().chain(purged)) {
+            reading.keep_expected(record.revision, record.value.as_ref());
+        }
+        Ok(())
+    }
     pub async fn is_purged<E>(
         &self,
         id: &str,
@@ -477,6 +514,19 @@ impl Reading<'_> {
         }
     }
 }
+impl Reading<'_> {
+    /// Like `keep` for its only record, also at its first use.
+    fn keep_expected(&self, revision: u64, value: Option<&Value>) {
+        let (name, limit) = (&self.names[0], self.records.limit);
+        let Some(record) = Packed::new(most(limit), revision, value) else {
+            return;
+        };
+        let mut shelf = self.records.shelf();
+        if shelf.reading.get(name).is_some_and(|asked| !asked.changed) {
+            shelf.put(limit, name.clone(), record);
+        }
+    }
+}
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
         let mut shelf = self.records.shelf();
@@ -701,6 +751,13 @@ mod tests {
                         assert!(value >= known.max(last), "{value} after {known} and {last}");
                         last = value;
 
+                        if roll(3) == 0 {
+                            let names = KEYS.map(|key| ("test", key));
+                            let read = async |names: &[(&str, &str)], purges: &[&str]| {
+                                store.records(names, purges).await
+                            };
+                            records.expect(&names, &[], read).await.unwrap();
+                        }
                         let key = KEYS[roll(3) as usize];
                         let one = records.get("test", key, store.get("test", key));
                         let one = one.await.unwrap();
@@ -778,6 +835,52 @@ mod tests {
         let shelf = records.shelf();
         let keys = shelf.order.values().map(|name| name.split_once('\0'));
         keys.map(|parts| parts.unwrap().1.to_owned()).collect()
+    }
+
+    /// Also the ones that the store does not have need no second question.
+    #[tokio::test]
+    async fn expected_records_are_here_until_somebody_writes_them() {
+        let store = MemoryStore::default();
+        let mut batch = Commit::default();
+        batch.put("test", KEYS[0], json!(1));
+        store.commit(batch).await.unwrap();
+        let records = Records::new(1 << 20).unwrap();
+        let names = [("test", KEYS[0]), ("other", KEYS[1]), ("test", KEYS[1])];
+        let read =
+            async |names: &[(&str, &str)], purges: &[&str]| store.records(names, purges).await;
+        records.expect(&names, &["one"], read).await.unwrap();
+        let unread = async |_: &[(&str, &str)], _: &[&str]| -> Result<_> { unreachable!() };
+        records.expect(&names, &["one"], unread).await.unwrap();
+        let get = async |namespace, key| {
+            let read = async { unreachable!("a question to the store") };
+            let found: Result<Record> = records.get(namespace, key, read).await;
+            found.unwrap()
+        };
+        assert_eq!(get("test", KEYS[0]).await.value, Some(json!(1)));
+        assert_eq!(get("other", KEYS[1]).await, Record::default());
+        let purged: Result<bool> = records.is_purged("one", async { unreachable!() }).await;
+        assert!(!purged.unwrap());
+
+        let mut batch = Commit::default();
+        batch.put("test", KEYS[1], json!(2));
+        let writing = records.write(&batch);
+        let receipt = store.commit(batch).await.unwrap();
+        writing.done(&receipt);
+        assert_eq!(get("test", KEYS[1]).await.value, Some(json!(2)));
+
+        // A commit began after the store looked, so its answer counts.
+        let mut batch = Commit::default();
+        batch.put("test", KEYS[2], json!(3));
+        let late = async |names: &[(&str, &str)], purges: &[&str]| {
+            let found = store.records(names, purges).await;
+            let writing = records.write(&batch);
+            let receipt = store.commit(batch.clone()).await.unwrap();
+            writing.done(&receipt);
+            found
+        };
+        let names = [("test", KEYS[2])];
+        records.expect(&names, &[], late).await.unwrap();
+        assert_eq!(get("test", KEYS[2]).await.value, Some(json!(3)));
     }
 
     #[tokio::test]

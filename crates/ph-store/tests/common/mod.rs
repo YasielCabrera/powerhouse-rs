@@ -234,6 +234,29 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     assert_eq!(live[0].key, "alpha");
     assert_eq!(live[0].value, Value::Null);
     assert_eq!(live[0].revision, 2);
+    let named = [
+        ("jobs", "beta"),
+        ("jobs", "zulu"),
+        ("jobs", "alpha"),
+        ("other", "alpha"),
+        ("jobs", "beta"),
+    ];
+    let (records, purged) = b.records(&named, &["one", "nobody"]).await?;
+    let record = |revision, value| Record { revision, value };
+    assert_eq!(
+        records,
+        [
+            record(2, None),
+            record(0, None),
+            record(2, Some(Value::Null)),
+            record(0, None),
+            record(2, None)
+        ]
+    );
+    assert_eq!(purged, [false, false]);
+    let many: Vec<_> = names.iter().map(|name| ("jobs", name.as_str())).collect();
+    assert_eq!(b.records(&many, &[]).await?.0.len(), many.len());
+    assert!(b.records(&[("jobs", "")], &[]).await.is_err());
     let mut texts = vec![];
     let mut each = |key: &str, revision: u64, text: &str| {
         texts.push((key.to_owned(), revision, text.to_owned()));
@@ -529,6 +552,8 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     a.commit(purge.clone()).await?;
     b.commit(purge).await?;
     assert!(b.is_purged("one").await?);
+    let (_, purged) = b.records(&[], &["nobody", "one"]).await?;
+    assert_eq!(purged, [false, true]);
     assert!(!b.has_operations("one", "main", &["op-0".into()]).await?);
     assert!(a.document("one", "next", 0, 100).await?.is_empty());
     assert_eq!(

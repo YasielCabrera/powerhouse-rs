@@ -520,6 +520,28 @@ pub trait Store: Send + Sync {
         None
     }
     async fn get(&self, namespace: &str, key: &str) -> Result<Record>;
+    /// These records in one question, in their order, each with its namespace
+    /// and its key. With `purges`, also whether these documents were purged.
+    async fn records(
+        &self,
+        names: &[(&str, &str)],
+        purges: &[&str],
+    ) -> Result<(Vec<Record>, Vec<bool>)> {
+        let (mut records, mut purged) = (vec![], vec![]);
+        for (namespace, key) in names {
+            records.push(self.get(namespace, key).await?);
+        }
+        for id in purges {
+            purged.push(self.is_purged(id).await?);
+        }
+        Ok((records, purged))
+    }
+    /// The caller asks for these records next, one after the other. A store that
+    /// keeps records in the memory gets them with one question now. For every
+    /// other store this does nothing.
+    async fn expect(&self, _names: &[(&str, &str)], _purges: &[&str]) -> Result<()> {
+        Ok(())
+    }
     /// Like a scan limited to an explicit set of keys. Only live entries,
     /// once per key in UTF-8 byte order. Missing names and tombstones are
     /// omitted. Use get() for the revision of a deleted key.

@@ -438,6 +438,13 @@ impl<S: Sql> Store for EmbeddedStore<S> {
     async fn get(&self, ns: &str, key: &str) -> Result<Record> {
         engine::get(&mut self.session().await, ns, key).await
     }
+    async fn records(
+        &self,
+        names: &[(&str, &str)],
+        purges: &[&str],
+    ) -> Result<(Vec<Record>, Vec<bool>)> {
+        engine::records_of(&mut self.session().await, names, purges).await
+    }
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         engine::lookup(&mut self.session().await, ns, keys).await
     }

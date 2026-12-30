@@ -920,6 +920,27 @@ impl Store for GuardedStore {
             None => read.await,
         }
     }
+    async fn records(
+        &self,
+        names: &[(&str, &str)],
+        purges: &[&str],
+    ) -> Result<(Vec<Record>, Vec<bool>)> {
+        self.backend.records(names, purges).await
+    }
+    async fn expect(&self, names: &[(&str, &str)], purges: &[&str]) -> Result<()> {
+        // Each read of a local store is fast enough.
+        if self.backend.at_once().is_some() {
+            return Ok(());
+        }
+        let term = self.term();
+        let Some(records) = term.as_deref().and_then(Term::records) else {
+            return Ok(());
+        };
+        let read = async |names: &[(&str, &str)], purges: &[&str]| {
+            self.backend.records(names, purges).await
+        };
+        records.expect(names, purges, read).await
+    }
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         let term = self.term();
         let Some(records) = term.as_deref().and_then(Term::records) else {
