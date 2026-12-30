@@ -9,9 +9,9 @@ use super::{Links, unavailable};
 use crate::{
     Changed, DocumentKey, HEAD, LastUsed,
     damage::{Reported, parse},
-    links::{INCOMING, Incoming},
+    links::{INCOMING, Incoming, LINKS, Slot},
 };
-use ph_store::{AtOnce, Commit, Result, Store, StoreError, scan_around};
+use ph_store::{Around, AtOnce, Commit, Damage, Result, Store, StoreError, scan_around};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -211,18 +211,44 @@ impl Limited {
             }
         }
     }
+    /// Like [`scan_around`], for a store that answers at once. After a damaged
+    /// record the next page is as long as before.
+    fn page(&self, namespace: &str, prefix: &str, after: Option<&str>) -> Result<Around> {
+        let mut limit = 256;
+        loop {
+            match self.now()?.scan_now(namespace, prefix, after, limit) {
+                Ok(entries) => {
+                    let last = entries.last().filter(|_| entries.len() == limit as usize);
+                    return Ok(Around {
+                        next: last.map(|row| row.key.clone()),
+                        entries,
+                        damaged: vec![],
+                    });
+                }
+                Err(StoreError::Damaged(damage)) if limit == 1 => {
+                    self.reported.report(&damage);
+                    return Ok(Around {
+                        next: Some(damage.key.clone()),
+                        entries: vec![],
+                        damaged: vec![*damage],
+                    });
+                }
+                Err(StoreError::Damaged(_)) => limit /= 2,
+                Err(error) => return Err(error),
+            }
+        }
+    }
     /// All parents, by a look at every relationship.
     pub fn snapshot(&self) -> Result<Links> {
-        const PAGE: u32 = 256;
         let mut links = Links::new();
         let mut last = None;
         let mut after = None;
         loop {
-            let page = self.now()?.scan_now(INCOMING, "", after.as_deref(), PAGE)?;
-            let done = page.len() < PAGE as usize;
-            after = page.last().map(|row| row.key.clone());
-            for row in page {
-                let id = row.key.rsplit_once(':').and_then(|(key, _)| main(key));
+            let page = self.page(INCOMING, "", after.as_deref())?;
+            after = page.next;
+            let damaged = page.damaged.into_iter().map(|row| row.key);
+            for key in damaged.chain(page.entries.into_iter().map(|row| row.key)) {
+                let id = key.rsplit_once(':').and_then(|(key, _)| main(key));
                 let Some(id) = id.filter(|id| last.as_ref() != Some(id)) else {
                     continue;
                 };
@@ -239,7 +265,7 @@ impl Limited {
                 }
                 last = Some(id);
             }
-            if done {
+            if after.is_none() {
                 return Ok(links);
             }
         }
@@ -295,29 +321,70 @@ impl Limited {
         if ph_wire::validate_name(id).is_err() {
             return Ok(vec![]);
         }
-        const PAGE: u32 = 256;
+        let named = match self.named_by_target(id) {
+            Err(StoreError::Damaged(damage)) => {
+                self.reported.report(&damage);
+                self.named_by_source(id, *damage)?
+            }
+            named => named?,
+        };
+        state.named.insert(id, named.clone(), 1 + named.len());
+        Ok(named)
+    }
+    fn named_by_target(&self, id: &str) -> Result<Vec<String>> {
         let prefix = format!("{}:", DocumentKey::main(id).storage_key());
-        let mut named = vec![];
-        let mut after = None;
+        let (mut named, mut after) = (vec![], None);
         loop {
-            let page = self.now()?;
-            let page = page.scan_now(INCOMING, &prefix, after.as_deref(), PAGE);
-            let page = self.told(page)?;
-            let done = page.len() < PAGE as usize;
-            after = page.last().map(|row| row.key.clone());
-            for row in page {
-                let row = parse::<Incoming>(INCOMING, &row.key, row.revision, row.value);
-                let row = self.told(row)?;
+            let page = self.page(INCOMING, &prefix, after.as_deref())?;
+            if let Some(damage) = page.damaged.into_iter().next() {
+                return Err(damage.into());
+            }
+            for row in page.entries {
+                let row = parse::<Incoming>(INCOMING, &row.key, row.revision, row.value)?;
                 if row.kind == "child" && row.edge.is_some() {
                     named.push(row.source.document_id);
                 }
             }
-            if done {
-                break;
+            after = page.next;
+            if after.is_none() {
+                return Ok(named);
             }
         }
-        state.named.insert(id, named.clone(), 1 + named.len());
-        Ok(named)
+    }
+    /// The same out of the other record of each relationship, which belongs to
+    /// the parent. This reads the relationships of all documents, so it is only
+    /// for a document with a damaged record. If one of these is damaged too,
+    /// nobody knows the parents.
+    fn named_by_source(&self, id: &str, damage: Damage) -> Result<Vec<String>> {
+        let (mut named, mut after) = (BTreeSet::new(), None);
+        loop {
+            let page = self.page(LINKS, "", after.as_deref())?;
+            if !page.damaged.is_empty() {
+                return Err(damage.into());
+            }
+            for row in page.entries {
+                let source = row.key.rsplit_once(':').and_then(|(key, _)| main(key));
+                let Ok(slot) = parse::<Slot>(LINKS, &row.key, row.revision, row.value) else {
+                    return Err(damage.into());
+                };
+                let (Some(source), Some(change)) = (source, slot.link.edge) else {
+                    continue;
+                };
+                let edge = change.edge();
+                if edge.target_id != id || edge.relationship_type != "child" {
+                    continue;
+                }
+                // The records of a document are in their order.
+                match change.present() {
+                    Some(_) => named.insert(source),
+                    None => named.remove(&source),
+                };
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(named.into_iter().collect());
+            }
+        }
     }
     /// Call this before a commit. Until `end`, nobody gets an answer about the
     /// documents whose parents the commit changes.
