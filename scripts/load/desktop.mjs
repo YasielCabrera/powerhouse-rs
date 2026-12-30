@@ -57,17 +57,18 @@ export function format({ name, show }, { value, low, high }) {
 
 // In MB, with the look, the dialogs and the settings of Connect. Linux: Ubuntu
 // 24.04 on arm64 with the software renderer of Mesa, one run. macOS: arm64 with a
-// display of two pixels per point, middle values of three runs.
+// display of two pixels per point, middle values of three runs. The sizes are
+// from 2026-12-30. docs/desktop.md says why they grew.
 const measured = {
   linux: {
-    size: 36.9,
+    size: 40.0,
     memory: 54.8,
     largeMemory: 118.1,
     scrolledMemory: 118.1,
     historyMemory: 67.1,
   },
   darwin: {
-    size: 30.1,
+    size: 35.1,
     memory: 122.4,
     largeMemory: 183.1,
     scrolledMemory: 396.5,

@@ -766,7 +766,9 @@ The app stays small for these reasons. Keep them in mind when you write an edito
 - **The program has no driver for PostgreSQL.** An app of your own that keeps its store there turns on the feature `postgres` of `ph-desktop`.
 - **The program exports no functions.** The linker of macOS otherwise keeps the names of all of them, which are 4 MB here. An app of your own gets this with the same [build script](../crates/ph-desktop/build.rs).
 
-On Ubuntu 24.04 (arm64, one run on a hosted computer, without a graphics card and with a display of one pixel per point) the same command gave 36.9 MB for the program, 55 MB of memory after the start, 118 MB with the large drive and also after the scroll, and 1.6 ms for a frame of the scroll.
+On Ubuntu 24.04 (arm64, one run on a hosted computer, without a graphics card and with a display of one pixel per point) the same command gave 36.9 MB for the program on 2026-12-27, 55 MB of memory after the start, 118 MB with the large drive and also after the scroll, and 1.6 ms for a frame of the scroll.
+
+**The program grew by 3 MB until 2026-12-30,** to 40.0 MB on Linux and 35.1 MB on macOS (31.8 MB on 2026-12-27). All of it is code of this project. It has eleven crates less than before, and no function of the project is in it twice to a noticeable extent. On macOS the Reactor needs 0.8 MB more, sync 0.7 MB, the runtime 0.4 MB, and the app itself 0.4 MB. Smaller crates and the tables for errors need the rest. In these days they learned to group commits, to erase documents at their peers, to go around damaged records, and to order changes of rights. The app uses the same Reactor as a server, so it has this code too. `--check` allows 5% more on Linux and 10% more on macOS.
 
 On Windows 11 (build 26300) with an Intel Core i7-1165G7, its built-in graphics and a display of 1.25 pixels per point, the middle values of three runs on 2026-12-28 were these. Other programs used two of the eight threads all the time.
 
