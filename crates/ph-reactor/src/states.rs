@@ -6,7 +6,9 @@
 //! Another process that shares the store tells nobody here when it erases a
 //! document. So with such a store, states stay only while a processor catches
 //! up, and the writers leave none. The state after an operation is the same in
-//! every process, so the operations of the others need no check.
+//! every process, so the operations of the others need no check. Only
+//! `name_signers` changes it later, and no process with a shared store has a
+//! signer without a name.
 use crate::{Document, DocumentKey, Reactor, Targets, execution::Head, links::Linked};
 use ph_history::{Checkpoint, Contents, SubjectBindings};
 use serde_json::Value;

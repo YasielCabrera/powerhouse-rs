@@ -138,6 +138,9 @@ impl Duty for Gate {
             more = self.duty.settle(stop) => more,
         }
     }
+    fn idle(&self) {
+        self.duty.idle();
+    }
     /// Waits for a pass that runs.
     async fn close(&self) -> Result<()> {
         self.stop.cancel();

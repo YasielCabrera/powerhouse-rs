@@ -483,6 +483,7 @@ async fn run(
     let end = CancellationToken::new();
     end.cancel();
     duty.settle(&end).await;
+    duty.idle();
     time.at = next.at().map(millis);
     if !matches!(next, Next::Change(_)) {
         time.log = None;
