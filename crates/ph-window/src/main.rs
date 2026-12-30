@@ -2,7 +2,7 @@
 //! the HTTP service, including any local Reactor, runs on Tokio workers.
 // Windows opens a console next to a program without this.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use ph_desktop::{
     Config,
@@ -267,14 +267,14 @@ fn run(args: Options) -> Result<()> {
             save: args.probe_save,
         }),
     }
-    .run(stop, Some(&instance));
+    .run(runtime.handle(), stop, Some(&instance));
     instance.close();
     if let Some(server) = service {
         let lost = matches!(&server,Service::Node(s) if s.lost().is_cancelled());
-        runtime.block_on(server.stop())?;
-        if lost {
-            bail!("lost local Reactor ownership");
-        }
+        let ended = runtime.block_on(server.stop());
+        // The end of such a server is an error too, but it tells less.
+        ensure!(!lost, "lost local Reactor ownership");
+        ended?;
     }
     if let Some(report) = result? {
         println!("{report}");
@@ -293,7 +293,7 @@ fn refuse(earlier: &EarlierStore, settings: Window) -> Result<()> {
         settings,
         probe: None,
     }
-    .run(CancellationToken::new(), None);
+    .run(runtime.handle(), CancellationToken::new(), None);
     runtime.block_on(page.stop())?;
     result?;
     Err(Shown("documents of an earlier version need an import".into()).into())

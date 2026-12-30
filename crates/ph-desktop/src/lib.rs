@@ -477,7 +477,8 @@ impl Desktop {
                 };
                 initial.look().apply(&cc.egui_ctx);
                 rt.spawn_blocking(launch::clean);
-                rt.spawn(close_on_request(cc.egui_ctx.clone(), closed.clone()));
+                let stop = ph_runtime::shutdown_signal();
+                rt.spawn(close_on_request(stop, cc.egui_ctx.clone(), closed.clone()));
                 let (mut session, task) =
                     session::launch(rt.handle(), workspace, initial, cc.egui_ctx.clone());
                 actor = Some((task, session.commands.clone()));
@@ -615,9 +616,14 @@ async fn fill(ws: &Workspace, picture: &Picture) -> Result<Places> {
 }
 
 /// Ctrl+C and `ph-rs stop` close the window as a person does, so that the
-/// session saves its state.
-async fn close_on_request(window: egui::Context, closed: CancellationToken) {
-    if ph_runtime::shutdown_signal().await.is_err() {
+/// session saves its state. A minimized or covered window draws no frame, but
+/// it takes this command.
+async fn close_on_request(
+    stop: impl Future<Output = Result<()>>,
+    window: egui::Context,
+    closed: CancellationToken,
+) {
+    if stop.await.is_err() {
         return;
     }
     window.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
