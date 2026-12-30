@@ -3,7 +3,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use ph_reactor::Config;
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Reactor, Subject};
-use ph_store::Store;
+use ph_store::{Commit, Store};
 use ph_sync::{
     Envelope, LocalPeer, Page, Poll, Remote, Repair, Role, SyncManager, SyncStatus, Touch, Touched,
     Transport,
@@ -112,6 +112,36 @@ async fn a_refused_late_edit_is_reported_and_kept_until_the_limit_is_raised() ->
     assert_eq!(expected.len(), LIMIT + 6);
     assert_eq!(expected[0], "offline-0");
     exchange(&b.sync, &b.remote, &server).await?;
+    Ok(())
+}
+
+/// Nobody can tell who may read the document, so its letter comes later.
+#[tokio::test]
+async fn a_letter_about_a_damaged_document_does_not_stop_a_poll() -> Result<()> {
+    let b = bench(LIMIT).await?;
+    exchange(&b.sync, &b.remote, &b.server).await?;
+    let mut damage = Commit::default();
+    for namespace in ["reactor.access", "reactor.head"] {
+        damage.put(namespace, b.sprint.storage_key(), json!("cut"));
+    }
+    b.host.reactor().store().commit(damage).await?;
+    // It has not decided about the letter yet.
+    let server = SyncManager::new(b.host.reactor().clone());
+    let known = server.load(Role::Serve, NAME).await?.peer;
+    let peer = server.peer(Subject::default());
+    let shown = async || {
+        let poll = Poll {
+            channel_id: NAME.into(),
+            outbox_ack: 0,
+            outbox_latest: 0,
+            manifest_revision: known.as_ref().map(|manifest| manifest.revision.clone()),
+            refusals: None,
+        };
+        anyhow::Ok(peer.poll(poll).await?.dead_letters.len())
+    };
+    assert_eq!(shown().await?, 0);
+    b.host.reactor().rebuild(&b.sprint).await?;
+    assert_eq!(shown().await?, 1);
     Ok(())
 }
 

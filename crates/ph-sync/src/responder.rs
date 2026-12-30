@@ -300,7 +300,8 @@ impl SyncManager {
         let store = self.reactor.store();
         let view = self.reactor.view(ch.owner.clone());
         let mut places = vec![];
-        // The group of a document can open again without a trace in the log.
+        // The group of a document can open again without a trace in the log, and
+        // so does the repair of a record.
         let mut closed = false;
         for (place, letter) in ch.dead_letters.iter().enumerate() {
             // The client sent this marker itself, and could read the document
@@ -315,13 +316,26 @@ impl SyncManager {
             }
             // The client itself sent a document that does not exist here.
             let (id, branch) = (&letter.document_id, &letter.branch);
-            let visible = own || store.document(id, branch, 0, 1).await?.is_empty() || {
+            let visible = async {
+                if own || store.document(id, branch, 0, 1).await?.is_empty() {
+                    return Ok(true);
+                }
                 let key = ph_wire::DocumentKey::new(id, branch);
-                let scopes = ph_reactor::unless_closed(view.access(&key).await)?;
-                closed |= scopes.is_none();
-                scopes.is_some_and(|scopes| !scopes.is_empty())
+                Ok(!view.access(&key).await?.is_empty())
             };
-            if visible {
+            // Nobody can tell now who may read a damaged document. Its letter
+            // comes after the repair, and the others come now.
+            let visible: Result<bool> = visible.await;
+            let damage = visible.as_ref().err().and_then(ph_reactor::damage);
+            let visible = match damage {
+                Some(damage) => {
+                    self.reactor.leave_out(damage);
+                    None
+                }
+                None => ph_reactor::unless_closed(visible)?,
+            };
+            closed |= visible.is_none();
+            if visible == Some(true) {
                 places.push(place);
             }
         }

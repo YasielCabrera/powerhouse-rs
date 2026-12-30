@@ -2,10 +2,14 @@
 //! goes on, and the peer never hears that the document is gone.
 use crate::watched::Watched;
 use anyhow::Result;
+use async_trait::async_trait;
 use ph_reactor::MemoryStore;
 use ph_sdk::{Action, Client, DocumentKey, GLOBAL, Propagation, Reactor, Subject};
-use ph_store::Store;
-use ph_sync::{Remote, Role, SyncManager};
+use ph_store::{Commit, Store};
+use ph_sync::{
+    DeadLetter, Envelope, LocalPeer, Page, Poll, Remote, Repair, Role, SyncManager, Touch, Touched,
+    Transport,
+};
 use ph_wire::Fault;
 use serde_json::json;
 use std::{
@@ -92,6 +96,24 @@ impl Bench {
         Ok(())
     }
 }
+/// A server that takes no operations now.
+struct Refuses(LocalPeer);
+#[async_trait]
+impl Transport for Refuses {
+    async fn touch(&self, input: Touch) -> Result<Touched> {
+        self.0.touch(input).await
+    }
+    async fn push(&self, _: &[Envelope], _: Option<String>) -> Result<bool> {
+        anyhow::bail!("connection refused")
+    }
+    async fn poll(&self, input: Poll) -> Result<Page> {
+        self.0.poll(input).await
+    }
+}
+/// What the server says about the documents that wait.
+async fn letters(server: &SyncManager) -> Result<Vec<DeadLetter>> {
+    Ok(server.load(Role::Serve, NAME).await?.dead_letters)
+}
 async fn set(client: &Client, key: &DocumentKey, text: &str) -> Result<()> {
     let action = Action::new("SET_GOAL", json!({"goal": text}));
     client.apply(key, action).await?;
@@ -164,6 +186,74 @@ async fn a_damaged_operation_stops_only_its_document() -> Result<()> {
     Ok(())
 }
 
+/// The same if the operation waits for the peer already.
+#[tokio::test]
+async fn a_waiting_operation_with_damage_stops_only_its_document() -> Result<()> {
+    let mut b = Bench::new().await?;
+    set(&b.client, &b.first, "mine").await?;
+    let damaged = b.local.head().await?;
+    set(&b.client, &b.other, "mine").await?;
+    let peer = Refuses(b.server.peer(Subject::default()));
+    assert!(b.sync.sync(&b.remote, &peer, TIME).await.is_err());
+    assert!(b.sync.load(Role::Request, NAME).await?.info().pending > 0);
+
+    b.local.cut_event.store(damaged, SeqCst);
+    b.sync = SyncManager::new(b.client.reactor().clone());
+    b.exchange().await?;
+    assert_eq!(goal(&b.host, &b.other).await?, "mine");
+    b.others_go_on("one").await?;
+    assert_eq!(goal(&b.host, &b.first).await?, "before");
+
+    b.local.cut_event.store(0, SeqCst);
+    b.exchange().await?;
+    assert_eq!(goal(&b.host, &b.first).await?, "mine");
+    Ok(())
+}
+
+/// The operations that wait for a document are not in its log yet, so only a
+/// backup has them. An operator can also give them up.
+#[tokio::test]
+async fn damaged_waiting_operations_stop_only_their_document() -> Result<()> {
+    for restored in [true, false] {
+        let mut b = Bench::new().await?;
+        b.store.damage("reactor.head", &b.first.storage_key());
+        set(&b.client, &b.first, "lost").await?;
+        b.exchange().await?;
+        let table = "sync.quarantine";
+        let parts = b.store.scan(table, "", None, 9).await?;
+        assert_eq!(parts.len(), 1);
+        b.host.reactor().rebuild(&b.first).await?;
+        b.store.damage(table, &parts[0].key);
+
+        // A later edit waits behind them, also after a new start.
+        set(&b.client, &b.first, "later").await?;
+        b.others_go_on("one").await?;
+        b.server = SyncManager::new(b.host.reactor().clone());
+        b.server.recover().await?;
+        b.others_go_on("two").await?;
+        assert_eq!(goal(&b.host, &b.first).await?, "before");
+        let letter = letters(&b.server).await?.remove(0);
+        assert_eq!(letter.document_id, b.first.document_id);
+        assert_eq!(letter.error, "RECORD_DAMAGED");
+
+        if restored {
+            b.store.damaged.lock().unwrap().clear();
+            retry(&b.server).await?;
+            assert_eq!(goal(&b.host, &b.first).await?, "later");
+            assert_eq!(letters(&b.server).await?, []);
+        } else {
+            let clear = Repair::ClearDiagnostic(&letter.job_id);
+            b.server.repair(Role::Serve, NAME, clear).await?;
+            assert!(b.store.damaged.lock().unwrap().is_empty());
+            // The later one does not need them.
+            assert_eq!(goal(&b.host, &b.first).await?, "later");
+            assert_eq!(letters(&b.server).await?, []);
+        }
+        b.others_go_on("three").await?;
+    }
+    Ok(())
+}
+
 /// The peers only have to negotiate again, so this is no reason to stop.
 #[tokio::test]
 async fn a_damaged_manifest_is_written_again() -> Result<()> {
@@ -185,19 +275,31 @@ async fn a_damaged_channel_does_not_hide_the_others() -> Result<()> {
     let other = Remote::drive("desk", &b.hub.document_id);
     let peer = b.server.peer(Subject::default());
     b.sync.sync(&other, &peer, TIME).await?;
-    b.store.damage("sync.channel", &Role::Serve.key(NAME));
-    let ids = b.server.states().await?.into_iter().map(|ch| ch.id);
-    assert_eq!(ids.collect::<Vec<_>>(), ["desk"]);
-    let mut after = None;
-    while b
-        .server
-        .recover_channels_page(&mut after, 1)
-        .await?
-        .is_some()
-    {}
-    set(&b.host, &b.other, "after").await?;
-    b.sync.sync(&other, &peer, TIME).await?;
-    assert_eq!(goal(&b.client, &b.other).await?, "after");
+    let channel = Role::Serve.key(NAME);
+    for other_form in [false, true] {
+        if other_form {
+            let mut batch = Commit::default();
+            batch.put("sync.channel", channel.clone(), json!({"id": 5}));
+            b.store.commit(batch).await?;
+        } else {
+            b.store.damage("sync.channel", &channel);
+        }
+        let error = b.exchange().await.unwrap_err();
+        assert!(ph_reactor::damage(&error).is_some(), "{error:#}");
+        let ids = b.server.states().await?.into_iter().map(|ch| ch.id);
+        assert_eq!(ids.collect::<Vec<_>>(), ["desk"]);
+        let mut after = None;
+        while b
+            .server
+            .recover_channels_page(&mut after, 1)
+            .await?
+            .is_some()
+        {}
+        let text = format!("after {other_form}");
+        set(&b.host, &b.other, &text).await?;
+        b.sync.sync(&other, &peer, TIME).await?;
+        assert_eq!(goal(&b.client, &b.other).await?, text);
+    }
     Ok(())
 }
 

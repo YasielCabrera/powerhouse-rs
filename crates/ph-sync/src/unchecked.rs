@@ -3,7 +3,7 @@
 //! documents wait, and the channel tries them again by itself: soon at first,
 //! and then less often.
 use crate::{
-    Channel, Role, SyncManager, Unrepaired,
+    Channel, Role, SyncManager, is_damage,
     moves::door,
     quarantine::{Unsaved, temporary},
 };
@@ -313,7 +313,11 @@ impl SyncManager {
             Ok(tried) => return Ok(Some(tried)),
             // The process that changed the channel goes on with it.
             Err(error) if self.lost_race(&error) => self.timers.forget(&key),
-            Err(error) if error.is::<Unrepaired>() => self.timers.put_off(&key)?,
+            // After the repair it goes on without a new start.
+            Err(error) if is_damage(&error) => {
+                self.tell_damage(&error);
+                self.timers.put_off(&key)?;
+            }
             Err(error) if temporary(&error) => return Err(error),
             Err(error) => {
                 self.timers.forget(&key);

@@ -3,8 +3,9 @@
 //! for each row are enough. The checks, their order and the stored steps are
 //! the ones of a push that arrives as a whole.
 use crate::{
-    Channel, Envelope, INBOX, Role, Row, SyncManager, Unrepaired,
+    Channel, Envelope, INBOX, Role, Row, SyncManager,
     inbox::{Admission, Part, Step, Stored, Weighed, ordered, steps},
+    is_damage,
     moves::door,
     quarantine::{Crowds, NoRoom, temporary},
     received::pack,
@@ -12,6 +13,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use ph_reactor::{Entering, Subject};
+use ph_rt::time::{Duration, SystemTime};
 use ph_store::Commit;
 use ph_wire::{DocumentKey, Fault};
 use serde_json::json;
@@ -35,6 +37,8 @@ const STAGING: &str = "sync.staging";
 /// The step of a server with little memory. One write of it fits in a record
 /// of any store.
 const STEP: (usize, usize) = (256, 1024 * 1024);
+/// How long a channel waits for the repair of a record before the next attempt.
+const REPAIR: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 struct Note {
@@ -65,21 +69,34 @@ struct Turn {
     /// This program checked the steps when they arrived. A later program
     /// checks them again.
     fresh: bool,
+    /// Nobody can apply the steps before the repair of a record, so the next
+    /// attempt is not before this time.
+    after: Option<SystemTime>,
 }
 impl Waiting {
     fn channels(&self) -> MutexGuard<'_, VecDeque<Turn>> {
         self.channels.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// Returns whether it was not there yet.
+    /// Returns whether somebody has to look again. A new request does not wait
+    /// for the end of a pause.
     fn add(&self, turn: Turn) -> bool {
         let mut channels = self.channels();
-        let new = !channels
-            .iter()
-            .any(|other| other.role == turn.role && other.id == turn.id);
-        if new {
-            channels.push_back(turn);
+        let mut others = channels.iter_mut();
+        match others.find(|other| other.role == turn.role && other.id == turn.id) {
+            Some(known) => known.after.take().is_some(),
+            None => {
+                channels.push_back(turn);
+                true
+            }
         }
-        new
+    }
+    /// The first channel without a pause.
+    fn next(&self) -> Option<Turn> {
+        let mut channels = self.channels();
+        let now = SystemTime::now();
+        let is_due = |turn: &Turn| turn.after.is_none_or(|after| after <= now);
+        let place = channels.iter().position(is_due)?;
+        channels.remove(place)
     }
 }
 
@@ -126,7 +143,13 @@ impl SyncManager {
             && state.parts > 1
         {
             let (role, id) = (state.role, state.id.clone());
-            if waiting.add(Turn { role, id, fresh }) {
+            let turn = Turn {
+                role,
+                id,
+                fresh,
+                after: None,
+            };
+            if waiting.add(turn) {
                 waiting.news.notify_one();
             }
             return Ok(false);
@@ -154,13 +177,22 @@ impl SyncManager {
             None => std::future::pending().await,
         }
     }
+    /// When [`SyncManager::apply_step`] has something to do without a new
+    /// request.
+    pub fn next_step(&self) -> Option<SystemTime> {
+        let channels = self.waiting.as_ref()?.channels();
+        let times = channels.iter();
+        times
+            .map(|turn| turn.after.unwrap_or(SystemTime::UNIX_EPOCH))
+            .min()
+    }
     /// Apply one step of a channel that waits. Returns its number of rows, or
-    /// `None` if nothing waits. After a temporary error it waits again.
+    /// `None` if nothing waits now. After a temporary error it waits again.
     pub async fn apply_step(&self) -> Result<Option<usize>> {
         let Some(waiting) = &self.waiting else {
             return Ok(None);
         };
-        let Some(turn) = waiting.channels().pop_front() else {
+        let Some(mut turn) = waiting.next() else {
             return Ok(None);
         };
         let _guard = self.lock(&turn.role.key(&turn.id)).await;
@@ -173,8 +205,13 @@ impl SyncManager {
                 }
                 Ok(Some(rows))
             }
-            // The next exchange tries again, and the others go on until then.
-            Err(error) if error.is::<Unrepaired>() => Ok(Some(0)),
+            // The others go on, and this one goes on by itself after the repair.
+            Err(error) if is_damage(&error) => {
+                self.tell_damage(&error);
+                turn.after = Some(SystemTime::now() + REPAIR);
+                waiting.add(turn);
+                Ok(Some(0))
+            }
             Err(error) if temporary(&error) => {
                 waiting.add(turn);
                 Err(error)

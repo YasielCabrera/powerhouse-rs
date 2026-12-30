@@ -228,6 +228,12 @@ impl SyncManager {
     pub(crate) fn is_unreadable(&self, id: &str) -> bool {
         self.unreadable().values().any(|other| other == id)
     }
+    /// The log names the damaged record behind an error, once.
+    pub(crate) fn tell_damage(&self, error: &anyhow::Error) {
+        if let Some(damage) = ph_reactor::damage(error) {
+            self.reactor.leave_out(damage);
+        }
+    }
     /// Whether this is about an operation that no exchange met before. The next
     /// try leaves out its document.
     pub(crate) fn is_new_damage(&self, error: &anyhow::Error) -> bool {

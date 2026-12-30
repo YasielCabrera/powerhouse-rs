@@ -26,10 +26,10 @@ pub fn damage(error: &anyhow::Error) -> Option<&Damage> {
         _ => None,
     })
 }
-/// What an operator can do about it.
-fn advice(damage: &Damage) -> String {
+/// What an operator can do about it, if it is something special.
+fn remedy(damage: &Damage) -> Option<String> {
     let key = &damage.key;
-    match damage.namespace.as_str() {
+    Some(match damage.namespace.as_str() {
         _ if damage.position().is_some() => {
             "Restore the store from a backup, because nothing else has this operation".into()
         }
@@ -44,8 +44,22 @@ fn advice(damage: &Damage) -> String {
         "runtime.checked" | "sync.manifest" => {
             "The server writes it again when it starts".into()
         }
+        "sync.quarantine" => {
+            "Restore the store from a backup. Or use `syncClearDeadLetter` for this document, which drops operations that wait for it".into()
+        }
         "reactor.settings" => "Restore the store from a backup".into(),
-        _ => "Run `ph-rs doctor` for all damaged records. If `ph-rs rebuild` does not repair it, restore the store from a backup".into(),
+        _ => return None,
+    })
+}
+fn advice(damage: &Damage) -> String {
+    const OTHERS: &str = "Run `ph-rs doctor` for all damaged records. If `ph-rs rebuild` does not repair it, restore the store from a backup";
+    remedy(damage).unwrap_or_else(|| OTHERS.into())
+}
+/// Name a damaged record, and what repairs it.
+pub(crate) fn named(damage: &Damage) -> String {
+    match remedy(damage) {
+        Some(remedy) => format!("{damage}. {remedy}"),
+        None => damage.to_string(),
     }
 }
 /// Name the damaged record that ended a program, and what repairs it.

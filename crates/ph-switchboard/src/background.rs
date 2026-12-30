@@ -91,7 +91,7 @@ impl Duty for Channels {
                 return Ok(Next::Now);
             }
         }
-        Ok(Next::Change(None))
+        Ok(Next::Change(self.sync.next_step()))
     }
 }
 

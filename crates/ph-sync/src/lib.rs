@@ -137,6 +137,10 @@ impl Unrepaired {
         anyhow::Error::new(Self(what.to_string())).context(busy)
     }
 }
+/// Only a repair in the store helps, and no other request.
+fn is_damage(error: &anyhow::Error) -> bool {
+    error.is::<Unrepaired>() || ph_reactor::damage(error).is_some()
+}
 /// Nobody can decide now about a document.
 pub(crate) fn undecided(error: anyhow::Error) -> anyhow::Error {
     if let Some(damage) = ph_reactor::damage(&error) {
