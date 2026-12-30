@@ -1011,7 +1011,8 @@ impl Contract {
                         if !self.fits(member, v, path, depth + 1, checks)? {
                             continue;
                         }
-                        if !checks.looks {
+                        // Once more for `values`, which only a package needs.
+                        if !checks.looks && self.external.is_some() {
                             let start = checks.values.len();
                             self.validate_record(member, v, path, depth + 1, checks)?;
                             checks.choice |= checks.values.len() > start;
