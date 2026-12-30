@@ -8,6 +8,11 @@ import { delimiter, dirname, relative } from "node:path";
 
 /** More would change what the tests with a limit for their time measure. */
 const AT_ONCE = 2;
+/**
+ * The minutes for one program. The longest one needs about five. One that hangs
+ * would last until the limit of its CI job, which then shows none of the output.
+ */
+const MINUTES = 15;
 
 const all = process.argv.slice(2);
 const end = all.includes("--") ? all.indexOf("--") : all.length;
@@ -66,6 +71,14 @@ async function run({ executable, manifest_path, target }) {
   const code = await new Promise((done) => {
     child.on("error", (error) => done(error.message));
     child.on("close", (code, signal) => done(signal ?? code));
+    const limit = setTimeout(() => {
+      child.kill("SIGKILL");
+      // A process that a test started can still have them.
+      child.stdout.destroy();
+      child.stderr.destroy();
+      done(`still ran after ${MINUTES} minutes. The output names the test`);
+    }, MINUTES * 60_000);
+    limit.unref();
   });
   const name = relative(process.cwd(), executable);
   const seconds = Math.round((Date.now() - began) / 1000);
