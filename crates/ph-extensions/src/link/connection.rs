@@ -40,10 +40,13 @@ const STREAM_METHODS: [&str; 7] = [
     // One at a time, and nobody would send it again.
     "changed",
 ];
-/// Whether this call can wait for the end of another upload. The calls of a
-/// request run one after another, and that end can be behind this one.
+/// Whether this call can wait for another upload. The calls of a request run
+/// one after another, and what the other one needs can be behind this one.
 fn waits_for_others(method: &str, args: &Value) -> bool {
-    method == "resource" && args["name"] == "attachments" && args["method"] == "begin"
+    let waits = ["begin", "chunk", "finish"];
+    method == "resource"
+        && args["name"] == "attachments"
+        && args["method"].as_str().is_some_and(|m| waits.contains(&m))
 }
 /// Do `work` while the calls that wait go on. One that stands still can keep a
 /// connection to the store, and the work can wait for that.
@@ -424,7 +427,7 @@ impl Connection {
         Ok(true)
     }
     /// Answer the calls of listeners, which belong to no request, one after
-    /// another until the process ends.
+    /// another until the process ends. Those that wait do not hold up the others.
     pub(super) fn serve_background(self: &Arc<Self>, context: RequestContext, write: bool) {
         let (packets, mut calls) = mpsc::unbounded_channel();
         // A process that has listeners is not busy.
@@ -437,7 +440,7 @@ impl Connection {
                 let Some(connection) = connection.upgrade() else {
                     return;
                 };
-                let (mut packet, _budget) = match packet {
+                let (mut packet, budget) = match packet {
                     Packet::Call(packet, budget) => (packet, budget),
                     Packet::Overflow(call) => {
                         let error = anyhow::anyhow!("too many service calls wait at once");
@@ -448,6 +451,17 @@ impl Connection {
                 };
                 let call = packet["call"].as_u64().unwrap_or_default();
                 let method = packet["method"].as_str().unwrap_or_default().to_owned();
+                if waits_for_others(&method, &packet["args"]) {
+                    let context = context.clone();
+                    ph_rt::spawn(async move {
+                        let _budget = budget;
+                        let services = Services::new(&Value::Null, Some(&context), write);
+                        let args = &mut packet["args"];
+                        let value = services.serve(connection.package(), &method, args).await;
+                        let _ = connection.respond(id, call, &method, value, None).await;
+                    });
+                    continue;
+                }
                 // It names no request, so it has no caller.
                 let services = Services::new(&Value::Null, Some(&context), write);
                 let value = services.serve(connection.package(), &method, &mut packet["args"]);

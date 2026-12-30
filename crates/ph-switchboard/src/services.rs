@@ -1284,6 +1284,7 @@ impl Attachments {
         service.max_anonymous_bytes = self.max_anonymous_bytes;
         service.max_total_bytes = self.max_total_bytes;
         service.unused_days = self.unused_days;
+        service.share_upload_memory(self.upload_memory_mb);
     }
 }
 impl Embedded {

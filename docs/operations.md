@@ -2051,7 +2051,7 @@ Other limits have their own place:
 
 | Limit | Setting or fixed value |
 | --- | --- |
-| Time for a response to start, and for a query or mutation on a WebSocket or event stream to finish | `server.requestSeconds`, 60. For an attachment upload the time starts again with each block |
+| Time for a response to start, and for a query or mutation on a WebSocket or event stream to finish | `server.requestSeconds`, 60. For an attachment upload the time starts again with each block, and while it waits and others get on |
 | Time in which the AI provider sends nothing | `ai.providerSeconds`, 300. `server.requestSeconds` does not count while the AI gateway waits for the provider. If the provider has not started its answer after this time, the client gets status 504 with the code `upstream_timeout`. An answer that started before breaks off. A stop of the server ends these requests at once, with status 503 and the code `stopping` |
 | Requests to the AI provider at a time | 16 of one account and 256 of all together, with the streams. No setting changes this. The next one gets status 429 with the code `too_many_requests`, or 503 with the code `busy` |
 | Time for a client to read an answer | 60 seconds for each 250 KB. Then the server closes the connection, and its place is free. The time counts only while the server has more to send than the client takes. An event stream without events stays open. A client that reads 25 KB in a second gets the complete answer. The number is higher than the limit, because Linux reports free room only when a third of its send buffer is empty, which is up to 1.4 MB with the usual maximum of 4 MiB. With a larger `net.ipv4.tcp_wmem`, a client has to be faster. No setting of the server changes this |
@@ -2173,7 +2173,16 @@ The defaults of this server differ from the TypeScript Switchboard:
 | Time that a download link works | 5 minutes, also when the client asks for more. Set `attachments.downloadTtlSeconds`, at most seven days | The same |
 | Who can upload | An account that can create or change a document. Everybody on an `OPEN` server without `authorization.requireAuthenticatedCaller` | Every verified account. Everybody on a server without a sign-in |
 
-**A slow upload can take any time.** The server ends an upload when no byte arrives for `server.requestSeconds`, and it extends the reservation while bytes arrive. It cannot see an upload that goes directly to S3, so such an upload must finish before its reservation ends.
+**A slow upload can take any time.** The server ends an upload when no byte arrives for `server.requestSeconds`, and it extends the reservation while bytes arrive. It cannot see an upload that goes directly to S3, so such an upload must finish before its reservation ends. With a bucket, a slow upload has a limit while others wait, as the next paragraph says.
+
+**With a bucket, all uploads through the server share 80 MB of memory, and up to 40 MB more.** The bucket takes a file in parts of 10 MiB, and the server keeps each part until the bucket has it. A part needs its memory before it begins, so an upload can wait for others. `attachments.uploadMemoryMb` changes the 80 MB. With more of it, more uploads go on at the same time. The other 40 MB are for four parts that go on when the rest is full.
+
+- **One account has at most 4 parts in memory, and one upload has 2 on their way.** On an `OPEN` server, callers without an account have no such number together, but they leave a place to the accounts.
+- **A part has a time limit while others wait.** A client has 5 minutes for its 10 MiB, which is a line with 280 kbit/s, and 2 minutes in one of the four last places. Then the upload gets status 503 with `Retry-After`, and its memory goes to the next one. While nobody waits, it can take any time.
+- **The time of an HTTP upload that waits does not count while others get on, for up to 5 minutes.** After that, `server.requestSeconds` counts again, because nobody can see whether the client is still there. A client or a proxy can have a shorter limit: Connect gives up when nothing moves for 30 seconds, and a proxy can have a limit for sending. A call from the code of a package ends after `extensionLimits.callSeconds`. If this happens often, raise `attachments.uploadMemoryMb` or use direct S3 uploads.
+- **Files that this server copies from other servers have their own memory**: two at a time, with about 20 MiB each. If others wait, a server has 2 minutes for each 10 MiB. A move of a drive copies its files outside this limit, one at a time. A server that sends a file to this one ends the request after 60 seconds without progress, and tries again later.
+
+Direct S3 uploads and files in a folder do not need this memory.
 
 **An upload by the code of a package has a pace.** The package gets 60 seconds for each 250 KB, and then the upload ends without a file. At most 32 of these uploads are open at a time, and 4 of one account. On an `OPEN` server, callers without an account have no such number. The next one waits up to 30 seconds for a place.
 

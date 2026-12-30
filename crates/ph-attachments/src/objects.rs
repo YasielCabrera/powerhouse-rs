@@ -9,8 +9,9 @@ use crate::folder::Folder;
 use crate::{
     Error,
     blobs::{Blobs, Opened, Removed, Writer},
+    parts::PART,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use object_store::{
@@ -38,6 +39,8 @@ pub(crate) fn copied(hash: &str) -> [String; 2] {
 }
 #[cfg(feature = "native")]
 const FILE_BLOCK: usize = 1024 * 1024;
+/// The parts of one upload that are on their way at the same time.
+const PARTS: usize = 2;
 /// How often a slow upload marks its file as used.
 const MARK: Duration = Duration::from_secs(5);
 
@@ -106,7 +109,7 @@ impl Objects {
         if self.folder.is_some() {
             return BufWriter::with_capacity(self.store.clone(), path, FILE_BLOCK);
         }
-        BufWriter::new(self.store.clone(), path)
+        BufWriter::with_capacity(self.store.clone(), path, PART).with_max_concurrency(PARTS)
     }
 }
 #[async_trait::async_trait]
@@ -115,13 +118,16 @@ impl Blobs for Objects {
         let name = uuid::Uuid::new_v4().to_string();
         let path = Path::from(format!("{FOLDER}/{name}"));
         Ok(Box::new(Staged {
-            writer: self.writer(path.clone()),
+            writer: Some(self.writer(path.clone())),
             objects: self.clone(),
             path,
             #[cfg(feature = "native")]
             name,
             touched: Instant::now(),
         }))
+    }
+    fn collects(&self) -> bool {
+        self.bucket
     }
     async fn open(&self, name: &str, range: Option<Range<u64>>) -> Result<Option<Opened>> {
         let options = GetOptions::new().with_range(range);
@@ -221,12 +227,29 @@ pub(crate) fn rest(modified: SystemTime, age: Duration) -> Option<Duration> {
 struct Staged {
     objects: Objects,
     path: Path,
-    writer: BufWriter,
+    /// Nothing after the end.
+    writer: Option<BufWriter>,
     #[cfg(feature = "native")]
     name: String,
     touched: Instant,
 }
 impl Staged {
+    fn writer(&mut self) -> Result<&mut BufWriter> {
+        self.writer.as_mut().context("the file has its end already")
+    }
+    /// Remove what the storage has. No list of a bucket shows the parts of an
+    /// upload without an end.
+    fn remove(&mut self) -> Option<ph_rt::JoinHandle<()>> {
+        let mut writer = self.writer.take()?;
+        let (store, path) = (self.objects.store.clone(), self.path.clone());
+        Some(ph_rt::spawn(async move {
+            // The end of a file goes on after it began.
+            if writer.abort().await.is_err() {
+                let _ = writer.shutdown().await;
+            }
+            let _ = store.delete(&path).await;
+        }))
+    }
     /// The writer collects a block before it writes, so a slow upload can
     /// leave its file alone for long. Mark the file as used.
     async fn touch(&mut self) {
@@ -243,7 +266,7 @@ impl Staged {
 #[async_trait::async_trait]
 impl Writer for Staged {
     async fn append(&mut self, block: Bytes) -> Result<()> {
-        let written = self.writer.put(block).await;
+        let written = self.writer()?.put(block).await;
         written.map_err(|error| self.objects.failed(error))?;
         self.touch().await;
         Ok(())
@@ -251,13 +274,16 @@ impl Writer for Staged {
     async fn finish(mut self: Box<Self>, hash: &str) -> Result<String> {
         let place = self.objects.place(hash).unwrap_or_default();
         let done = async {
-            self.writer.shutdown().await?;
+            self.writer()?.shutdown().await?;
             let target = Path::from(place.as_str());
             self.objects.store.rename(&self.path, &target).await?;
             anyhow::Ok(())
         };
         match done.await {
-            Ok(()) => Ok(place),
+            Ok(()) => {
+                self.writer = None;
+                Ok(place)
+            }
             Err(error) => {
                 let error = self.objects.failed(error);
                 self.abort().await;
@@ -266,8 +292,17 @@ impl Writer for Staged {
         }
     }
     async fn abort(mut self: Box<Self>) {
-        let _ = self.writer.abort().await;
-        let _ = self.objects.store.delete(&self.path).await;
+        if let Some(removal) = self.remove() {
+            let _ = removal.await;
+        }
+    }
+}
+/// The caller can go away at any time.
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if self.objects.collects() && ph_rt::in_runtime() {
+            self.remove();
+        }
     }
 }
 

@@ -134,6 +134,10 @@ const MARKS: &[(&str, Mark)] = &[
     ("attachments.s3", OtherForm(BUCKET)),
     ("attachments.directory", OtherForm(BUCKET)),
     (
+        "attachments.uploadMemoryMb",
+        NoMeaning("a Worker keeps at most one part of a file in memory for each upload"),
+    ),
+    (
         "ai.allowWithoutAuth",
         OtherForm("it needs a server that only this computer reaches"),
     ),

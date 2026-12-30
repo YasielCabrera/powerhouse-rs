@@ -358,6 +358,11 @@ impl IntoResponse for Failure {
                 503,
                 json!({"error":Fault::of(&self.0).and_then(Fault::detail)}),
             ),
+            Some(reason @ Error::TooSlow) => {
+                let answer = Json(json!({"error":reason.to_string()}));
+                let answer = (StatusCode::SERVICE_UNAVAILABLE, answer);
+                return ph_api::later(answer.into_response());
+            }
             None if ph_api::store_unavailable(&self.0).is_some() => {
                 (503, json!({"error":"The store is not available"}))
             }
@@ -446,6 +451,7 @@ async fn upload(
     Path(id): Path<String>,
     headers: HeaderMap,
     report: Option<Extension<Report>>,
+    moves: Option<Extension<ph_api::Moves>>,
     body: Body,
 ) -> Reply {
     let answer = async {
@@ -454,9 +460,27 @@ async fn upload(
         }
         let user = c.contributor(&headers).await?.subject();
         // The client went away, and the storage is fine.
+        let length = axum::body::HttpBody::size_hint(&body).exact();
         let body = body.into_data_stream();
         let body = body.map_err(|_| Error::Invalid("The file did not arrive completely").into());
-        let result = c.service.upload(&user, &id, body).await?;
+        let moves = || {
+            if let Some(Extension(ph_api::Moves(moves))) = &moves {
+                moves();
+            }
+        };
+        let result = c
+            .service
+            .ingest(
+                &user,
+                &id,
+                body,
+                crate::Source {
+                    length,
+                    copy: None,
+                    moves: &moves,
+                },
+            )
+            .await?;
         anyhow::Ok(Json(result).into_response())
     };
     let answer = answer.await;

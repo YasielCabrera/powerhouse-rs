@@ -19,6 +19,7 @@ pub use orders::{Order, Report};
 mod packages;
 #[cfg(feature = "routes")]
 pub use packages::{PackageAttachments, Streams};
+mod parts;
 mod places;
 pub use places::NAMES;
 mod progress;
@@ -56,6 +57,9 @@ pub use transfer::{Fetch, Remote};
 
 /// A download writes the time of the last use again after so many milliseconds.
 const TOUCH: i64 = 60 * 60 * 1000;
+/// The MiB for the parts of all uploads to a bucket together, without the last
+/// places. A smaller number than 10 has no effect.
+pub const UPLOAD_MEMORY_MB: u32 = 80;
 const HEADER: &str = "attachments.metadata";
 const RESERVATION: &str = "attachments.reservations";
 /// The account that stored a file first.
@@ -95,6 +99,15 @@ impl TimeLeft {
         self.time.saturating_sub(self.since.elapsed()) < self.full / 2
     }
 }
+/// Where the bytes of an upload come from.
+struct Source<'a> {
+    /// The size of the body, if that is certain.
+    length: Option<u64>,
+    /// For a file from another server: when it was created there, and its place.
+    copy: Option<(&'a str, Option<&'a parts::Copy>)>,
+    /// Hears that the upload waits for its turn and others have theirs.
+    moves: &'a (dyn Fn() + Send + Sync),
+}
 #[derive(Clone)]
 pub struct Service {
     reactor: Reactor,
@@ -116,6 +129,7 @@ pub struct Service {
     claimed: Arc<tokio::sync::OnceCell<()>>,
     admission: Arc<[tokio::sync::Mutex<()>; 32]>,
     uploading: usage::Uploading,
+    parts: parts::Memory,
     counted: Arc<tokio::sync::OnceCell<()>>,
     counting: Arc<tokio::sync::Mutex<()>>,
     pub max_bytes: u64,
@@ -147,6 +161,19 @@ impl Service {
     pub fn new(reactor: Reactor, objects: Arc<dyn ObjectStore>) -> Self {
         Self::over(reactor, Arc::new(Objects::new(objects)))
     }
+    /// Files in the bucket of another service. All uploads together have a limit
+    /// for the parts that the bucket does not have yet. Do not use this for a
+    /// store that keeps its files in the memory of this process.
+    pub fn bucket(reactor: Reactor, objects: Arc<dyn ObjectStore>) -> Self {
+        let mut objects = Objects::new(objects);
+        objects.bucket = true;
+        Self::over(reactor, Arc::new(objects))
+    }
+    /// The MiB that all uploads to a bucket share, [`UPLOAD_MEMORY_MB`] without
+    /// this. Uploads that run keep the memory that they have.
+    pub fn share_upload_memory(&mut self, mib: u32) {
+        self.parts = parts::Memory::new(mib);
+    }
     /// Files in any storage.
     pub fn over(reactor: Reactor, blobs: Arc<dyn Blobs>) -> Self {
         Self {
@@ -166,6 +193,7 @@ impl Service {
             claimed: Default::default(),
             admission: Default::default(),
             uploading: Default::default(),
+            parts: parts::Memory::new(UPLOAD_MEMORY_MB),
             counted: Default::default(),
             counting: Default::default(),
             max_bytes: 256 * 1024 * 1024,
@@ -191,9 +219,7 @@ impl Service {
         if store.get_config_value(&idle).is_none() {
             store = store.with_config(idle, format!("{:?}", ph_http::IDLE));
         }
-        let mut objects = Objects::new(Arc::new(store.build()?));
-        objects.bucket = true;
-        Ok(Self::over(reactor, Arc::new(objects)))
+        Ok(Self::bucket(reactor, Arc::new(store.build()?)))
     }
     pub async fn reserve(&self, user: &Subject, options: Options) -> Result<Reservation> {
         self.reserve_inner(user, options, true, false, None).await
@@ -316,14 +342,19 @@ impl Service {
         id: &str,
         body: impl Stream<Item = Result<Bytes>> + Send,
     ) -> Result<Upload> {
-        self.ingest(user, id, body, None).await
+        let source = Source {
+            length: None,
+            copy: None,
+            moves: &|| {},
+        };
+        self.ingest(user, id, body, source).await
     }
     async fn ingest(
         &self,
         user: &Subject,
         id: &str,
         body: impl Stream<Item = Result<Bytes>> + Send,
-        created: Option<String>,
+        source: Source<'_>,
     ) -> Result<Upload> {
         let (mut rev, mut pending) = self.pending(user, id).await?;
         if pending.direct {
@@ -337,10 +368,23 @@ impl Service {
         let mut writer = self.blobs.begin(size).await?;
         let mut total = 0u64;
         let mut digest = Sha256::new();
+        let (created, copy) = source.copy.unzip();
+        let mut parts = match &copy {
+            _ if !self.blobs.collects() => None,
+            Some(copy) => copy.map(|copy| copy.parts(user)),
+            None => Some(self.parts.upload(user, source.length)),
+        };
+        let mut ahead = None;
         futures::pin_mut!(body);
         let write = async {
-            while let Some(chunk) = body.next().await {
-                let chunk = chunk?;
+            loop {
+                let next = match (ahead.take(), &mut parts) {
+                    (Some(next), _) => next,
+                    (None, Some(parts)) => parts.next(body.next()).await?,
+                    (None, None) => body.next().await,
+                };
+                let end = next.is_none();
+                let mut chunk = next.transpose()?.unwrap_or_default();
                 if left.is_short() {
                     rev = self.prolong(&mut pending, rev).await?;
                     left = self.time_left(&pending.reservation).await?;
@@ -351,7 +395,50 @@ impl Service {
                 ensure!(total <= self.max_bytes, Error::TooLarge);
                 room.take(chunk.len() as u64)?;
                 digest.update(&chunk);
-                writer.append(chunk).await?;
+                let Some(parts) = &mut parts else {
+                    if end {
+                        break;
+                    }
+                    writer.append(chunk).await?;
+                    continue;
+                };
+                loop {
+                    let block = match parts.split(&mut chunk) {
+                        None if end => parts.rest(),
+                        block => block,
+                    };
+                    let Some(block) = block else { break };
+                    let (began, mut taken) = (Instant::now(), self.parts.taken());
+                    let held = parts.hold(block);
+                    futures::pin_mut!(held);
+                    let block = loop {
+                        tokio::select! {
+                            biased;
+                            block = &mut held => break block?,
+                            // The client can go away meanwhile.
+                            next = body.next(), if !end && ahead.is_none() => match next {
+                                Some(Err(error)) => return Err(error),
+                                next => ahead = Some(next),
+                            },
+                            () = ph_rt::time::sleep(parts::LOOK) => {
+                                // Nobody can see whether the client is still
+                                // there, so its time does not wait for ever.
+                                let before = std::mem::replace(&mut taken, self.parts.taken());
+                                if before != taken && began.elapsed() < parts::PATIENCE {
+                                    (source.moves)();
+                                }
+                                if left.is_short() {
+                                    rev = self.prolong(&mut pending, rev).await?;
+                                    left = self.time_left(&pending.reservation).await?;
+                                }
+                            }
+                        }
+                    };
+                    writer.append(block).await?;
+                }
+                if end {
+                    break;
+                }
             }
             let hash = hex::encode(digest.finalize());
             pending.check(total, &hash)?;
@@ -363,6 +450,8 @@ impl Service {
             Ok::<_, anyhow::Error>(hash)
         }
         .await;
+        // The blocks at the storage keep their places, and the end needs none.
+        drop(parts);
         let hash = match write {
             Ok(hash) => hash,
             Err(error) => {
@@ -371,7 +460,7 @@ impl Service {
             }
         };
         let name = writer.finish(&hash).await?;
-        let header = pending.stored(&hash, total, created);
+        let header = pending.stored(&hash, total, created.map(str::to_owned));
         self.publish(&pending, rev, header, &name).await
     }
     async fn time_left(&self, r: &Reservation) -> Result<TimeLeft> {

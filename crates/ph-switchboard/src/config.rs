@@ -622,6 +622,10 @@ pub struct Attachments {
     pub max_anonymous_bytes: u64,
     /// Bytes of all files together. 0 turns the limit off.
     pub max_total_bytes: u64,
+    /// Megabytes of memory that all uploads through this server to a bucket
+    /// share, at least 10. With more, more of them go on at the same time. Up to
+    /// 40 more are for the last ones that go on when it is full.
+    pub upload_memory_mb: u32,
     /// Remove a file after this many days without a document that uses it.
     /// 0 keeps every file.
     pub unused_days: u32,
@@ -641,6 +645,7 @@ impl Default for Attachments {
             max_account_bytes: 0,
             max_anonymous_bytes: ph_attachments::ANONYMOUS_BYTES,
             max_total_bytes: 0,
+            upload_memory_mb: ph_attachments::UPLOAD_MEMORY_MB,
             unused_days: 0,
         }
     }
@@ -1058,6 +1063,10 @@ impl Config {
         ensure!(
             a.max_bytes > 0 && a.download_ttl_seconds > 0 && a.reservation_ttl_seconds > 0,
             "invalid attachment limits"
+        );
+        ensure!(
+            a.upload_memory_mb >= 10,
+            "attachments.uploadMemoryMb must be at least 10"
         );
         ensure!(
             !a.signing_secret_env.is_empty()

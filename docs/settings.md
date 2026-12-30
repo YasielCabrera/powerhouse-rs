@@ -143,6 +143,7 @@ Booleans are `true` or `false`. Lists have commas between their items. A wrong v
 | `PH_ATTACHMENT_ANONYMOUS_MAX_BYTES` | `attachments.maxAnonymousBytes` | The most bytes of all callers without an account together. 1 GiB when nothing sets it |
 | `PH_ATTACHMENT_TOTAL_MAX_BYTES` | `attachments.maxTotalBytes` | The most bytes of all files |
 | `PH_ATTACHMENT_MAX_OPEN_RESERVATIONS` | `attachments.maxOpenReservations` | Open uploads of one account |
+| `PH_ATTACHMENT_UPLOAD_MEMORY_MB` | `attachments.uploadMemoryMb` | Megabytes of memory that all uploads to a bucket share. 80 when nothing sets it, and at least 10 |
 | `PH_ATTACHMENT_UNUSED_DAYS` | `attachments.unusedDays` | Days to keep an unused file |
 | `ATTACHMENT_READS_FOLLOW_DOCUMENT_POLICY` | | Always `true` here. Another value has no effect |
 
@@ -528,6 +529,7 @@ The files of documents. See [attachment limits](operations.md#attachment-limits)
 | `attachments.maxAccountBytes` | number | `0` | Works | Bytes that one account can store. 0 turns the limit off. |
 | `attachments.maxAnonymousBytes` | number | `1073741824` | Works | Bytes that all callers without an account can store together on an `OPEN` server. 0 turns the limit off. |
 | `attachments.maxTotalBytes` | number | `0` | Works | Bytes of all files together. 0 turns the limit off. |
+| `attachments.uploadMemoryMb` | number | `80` | No meaning: a Worker keeps at most one part of a file in memory for each upload | Megabytes of memory that all uploads through this server to a bucket share, at least 10. With more, more of them go on at the same time. Up to 40 more are for the last ones that go on when it is full. |
 | `attachments.unusedDays` | number | `0` | Works | Remove a file after this many days without a document that uses it. 0 keeps every file. |
 
 ### `privacy`

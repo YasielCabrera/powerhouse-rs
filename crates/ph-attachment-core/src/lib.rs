@@ -39,6 +39,9 @@ pub enum Error {
     TooManyReservations(usize),
     #[error("No room for attachments. {}", .of.advice(*.limit))]
     StorageFull { of: Room, limit: u64 },
+    /// Others wait for the memory of this upload.
+    #[error("The upload was too slow while others waited. Try again")]
+    TooSlow,
     #[error("forbidden")]
     Forbidden,
 }

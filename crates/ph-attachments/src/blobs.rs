@@ -24,6 +24,12 @@ pub trait Blobs: Send + Sync {
     /// Begin a file. Nobody can read it before [`Writer::finish`]. `size` is
     /// the number of bytes, if the uploader announced it.
     async fn begin(&self, size: Option<u64>) -> Result<Box<dyn Writer>>;
+    /// Whether a [`Writer`] keeps large parts of a file in memory until another
+    /// service has them. The memory for them is then limited for all uploads
+    /// together.
+    fn collects(&self) -> bool {
+        false
+    }
     /// The file with this name, or these bytes of it.
     async fn open(&self, name: &str, range: Option<Range<u64>>) -> Result<Option<Opened>>;
     /// The size of the file, without a read of it.

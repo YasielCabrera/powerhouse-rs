@@ -1,4 +1,7 @@
-use crate::{Error, Header, Opened, Options, Progress, Service, Status, reference, validate_hash};
+use crate::{
+    Error, Header, Opened, Options, Progress, Service, Source, Status, parts::Copy, reference,
+    validate_hash,
+};
 use anyhow::{Context, Result, ensure};
 use futures::TryStreamExt;
 use ph_http::{
@@ -190,10 +193,20 @@ impl Remote {
     ) -> Result<Fetch> {
         validate_hash(hash)?;
         ensure!(!document_id.is_empty(), "a download needs a document");
-        if let Ok(h) = service.stat(hash).await
-            && h.status == Status::Available
-        {
-            return Ok(Fetch::Cached(h));
+        let cached = async || {
+            let header = service.stat(hash).await.ok()?;
+            (header.status == Status::Available).then_some(Fetch::Cached(header))
+        };
+        if let Some(cached) = cached().await {
+            return Ok(cached);
+        }
+        let mut place = None;
+        if service.blobs.collects() {
+            place = Some(service.parts.copy(self.origin()).await?);
+            // Another copy may have brought it meanwhile.
+            if let Some(cached) = cached().await {
+                return Ok(cached);
+            }
         }
         let mut url = self.base.join(&format!("attachments/{hash}"))?;
         url.query_pairs_mut().append_pair("documentId", document_id);
@@ -240,12 +253,12 @@ impl Remote {
         opts.extension = meta.extension;
         opts.document_id = Some(document_id.to_owned());
         let opts = opts.mended();
-        let created = &meta.created_at_utc;
+        let copy = (&*meta.created_at_utc, place.as_ref());
         if meta.size_bytes > LARGE {
             let direct = match self.bucket_file(document_id, hash, meta.size_bytes).await {
                 Ok(Some(file)) => {
                     drop(r);
-                    let stored = self.store(service, subject, opts.clone(), created, file);
+                    let stored = self.store(service, subject, opts.clone(), copy, file);
                     match stored.await {
                         Ok(header) => return Ok(Fetch::Stored(header)),
                         Err(error) => {
@@ -268,7 +281,7 @@ impl Remote {
                 );
             }
         }
-        let stored = self.store(service, subject, opts, created, r).await?;
+        let stored = self.store(service, subject, opts, copy, r).await?;
         Ok(Fetch::Stored(stored))
     }
     async fn store(
@@ -276,7 +289,7 @@ impl Remote {
         service: &Service,
         subject: &Subject,
         options: Options,
-        created: &str,
+        copy: (&str, Option<&Copy>),
         file: Response,
     ) -> Result<Header> {
         let reservation = service.reserve(subject, options).await?;
@@ -292,7 +305,11 @@ impl Remote {
                 subject,
                 &reservation.reservation_id,
                 stream,
-                Some(created.to_owned()),
+                Source {
+                    length: None,
+                    copy: Some(copy),
+                    moves: &|| {},
+                },
             )
             .await;
         if result.is_err() {
