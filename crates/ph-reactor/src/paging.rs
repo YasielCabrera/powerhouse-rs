@@ -125,7 +125,7 @@ impl View {
         } else {
             offset(cursor)?
         };
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         let mut scopes = BTreeMap::new();
         // Where a scope goes on if the page has no room for the rest of it.
         let mut cut = BTreeMap::new();
@@ -238,7 +238,7 @@ impl View {
         limit: usize,
     ) -> Result<Recent> {
         ensure!((1..=1000).contains(&limit), "invalid page size");
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         let visible = self.access(&key).await?;
         let Some(head) = self.reactor.head(&key).await?.1 else {
             return Ok(Recent::default());
@@ -288,7 +288,7 @@ impl View {
         limit: usize,
     ) -> Result<ScopePage> {
         ensure!((1..=1000).contains(&limit), "invalid page size");
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         let visible = self.access(&key).await?;
         let Some(head) = self.reactor.head(&key).await?.1 else {
             return Ok(ScopePage::default());

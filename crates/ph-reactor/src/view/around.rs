@@ -79,6 +79,23 @@ impl View {
             None => unless_closed(answer),
         }
     }
+    /// The answer about one document for somebody who may not see it. They hear
+    /// no more about its damage than about the document.
+    pub async fn unless_hidden<T>(
+        &self,
+        key: &DocumentKey,
+        found: Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        if let Err(error) = &found
+            && crate::damage(error).is_some()
+            && Box::pin(self.access(key))
+                .await
+                .is_ok_and(|scopes| scopes.is_empty())
+        {
+            return Ok(None);
+        }
+        found
+    }
     /// The records in these ranges. A damaged one has no value, because some
     /// callers need only the key.
     pub(crate) async fn ranges(

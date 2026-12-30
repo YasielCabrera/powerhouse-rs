@@ -101,7 +101,7 @@ impl View {
         key: &DocumentKey,
         visible: impl Fn(&str) -> bool + Send + Sync + 'a,
     ) -> Result<Option<DrivePages<'a>>> {
-        let key = self.reactor.resolve(key).await?;
+        let key = self.resolve(key).await?;
         let visible: Visible = Box::new(visible);
         for tries in 0..MAX_TRIES {
             let Some((mut document, links)) = self.read(&key, None, false).await? else {
