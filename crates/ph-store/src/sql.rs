@@ -607,6 +607,13 @@ where
     async fn get(&self, ns: &str, key: &str) -> Result<Record> {
         engine::get(&mut Pooled::new(self), ns, key).await
     }
+    async fn records(
+        &self,
+        names: &[(&str, &str)],
+        purges: &[&str],
+    ) -> Result<(Vec<Record>, Vec<bool>)> {
+        engine::records_of(&mut Pooled::new(self), names, purges).await
+    }
     async fn lookup(&self, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
         engine::lookup(&mut Pooled::new(self), ns, keys).await
     }

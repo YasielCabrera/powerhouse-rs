@@ -711,6 +711,48 @@ pub(crate) async fn get<S: Session>(s: &mut S, ns: &str, key: &str) -> Result<Re
     Ok(record.unwrap_or_default())
 }
 
+/// See [`crate::Store::records`]. No record has an empty namespace, so such a
+/// row asks for a purge.
+pub(crate) async fn records_of<S: Session>(
+    s: &mut S,
+    names: &[(&str, &str)],
+    purges: &[&str],
+) -> Result<(Vec<Record>, Vec<bool>)> {
+    for (ns, key) in names {
+        validation::key(ns, key)?;
+    }
+    for doc in purges {
+        validation::document(doc)?;
+    }
+    let (mut records, mut purged) = (vec![], vec![]);
+    let purges = purges.iter().map(|doc| ("", *doc));
+    let wanted: Vec<_> = names.iter().copied().chain(purges).collect();
+    for chunk in wanted.chunks(S::DIALECT.rows(3)) {
+        let mut q = Statement::new("WITH wanted(pos,ns,k) AS (").payload(1);
+        q.values(chunk.iter().enumerate(), |(pos, (ns, key))| {
+            [(pos as i64).into(), (*ns).into(), (*key).into()]
+        });
+        q.push(
+            ") SELECT COALESCE(r.revision,0), r.payload,
+             (SELECT COUNT(*) FROM ph_store_purges p WHERE w.ns='' AND p.document_id=w.k)
+             FROM wanted w LEFT JOIN ph_store_kv r
+             ON r.namespace=w.ns AND r.entry_key=w.k
+             ORDER BY w.pos",
+        );
+        let rows = s.rows(q).await?;
+        if rows.len() != chunk.len() {
+            return Err(StoreError::Backend("inconsistent record lookup".into()));
+        }
+        for ((ns, key), mut row) in chunk.iter().zip(rows) {
+            match ns.is_empty() {
+                true => purged.push(row.int(2)? > 0),
+                false => records.push(record(ns, key, row)?),
+            }
+        }
+    }
+    Ok((records, purged))
+}
+
 pub(crate) async fn lookup<S: Session>(s: &mut S, ns: &str, keys: &[&str]) -> Result<Vec<Entry>> {
     let mut found = Vec::with_capacity(keys.len());
     let each = |row| {

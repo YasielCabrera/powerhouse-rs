@@ -76,6 +76,8 @@ pub struct Outage<S = MemoryStore> {
     /// The database has the next commit when this tells the first one, and its
     /// answer waits for the second one.
     pub answer: Mutex<Option<[Arc<Notify>; 2]>>,
+    /// How many questions and commits reached the database.
+    pub asked: AtomicUsize,
     /// How many commits this process sent.
     pub commits: AtomicUsize,
     /// How many records it read by key.
@@ -113,6 +115,7 @@ impl<S: Store> Outage<S> {
             fate: Default::default(),
             delay: Default::default(),
             answer: Default::default(),
+            asked: Default::default(),
             commits: Default::default(),
             reads: Default::default(),
             feeds: Default::default(),
@@ -163,6 +166,7 @@ impl<S: Store> Outage<S> {
         if self.down.load(SeqCst) {
             return Err(StoreError::Backend("connection refused".into()));
         }
+        self.asked.fetch_add(1, SeqCst);
         Ok(&self.inner)
     }
     /// The commit without an answer reaches the database.
@@ -246,6 +250,13 @@ impl<S: Store> Store for Outage<S> {
             }
         }
         Ok(record)
+    }
+    async fn records(
+        &self,
+        names: &[(&str, &str)],
+        purges: &[&str],
+    ) -> Result<(Vec<Record>, Vec<bool>)> {
+        self.connect()?.records(names, purges).await
     }
     async fn scan(
         &self,
