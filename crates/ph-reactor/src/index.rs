@@ -275,9 +275,24 @@ impl Part {
         drive: &str,
         model: &str,
         id: &str,
-        child: Option<Child>,
+        card: Option<&Card>,
     ) -> Result<BTreeMap<String, Turns>> {
-        let (node, turns) = if model == ph_drive::document_drive::ID {
+        let (node, turns) = self.placed(drive, model, id, card)?;
+        self.created = node.as_ref().map(|node| node.created);
+        self.node = node.map(|node| full(&node, "", "", 0));
+        self.names = turns.keys().cloned().collect();
+        Ok(turns)
+    }
+    /// The node and its turns. Only a file has a card.
+    fn placed(
+        &self,
+        drive: &str,
+        model: &str,
+        id: &str,
+        card: Option<&Card>,
+    ) -> Result<(Option<Node>, BTreeMap<String, Turns>)> {
+        let child = card.and_then(|card| card.child.clone());
+        Ok(if model == ph_drive::document_drive::ID {
             let first = self.rows.edges.iter().min_by_key(|(position, _)| *position);
             let edge = first.map(|(_, edge)| edge);
             let record = self.rows.record.as_ref();
@@ -302,12 +317,12 @@ impl Part {
             };
             let hidden = placed(None);
             let node = child.map_or(hidden, |child| placed(Some(child)));
+            let guarded = card.is_some_and(|card| card.guarded);
+            for turns in turns.values_mut() {
+                turns.guarded = guarded && !turns.file.is_empty();
+            }
             (node, turns)
-        };
-        self.created = node.as_ref().map(|node| node.created);
-        self.node = node.map(|node| full(&node, "", "", 0));
-        self.names = turns.keys().cloned().collect();
-        Ok(turns)
+        })
     }
     /// The entries of the two indexes for this node.
     fn entries(&self, part: &str, id: &str) -> BTreeSet<(&'static str, String)> {
@@ -443,8 +458,11 @@ pub(crate) struct Index<'a> {
     /// The nodes of each drive.
     parts: BTreeMap<String, Parts>,
     touched: BTreeSet<(String, String)>,
-    /// What the entries of the names have, for each drive.
+    /// What the entries of the names get, for each drive.
     turns: BTreeMap<String, BTreeMap<String, Turns>>,
+    /// The entries of the names in these drives do not follow from the stored
+    /// nodes and cards, so each touched node writes all of its entries.
+    stale: BTreeSet<String>,
     repaired: BTreeSet<String>,
     /// Start again where an entry is damaged.
     repair: bool,
@@ -459,6 +477,7 @@ impl<'a> Index<'a> {
             parts: BTreeMap::new(),
             touched: BTreeSet::new(),
             turns: BTreeMap::new(),
+            stale: BTreeSet::new(),
             repaired: BTreeSet::new(),
             repair: false,
         }
@@ -874,6 +893,9 @@ impl<'a> Index<'a> {
                     self.touched.insert((name.clone(), id.clone()));
                 }
             }
+            if again {
+                self.stale.insert(name.clone());
+            }
             if repair {
                 self.repaired.insert(name.clone());
             }
@@ -933,6 +955,8 @@ impl<'a> Index<'a> {
             let (key, model) = (DocumentKey::from_storage_key(&name)?, drive.model.clone());
             self.load_parts(&name, ids.clone()).await?;
             let card = |id: &str| DocumentKey::new(id, &key.branch).storage_key();
+            let stale = self.repair || self.stale.contains(&name);
+            let prefix = part_of(&name);
             let parts = &self.parts[&name];
             let is_file = |id: &&String| {
                 let part = parts.get(*id).and_then(|staged| staged.new.as_ref());
@@ -941,6 +965,7 @@ impl<'a> Index<'a> {
             let files: BTreeSet<_> = ids.iter().filter(is_file).map(|id| card(id)).collect();
             let files_ref = files.iter().map(String::as_str).collect();
             self.load_cards(files_ref).await?;
+            let turned = self.turns.entry(name.clone()).or_default();
             for id in ids {
                 let Some(parts) = self.parts.get_mut(&name) else {
                     break;
@@ -955,25 +980,34 @@ impl<'a> Index<'a> {
                     staged.new = None;
                     continue;
                 }
-                let (mut child, mut guarded) = (None, false);
-                if let Some(entry) = self
-                    .cards
-                    .get_mut(&card(&id))
-                    .filter(|_| part.rows.is_file())
-                {
+                let mut entry = self.cards.get_mut(&card(&id));
+                // Most names of a node stay as they are.
+                let before = match &staged.old {
+                    Some(old) if !stale => {
+                        let card = entry.as_ref().filter(|_| old.rows.is_file());
+                        let card = card.and_then(|entry| entry.old.as_ref());
+                        // Without its card, nothing tells what the entries of a
+                        // file have.
+                        let known = card.is_some() || !old.rows.is_file();
+                        let before = known.then(|| old.placed(&key.document_id, &model, &id, card));
+                        before.transpose()?.map(|(_, turns)| turns)
+                    }
+                    _ => None,
+                };
+                let before = before.unwrap_or_default();
+                let mut own = None;
+                if let Some(entry) = entry.as_mut().filter(|_| part.rows.is_file()) {
                     let known = entry.new.get_or_insert_default();
-                    (child, guarded) = (known.child.clone(), known.guarded);
                     entry.write |= known.drives.insert(name.clone()) || staged.old.is_none();
+                    own = Some(&*known);
                 }
-                let (turns, prefix) = (
-                    part.place(&key.document_id, &model, &id, child)?,
-                    part_of(&name),
-                );
-                let entries = turns.into_iter().map(|(group, mut turns)| {
-                    turns.guarded = guarded && !turns.file.is_empty();
-                    (name_entry(&prefix, &group, &id), turns)
-                });
-                self.turns.entry(name.clone()).or_default().extend(entries);
+                for (group, turns) in part.place(&key.document_id, &model, &id, own)? {
+                    let entry = name_entry(&prefix, &group, &id);
+                    match before.get(&group) == Some(&turns) {
+                        true => turned.remove(&entry),
+                        false => turned.insert(entry, turns),
+                    };
+                }
             }
         }
         Ok(())
@@ -1091,6 +1125,7 @@ impl Reactor {
             return Ok(true);
         };
         let mut index = Index::new(self);
+        index.stale.insert(name.to_owned());
         let ids = rows.iter().map(|row| row.key[prefix.len()..].to_owned());
         index.touched = ids.map(|id| (name.to_owned(), id)).collect();
         // The cards did not say who has rules.
