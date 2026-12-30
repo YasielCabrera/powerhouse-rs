@@ -3,12 +3,12 @@
 use crate::{
     DocumentKey, Event, JobStatus, QUEUE, Reactor,
     jobs::{MAX_RETRY_DELAY, Queue},
-    refusal::is_short,
+    refusal::{has_no_room, is_short},
     wait,
 };
 use ph_model::Engine;
 use ph_rt::time::Instant;
-use ph_store::Share;
+use ph_store::{Share, StoreError};
 use ph_wire::Weight;
 use serde::Serialize;
 use std::{
@@ -32,6 +32,11 @@ const STRIPES: usize = 256;
 /// The first pause of a worker after the store failed. Each one is twice as
 /// long as the one before.
 const RETRY: Duration = Duration::from_millis(100);
+/// The longest pause while the disk of the store is full.
+const FULL_DISK_DELAY: Duration = Duration::from_secs(1);
+/// How long a run that found no room says something about the disk. The next one
+/// comes earlier.
+const FULL_DISK_NEWS: Duration = Duration::from_secs(5);
 /// How often the log says that such a worker still waits.
 const REPORT: Duration = Duration::from_secs(60);
 fn stripe(key: &str) -> usize {
@@ -107,6 +112,9 @@ pub(crate) struct Scheduler {
     direct: Mutex<BTreeMap<String, Newest>>,
     /// See `Unsure`. The jobs of a document are in their order.
     unsure: Mutex<BTreeMap<DocumentKey, Vec<Unsure>>>,
+    /// The documents whose next job did not fit on the disk of the store, and
+    /// when that was.
+    full: Mutex<BTreeMap<DocumentKey, (Instant, StoreError)>>,
     /// The workers that wait for a store that failed.
     resting: AtomicUsize,
     queues: [Gate<()>; STRIPES],
@@ -207,6 +215,7 @@ impl Scheduler {
             running: Mutex::default(),
             direct: Mutex::default(),
             unsure: Mutex::default(),
+            full: Mutex::default(),
             resting: AtomicUsize::new(0),
             projection: Arc::new(Semaphore::new(1)),
             detached: Detached::new(memory),
@@ -305,6 +314,35 @@ impl Scheduler {
                 unsure.remove(key);
             }
         }
+    }
+    fn no_room(&self) -> std::sync::MutexGuard<'_, BTreeMap<DocumentKey, (Instant, StoreError)>> {
+        let mut full = self.full.lock().unwrap_or_else(|e| e.into_inner());
+        full.retain(|_, (since, _)| since.elapsed() < FULL_DISK_NEWS);
+        full
+    }
+    /// The queue of this document stopped. Remember it if the disk is full.
+    pub fn note_failure(&self, key: &DocumentKey, error: &anyhow::Error) {
+        if has_no_room(error)
+            && let Some(error) = error.downcast_ref::<StoreError>()
+        {
+            let news = (Instant::now(), error.clone());
+            self.no_room().insert(key.clone(), news);
+        }
+    }
+    /// A job of this document ended, so the disk has room.
+    pub fn note_end(&self, key: &DocumentKey) {
+        self.no_room().remove(key);
+    }
+    /// Why the next job of this document waits, if the disk is full.
+    pub fn is_full_for(&self, key: &DocumentKey) -> Option<StoreError> {
+        self.no_room().get(key).map(|(_, error)| error.clone())
+    }
+    /// The same for any document. A job can wait behind one of another document.
+    pub fn is_full(&self) -> Option<StoreError> {
+        self.no_room()
+            .values()
+            .next()
+            .map(|(_, error)| error.clone())
     }
     pub fn unsure_documents(&self) -> Vec<DocumentKey> {
         self.unsure_now().keys().cloned().collect()
@@ -610,6 +648,12 @@ impl Reactor {
                             tracing::error!(%error, document, "the writes of a document still wait, because the store fails each time");
                         }
                         let (state, answers) = (reactor.2, reactor.3.clone());
+                        // Somebody makes room, and then callers wait for it.
+                        let most = match has_no_room(&error) {
+                            true => FULL_DISK_DELAY,
+                            false => MAX_RETRY_DELAY,
+                        };
+                        pause = pause.min(most);
                         drop(reactor);
                         let resting = Resting::new(&flight.pool);
                         ph_rt::time::sleep(pause).await;

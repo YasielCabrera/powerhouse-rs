@@ -1500,12 +1500,12 @@ impl RequestContext {
         ensure!(self.host.current(&self.identity)?, Fault::UNAUTHENTICATED);
         self.leased()
     }
-    /// Without the lease of the store another server can have changed the
-    /// permissions, so nobody gets an answer from the ones in memory.
+    /// If another server can have changed the permissions, nobody gets an answer
+    /// from the ones in memory.
     pub(crate) fn leased(&self) -> Result<()> {
         let store = self.host.reactor.store();
         ensure!(
-            store.writable(),
+            store.readable(),
             store
                 .outage()
                 .unwrap_or_else(|| StoreError::LeaseLost("permissions".into()))

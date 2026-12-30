@@ -63,7 +63,18 @@ impl Unconfirmed {
             "The server did a part of this request already, so do not send all of it again. Look for {all} first, and send only what is missing. The other part failed: {error}"
         )
     }
-    pub(crate) fn text(&self) -> String {
+    /// `full` is whether the disk of the store has no room.
+    pub(crate) fn text(&self, full: bool) -> String {
+        let (unsure, then) = match full {
+            true => (
+                "The disk of the store is full, so the server does not know",
+                "its disk was full",
+            ),
+            false => (
+                "The server lost the connection to its store, so it does not know",
+                "the server lost the connection to it",
+            ),
+        };
         let new = match self.document_ids.as_slice() {
             [] => None,
             [id] => Some((format!("the new document {id}"), "this document")),
@@ -74,13 +85,13 @@ impl Unconfirmed {
         };
         match (&self.job_id, new) {
             (Some(job), Some((new, them))) => format!(
-                "The server lost the connection to its store, so it does not know whether all of this write is done. The store has {new} already. When the server answers again, look for {them} and for the job {job} first, for example with the query jobStatus. Then send only what is missing."
+                "{unsure} whether all of this write is done. The store has {new} already. When the server answers again, look for {them} and for the job {job} first, for example with the query jobStatus. Then send only what is missing."
             ),
             (None, Some((new, them))) => format!(
-                "The store took {new}, and then the server lost the connection to it. When the server answers again, look for {them} first. Then send only what is missing, because the same write again would create another document."
+                "The store took {new}, and then {then}. When the server answers again, look for {them} first. Then send only what is missing, because the same write again would create another document."
             ),
             (job, None) => format!(
-                "The server lost the connection to its store, so it does not know whether this write is done. When the server answers again, look for the job {} first, for example with the query jobStatus. Send the write again only if there is no such job or if it failed. If it succeeded, read the document, and send only what is missing.",
+                "{unsure} whether this write is done. When the server answers again, look for the job {} first, for example with the query jobStatus. Send the write again only if there is no such job or if it failed. If it succeeded, read the document, and send only what is missing.",
                 job.as_deref().unwrap_or_default()
             ),
         }
@@ -220,7 +231,7 @@ impl RequestContext {
         all.add(known.clone());
         match all == known {
             true => error,
-            false => Refusal::unconfirmed(&all).into(),
+            false => Refusal::unconfirmed(&all, &error).into(),
         }
     }
     /// Name what the store took in each error after which clients send the

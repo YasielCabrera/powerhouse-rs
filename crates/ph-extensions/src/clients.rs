@@ -1,7 +1,7 @@
 use crate::{Result, Value, json};
 use anyhow::{Context, bail, ensure};
 use ph_api::{FailedJob, Kept, RequestContext};
-use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle};
+use ph_sdk::{Action, Document, DocumentKey, Filter, WriteHandle, reactor::Unanswered};
 use ph_wire::Fault;
 use std::{collections::BTreeSet, ops::Range};
 mod drives;
@@ -112,9 +112,12 @@ async fn ended(
     let unknown = |error| Kept::with_job(error, &h.id);
     let done = loop {
         match h.wait_status(true).await {
-            // The limit of the step ends this wait.
+            // The limit of the step ends this wait. The store has the job, also
+            // if its disk has no room for the end.
             Err(error)
-                if of_piece(args) && Fault::JOB_TIMEOUT.caused(&error) && h.moved().is_none() =>
+                if of_piece(args)
+                    && (Fault::JOB_TIMEOUT.caused(&error) || error.is::<Unanswered>())
+                    && h.moved().is_none() =>
             {
                 ctx.valid().map_err(unknown)?;
             }

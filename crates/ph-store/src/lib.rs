@@ -732,6 +732,12 @@ pub trait Store: Send + Sync {
     fn writable(&self) -> bool {
         true
     }
+    /// False while a read can miss the commits of another process, because a
+    /// wrapper lost its right to write. If it still knows that there is no other
+    /// writer, reads go on.
+    fn readable(&self) -> bool {
+        self.writable()
+    }
     /// Why every commit is refused, if [`Self::writable`] is false and this
     /// store knows the reason. It has the text of the database, so it is for
     /// the log and not for a client.

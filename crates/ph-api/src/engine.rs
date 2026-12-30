@@ -903,8 +903,10 @@ impl Refusal {
     pub fn extensions(&self) -> &serde_json::Map<String, Value> {
         &self.extensions
     }
-    pub(crate) fn unconfirmed(known: &Unconfirmed) -> Self {
-        let mut refusal = Self::new(WRITE_UNCONFIRMED, known.text());
+    pub(crate) fn unconfirmed(known: &Unconfirmed, error: &anyhow::Error) -> Self {
+        let mut chain = error.chain().filter_map(|cause| cause.downcast_ref());
+        let full = chain.any(StoreError::is_full);
+        let mut refusal = Self::new(WRITE_UNCONFIRMED, known.text(full));
         refusal.extensions.extend(known.fields());
         refusal
     }
@@ -923,7 +925,7 @@ impl Refusal {
         }
         if let Some(known) = unconfirmed(error) {
             tracing::warn!("nobody knows the end of a write, {known:?}: {error:#}");
-            return Self::unconfirmed(&known);
+            return Self::unconfirmed(&known, error);
         }
         let mut chain = error.chain();
         if let Some(to) = chain.find_map(|cause| match cause.downcast_ref()? {
@@ -1588,11 +1590,11 @@ fn field(
                         }
                     }
                     let result = graph.resolve(&session, request).await;
-                    // A read without the lease can miss what the caller may
-                    // see. A write that is done stays done, wherever its field is,
-                    // and nobody repeats it because of a field below it.
+                    // If another server can have the lease, a read can miss what
+                    // the caller may see. A write that is done stays done, wherever
+                    // its field is, and nobody repeats it because of a field below it.
                     let sure = result.is_ok() && mutation;
-                    let result = if sure || session.host.reactor.store().writable() {
+                    let result = if sure || session.host.reactor.store().readable() {
                         result
                     } else {
                         // Only an error about a write of this caller stays.

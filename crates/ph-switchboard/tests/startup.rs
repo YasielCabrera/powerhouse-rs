@@ -7,6 +7,7 @@ use ph_store::{StoreError, sql::Backend};
 use ph_store_sqlite::SqliteStore;
 use ph_switchboard::{Builder, Config};
 use serde_json::{Value, json};
+use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
 use std::{
     fs,
     path::Path,
@@ -21,6 +22,8 @@ use tokio::{
 };
 
 const LIMIT: Duration = Duration::from_secs(30);
+/// Far below the 30 seconds that a request may wait for its job.
+const QUICK: Duration = Duration::from_secs(10);
 const CREATE: &str =
     r#"mutation{createEmptyDocument(documentType:"powerhouse/reactor-drive"){id}}"#;
 
@@ -238,6 +241,10 @@ async fn a_server_names_a_full_disk_and_continues_when_it_has_room() -> Result<(
     let text = error["message"].as_str().unwrap_or_default();
     assert!(text.contains("the disk of its store is full"), "{body}");
     assert!(!text.contains("database"), "{body}");
+    // This store has no lock that keeps other servers out, so reads end too.
+    let query = r#"{findDocuments(search:{type:"powerhouse/reactor-drive"}){items{id}}}"#;
+    let (status, body) = post(&url, "/graphql", json!({"query": query})).await?;
+    assert_eq!(status, 503, "{body}");
 
     sqlx::raw_sql("PRAGMA max_page_count = 1000000")
         .execute(store.pool())
@@ -245,6 +252,134 @@ async fn a_server_names_a_full_disk_and_continues_when_it_has_room() -> Result<(
     state(true).await?;
     assert!(writer.outage().is_none());
     assert_eq!(ready().await?.0, 200);
+    server.stop().await?;
+    Ok(())
+}
+
+/// The lock on the folder tells this server that nobody else writes. So reads go
+/// on without the lease, and each write ends at once with the reason.
+#[tokio::test]
+async fn a_full_disk_stops_the_writes_and_not_the_reads() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let mut config = Config::default();
+    config.node.data_dir = folder.path().into();
+    config.node.examples = true;
+    // It has to end during the test, and never because the computer is busy.
+    config.node.lease_ms = 9000;
+    config.server.port = 0;
+    let server = Builder::new(config).start().await?;
+    let url = server.url();
+    let ask = async |query: &str, variables: Value| {
+        let body = json!({"query":query,"variables":variables});
+        timeout(QUICK, post(&url, "/graphql", body)).await?
+    };
+    let create = r#"mutation{createEmptyDocument(documentType:"lab/sprint"){id}}"#;
+    let (_, body) = ask(create, json!({})).await?;
+    let id = body["data"]["createEmptyDocument"]["id"].clone();
+    assert!(id.is_string(), "{body}");
+    let edit = |goal: &str| {
+        let time = ph_wire::timestamp();
+        json!({"id":id,"actions":[{"id":goal,"type":"SET_GOAL","scope":"global",
+            "timestampUtcMs":time,"input":{"goal":goal}}]})
+    };
+    let now = "mutation($id:String!,$actions:[JSONObject!]!)\
+        {mutateDocument(documentIdentifier:$id,actions:$actions){id}}";
+    let read = "query($id:String!){document(identifier:$id){document{state}}}";
+    let goal = async || {
+        let (status, body) = ask(read, json!({"id":id})).await?;
+        ensure!(status == 200 && body["errors"].is_null(), "{status} {body}");
+        let state = &body["data"]["document"]["document"]["state"]["global"];
+        anyhow::Ok(state["goal"].clone())
+    };
+    let (status, body) = ask(now, edit("first")).await?;
+    assert_eq!((status, &body["errors"]), (200, &Value::Null));
+
+    // An operation does not fit now, and a small record does.
+    let file = folder.path().join("reactor.sqlite3");
+    let disk = SqlitePool::connect_with(SqliteConnectOptions::new().filename(file)).await?;
+    let full = async |name: &str, on: &str| {
+        let sql = format!(
+            "CREATE TRIGGER {name} BEFORE {on}
+            BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&disk).await
+    };
+    full("no_operations", "INSERT ON ph_store_events").await?;
+    let (status, body) = ask(now, edit("refused")).await?;
+    assert_eq!(status, 503, "{body}");
+    let error = &body["errors"][0];
+    assert_eq!(error["extensions"]["code"], "STORE_UNAVAILABLE", "{body}");
+    assert!(error["extensions"]["jobId"].is_null(), "{body}");
+    let text = error["message"].as_str().unwrap_or_default();
+    assert!(text.contains("the disk of its store is full"), "{body}");
+    // An edit with many actions always goes into the queue, so the store has it.
+    let mut accepted = edit("accepted");
+    let action = accepted["actions"][0].take();
+    let many = (0..200).map(|n| {
+        let mut action = action.clone();
+        action["id"] = json!(format!("accepted {n}"));
+        action
+    });
+    accepted["actions"] = many.collect();
+    let (status, body) = ask(now, accepted).await?;
+    assert_eq!(status, 200, "{body}");
+    let error = &body["errors"][0];
+    assert_eq!(error["extensions"]["code"], "WRITE_UNCONFIRMED", "{body}");
+    let job = error["extensions"]["jobId"].clone();
+    assert!(job.is_string(), "{body}");
+    let text = error["message"].as_str().unwrap_or_default();
+    assert!(text.contains("The disk of the store is full"), "{body}");
+    // The next one does not wait behind it.
+    let (status, body) = ask(now, edit("behind")).await?;
+    assert_eq!(status, 503, "{body}");
+    assert!(body["errors"][0]["extensions"]["jobId"].is_null(), "{body}");
+
+    // Now the lease does not fit either.
+    full(
+        "no_lease",
+        "UPDATE ON ph_store_kv WHEN NEW.entry_key = 'runtime/writer'",
+    )
+    .await?;
+    let writer: Arc<dyn ph_runtime::Store> = server.app.runtime.store().clone();
+    let state = async |writable: bool| {
+        while writer.writable() != writable {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(LIMIT, state(false)).await?;
+    // A busy computer can need a moment to ask the store again.
+    let reads = async {
+        loop {
+            match goal().await {
+                Ok(goal) => return goal,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    assert_eq!(timeout(LIMIT, reads).await?, "first");
+    let (status, body) = ask(now, edit("without a lease")).await?;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(get(&url, "/ready").await?, 503);
+
+    // With room again, the server goes on by itself.
+    sqlx::raw_sql("DROP TRIGGER no_operations; DROP TRIGGER no_lease")
+        .execute(&disk)
+        .await?;
+    timeout(LIMIT, state(true)).await?;
+    let done = async {
+        let status = "query($id:String!){jobStatus(jobId:$id){status}}";
+        while ask(status, json!({"id":job})).await?.1["data"]["jobStatus"]["status"] != "READ_READY"
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        anyhow::Ok(())
+    };
+    timeout(LIMIT, done).await??;
+    assert_eq!(goal().await?, "accepted");
+    let (status, body) = ask(now, edit("last")).await?;
+    assert_eq!((status, &body["errors"]), (200, &Value::Null));
+    assert_eq!(goal().await?, "last");
+    disk.close().await;
     server.stop().await?;
     Ok(())
 }
@@ -269,5 +404,43 @@ async fn a_busy_port_is_named_with_an_alternative() -> Result<()> {
         let busy = format!("port {} on 127.0.0.1 is in use", port.max(metrics));
         ensure!(log.contains(&busy) && log.contains(expected), "{log}");
     }
+    Ok(())
+}
+
+/// A server without its lease answers a read only after it asked the store that
+/// nobody else has it.
+#[tokio::test]
+async fn reads_without_a_lease_end_before_another_process_writes() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let mut config = ph_runtime::Config::at(folder.path());
+    config.lease_ms = 1000;
+    let first = ph_runtime::Runtime::open(config.clone()).await?;
+    let store = first.store();
+    // The disk has room for everybody but this process.
+    let owner = std::fs::read_to_string(folder.path().join("reactor.lock"))?;
+    let file = folder.path().join("reactor.sqlite3");
+    let disk = SqlitePool::connect_with(SqliteConnectOptions::new().filename(file)).await?;
+    let sql = format!(
+        "CREATE TRIGGER no_lease BEFORE UPDATE ON ph_store_kv
+        WHEN NEW.entry_key = 'runtime/writer' AND instr(NEW.payload, '{owner}')
+        BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END"
+    );
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&disk)
+        .await?;
+    let alone = async {
+        while store.writable() || !store.readable() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(LIMIT, alone).await?;
+    config.lease_ms = 60_000;
+    let next = ph_runtime::Builder::new(config).wait_for_store(LIMIT, || {});
+    let next = timeout(LIMIT, next.open()).await??;
+    assert!(next.store().writable());
+    assert!(!store.readable());
+    disk.close().await;
+    next.close().await?;
+    assert!(first.close().await.is_err());
     Ok(())
 }

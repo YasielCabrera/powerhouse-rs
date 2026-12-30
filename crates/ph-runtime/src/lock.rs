@@ -17,21 +17,26 @@ use std::{
 };
 
 pub(crate) struct Lock(File);
+pub(crate) enum Taken {
+    Mine(Lock),
+    /// Another process has the lock.
+    Busy,
+    /// This file system does not promise to tell.
+    Unknown,
+}
 impl Lock {
-    /// None if another process has the lock, or if this file system does not
-    /// promise to tell.
-    pub(crate) fn take(path: &Path) -> Result<Option<Self>> {
+    pub(crate) fn take(path: &Path) -> Result<Taken> {
         let mut options = File::options();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let file = options.open(path)?;
         if !is_local(&file, path)? {
-            return Ok(None);
+            return Ok(Taken::Unknown);
         }
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self(file))),
-            Err(TryLockError::WouldBlock) => Ok(None),
+            Ok(()) => Ok(Taken::Mine(Self(file))),
+            Err(TryLockError::WouldBlock) => Ok(Taken::Busy),
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
@@ -138,7 +143,13 @@ mod tests {
     fn only_a_writer_that_did_not_give_the_lock_back_leaves_its_name() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("lock");
-        let take = || Lock::take(&path);
+        let take = || {
+            anyhow::Ok(match Lock::take(&path)? {
+                Taken::Mine(lock) => Some(lock),
+                Taken::Busy => None,
+                Taken::Unknown => anyhow::bail!("the tests run on another file system"),
+            })
+        };
         let first = take()?.unwrap();
         assert!(take()?.is_none());
         assert_eq!(first.last(), None);

@@ -1152,12 +1152,12 @@ impl Installation {
                     ),
                 };
                 controller.request(started.elapsed());
-                // Without the lease nobody knows what this caller may do, so an
-                // answer such as "not found" is not final.
+                // If another server can have the lease, nobody knows what this
+                // caller may do, so an answer such as "not found" is not final.
                 let status = result.status();
                 let failed = status.is_client_error() || status.is_server_error();
                 let wrote = result.extensions().get::<package_http::Wrote>();
-                if answers && failed && wrote.is_none() && !store.writable() {
+                if answers && failed && wrote.is_none() && !store.readable() {
                     return refuse();
                 }
                 result
