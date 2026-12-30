@@ -29,6 +29,7 @@ const listen = async (handler) => {
   return [server, "http://127.0.0.1:" + server.address().port];
 };
 let framed = 0;
+let hidden;
 const forge = `<script>
   const ask = JSON.stringify({ token: "guess", id: "1", open: "https://frame.example/" });
   for (const attempt of [
@@ -52,6 +53,9 @@ const [site, address] = await listen((req, res) => {
     res
       .setHeader("content-disposition", 'attachment; filename="large.bin"')
       .end(large);
+  } else if (req.url === "/hidden") {
+    hidden();
+    res.end();
   } else if (req.url === "/broken.bin") {
     res.writeHead(200, {
       "content-type": "application/octet-stream",
@@ -98,7 +102,7 @@ const helpers = String.raw`
     if (now) URL.revokeObjectURL(url);
   };
 `;
-const run = async (name, script, ...args) => {
+const run = async (name, script, args = [], options = {}) => {
   const file = join(root, name + ".js");
   writeFileSync(file, helpers + script);
   return runWindow(
@@ -113,7 +117,7 @@ const run = async (name, script, ...args) => {
       file,
       ...args,
     ],
-    { timeout: 45000 },
+    { timeout: 45000, ...options },
   );
 };
 
@@ -290,8 +294,7 @@ try {
     await until(() => count("message") === 1, "failure");
     return { picker: "showSaveFilePicker" in window };
     `,
-    "--probe-save",
-    folder,
+    ["--probe-save", folder],
   );
   assert.equal(saved.report.result.picker, false);
   assert.deepEqual(list(saved.events, "message"), [
@@ -330,8 +333,7 @@ try {
     download("Notes.sprint.phd", "again");
     await until(() => count("message") === 1, "failure");
     `,
-    "--probe-save",
-    join(root, "missing"),
+    ["--probe-save", join(root, "missing")],
   );
   assert.match(
     list(refused.events, "message")[0],
@@ -340,6 +342,43 @@ try {
   console.log(
     "PASS  Exports, a replaced file, an attachment and a large download, with no file after a cancel or a failure",
   );
+
+  // A minimized window draws no frames. Its page goes on, and a stop from
+  // outside ends the window in the normal way.
+  const signal = (child) => child.kill("SIGTERM");
+  const parent = (child) => child.stdin.end();
+  for (const [name, stop, args] of [
+    ...(process.platform === "win32" ? [] : [["SIGTERM", signal, []]]),
+    ["the end of the parent", parent, ["--parent"]],
+  ]) {
+    const works = new Promise((done) => (hidden = done));
+    let asked;
+    await run(
+      "stop",
+      `
+      window.ipc.postMessage('{"minimize":true}');
+      await pause(1500);
+      await window.phDesktop.openExternal("https://example.org/hidden");
+      await fetch("/hidden");
+      await new Promise(() => {});
+      `,
+      args,
+      {
+        input: "pipe",
+        stopped: true,
+        onEvent: async ({ minimized }, child) => {
+          if (!minimized) return;
+          await works;
+          asked = performance.now();
+          stop(child);
+        },
+      },
+    );
+    const took = Math.round(performance.now() - asked);
+    console.log(
+      `PASS  A minimized window talks to its page and ends ${took} ms after ${name}`,
+    );
+  }
 } finally {
   for (const server of [site, other]) {
     server.closeAllConnections();

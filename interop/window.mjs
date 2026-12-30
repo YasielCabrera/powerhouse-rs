@@ -22,6 +22,7 @@ import {
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { SwitchboardClient, buildAndSignCredential } from "@renown/sdk";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -181,6 +182,53 @@ async function verifySecondStart() {
   console.log(
     `PASS  A second start restores the minimized window (${raised.focused ? "with" : "the system refused"} the focus) and ends without an error`,
   );
+}
+
+// Another program takes the store of a minimized window, which ends and tells
+// why.
+async function verifyLostStore() {
+  const folder = join(root, "lost-store");
+  const file = join(root, "lost-store.js");
+  writeFileSync(
+    file,
+    script(async ({ until }) => {
+      window.ipc.postMessage('{"minimize":true}');
+      await until(() => false, "stop", 60000);
+    }),
+  );
+  const services = join(root, "lost-store.json");
+  writeFileSync(services, JSON.stringify({ node: { leaseMs: 3000 } }));
+  const lost = runWindow(
+    bin("ph-window"),
+    [
+      ...["--connect", site, "--services", services, "--data-dir", folder],
+      ...["--probe", "--probe-script", file],
+    ],
+    {
+      cwd: root,
+      env,
+      onEvent: async ({ minimized }) => {
+        if (!minimized) return;
+        await new Promise((done) => setTimeout(done, 1500));
+        const store = join(folder, "switchboard/reactor.sqlite3");
+        const db = new DatabaseSync(store, { timeout: 5000 });
+        const { changes } = db
+          .prepare(
+            `UPDATE ph_store_kv SET revision=revision+1, payload=json_set(payload,
+             '$.owner','another program','$.fence',1000,'$.expiresAtMs',9999999999999)
+             WHERE namespace='$ph/lease' AND entry_key='runtime/writer'`,
+          )
+          .run();
+        db.close();
+        assert.equal(changes, 1);
+      },
+    },
+  );
+  await assert.rejects(
+    lost,
+    /the window stopped with 1: [^]*lost local Reactor ownership/,
+  );
+  console.log("PASS  A minimized window ends when it loses its store");
 }
 
 // Stand in for the Renown website. The person signs in as soon as the browser
@@ -661,6 +709,7 @@ try {
         windowConfig,
       ]);
       await verifySecondStart();
+      await verifyLostStore();
       await verifyConnect(renown, {
         node: {
           renownDirectory: { chainId: 1, accounts: [renown.wallet.address] },

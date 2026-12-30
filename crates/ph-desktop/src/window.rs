@@ -246,11 +246,13 @@ impl WebWindow {
             .replace("__PH_WORKER__", &serde_json::to_string(worker.as_str())?)
             .replace("__PH_PROFILE__", &literal))
     }
-    /// Run on the main thread. Cancelling `stop` closes the window and
-    /// returns control to the caller so the embedded services can drain. A
-    /// later start of the same `instance` brings the window to the front.
+    /// Run on the main thread. Cancelling `stop` closes the window, also when
+    /// it is minimized, and returns control to the caller so the embedded
+    /// services can drain. A task on `runtime` waits for that. A later start of
+    /// the same `instance` brings the window to the front.
     pub fn run(
         mut self,
+        runtime: &tokio::runtime::Handle,
         stop: CancellationToken,
         instance: Option<&Instance>,
     ) -> Result<Option<Value>> {
@@ -287,11 +289,23 @@ impl WebWindow {
         let checking = self.probe.is_some();
         start::open::watch();
         let (tx, rx) = mpsc::channel();
+        let closed = CancellationToken::new();
+        let _closed = closed.clone().drop_guard();
+        let request = stop.clone();
         eframe::run_native(
             &title,
             options,
             Box::new(move |cc| {
                 let (events, received) = Events::new(cc.egui_ctx.clone());
+                let request = async move {
+                    request.cancelled().await;
+                    Ok(())
+                };
+                runtime.spawn(crate::close_on_request(
+                    request,
+                    cc.egui_ctx.clone(),
+                    closed,
+                ));
                 let (offer, offers) = mpsc::channel();
                 if let Some(instance) = instance {
                     let events = events.clone();
@@ -313,7 +327,6 @@ impl WebWindow {
                     files: VecDeque::new(),
                     reading: false,
                     config: self,
-                    stop,
                     result: Some(tx),
                     child: None,
                     started: Instant::now(),
@@ -326,7 +339,10 @@ impl WebWindow {
         .map_err(|e| anyhow::anyhow!("desktop window: {e}"))?;
         match rx.try_recv() {
             Ok(result) => result,
-            Err(_) if checking => bail!("window closed before Connect became ready"),
+            // The missing report shows that somebody stopped the test.
+            Err(_) if checking && !stop.is_cancelled() => {
+                bail!("window closed before Connect became ready")
+            }
             Err(_) => Ok(None),
         }
     }
@@ -341,7 +357,6 @@ struct Child {
 }
 struct Shell {
     config: WebWindow,
-    stop: CancellationToken,
     result: Option<mpsc::Sender<Result<Option<Value>>>>,
     child: Option<Child>,
     downloads: Rc<RefCell<Downloads>>,
@@ -512,10 +527,6 @@ impl Shell {
 
     fn tick(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) -> Result<Option<Value>> {
         let ctx = &ui.ctx().clone();
-        if self.stop.is_cancelled() {
-            ensure!(self.config.probe.is_none(), "probe cancelled");
-            return Ok(Some(Value::Null));
-        }
         let rect = ctx.viewport_rect();
         let notice = self.show_notice(ui);
         let zoom = ctx.zoom_factor() as f64;
@@ -534,14 +545,13 @@ impl Shell {
                 return Ok(None);
             }
             self.child = Some(self.open(frame, bounds)?);
+            ctx.request_repaint();
         }
         let child = self.child.as_mut().context("missing browser child")?;
         if child.bounds != bounds {
             child.view.set_bounds(bounds)?;
             child.bounds = bounds;
         }
-        #[cfg(target_os = "linux")]
-        crate::web::pump_gtk(ctx);
         self.downloads
             .borrow_mut()
             .step(|name| match &self.config.probe {
@@ -644,6 +654,11 @@ impl Shell {
 impl eframe::App for Shell {
     /// This also runs for a window that shows no frames.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // The page of a minimized window goes on with its messages.
+        #[cfg(target_os = "linux")]
+        if self.child.is_some() {
+            crate::web::pump_gtk(ctx);
+        }
         // A window that closes leaves each offer to the program that made it.
         if self.result.is_some() && !ctx.input(|i| i.viewport().close_requested()) {
             self.files
@@ -654,9 +669,7 @@ impl eframe::App for Shell {
         if self.result.is_some() {
             let result = match self.tick(ui, frame) {
                 Ok(None) => return,
-                Ok(Some(Value::Null)) => Ok(None),
-                Ok(Some(value)) => Ok(Some(value)),
-                Err(e) => Err(e),
+                result => result,
             };
             if let Some(tx) = self.result.take() {
                 let _ = tx.send(result);

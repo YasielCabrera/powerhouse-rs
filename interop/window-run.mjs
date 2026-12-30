@@ -1,16 +1,23 @@
 // Run one acceptance window. It prints what a user would see in the system
-// browser and in a save dialog, so a test opens neither of them.
+// browser and in a save dialog, so a test opens neither of them. A window that
+// `onEvent` stops from outside gives no report.
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 
 export async function runWindow(
   program,
   args,
-  { onEvent = () => undefined, timeout = 100000, ...options } = {},
+  {
+    onEvent = () => undefined,
+    timeout = 100000,
+    input = "ignore",
+    stopped = false,
+    ...options
+  } = {},
 ) {
   const child = spawn(program, args, {
     ...options,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [input, "pipe", "pipe"],
   });
   const closed = new Promise((done, fail) => {
     child.once("error", fail);
@@ -27,11 +34,11 @@ export async function runWindow(
       if ("ready" in value) report = value;
       else {
         events.push(value);
-        await onEvent(value);
+        await onEvent(value, child);
       }
     }
     const status = await closed;
-    if (status !== 0 || !report)
+    if (status !== 0 || !report !== stopped)
       throw Error(
         `the window stopped with ${status}: ${stderr}\n${JSON.stringify(events)}`,
       );
