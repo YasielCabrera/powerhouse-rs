@@ -43,6 +43,8 @@ pub use ph_rt_macros::async_trait;
 pub mod duty;
 mod finish;
 pub use finish::{Begun, Finishing, finish};
+mod joint;
+pub use joint::{Joint, Stopped, Work};
 
 /// For the attribute only.
 #[doc(hidden)]
