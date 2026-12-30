@@ -162,6 +162,34 @@ async fn an_awaited_edit_is_one_commit_with_the_same_result() -> Result<()> {
     Ok(())
 }
 
+/// A page of a channel has 128 operations. More of them can be a large job, and
+/// the queue knows such a job before it runs.
+#[tokio::test]
+async fn a_page_of_a_peer_is_one_commit() -> Result<()> {
+    let source = Reactor::builder(ph_examples::registry()?).build()?;
+    let key = create(&source).await?;
+    let edits = (0..400).flat_map(|n: usize| goal(&n.to_string())).collect();
+    source.execute(&key, edits).await?;
+    let events = source.store().feed(0, 500).await?;
+    let rows = events.iter().map(ph_reactor::event_row);
+    let rows = rows.collect::<Result<Vec<_>>>()?;
+
+    let store = Outage::new();
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let mut from = 0;
+    for (count, needs) in [(20, 1), (128, 1), (129, 2)] {
+        let commits = store.commits.load(SeqCst);
+        let page = &rows[from..from + count];
+        let job = reactor.ingest("peer", page).await?;
+        assert_eq!(job.result.context("no result")?.appended, count);
+        let commits = store.commits.load(SeqCst) - commits;
+        assert_eq!(commits, needs, "{count} operations");
+        from += count;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn an_awaited_edit_comes_after_the_edits_that_wait() -> Result<()> {
     let store = Outage::new();
