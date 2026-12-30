@@ -1,13 +1,17 @@
+use crate::outage::Outage;
 use anyhow::{Context, Result};
-use ph_runtime::{DriveDeclaration, Peer, RemoteDrive};
+use ph_identity::AuthorizationPolicy;
+use ph_runtime::{AppKey, Claims, DriveDeclaration, Peer, RemoteDrive, now};
 use ph_sdk::{Action, DocumentKey, system_models};
 use ph_store::Commit;
-use ph_switchboard::{Config, Switchboard};
+use ph_store_sqlite::SqliteStore;
+use ph_switchboard::{Builder, Config, Switchboard};
 use ph_sync::Role;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::atomic::Ordering::SeqCst,
     time::Duration,
 };
 
@@ -323,4 +327,60 @@ async fn an_edit_ends_the_pause_of_a_quiet_peer() -> Result<()> {
     has_files(&origin, &drive, FILES + 1).await?;
     copy.stop().await?;
     origin.stop().await
+}
+
+/// Each question takes the time to the database and back. So the server asks
+/// once for everything that it knows from the start, and does not read the new
+/// document again.
+#[tokio::test]
+async fn a_new_document_in_a_drive_asks_the_store_few_times() -> Result<()> {
+    let mut config = Config::default();
+    config.server.port = 0;
+    config.node.memory = true;
+    config.node.examples = true;
+    config.node.system_models = true;
+    config.authorization.policy = AuthorizationPolicy::DocumentPermissions;
+    config.authorization.protected_by_default = true;
+    // SQLite reads a record later, as a database on another computer does.
+    let store = Outage::over(SqliteStore::memory().await?);
+    let mut builder = Builder::new(config);
+    builder.runtime = builder.runtime.store(store.clone());
+    let server = builder.start().await?;
+    let key = AppKey::generate();
+    let account = Claims {
+        address: "0x00000000000000000000000000000000000000a1".into(),
+        chain_id: 1,
+        network_id: "eip155".into(),
+        app_key: key.did().into(),
+        expires_at: None,
+    };
+    server.app.api.host.credentials.grant(&account, None)?;
+    let token = key.bearer(&account.address, "eip155", 1, now(), 3600, None)?;
+    let client = reqwest::Client::new();
+    let create = async |model: &str, parent: Option<&str>| {
+        let query = "mutation($type:String!,$parent:String){
+            new:createEmptyDocument(documentType:$type,parentIdentifier:$parent){id}}";
+        let query = json!({"query":query,"variables":{"type":model,"parent":parent}});
+        let request = client.post(format!("{}/graphql/r", server.url()));
+        let answer = request
+            .header("authorization", &token)
+            .json(&query)
+            .send()
+            .await?;
+        let answer: serde_json::Value = answer.json().await?;
+        let id = answer["data"]["new"]["id"].as_str();
+        id.map(str::to_owned).with_context(|| answer.to_string())
+    };
+    let drive = create(system_models::DRIVE, None).await?;
+    let mut fewest = usize::MAX;
+    for _ in 0..5 {
+        let before = store.asked.load(SeqCst);
+        create(ph_examples::SPRINT, Some(&drive)).await?;
+        // The server can have other work at the same time.
+        fewest = fewest.min(store.asked.load(SeqCst) - before);
+    }
+    // The records, the log of the new ID, the document, the log of the drive,
+    // and the link with the owner.
+    assert!(fewest <= 5, "{fewest} questions and commits");
+    server.stop().await
 }

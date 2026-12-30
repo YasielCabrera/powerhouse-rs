@@ -3,7 +3,7 @@
 //! in its own transaction. No network import can mint a host receipt.
 use super::*;
 use opentelemetry::context::FutureExt;
-use ph_reactor::{Batch, CREATED, Creation, Plan, handed, is_outage};
+use ph_reactor::{Attached, Batch, CREATED, Creation, Plan, handed, is_outage};
 use ph_store::Share;
 use ph_wire::DOCUMENT;
 use ph_wire::Fault;
@@ -20,6 +20,27 @@ struct Protection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     place: Option<DocumentKey>,
 }
+
+impl Protection {
+    /// Give the new document its owner. Without the place that its creator asked
+    /// for, nobody else can see it.
+    fn apply(&self, auth: &mut Authorization, id: &str, placed: bool) -> Result<()> {
+        ensure!(
+            auth.permissions(id).is_none(),
+            "a document with these permissions already exists"
+        );
+        // The other policies do not use the default protection, so its value
+        // is no choice for a document that was created under this one.
+        let chosen = placed && auth.policy() == AuthorizationPolicy::DocumentPermissions;
+        let protected = (!chosen).then_some(true);
+        auth.initialize(id, &self.creator, protected);
+        auth.set_parents(id, self.parents.clone());
+        Ok(())
+    }
+}
+/// With more new documents, the commit of their links could become too large for
+/// the store.
+const ATTACHED: usize = 16;
 
 /// A document that nobody has stored yet.
 pub(crate) struct New {
@@ -219,6 +240,7 @@ impl RequestContext {
         let mut children: Vec<New> = Vec::with_capacity(drafts.len());
         for draft in drafts {
             let (child, actions) = self.prepare_draft(draft)?;
+            self.host.expect_new(&child, Some(&key)).await;
             let new = child != key && children.iter().all(|other| other.key != child);
             let reactor = &self.host.reactor;
             ensure!(
@@ -330,6 +352,10 @@ impl RequestContext {
                 made.created.push(id);
             }
             stored?.ensure_applied()?;
+            // The drafts of a request are no larger than the request.
+            if let Some(copy) = made.hidden.last_mut().filter(|_| copied) {
+                copy.forget_result();
+            }
         }
         if let Some(folder) = &folder {
             // Somebody can have removed it since the start.
@@ -338,8 +364,21 @@ impl RequestContext {
         let admission = self
             .admission_with_drafts(&parent, &changes, pending)
             .await?;
+        // The documents appear with their place if one commit has both. What is
+        // not in that commit comes from `show_creation`.
+        let mut attached = vec![];
+        for child in made.hidden.iter().filter(|_| made.hidden.len() <= ATTACHED) {
+            let id = &child.key.document_id;
+            match self.host.attached(id).await {
+                Ok(owner) => attached.extend(owner),
+                Err(error) => {
+                    tracing::warn!(document = %id, "the owner needs a commit of its own: {error:#}");
+                }
+            }
+        }
         let reactor = &self.host.reactor;
-        let link = reactor.submit_awaited(&parent, changes, admission).await?;
+        let link = reactor.submit_attached(&parent, changes, admission, attached);
+        let link = link.await?;
         self.accepted.job(&link.id);
         // The caller reads the result. Whatever it is, the documents appear now.
         let _ = link.readable().await;
@@ -460,6 +499,9 @@ impl RequestContext {
         } = new;
         actions.extend(self.run_policy(&actions));
         let id = &key.document_id;
+        if place.is_none() {
+            self.host.expect_new(&key, None).await;
+        }
         let reactor = &self.host.reactor;
         ensure!(
             !reactor.is_document_id_taken(id).await?,
@@ -568,6 +610,39 @@ impl RequestContext {
 }
 
 impl Host {
+    /// Let a store that is far away read at once what the creation of this
+    /// document asks for.
+    pub(crate) async fn expect_new(&self, key: &DocumentKey, parent: Option<&DocumentKey>) {
+        let others = stored::names(&key.document_id);
+        let expected = self.reactor.expect_new(key, parent, &others).await;
+        // Each of the reads tells its own error.
+        if let Err(error) = expected {
+            tracing::debug!("could not read ahead: {error:#}");
+        }
+    }
+    /// The owner of a new document for the commit of its link. `None` if there is
+    /// nothing to record, or if the record needs a commit of its own.
+    async fn attached(&self, id: &str) -> Result<Option<Attached>> {
+        if !self.permissions.hidden()?.here.contains(id) {
+            return Ok(None);
+        }
+        let store = self.reactor.store().as_ref();
+        let row = store.get(CREATED, id).await?;
+        let Some(value) = row.value else {
+            return Ok(None);
+        };
+        let request: Protection = serde_json::from_value(value)?;
+        let (stored, mut current) = self.stored_permissions(Reach::Document(id)).await?;
+        if !stored.is_partial() || current.permissions(id).is_some() {
+            return Ok(None);
+        }
+        request.apply(&mut current, id, true)?;
+        let mut changes = Commit::default();
+        changes.guard(CREATED, id, row.revision).delete(CREATED, id);
+        stored.save(store, &current, &mut changes).await?;
+        let document = id.to_owned();
+        Ok((!stored::has_settings(&changes)).then_some(Attached { document, changes }))
+    }
     /// Finish a creation with a place, after the write of the link.
     async fn show_creation(&self, handle: &WriteHandle) -> Result<()> {
         let id = &handle.key.document_id;
@@ -716,19 +791,26 @@ impl Host {
     }
     pub(super) async fn apply_creation(&self, id: &str) -> Result<()> {
         let applied = self.apply_receipt(id).await;
-        if applied.is_err() && self.reactor.store().shared().is_some() {
-            // Another process can have done the same at the same time.
-            let row = self.reactor.store().get(CREATED, id).await?;
-            if row.value.is_none() {
-                return Ok(());
-            }
+        // Another server, or a late commit of the link, can have done the same at
+        // the same time. After a commit without an answer, a server that has the
+        // store for itself first has to read all permissions again.
+        let shares = self.reactor.store().shared().is_some();
+        let raced = |error: &anyhow::Error| {
+            let error = error.downcast_ref::<StoreError>();
+            error.is_some_and(StoreError::is_conflict)
+        };
+        if applied.as_ref().is_err_and(|error| shares || raced(error))
+            && let Ok(row) = self.reactor.store().get(CREATED, id).await
+            && row.value.is_none()
+        {
+            return self.follow_receipt(id).await;
         }
         applied
     }
     async fn apply_receipt(&self, id: &str) -> Result<()> {
         let row = self.reactor.store().get(CREATED, id).await?;
         let Some(value) = row.value else {
-            return Ok(());
+            return self.follow_receipt(id).await;
         };
         let request: Protection = serde_json::from_value(value)?;
         let placed = match &request.place {
@@ -738,20 +820,19 @@ impl Host {
         let mut batch = Commit::default();
         batch.guard(CREATED, id, row.revision).delete(CREATED, id);
         self.commit_permissions(batch, Reach::Document(id), |auth| {
-            ensure!(
-                auth.permissions(id).is_none(),
-                "a document with these permissions already exists"
-            );
-            // The other policies do not use the default protection, so its value
-            // is no choice for a document that was created under this one.
-            // Nor for one without the place that its creator asked for.
-            let chosen = placed && auth.policy() == AuthorizationPolicy::DocumentPermissions;
-            let protected = (!chosen).then_some(true);
-            auth.initialize(id, &request.creator, protected);
-            auth.set_parents(id, request.parents.clone());
-            Ok(())
+            request.apply(auth, id, placed)
         })
         .await
+    }
+    /// Another commit recorded the owner, for example the one of the link. The
+    /// memory does not have it before this.
+    async fn follow_receipt(&self, id: &str) -> Result<()> {
+        let _lock = self.policy_lock.lock().await;
+        let (stored, current) = self.stored_permissions(Reach::Document(id)).await?;
+        if stored.is_partial() {
+            self.permissions.set(id, current.permissions(id).cloned())?;
+        }
+        Ok(())
     }
     /// Whether the new document has its link, or a parent that everybody can
     /// read. The write of the link can have failed, or its process ended.

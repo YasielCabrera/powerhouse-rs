@@ -345,9 +345,11 @@ async fn a_stored_edit_is_no_failure_if_its_publication_fails() -> Result<()> {
     // goes away.
     store.leaves.store(true, SeqCst);
     *store.refused.lock().unwrap() = ("reactor.view", 1);
+    // The job changes a second document, so it cannot publish in its own commit.
     let edge = Relationship::new(&key, &target.document_id, "child");
-    let actions = vec![edge.action("ADD_RELATIONSHIP")];
-    let handle = reactor.submit_awaited(&key, actions, Admission::Local);
+    let other = Relationship::new(&target, "elsewhere", "related");
+    let actions = [edge, other].map(|edge| edge.action("ADD_RELATIONSHIP"));
+    let handle = reactor.submit_awaited(&key, actions.into(), Admission::Local);
     let handle = handle.await?;
     assert!(store.down.load(SeqCst));
 

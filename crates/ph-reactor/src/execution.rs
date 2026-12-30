@@ -56,6 +56,8 @@ pub(crate) struct Made {
     pub last: usize,
     /// Whether it got another place among the parents, see [`parents::same_place`].
     pub moved: bool,
+    /// The last entries of its links, which only this commit has.
+    pub added: Vec<ph_history::Link>,
 }
 
 pub(crate) fn reference_key(group: &str, source: &str) -> String {
@@ -1249,8 +1251,10 @@ impl Reactor {
         append_rows(batch, &head.document, &delta, &by_id, accounts, peer)?;
         if let Some(anchor) = delta.rows.last() {
             let links = std::mem::take(&mut projection.links);
+            let mut added = vec![];
             if appended {
                 self.append_links(&mut head, &links, batch)?;
+                added = links;
             } else {
                 self.replace_links(previous.as_deref(), &mut head, links, batch)
                     .await?;
@@ -1310,6 +1314,7 @@ impl Reactor {
             made.push(Made {
                 last: batch.appends.len() - 1,
                 moved: old.is_none_or(|old| !parents::same_place(old, &head)),
+                added,
                 head,
             });
         }

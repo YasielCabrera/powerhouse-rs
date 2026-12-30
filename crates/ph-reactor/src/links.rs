@@ -826,14 +826,7 @@ impl Reactor {
         let Some(slots) = self.slots_between(key, before, after).await? else {
             return Ok(None);
         };
-        let (old, new) = slots;
-        let mut changes = BTreeMap::new();
-        for (pair, is_new) in new {
-            if old.get(&pair).copied().unwrap_or_default() != is_new {
-                changes.insert(pair, is_new);
-            }
-        }
-        Ok(Some(changes))
+        Ok(Some(differing(slots)))
     }
     /// Whether each relationship that can differ was there before and after.
     async fn slots_between(
@@ -862,11 +855,7 @@ impl Reactor {
                     if row.generation > after.generation {
                         return Ok(None);
                     }
-                    if let Some(change) = &row.link.edge {
-                        let present = !matches!(change, EdgeChange::Added(_));
-                        old.entry(pair(change)).or_insert(present);
-                        new.insert(pair(change), change.present().is_some());
-                    }
+                    note_edge(&row.link, &mut old, &mut new);
                     position += 1;
                 }
             }
@@ -1206,6 +1195,27 @@ pub(crate) fn difference(old: &[Edge], new: &[Edge]) -> ChangedEdges {
     changed
         .map(|pair| (pair.clone(), new.contains(pair)))
         .collect()
+}
+/// The relationships that start or end with these entries, which nobody has
+/// published.
+pub(crate) fn edges_of(added: &[Link]) -> ChangedEdges {
+    let (mut old, mut new) = (ChangedEdges::new(), ChangedEdges::new());
+    for link in added {
+        note_edge(link, &mut old, &mut new);
+    }
+    differing((old, new))
+}
+/// The first change of a relationship says whether it was there before.
+fn note_edge(link: &Link, old: &mut ChangedEdges, new: &mut ChangedEdges) {
+    if let Some(change) = &link.edge {
+        let present = !matches!(change, EdgeChange::Added(_));
+        old.entry(pair(change)).or_insert(present);
+        new.insert(pair(change), change.present().is_some());
+    }
+}
+fn differing((old, mut new): (ChangedEdges, ChangedEdges)) -> ChangedEdges {
+    new.retain(|pair, is_new| old.get(pair).copied().unwrap_or_default() != *is_new);
+    new
 }
 fn pair(change: &EdgeChange) -> (String, String) {
     let edge = change.edge();

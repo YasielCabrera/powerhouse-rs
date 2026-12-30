@@ -380,8 +380,8 @@ async fn a_new_document_appears_together_with_its_place_in_the_drive() -> Result
         let answer = api.execute("", owner, create_in(&drive, draft)).await?;
         ensure!(answer.errors.is_empty(), "{case}: {:?}", answer.errors);
         *member.each.lock().unwrap() = None;
-        // The document, the link and the owner, each before and after.
-        ensure!(looks.load(Ordering::SeqCst) >= 6, "{case}");
+        // The document, and the link with the owner, each before and after.
+        ensure!(looks.load(Ordering::SeqCst) >= 4, "{case}");
         assert_eq!(
             appears(&host, &drive, &id).await?,
             (!protects, true),

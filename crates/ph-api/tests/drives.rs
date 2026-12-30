@@ -613,7 +613,17 @@ struct Made {
 }
 impl Made {
     async fn on(disk: &Arc<MemoryStore>, kind: &str, wait: Duration) -> Result<Self> {
+        Self::beside(disk, kind, wait, false).await
+    }
+    /// With `shares`, other servers can use the store too.
+    async fn beside(
+        disk: &Arc<MemoryStore>,
+        kind: &str,
+        wait: Duration,
+        shares: bool,
+    ) -> Result<Self> {
         let store = Watched::new(disk.clone());
+        store.shares.store(shares, SeqCst);
         let mut registry = ph_examples::registry()?;
         system_models::register(&mut registry)?;
         let config = ph_reactor::Config {
@@ -649,21 +659,59 @@ impl Made {
     }
 }
 
-/// The document with the job for it, its place in the drive, what others see of
-/// the drive, and its owner.
+/// One has the document with the job for it, and one the rest: its place in the
+/// drive, what others see of the drive, and its owner.
 #[tokio::test]
 async fn a_new_document_needs_few_commits() -> Result<()> {
-    for kind in [system_models::DRIVE, ph_examples::DRIVE] {
-        let made = Made::on(&Arc::default(), kind, Duration::from_secs(30)).await?;
-        for (parent, most) in [(None, 2), (Some(&made.drive), 4)] {
+    let kinds = [system_models::DRIVE, ph_examples::DRIVE];
+    let cases = kinds.map(|kind| [false, true].map(|shares| (kind, shares)));
+    for (kind, shares) in cases.into_iter().flatten() {
+        let wait = Duration::from_secs(30);
+        let made = Made::beside(&Arc::default(), kind, wait, shares).await?;
+        for parent in [None, Some(&made.drive)] {
             made.create(parent).await?;
             made.store.commits.store(100, SeqCst);
             made.create(parent).await?;
             let needs = 100 - made.store.commits.swap(usize::MAX, SeqCst);
-            assert!(needs <= most, "{needs} commits, {parent:?}");
+            assert!(needs <= 2, "{needs} commits, {parent:?}, {shares}");
         }
     }
     Ok(())
+}
+
+/// What the next start finds: the documents of the drive's owner, and how many
+/// of them have their place. Others see only those, if they see `whole`.
+async fn after_a_start(
+    disk: &Arc<MemoryStore>,
+    drive: &DocumentKey,
+    whole: &DocumentKey,
+) -> Result<(usize, usize)> {
+    let api = build(disk.clone())?;
+    api.host.recover().await?;
+    let left = disk.scan(ph_reactor::CREATED, "", None, 10).await?;
+    assert!(left.is_empty());
+    let owner = api.host.request(login(&api.host, OWNER)?);
+    let guest = api.host.request(login(&api.host, GUEST)?);
+    let shared = guest.get(whole).await?.is_some();
+    let auth = api.host.authorization()?;
+    let (mut there, mut placed) = (0, 0);
+    for head in disk.scan("reactor.head", "", None, 100).await? {
+        let header = &head.value["document"]["header"];
+        if header["documentType"] != ph_examples::SPRINT {
+            continue;
+        }
+        let key = DocumentKey::main(header["id"].as_str().context("id")?);
+        owner.require(&key).await?;
+        let permissions = auth.permissions(&key.document_id);
+        let permissions = permissions.context("no owner")?;
+        assert_eq!(permissions.owner.as_deref(), Some(OWNER));
+        let has_place = api.host.reactor.is_linked(drive, &key).await?;
+        there += 1;
+        placed += usize::from(has_place);
+        let read = guest.get(&key).await?.is_some();
+        assert_eq!(read, has_place && shared, "{there} documents");
+    }
+    Ok((there, placed))
 }
 
 /// The drive never names a document that is not there. A document without its
@@ -675,48 +723,164 @@ async fn a_stop_after_each_commit_leaves_no_half_document_in_a_drive() -> Result
     let kinds = [system_models::DRIVE, ph_examples::DRIVE];
     let stops = kinds
         .into_iter()
-        .flat_map(|kind| (0..=4).map(move |n| (kind, n)));
+        .flat_map(|kind| (0..=2).map(move |n| (kind, n)));
     let stops = stops.map(|(kind, commits)| async move {
         let disk = Arc::<MemoryStore>::default();
         let made = Made::on(&disk, kind, wait).await?;
         let whole = made.create(Some(&made.drive)).await?;
         made.store.commits.store(commits, SeqCst);
         let created = made.create(Some(&made.drive)).await;
-        assert_eq!(created.is_ok(), commits == 4, "{created:?}");
+        assert_eq!(created.is_ok(), commits == 2, "{created:?}");
         made.store.commits.store(0, SeqCst);
         let Made { api, drive, .. } = made;
         drop(api);
 
-        let api = build(disk.clone())?;
-        api.host.recover().await?;
-        let left = disk.scan(ph_reactor::CREATED, "", None, 10).await?;
-        assert!(left.is_empty());
-        let owner = api.host.request(login(&api.host, OWNER)?);
-        let guest = api.host.request(login(&api.host, GUEST)?);
-        let shared = guest.get(&whole).await?.is_some();
-        let auth = api.host.authorization()?;
-        let (mut there, mut placed) = (0, 0);
-        for head in disk.scan("reactor.head", "", None, 100).await? {
-            let header = &head.value["document"]["header"];
-            if header["documentType"] != ph_examples::SPRINT {
-                continue;
-            }
-            let key = DocumentKey::main(header["id"].as_str().context("id")?);
-            owner.require(&key).await?;
-            let permissions = auth.permissions(&key.document_id);
-            let permissions = permissions.context("no owner")?;
-            assert_eq!(permissions.owner.as_deref(), Some(OWNER));
-            let has_place = api.host.reactor.is_linked(&drive, &key).await?;
-            there += 1;
-            placed += usize::from(has_place);
-            let read = guest.get(&key).await?.is_some();
-            assert_eq!(read, has_place && shared, "{commits} commits");
-        }
+        let left = after_a_start(&disk, &drive, &whole).await?;
         let expected = (1 + usize::from(commits >= 1), 1 + usize::from(commits >= 2));
-        assert_eq!((there, placed), expected, "{commits} commits");
+        assert_eq!(left, expected, "{commits} commits");
         anyhow::Ok(())
     });
     futures::future::try_join_all(stops).await?;
+    Ok(())
+}
+
+/// An earlier version stored the owner after the link, in a commit of its own.
+#[tokio::test]
+async fn a_start_ends_the_creations_of_an_earlier_version() -> Result<()> {
+    for has_link in [false, true] {
+        let disk = Arc::<MemoryStore>::default();
+        let made = Made::on(&disk, ph_examples::DRIVE, Duration::from_secs(30)).await?;
+        let whole = made.create(Some(&made.drive)).await?;
+        let Made { api, drive, .. } = made;
+        let reactor = api.host.reactor.clone();
+        let draft = ph_sdk::Creation::default();
+        let draft = draft.prepare(&ph_examples::sprint()?, reactor.identity())?;
+        let local = || ph_reactor::Admission::Local;
+        let receipt = json!({"creator":OWNER,"parents":[],"place":drive});
+        let job = reactor.accept_creation(&draft.key, draft.actions, local(), Some(receipt));
+        let job = job.await?;
+        reactor.run(&draft.key).await?;
+        job.readable().await?.ensure_applied()?;
+        if has_link {
+            let link = Relationship::new(&drive, &draft.key.document_id, "child");
+            let link = vec![link.action("ADD_RELATIONSHIP")];
+            let link = reactor.submit_as(&drive, link, local()).await?;
+            reactor.run(&drive).await?;
+            link.readable().await?.ensure_applied()?;
+        }
+        drop((api, reactor, job));
+        let left = after_a_start(&disk, &drive, &whole).await?;
+        assert_eq!(left, (2, 1 + usize::from(has_link)));
+    }
+    Ok(())
+}
+
+/// The commit with the link and the owner does not go through, or nobody knows
+/// whether it did. The document then gets both anyway, and only once.
+#[tokio::test]
+async fn a_failed_commit_of_the_link_loses_no_owner() -> Result<()> {
+    let problems = ["raced", "refused", "unanswered", "late"];
+    let cases = problems.map(|problem| [false, true].map(|shares| (problem, shares)));
+    let kinds = [system_models::DRIVE, ph_examples::DRIVE];
+    let cases = cases.into_iter().flatten();
+    let cases = cases.flat_map(|case| kinds.map(|kind| (kind, case)));
+    let cases = cases.map(|(kind, (problem, shares))| async move {
+        let case = format!("{kind}, {problem}, {shares}");
+        let disk = Arc::<MemoryStore>::default();
+        let made = Made::beside(&disk, kind, Duration::from_secs(30), shares).await?;
+        let whole = made.create(Some(&made.drive)).await?;
+        let owners = "switchboard.permissions";
+        let store = &made.store;
+        match problem {
+            // Another server starts with other settings.
+            "raced" => {
+                let settings = ("switchboard.authorization".into(), "current".into());
+                *store.rival.lock().unwrap() = Some(settings);
+            }
+            "refused" => *store.refused.lock().unwrap() = Some(owners),
+            // It arrives when the creation already stores the owner without it.
+            "late" => {
+                *store.refused.lock().unwrap() = Some(owners);
+                *store.doubled.lock().unwrap() = Some(owners);
+            }
+            _ => *store.unanswered.lock().unwrap() = Some(owners),
+        }
+        let new = made.create(Some(&made.drive)).await.context(case.clone())?;
+        let left = [&store.refused, &store.doubled, &store.unanswered];
+        let left = left.map(|left| left.lock().unwrap().is_none());
+        assert!(left == [true; 3] && store.rival.lock().unwrap().is_none());
+        if problem == "unanswered" {
+            // The server does this after each commit without an answer.
+            made.api.host.resume().await?;
+        }
+        // The same as without the problem.
+        let auth = made.api.host.authorization()?;
+        let row = auth.permissions(&new.document_id).context(case.clone())?;
+        assert_eq!(row.owner.as_deref(), Some(OWNER), "{case}");
+        let other = auth.permissions(&whole.document_id).context("no owner")?;
+        assert_eq!(row.protected, other.protected, "{case}");
+        let guest = login(&made.api.host, GUEST)?;
+        let guest = made.api.host.request(guest);
+        let read = [guest.get(&whole).await?, guest.get(&new).await?];
+        assert_eq!(read[0].is_some(), read[1].is_some(), "{case}");
+        let Made { api, drive, .. } = made;
+        drop(api);
+        assert_eq!(
+            after_a_start(&disk, &drive, &whole).await?,
+            (2, 2),
+            "{case}"
+        );
+        anyhow::Ok(())
+    });
+    futures::future::try_join_all(cases).await?;
+    Ok(())
+}
+
+/// The commit of the link has the owners of a few documents. More of them get
+/// theirs after it.
+#[tokio::test]
+async fn many_documents_of_one_request_all_get_their_place_and_their_owner() -> Result<()> {
+    let disk = Arc::<MemoryStore>::default();
+    let made = Made::on(&disk, ph_examples::DRIVE, Duration::from_secs(30)).await?;
+    let ctx = made.api.host.request(made.owner.clone());
+    let (mut drafts, mut links) = (vec![], vec![]);
+    for _ in 0..17 {
+        let draft = ctx.draft(ph_examples::SPRINT, None, Creation::default())?;
+        let id = draft["header"]["id"].as_str().context("id")?;
+        links.push(Relationship::new(&made.drive, id, "child").action("ADD_RELATIONSHIP"));
+        drafts.push(draft);
+    }
+    let (_, new) = ctx.link_drafts(&made.drive, links, &drafts).await?;
+    let auth = made.api.host.authorization()?;
+    for child in &new {
+        let row = auth.permissions(&child.key.document_id);
+        assert_eq!(row.context("no owner")?.owner.as_deref(), Some(OWNER));
+    }
+    let Made { api, drive, .. } = made;
+    drop((ctx, api));
+    let first = &new[0].key;
+    assert_eq!(after_a_start(&disk, &drive, first).await?, (17, 17));
+    Ok(())
+}
+
+/// The jobs of the drive then wait in its queue, and run without their callers.
+#[tokio::test]
+async fn documents_that_come_together_all_get_their_place_and_their_owner() -> Result<()> {
+    for shares in [false, true] {
+        let disk = Arc::<MemoryStore>::default();
+        let kind = system_models::DRIVE;
+        let made = Made::beside(&disk, kind, Duration::from_secs(30), shares).await?;
+        let new = (0..8).map(|_| made.create(Some(&made.drive)));
+        let new = futures::future::try_join_all(new).await?;
+        let auth = made.api.host.authorization()?;
+        for key in &new {
+            let row = auth.permissions(&key.document_id).context("no owner")?;
+            assert_eq!(row.owner.as_deref(), Some(OWNER));
+        }
+        let Made { api, drive, .. } = made;
+        drop(api);
+        assert_eq!(after_a_start(&disk, &drive, &new[0]).await?, (8, 8));
+    }
     Ok(())
 }
 

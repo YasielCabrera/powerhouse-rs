@@ -6,6 +6,7 @@
 use crate::{
     Action, Admission, DocumentKey, HEAD, Observation, QUEUE, Reactor, WriteHandle,
     admission::{Checks, Input, Seen},
+    attached::Attached,
     executors::Caller,
     jobs::{BatchMeta, Begun, Job, Known, Turn, Unanswered},
     refusal::{has_no_room, is_unknown},
@@ -17,7 +18,7 @@ use ph_store::Share;
 use ph_wire::Weight;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use uuid::Uuid;
@@ -57,13 +58,27 @@ impl Reactor {
     ) -> Result<WriteHandle> {
         let prepared = self.prepare_with(key, actions, admission, Checks::default());
         let (input, seen) = prepared.await?;
-        self.admit_awaited(key, input, seen).await
+        self.admit_awaited(key, input, seen, None).await
+    }
+    /// The same for the job that links new documents, with changes for its
+    /// commit.
+    pub async fn submit_attached(
+        &self,
+        key: &DocumentKey,
+        actions: Vec<Action>,
+        admission: Admission,
+        attached: Vec<Attached>,
+    ) -> Result<WriteHandle> {
+        let prepared = self.prepare_with(key, actions, admission, Checks::default());
+        let (input, seen) = prepared.await?;
+        self.admit_awaited(key, input, seen, Some(attached)).await
     }
     pub(crate) async fn admit_awaited(
         &self,
         key: &DocumentKey,
-        mut input: Input,
+        input: Input,
         seen: Seen,
+        attached: Option<Vec<Attached>>,
     ) -> Result<WriteHandle> {
         // It would wait behind a job that does not fit on the disk, and take
         // more of the disk meanwhile.
@@ -73,6 +88,23 @@ impl Reactor {
             }
         }
         let batch = BatchMeta::of(vec![Uuid::now_v7().to_string()]);
+        let creates = attached.is_some() || input.creation.is_some();
+        let waiting = self.attach(&batch.batch_job_ids[0], attached.unwrap_or_default());
+        let mut handle = self.run_awaited(key, input, seen, batch).await?;
+        handle.attached = waiting;
+        if !creates {
+            // The answer to an edit says what the store has.
+            handle.ended = Arc::default();
+        }
+        Ok(handle)
+    }
+    async fn run_awaited(
+        &self,
+        key: &DocumentKey,
+        mut input: Input,
+        seen: Seen,
+        batch: BatchMeta,
+    ) -> Result<WriteHandle> {
         // With grouped writes, a job costs no write of its own. In careful mode
         // the store has to know a job before it runs.
         // One attempt here, and another one in the queue after the limit, would
@@ -96,18 +128,19 @@ impl Reactor {
         // A caller that goes away does not stop it in the middle.
         let turn = Holder::now();
         ph_rt::spawn(Share::now().hold(async move {
+            let ended = Arc::<OnceLock<Job>>::default();
             let running = reactor.ahead();
-            let running = running.at_once(&key, input, &batch, &direct);
+            let running = running.at_once(&key, input, &batch, &direct, &ended);
             let tried = turn.clone().hold(running).await;
             let waits = matches!(tried, Tried::Left(..));
             let handle = match tried {
                 Tried::NoRoom(error) => Err(error),
-                Tried::Ended => Ok(WriteHandle {
-                    reactor: reactor.durable(),
-                    id: batch.batch_job_ids[0].clone(),
-                    key: key.clone(),
-                    batch,
-                }),
+                Tried::Ended => {
+                    let id = batch.batch_job_ids[0].clone();
+                    let mut handle = WriteHandle::new(reactor.durable(), id, key.clone(), batch);
+                    handle.ended = ended;
+                    Ok(handle)
+                }
                 // This process runs nothing else of the document meanwhile.
                 Tried::Left(input, lost) => {
                     let queued = reactor.queue_direct(*input, batch, lost, &direct);
@@ -206,8 +239,10 @@ impl Reactor {
         mut input: Input,
         batch: &BatchMeta,
         direct: &Direct,
+        ended: &OnceLock<Job>,
     ) -> Tried {
-        let done = self.run_unqueued(key, &mut input, batch, direct).await;
+        let done = self.run_unqueued(key, &mut input, batch, direct, ended);
+        let done = done.await;
         input.head = None;
         match done {
             Ok(Turn::Done) => Tried::Ended,
@@ -272,6 +307,7 @@ impl Reactor {
         input: &mut Input,
         batch: &BatchMeta,
         direct: &Direct,
+        ended: &OnceLock<Job>,
     ) -> Result<Turn> {
         self.settle_held().await?;
         // Both see no queue with this job, so they have to wait for its end.
@@ -344,6 +380,7 @@ impl Reactor {
             input,
             queues,
             seen,
+            ended: Some(ended),
         };
         self.carry_out(key, turn, true, begun).await
     }
