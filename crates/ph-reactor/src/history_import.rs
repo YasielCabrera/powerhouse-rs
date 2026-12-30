@@ -89,7 +89,8 @@ impl Reactor {
             let done = reactor.store_history(&input, &batch).await;
             drop((input, direct));
             let unsure = reactor.0.scheduler.next_unsure(&handle.key).is_some();
-            let more = flight.again() || unsure;
+            // Not the other way round: `again` can give the work to a waiting link.
+            let more = unsure || flight.again();
             let _ = tell.send(done.map(|rejected| ImportedHistory { handle, rejected }));
             if more {
                 reactor.work(flight).await;

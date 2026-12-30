@@ -13,7 +13,7 @@ use crate::{
     scheduler::Direct,
 };
 use anyhow::{Context, Result};
-use ph_rt::duty::Holder;
+use ph_rt::{duty::Holder, time::Instant};
 use ph_store::Share;
 use ph_wire::Weight;
 use std::{
@@ -80,17 +80,12 @@ impl Reactor {
         seen: Seen,
         attached: Option<Vec<Attached>>,
     ) -> Result<WriteHandle> {
-        // It would wait behind a job that does not fit on the disk, and take
-        // more of the disk meanwhile.
-        for document in input.queues() {
-            if let Some(error) = self.0.scheduler.is_full_for(&document) {
-                return Err(error.into());
-            }
-        }
+        self.check_disk(&input)?;
         let batch = BatchMeta::of(vec![Uuid::now_v7().to_string()]);
-        let creates = attached.is_some() || input.creation.is_some();
+        let links = attached.is_some();
+        let creates = links || input.creation.is_some();
         let waiting = self.attach(&batch.batch_job_ids[0], attached.unwrap_or_default());
-        let mut handle = self.run_awaited(key, input, seen, batch).await?;
+        let mut handle = self.run_awaited(key, input, seen, batch, links).await?;
         handle.attached = waiting;
         if !creates {
             // The answer to an edit says what the store has.
@@ -98,28 +93,47 @@ impl Reactor {
         }
         Ok(handle)
     }
+    /// The job would wait behind one that does not fit on the disk, and take more
+    /// of the disk meanwhile.
+    fn check_disk(&self, input: &Input) -> Result<()> {
+        for document in input.queues() {
+            if let Some(error) = self.0.scheduler.is_full_for(&document) {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
     async fn run_awaited(
         &self,
         key: &DocumentKey,
         mut input: Input,
         seen: Seen,
         batch: BatchMeta,
+        links: bool,
     ) -> Result<WriteHandle> {
         // With grouped writes, a job costs no write of its own. In careful mode
         // the store has to know a job before it runs.
         // One attempt here, and another one in the queue after the limit, would
         // run the model of a large job twice.
-        let waits =
+        let queued =
             self.0.ahead.is_some() || self.is_careful() || self.queue_paused() || input.is_large();
-        let flight = match waits {
+        let flight = match queued {
             true => None,
             false => self.0.scheduler.only(key, &Caller::now()),
         };
-        let Some(mut flight) = flight else {
+        // Documents that come together all change their drive. A place in the
+        // queue would cost each of them one more commit.
+        let stands = links && !queued && flight.is_none();
+        if flight.is_none() && !stands {
             drop(seen);
             return self.submit_input(input, Some(batch)).await;
+        }
+        // Those before it change the head.
+        input.head = seen.filter(|_| !stands);
+        let size = match stands {
+            true => Weight::measure(&input)?.total(),
+            false => 0,
         };
-        input.head = seen;
         let id = batch.batch_job_ids[0].clone();
         let direct = self.0.scheduler.direct(&id);
         self.observe(Observation::Begun { id: &id });
@@ -128,10 +142,37 @@ impl Reactor {
         // A caller that goes away does not stop it in the middle.
         let turn = Holder::now();
         ph_rt::spawn(Share::now().hold(async move {
+            // It can wait for others and then for an executor, but not longer
+            // than this. After that it gets into the queue, where the store knows
+            // it.
+            let (start, limit) = (Instant::now(), reactor.at_once_limit() / 2);
+            let flight = match flight {
+                Some(flight) => Some(flight),
+                None => {
+                    let (pool, caller) = (&reactor.0.scheduler, Caller::now());
+                    pool.after_others(&key, &caller, size, limit).await
+                }
+            };
+            let Some(mut flight) = flight else {
+                let queued = async {
+                    reactor.check_disk(&input)?;
+                    reactor.submit_input(input, Some(batch)).await
+                };
+                let queued = turn.hold(queued).await;
+                // The queue has the job now, so somebody always knows it.
+                drop(direct);
+                let _ = tell.send(queued);
+                return;
+            };
             let ended = Arc::<OnceLock<Job>>::default();
-            let running = reactor.ahead();
-            let running = running.at_once(&key, input, &batch, &direct, &ended);
-            let tried = turn.clone().hold(running).await;
+            let tried = if stands && reactor.queue_paused() {
+                Tried::Left(Box::new(input), None)
+            } else {
+                let running = reactor.ahead();
+                let left = limit.saturating_sub(start.elapsed());
+                let running = running.at_once(&key, input, &batch, &direct, &ended, left);
+                turn.clone().hold(running).await
+            };
             let waits = matches!(tried, Tried::Left(..));
             let handle = match tried {
                 Tried::NoRoom(error) => Err(error),
@@ -240,8 +281,9 @@ impl Reactor {
         batch: &BatchMeta,
         direct: &Direct,
         ended: &OnceLock<Job>,
+        left: Duration,
     ) -> Tried {
-        let done = self.run_unqueued(key, &mut input, batch, direct, ended);
+        let done = self.run_unqueued(key, &mut input, batch, direct, ended, left);
         let done = done.await;
         input.head = None;
         match done {
@@ -308,6 +350,7 @@ impl Reactor {
         batch: &BatchMeta,
         direct: &Direct,
         ended: &OnceLock<Job>,
+        left: Duration,
     ) -> Result<Turn> {
         self.settle_held().await?;
         // Both see no queue with this job, so they have to wait for its end.
@@ -356,7 +399,7 @@ impl Reactor {
                 // It can have a whole document, and be old after the wait.
                 input.head = None;
                 let size = Weight::measure(input)?.total();
-                let limit = self.at_once_limit() / 5;
+                let limit = left.min(self.at_once_limit() / 5);
                 let Some(turn) = executors.turn_within(limit, &caller, size).await else {
                     return Ok(Turn::Idle);
                 };

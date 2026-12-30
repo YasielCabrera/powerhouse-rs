@@ -37,6 +37,10 @@ impl Caller {
     pub fn now() -> Self {
         Self(Share::now().caller())
     }
+    #[cfg(test)]
+    pub fn named(name: &str) -> Self {
+        Self(Some(name.into()))
+    }
 }
 
 /// The right to run a job. Dropping it lets the next one in.
@@ -292,7 +296,7 @@ impl Executors {
         caller: &Caller,
         size: usize,
     ) -> Option<Executor> {
-        let _memory = self.memory(caller, size.saturating_add(EDIT))?;
+        let _memory = self.memory(caller, size)?;
         let turn = self.turn(caller, false);
         let turn = ph_rt::time::timeout(limit, turn).await.ok();
         if turn.is_none() {
@@ -301,7 +305,10 @@ impl Executors {
         }
         turn
     }
-    fn memory<'a>(&'a self, caller: &'a Caller, bytes: usize) -> Option<Memory<'a>> {
+    /// The memory of an edit of this size that waits in no queue, until this is
+    /// dropped. None if too many wait already.
+    pub fn memory<'a>(&'a self, caller: &'a Caller, size: usize) -> Option<Memory<'a>> {
+        let bytes = size.saturating_add(EDIT);
         let mut state = self.state();
         let own = state.lines.get(caller).map_or(0, |line| line.bytes);
         let fits = |used: usize, limit: usize| used.saturating_add(bytes) <= limit;
@@ -324,7 +331,7 @@ impl Drop for Timer {
         self.0.state().has_timer = false;
     }
 }
-struct Memory<'a> {
+pub(crate) struct Memory<'a> {
     all: &'a Executors,
     caller: &'a Caller,
     bytes: usize,
@@ -347,7 +354,7 @@ mod tests {
 
     type Waiting = Pin<Box<dyn Future<Output = Executor>>>;
     fn caller(name: &str) -> Caller {
-        Caller(Some(name.into()))
+        Caller::named(name)
     }
     fn wait(all: &Arc<Executors>, name: &str, first: bool) -> Waiting {
         let (all, caller) = (all.clone(), caller(name));
