@@ -9,11 +9,11 @@ use futures::{FutureExt, future::BoxFuture};
 use ph_model::{Model, Registry};
 use ph_reactor::{
     Action, Admission, Config, Creation, DocumentKey, Event, JobStatus, LoadPlan, MemoryStore,
-    Observation, Observer, Plan, Reactor, Unanswered,
+    Observation, Observer, Plan, Reactor, Unanswered, WriteHandle,
 };
 use ph_rt::duty::Holder;
 use ph_signing::Identity;
-use ph_store::{Store, StoreError};
+use ph_store::{Share, Store, StoreError};
 use ph_wire::Relationship;
 use serde_json::json;
 use std::{
@@ -83,6 +83,16 @@ fn gated(config: Config) -> Result<(Reactor, Keeper)> {
     gated_over(Arc::new(MemoryStore::default()), config)
 }
 fn gated_over(store: Arc<dyn Store>, config: Config) -> Result<(Reactor, Keeper)> {
+    let executors = 2;
+    gated_by(
+        store,
+        Config {
+            executors,
+            ..config
+        },
+    )
+}
+fn gated_by(store: Arc<dyn Store>, config: Config) -> Result<(Reactor, Keeper)> {
     let (gate, model) = (Arc::new(Gate::default()), ph_examples::sprint()?);
     let (inside, mut registry) = (gate.clone(), Registry::new());
     registry.register(Model::new(
@@ -95,10 +105,6 @@ fn gated_over(store: Arc<dyn Store>, config: Config) -> Result<(Reactor, Keeper)
             model.reduce(state, action, context)
         },
     )?)?;
-    let config = Config {
-        executors: 2,
-        ..config
-    };
     let reactor = Reactor::builder(registry).store(store).config(config);
     Ok((reactor.build()?, Keeper(gate)))
 }
@@ -627,6 +633,258 @@ async fn a_slow_edit_gets_a_job_that_others_can_find() -> Result<()> {
         assert_eq!(job.result.context("no result")?.appended, 1);
     }
     assert_eq!(goals(&reactor, &key).await?, ["1", "2"]);
+    Ok(())
+}
+
+/// Edits of other documents that have all the executors.
+async fn fill(reactor: &Reactor, gate: &Gate) -> Result<Vec<WriteHandle>> {
+    let mut keys = vec![];
+    for _ in 0..reactor.worker_stats().executors {
+        keys.push(create(reactor).await?);
+    }
+    let began = gate.began.load(SeqCst);
+    gate.set(true);
+    let mut handles = vec![];
+    for key in &keys {
+        handles.push(reactor.submit(key, goal("fill")).await?);
+    }
+    gate.reached(began + keys.len()).await;
+    Ok(handles)
+}
+/// So many jobs wait for an executor.
+async fn waits(reactor: &Reactor, count: usize) {
+    while reactor.worker_stats().waiting != count {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+/// An edit whose caller waits, in a task of its own.
+fn awaited(
+    reactor: &Reactor,
+    key: &DocumentKey,
+    actions: Vec<Action>,
+) -> tokio::task::JoinHandle<Result<WriteHandle>> {
+    let (reactor, key) = (reactor.clone(), key.clone());
+    let edit = async move {
+        let edit = reactor.submit_awaited(&key, actions, Admission::Local);
+        edit.await
+    };
+    tokio::spawn(Share::now().hold(edit))
+}
+/// An edit waits for at most a second, and a slow computer can need longer for
+/// what a test does meanwhile.
+const TRIES: usize = 10;
+
+#[tokio::test]
+async fn an_awaited_edit_waits_for_an_executor_without_a_queue() -> Result<()> {
+    let store = Outage::new();
+    let (reactor, gate) = gated_over(store.clone(), Config::default())?;
+    let key = create(&reactor).await?;
+    let mut direct = false;
+    for _ in 0..TRIES {
+        let filled = fill(&reactor, &gate).await?;
+        let commits = store.commits.load(SeqCst);
+        let edit = awaited(&reactor, &key, goal("1"));
+        waits(&reactor, 1).await;
+        // A change of the models does not wait for it.
+        drop(reactor.model_update(&reactor.registry(), false).await?);
+        gate.set(false);
+        let handle = edit.await??;
+        handle.readable().await?.ensure_applied()?;
+        for handle in &filled {
+            handle.readable().await?.ensure_applied()?;
+        }
+        // One for the end of each job.
+        direct = store.commits.load(SeqCst) == commits + 1 + filled.len();
+        if direct {
+            break;
+        }
+    }
+    assert!(direct);
+    // Nobody gives it an executor in this time, so the store gets it.
+    fill(&reactor, &gate).await?;
+    let handle = awaited(&reactor, &key, goal("2")).await??;
+    assert_eq!(handle.info().await?.status, JobStatus::Pending);
+    gate.set(false);
+    handle.readable().await?.ensure_applied()?;
+    assert_eq!(goals(&reactor, &key).await?.last().unwrap(), "2");
+    Ok(())
+}
+
+/// The edits of a pause stay in the queue, also one that waited before it.
+#[tokio::test]
+async fn an_edit_that_waits_for_an_executor_sees_a_pause() -> Result<()> {
+    let (reactor, gate) = gated(Config::default())?;
+    let key = create(&reactor).await?;
+    let mut in_time = false;
+    for _ in 0..TRIES {
+        let count = goals(&reactor, &key).await?.len();
+        let filled = fill(&reactor, &gate).await?;
+        let began = std::time::Instant::now();
+        let edit = awaited(&reactor, &key, goal("1"));
+        waits(&reactor, 1).await;
+        reactor.pause_queue();
+        gate.set(false);
+        let handle = edit.await??;
+        in_time = began.elapsed() < Duration::from_millis(900);
+        for handle in filled {
+            handle.readable().await?;
+        }
+        assert_eq!(handle.info().await?.status, JobStatus::Pending);
+        assert_eq!(goals(&reactor, &key).await?.len(), count);
+        reactor.resume_queue().await?;
+        handle.readable().await?.ensure_applied()?;
+        if in_time {
+            break;
+        }
+    }
+    assert!(in_time);
+    Ok(())
+}
+
+/// A job of another document can change this one while an edit waits. Whoever
+/// asked for it has the answer, so the edit must not come before it.
+#[tokio::test]
+async fn an_edit_that_waited_comes_behind_a_job_of_another_document() -> Result<()> {
+    let store = Arc::new(MemoryStore::default());
+    let executors = 1;
+    let (reactor, gate) = gated_by(
+        store,
+        Config {
+            executors,
+            ..Config::default()
+        },
+    )?;
+    let (parent, target) = (create(&reactor).await?, create(&reactor).await?);
+    let link = |to: &str| {
+        let input = json!({"sourceId":parent.document_id,"targetId":to,"relationshipType":"child"});
+        Action::scoped(ph_wire::DOCUMENT, "ADD_RELATIONSHIP", input)
+    };
+    // Both callers have nothing, so the first name goes first.
+    let (first, last) = (Share::edits("a"), Share::edits("b"));
+    last.clone().hold(fill(&reactor, &gate)).await?;
+    let waited = last.during(|| awaited(&reactor, &parent, vec![link(&target.document_id)]));
+    waits(&reactor, 1).await;
+    tick().await;
+    let model = ph_examples::sprint()?;
+    let new = Creation::default().prepare(&model, reactor.identity())?;
+    let mut actions = new.actions;
+    let mut add = link(&new.key.document_id);
+    let identity = reactor.identity();
+    identity.sign_for(&parent.document_id, &parent.branch, &mut add, "")?;
+    actions.push(add);
+    let client = Admission::Client(reactor.subject());
+    let job = first.hold(reactor.submit_as(&new.key, actions, client));
+    let job = job.await?;
+    waits(&reactor, 2).await;
+    gate.set(false);
+    job.readable().await?.ensure_applied()?;
+    waited.await??.readable().await?.ensure_applied()?;
+    let history = reactor.history(&parent).await?;
+    let rows: Vec<_> = history.stream(ph_wire::DOCUMENT).iter().collect();
+    let links = rows
+        .iter()
+        .filter_map(|row| row.action.input["targetId"].as_str());
+    assert_eq!(
+        links.collect::<Vec<_>>(),
+        [&new.key.document_id, &target.document_id]
+    );
+    assert!(rows.iter().all(|row| row.skip == 0));
+    Ok(())
+}
+
+/// Another server could change the queue meanwhile, so nobody waits before it.
+#[tokio::test]
+async fn edits_keep_their_order_on_a_shared_store() -> Result<()> {
+    let (reactor, gate) = gated_over(shared(), Config::default())?;
+    let key = create(&reactor).await?;
+    fill(&reactor, &gate).await?;
+    let first = awaited(&reactor, &key, goal("1"));
+    // It waits in the queue, or without one.
+    waits(&reactor, 1).await;
+    let second = awaited(&reactor, &key, goal("2"));
+    let second = second.await??;
+    gate.set(false);
+    first.await??.readable().await?.ensure_applied()?;
+    second.readable().await?.ensure_applied()?;
+    assert_eq!(goals(&reactor, &key).await?, ["1", "2"]);
+    Ok(())
+}
+
+/// The caller that began the queue of a document has many other edits.
+#[tokio::test]
+async fn a_document_takes_the_turns_of_its_last_caller() -> Result<()> {
+    let (reactor, gate) = gated(Config::default())?;
+    let both = create(&reactor).await?;
+    let mut keys = vec![];
+    for _ in 0..12 {
+        keys.push(create(&reactor).await?);
+    }
+    let (busy, other) = (Share::edits("busy"), Share::edits("other"));
+    let edit = |share: &Share, key: &DocumentKey, text: &str| {
+        let (share, reactor, key) = (share.clone(), reactor.clone(), key.clone());
+        let actions = goal(text);
+        async move { share.hold(reactor.submit(&key, actions)).await }
+    };
+    fill(&reactor, &gate).await?;
+    let mut events = reactor.subscribe();
+    let mut handles = vec![edit(&busy, &both, "busy").await?];
+    for key in &keys {
+        handles.push(edit(&busy, key, "busy").await?);
+    }
+    let last = edit(&other, &both, "other").await?;
+    waits(&reactor, 13).await;
+    gate.set(false);
+    let mut before = 0;
+    loop {
+        if let Event::Job { id, status, .. } = events.recv().await?
+            && status == JobStatus::Running
+        {
+            if id == last.id {
+                break;
+            }
+            before += usize::from(handles.iter().any(|handle| handle.id == id));
+        }
+    }
+    assert!(before < 8, "{before}");
+    for handle in handles {
+        handle.readable().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_caller_with_many_edits_waits_for_itself() -> Result<()> {
+    let (reactor, gate) = gated(Config::default())?;
+    let mut documents = vec![];
+    for _ in 0..12 {
+        documents.push(create(&reactor).await?);
+    }
+    let last = documents.pop().context("no document")?;
+    fill(&reactor, &gate).await?;
+    let mut events = reactor.subscribe();
+    let mut busy = vec![];
+    for key in &documents {
+        let edit = reactor.submit(key, goal("busy"));
+        busy.push(Share::edits("busy").hold(edit).await?);
+    }
+    let other = Share::edits("other").hold(reactor.submit(&last, goal("other")));
+    let other = other.await?;
+    gate.set(false);
+    other.readable().await?.ensure_applied()?;
+    for handle in &busy {
+        handle.readable().await?.ensure_applied()?;
+    }
+    let mut order = vec![];
+    while order.len() <= busy.len() {
+        if let Event::Job { id, status, .. } = events.recv().await?
+            && status == JobStatus::Running
+            && (id == other.id || busy.iter().any(|handle| handle.id == id))
+        {
+            order.push(id);
+        }
+    }
+    let place = order.iter().position(|id| *id == other.id);
+    assert!(place.is_some_and(|place| place < 3), "{place:?}");
     Ok(())
 }
 

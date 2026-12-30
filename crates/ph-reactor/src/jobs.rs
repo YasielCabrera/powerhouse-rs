@@ -5,6 +5,7 @@ use crate::{
     admission::Input,
     conflict,
     damage::parse,
+    executors::{Caller, Executor},
     is_outage,
     links::{Arrival, Published},
     news::Told,
@@ -384,7 +385,8 @@ type Guard = (String, String, u64);
 pub(crate) struct Followed {
     /// The latest time for each queue.
     pub newest: BTreeMap<String, i64>,
-    /// The heads with this time, if another process can change them meanwhile.
+    /// The heads that gave these times. The commit has to guard them if somebody
+    /// can change them meanwhile: another process, or another job.
     pub heads: Vec<Guard>,
 }
 /// The revision of each head and the times that it tells.
@@ -810,13 +812,9 @@ impl Reactor {
                 }
             }
         }
-        let heads = match self.shares() {
-            true => stored
-                .into_iter()
-                .map(|(slot, (revision, _))| (HEAD.into(), slot, revision))
-                .collect(),
-            false => vec![],
-        };
+        let heads = stored.into_iter();
+        let heads = heads.map(|(slot, (revision, _))| (HEAD.into(), slot, revision));
+        let heads = heads.collect();
         Ok(Followed { newest, heads })
     }
     /// The revisions of these heads and what they tell about the newest times.
@@ -1049,7 +1047,9 @@ impl Reactor {
                 // Another server can store a write that is in no queue. This one
                 // then gets a later time, so that it does not sort before it.
                 let followed = self.follow_queues(inputs, &queues).await?;
-                batch.guards.extend(followed.heads);
+                if self.shares() {
+                    batch.guards.extend(followed.heads);
+                }
                 followed.newest
             }
         };
@@ -1159,7 +1159,10 @@ impl Reactor {
             // One permit per turn so a hot document cannot indefinitely
             // delay a different branch, a dependency or a recovery pass.
             let result = {
-                let turn = self.0.scheduler.permits.acquire().await?;
+                let first = place.is_some() || answers.has_places();
+                // Another caller can have asked for a job of the document meanwhile.
+                let caller = self.0.scheduler.caller(key).unwrap_or_else(Caller::now);
+                let turn = self.0.scheduler.executors.turn(&caller, first).await;
                 if self.queue_paused() {
                     return Ok((count, None));
                 }
@@ -1243,7 +1246,7 @@ impl Reactor {
     async fn advance(
         &self,
         key: &DocumentKey,
-        turn: tokio::sync::SemaphorePermit<'_>,
+        turn: Executor,
         join: bool,
         watched: &std::sync::OnceLock<crate::careful::Watched>,
     ) -> Result<Turn> {
@@ -1332,7 +1335,7 @@ impl Reactor {
     pub(crate) fn carry_out<'a>(
         &'a self,
         key: &'a DocumentKey,
-        turn: tokio::sync::SemaphorePermit<'a>,
+        turn: Executor,
         join: bool,
         begun: Begun<'a>,
     ) -> Boxed<'a, Turn> {
@@ -1341,7 +1344,7 @@ impl Reactor {
     async fn run_begun(
         &self,
         key: &DocumentKey,
-        turn: tokio::sync::SemaphorePermit<'_>,
+        turn: Executor,
         join: bool,
         begun: Begun<'_>,
     ) -> Result<Turn> {
@@ -1521,7 +1524,7 @@ impl Reactor {
         }
         wake.extend(input.successors.iter().filter(|next| *next != key).cloned());
         for target in wake {
-            self.start(target);
+            self.wake(target, turn.caller());
         }
         if !queued {
             for status in [JobStatus::Pending, JobStatus::Running] {

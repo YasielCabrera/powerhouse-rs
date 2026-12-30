@@ -6,6 +6,7 @@
 use crate::{
     Action, Admission, DocumentKey, HEAD, Observation, QUEUE, Reactor, WriteHandle,
     admission::{Checks, Input, Seen},
+    executors::Caller,
     jobs::{BatchMeta, Begun, Job, Known, Turn, Unanswered},
     refusal::{has_no_room, is_unknown},
     scheduler::Direct,
@@ -13,8 +14,10 @@ use crate::{
 use anyhow::{Context, Result};
 use ph_rt::duty::Holder;
 use ph_store::Share;
+use ph_wire::Weight;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 use uuid::Uuid;
@@ -78,7 +81,7 @@ impl Reactor {
             self.0.ahead.is_some() || self.is_careful() || self.queue_paused() || input.is_large();
         let flight = match waits {
             true => None,
-            false => self.0.scheduler.only(key),
+            false => self.0.scheduler.only(key, &Caller::now()),
         };
         let Some(mut flight) = flight else {
             drop(seen);
@@ -236,12 +239,33 @@ impl Reactor {
         let now = self.store().get(HEAD, &input.key.storage_key()).await?;
         Ok(now.revision != *revision)
     }
+    /// Whether no other job changed these heads while this one waited. Its time
+    /// would be before the one of that job, whose caller has its answer already.
+    async fn is_still_behind(
+        &self,
+        heads: &[(String, String, u64)],
+        input: &mut Input,
+    ) -> Result<bool> {
+        for (_, slot, seen) in heads {
+            let key = DocumentKey::from_storage_key(slot)?;
+            let (revision, head) = self.head(&key).await?;
+            if revision != *seen {
+                return Ok(false);
+            }
+            if key == input.key {
+                input.head = head.map(|head| (revision, Arc::new(head)));
+            }
+        }
+        Ok(true)
+    }
     /// The job gets its time while nobody else of this process can use its
     /// queues. A write that this process accepts after that gets a later time, and
     /// comes behind it also if this job has to go into the queue. Another server
     /// knows nothing of the job before its commit. So the commit fails if the queue
     /// or the head is no longer what gave the job its time, and the job then gets a
-    /// later one in the queue.
+    /// later one in the queue. With one server, the job waits a short time for an
+    /// executor, because a place in the queue costs one more commit. After that it
+    /// looks at the heads in the same way.
     async fn run_unqueued(
         &self,
         key: &DocumentKey,
@@ -251,7 +275,7 @@ impl Reactor {
     ) -> Result<Turn> {
         self.settle_held().await?;
         // Both see no queue with this job, so they have to wait for its end.
-        let _admission = self.0.model_gate.read().await;
+        let admission = self.0.model_gate.read().await;
         let documents = input.queues().into_iter().map(|key| key.document_id);
         let _entering = self.enter(documents)?;
         self.verify_profile().await?;
@@ -277,15 +301,43 @@ impl Reactor {
         let inputs = std::slice::from_mut(input);
         let followed = self.follow_queues(inputs, &BTreeMap::new()).await?;
         direct.until(followed.newest);
-        seen.extend(followed.heads);
         drop(accepting);
+        let (executors, caller) = (&self.0.scheduler.executors, Caller::now());
+        let (_admission, turn) = match executors.now(&caller) {
+            Some(turn) => {
+                if self.shares() {
+                    seen.extend(followed.heads);
+                }
+                (admission, turn)
+            }
+            // Later edits would go into the queue meanwhile, and this commit
+            // would fail because of them.
+            None if self.shares() => return Ok(Turn::Idle),
+            None => {
+                // A change of the models does not wait for this, and nobody waits
+                // for it with an executor.
+                drop(admission);
+                // It can have a whole document, and be old after the wait.
+                input.head = None;
+                let size = Weight::measure(input)?.total();
+                let limit = self.at_once_limit() / 5;
+                let Some(turn) = executors.turn_within(limit, &caller, size).await else {
+                    return Ok(Turn::Idle);
+                };
+                let Ok(admission) = self.0.model_gate.try_read() else {
+                    return Ok(Turn::Idle);
+                };
+                if !self.is_still_behind(&followed.heads, input).await? {
+                    return Ok(Turn::Idle);
+                }
+                seen.extend(followed.heads);
+                (admission, turn)
+            }
+        };
         // A job that is unsure can hold up this one.
-        if self.0.scheduler.next_unsure(key).is_some() {
+        if self.queue_paused() || self.0.scheduler.next_unsure(key).is_some() {
             return Ok(Turn::Idle);
         }
-        let Ok(turn) = self.0.scheduler.permits.try_acquire() else {
-            return Ok(Turn::Idle);
-        };
         let begun = Begun {
             job: Job::of(input, batch, 0),
             revision: 0,

@@ -438,7 +438,9 @@ impl Reactor {
             }
         }
         let followed = self.follow_queues(&mut inputs, queues).await?;
-        batch.guards.extend(followed.heads);
+        if self.shares() {
+            batch.guards.extend(followed.heads);
+        }
         for (name, time) in followed.newest {
             if let Some((_, queue)) = queues.get_mut(&name) {
                 queue.newest = queue.newest.max(Some(time));

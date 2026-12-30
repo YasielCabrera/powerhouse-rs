@@ -66,6 +66,10 @@ impl Share {
             caller: Some(caller.into()),
         }
     }
+    /// None is the server itself.
+    pub fn caller(&self) -> Option<Arc<str>> {
+        self.caller.clone()
+    }
     /// Whether this work comes before the reads. It should not wait for one of
     /// them that somebody else began.
     pub fn is_before_reads(&self) -> bool {
