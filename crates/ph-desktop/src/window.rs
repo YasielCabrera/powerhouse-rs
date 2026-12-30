@@ -294,7 +294,7 @@ impl WebWindow {
         let (tx, rx) = mpsc::channel();
         let closed = CancellationToken::new();
         let _closed = closed.clone().drop_guard();
-        let request = stop.clone();
+        let (request, exits) = (stop.clone(), closed.clone());
         eframe::run_native(
             &title,
             options,
@@ -331,6 +331,7 @@ impl WebWindow {
                     reading: false,
                     config: self,
                     result: Some(tx),
+                    closed: exits,
                     child: None,
                     started: Instant::now(),
                     reply: None,
@@ -361,6 +362,7 @@ struct Child {
 struct Shell {
     config: WebWindow,
     result: Option<mpsc::Sender<Result<Option<Value>>>>,
+    closed: CancellationToken,
     child: Option<Child>,
     downloads: Rc<RefCell<Downloads>>,
     events: Events,
@@ -558,6 +560,8 @@ impl Shell {
         if child.bounds != bounds {
             child.view.set_bounds(bounds)?;
             child.bounds = bounds;
+            // GTK does this in its next turn.
+            ctx.request_repaint();
         }
         self.downloads
             .borrow_mut()
@@ -692,6 +696,8 @@ impl eframe::App for Shell {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The copy to a slow disk can need longer than a stop waits for a window.
+        self.closed.cancel();
         self.downloads.borrow_mut().close();
         while let Ok(event) = self.received.try_recv() {
             if let Event::Failed(message) = event {
