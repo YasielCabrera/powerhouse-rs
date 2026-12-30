@@ -552,3 +552,29 @@ async fn a_damaged_record_has_a_name_and_hides_no_other() -> Result<()> {
     store.close().await;
     Ok(())
 }
+
+/// So a read that needs one more connection also works on a full disk.
+#[tokio::test]
+async fn a_new_connection_writes_nothing() -> anyhow::Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("a.sqlite");
+    for _ in ["a new file", "a known file"] {
+        let store = SqliteStore::open(&path).await?;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(store.pool())
+            .await?;
+        let mut open = Vec::new();
+        for _ in 0..4 {
+            let mut connection = store.pool().acquire().await?;
+            let mode: i64 = sqlx::query_scalar("PRAGMA auto_vacuum")
+                .fetch_one(&mut *connection)
+                .await?;
+            assert_eq!(mode, 2);
+            open.push(connection);
+        }
+        assert_eq!(std::fs::metadata(dir.path().join("a.sqlite-wal"))?.len(), 0);
+        drop(open);
+        store.close().await;
+    }
+    Ok(())
+}

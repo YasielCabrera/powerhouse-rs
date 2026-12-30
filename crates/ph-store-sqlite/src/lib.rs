@@ -73,12 +73,18 @@ impl SqliteStore {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
-            .pragma("auto_vacuum", "INCREMENTAL")
             .pragma("secure_delete", "ON")
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
             .pragma("fullfsync", "ON")
             .busy_timeout(Duration::from_secs(15));
+        // A file has this mode from its first page on. SQLite writes each time
+        // that a connection asks for it, and then none could open on a full disk.
+        let is_new = std::fs::metadata(path).map_or(true, |file| file.len() == 0);
+        let first = match is_new {
+            true => options.clone().pragma("auto_vacuum", "INCREMENTAL"),
+            false => options.clone(),
+        };
         // Two processes creating the same database may both start with a
         // shared lock. Upgrading to WAL can fail with SQLITE_BUSY immediately
         // (SQLite bypasses busy_timeout to avoid a lock upgrade deadlock).
@@ -89,7 +95,7 @@ impl SqliteStore {
                 .max_connections(connections())
                 // A connection to a file does not break while it waits.
                 .test_before_acquire(false)
-                .connect_with(options.clone())
+                .connect_with(first.clone())
                 .await
             {
                 Ok(pool) => break pool,
@@ -114,6 +120,7 @@ impl SqliteStore {
         if mode != "wal" {
             return Err(StoreError::Backend("SQLite WAL mode unavailable".into()));
         }
+        pool.set_connect_options(options);
         Self::initialize(pool).await
     }
 
