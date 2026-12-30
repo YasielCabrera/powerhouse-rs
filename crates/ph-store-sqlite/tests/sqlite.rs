@@ -7,7 +7,7 @@ use ph_store::{
 };
 use ph_store_sqlite::SqliteStore;
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 fn scratch() -> tempfile::TempDir {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
@@ -48,6 +48,44 @@ async fn the_store_moves_in_parts() -> Result<()> {
     let store = SqliteStore::open(dir.path().join("b.sqlite")).await?;
     common::an_import_is_complete_or_absent(&store).await?;
     store.close().await;
+    Ok(())
+}
+
+async fn is_busy(pool: &sqlx::SqlitePool, mode: &str) -> sqlx::Result<bool> {
+    let checkpoint = format!("PRAGMA wal_checkpoint({mode})");
+    let busy = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(checkpoint));
+    Ok(busy.fetch_one(pool).await? != 0)
+}
+/// SQLite does not wait for the checkpoint of another connection.
+#[tokio::test]
+async fn a_file_moves_after_another_checkpoint() -> Result<()> {
+    let dir = scratch();
+    let path = dir.path().join("a.sqlite");
+    let store = SqliteStore::open(&path).await?;
+    let other = SqliteStore::open(&path).await?;
+    let mut reader = other.pool().begin().await?;
+    let count = sqlx::query("SELECT COUNT(*) FROM ph_store_kv");
+    count.fetch_one(&mut *reader).await?;
+    let mut batch = Commit::default();
+    batch.put("job", "a", json!(1));
+    store.commit(batch).await?;
+    // This one waits for the reader.
+    let pool = other.pool().clone();
+    let checkpoint = tokio::spawn(async move {
+        while is_busy(&pool, "TRUNCATE").await? {}
+        Ok::<_, sqlx::Error>(())
+    });
+    while !is_busy(store.pool(), "PASSIVE").await? {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (moved, ended) = tokio::join!(store.close_for_move(), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reader.rollback().await
+    });
+    ended?;
+    moved?;
+    checkpoint.await.unwrap()?;
+    other.close().await;
     Ok(())
 }
 
