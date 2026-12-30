@@ -632,6 +632,7 @@ async fn close_on_request(
         () = closed.cancelled() => (),
         () = tokio::time::sleep(Duration::from_secs(10)) => {
             eprintln!("The window did not close in 10 seconds, so the app ends now");
+            tracing::error!("the window did not close in 10 seconds");
             std::process::exit(1);
         }
     }

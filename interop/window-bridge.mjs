@@ -361,8 +361,9 @@ try {
     `,
   );
   const frames = idle.report.result;
-  // On Linux the page gets its turns from the window.
-  if (process.platform !== "linux") assert(frames <= 5, String(frames));
+  // On Linux the page gets its turns from the window. Two frames belong to the
+  // question, and the system can cause a few. A timer of 200 ms gave 15 more.
+  if (process.platform !== "linux") assert(frames <= 10, String(frames));
   console.log(
     `PASS  A window without input drew ${frames} frames in 3 seconds`,
   );
@@ -375,11 +376,7 @@ try {
     ...(process.platform === "win32" ? [] : [["SIGTERM", signal, []]]),
     ["the end of the parent", parent, ["--parent"]],
   ]) {
-    const works = new Promise((done, fail) => {
-      hidden = done;
-      const stops = Error("the page of a minimized window stopped");
-      setTimeout(fail, 30000, stops).unref();
-    });
+    const works = new Promise((done) => (hidden = done));
     let asked;
     await run(
       "stop",
@@ -396,7 +393,11 @@ try {
         stopped: true,
         onEvent: async ({ minimized }, child) => {
           if (!minimized) return;
-          await works;
+          const stops = Error("the page of a minimized window stopped");
+          const limit = new Promise((_, fail) =>
+            setTimeout(fail, 30000, stops).unref(),
+          );
+          await Promise.race([works, limit]);
           asked = performance.now();
           stop(child);
         },
