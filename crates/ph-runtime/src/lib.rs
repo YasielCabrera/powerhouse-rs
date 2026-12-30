@@ -188,7 +188,7 @@ pub struct Config {
     /// How often to keep a snapshot in the history of a document.
     pub keyframes: ph_reactor::keyframes::Settings,
     /// The most reducers at the same time, from 0 to 256. The default follows
-    /// the number of processors, from 1 to 8.
+    /// the number of processors, from 2 to 8.
     ///
     /// Local execution limits do not participate in the replay fingerprint.
     #[serde(skip_serializing_if = "Option::is_none")]
