@@ -365,6 +365,126 @@ async fn a_stored_edit_is_no_failure_if_its_publication_fails() -> Result<()> {
     Ok(())
 }
 
+fn link(parent: &DocumentKey, child: &DocumentKey) -> Vec<Action> {
+    let edge = Relationship::new(parent, &child.document_id, "child");
+    vec![edge.action("ADD_RELATIONSHIP")]
+}
+
+/// The links of new documents wait for each other in memory. A place in the
+/// queue would cost each of them a commit.
+#[tokio::test]
+async fn the_links_of_new_documents_need_one_commit_each() -> Result<()> {
+    let store = Outage::new();
+    let reactor = Reactor::builder(ph_examples::registry()?).store(store.clone());
+    let reactor = reactor.build()?;
+    let parent = create(&reactor).await?;
+    let mut children = vec![];
+    for _ in 0..8 {
+        children.push(create(&reactor).await?);
+    }
+    let before = store.commits.load(SeqCst);
+    let links = children.iter().map(|child| async {
+        let actions = link(&parent, child);
+        let job = reactor.submit_attached(&parent, actions, Admission::Local, vec![]);
+        let job = job.await?;
+        let known = job.readable().await?;
+        known.ensure_applied()?;
+        // It knows the end without a question, and says the same as the store.
+        let stored = reactor.job(&job.id).await?.context("no job")?;
+        assert_eq!(serde_json::to_value(known)?, serde_json::to_value(stored)?);
+        anyhow::Ok(())
+    });
+    futures::future::try_join_all(links).await?;
+    assert_eq!(store.commits.load(SeqCst) - before, children.len());
+    let parent = reactor.local().get(&parent).await?.context("no parent")?;
+    assert_eq!(parent.relationships.len(), children.len());
+    Ok(())
+}
+
+/// The memory for edits that wait has a limit.
+#[tokio::test]
+async fn links_without_room_in_memory_go_into_the_queue() -> Result<()> {
+    let (reactor, gate) = gated(Config {
+        max_job_bytes: 64 * 1024,
+        ..Config::default()
+    })?;
+    let parent = create(&reactor).await?;
+    let mut children = vec![];
+    for _ in 0..40 {
+        children.push(create(&reactor).await?);
+    }
+    gate.set(true);
+    let slow = reactor.submit(&parent, goal("slow")).await?;
+    gate.reached(1).await;
+    let links = children.iter().map(|child| {
+        let actions = link(&parent, child);
+        reactor.submit_attached(&parent, actions, Admission::Local, vec![])
+    });
+    // They have an answer although the job before them still runs.
+    let links = futures::future::try_join_all(links);
+    let links = tokio::time::timeout(Duration::from_secs(60), links).await??;
+    for job in &links {
+        assert_eq!(job.info().await?.status, JobStatus::Pending);
+    }
+    gate.set(false);
+    for job in links.iter().chain([&slow]) {
+        job.readable().await?.ensure_applied()?;
+    }
+    let parent = reactor.local().get(&parent).await?.context("no parent")?;
+    assert_eq!(parent.relationships.len(), children.len());
+    Ok(())
+}
+
+/// After a while it goes into the queue, and it does not need its caller.
+#[tokio::test]
+async fn a_link_does_not_wait_long_for_the_job_before_it() -> Result<()> {
+    let reports = Arc::new(Reports::default());
+    let config = Config {
+        read_timeout: Duration::from_millis(400),
+        observer: Some(reports.clone()),
+        ..Config::default()
+    };
+    let (reactor, gate) = gated(config)?;
+    let parent = create(&reactor).await?;
+    let children = [create(&reactor).await?, create(&reactor).await?];
+    gate.set(true);
+    let slow = reactor.submit(&parent, goal("slow")).await?;
+    gate.reached(1).await;
+    reports.0.lock().unwrap().clear();
+    let [first, second] = children.each_ref().map(|child| {
+        let (reactor, parent, actions) = (reactor.clone(), parent.clone(), link(&parent, child));
+        tokio::spawn(async move {
+            let job = reactor.submit_attached(&parent, actions, Admission::Local, vec![]);
+            job.await
+        })
+    });
+    // Before that, the second one would never come.
+    reports.begun(2).await?;
+    second.abort();
+    let first = first.await??;
+    assert!(!first.info().await?.status.finished());
+    gate.set(false);
+    let wait = async {
+        while reactor
+            .local()
+            .get(&parent)
+            .await?
+            .context("no parent")?
+            .relationships
+            .len()
+            < 2
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for job in [&slow, &first] {
+            let job = reactor.job(&job.id).await?.context("no job")?;
+            job.ensure_applied()?;
+        }
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(60), wait).await?
+}
+
 /// Otherwise the server would write the first one again behind the other.
 #[tokio::test]
 async fn an_edit_that_comes_during_an_awaited_one_is_behind_it() -> Result<()> {
@@ -458,6 +578,43 @@ async fn a_stop_waits_for_an_awaited_edit() -> Result<()> {
     stop.await?;
     assert_eq!(goals(&reactor, &key).await?, ["1"]);
     writer.await??.ensure_applied()?;
+    Ok(())
+}
+
+/// They wait in memory, so nobody else would have them later.
+#[tokio::test]
+async fn a_stop_waits_for_the_links_that_wait_for_each_other() -> Result<()> {
+    let reports = Arc::new(Reports::default());
+    let (reactor, gate) = gated(Config {
+        observer: Some(reports.clone()),
+        ..Config::default()
+    })?;
+    let parent = create(&reactor).await?;
+    let children = [create(&reactor).await?, create(&reactor).await?];
+    gate.set(true);
+    let slow = tokio::spawn({
+        let (reactor, parent) = (reactor.clone(), parent.clone());
+        async move { reactor.execute(&parent, goal("slow")).await }
+    });
+    gate.reached(1).await;
+    reports.0.lock().unwrap().clear();
+    let links = children.each_ref().map(|child| {
+        let (reactor, parent, actions) = (reactor.clone(), parent.clone(), link(&parent, child));
+        tokio::spawn(async move {
+            let job = reactor.submit_attached(&parent, actions, Admission::Local, vec![]);
+            job.await
+        })
+    });
+    reports.begun(2).await?;
+    links.iter().for_each(|link| link.abort());
+    let mut stop = std::pin::pin!(reactor.finish());
+    let early = tokio::time::timeout(Duration::from_millis(50), stop.as_mut());
+    assert!(early.await.is_err());
+    gate.set(false);
+    stop.await?;
+    slow.await??.ensure_applied()?;
+    let parent = reactor.local().get(&parent).await?.context("no parent")?;
+    assert_eq!(parent.relationships.len(), children.len());
     Ok(())
 }
 
@@ -564,6 +721,18 @@ async fn a_queue_runs_without_the_duty_of_its_caller() -> Result<()> {
 /// The names of the reports about jobs, in their order.
 #[derive(Debug, Default)]
 struct Reports(Mutex<Vec<String>>);
+impl Reports {
+    /// Wait until so many jobs go on without their callers.
+    async fn begun(&self, count: usize) -> Result<()> {
+        let begun = |report: &&String| *report == "begun";
+        let all = async {
+            while self.0.lock().unwrap().iter().filter(begun).count() < count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        Ok(tokio::time::timeout(Duration::from_secs(60), all).await?)
+    }
+}
 impl Observer for Reports {
     fn record(&self, value: Observation<'_>) {
         let name = match value {

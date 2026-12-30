@@ -863,7 +863,7 @@ async fn many_documents_of_one_request_all_get_their_place_and_their_owner() -> 
     Ok(())
 }
 
-/// The jobs of the drive then wait in its queue, and run without their callers.
+/// Their links wait for each other, and all of them change the same drive.
 #[tokio::test]
 async fn documents_that_come_together_all_get_their_place_and_their_owner() -> Result<()> {
     for shares in [false, true] {

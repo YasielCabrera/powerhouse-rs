@@ -13,7 +13,7 @@ use ph_store::{Share, StoreError};
 use ph_wire::Weight;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc, Mutex, Weak,
@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{
-    AcquireError, Mutex as Gate, MutexGuard, Notify, OwnedSemaphorePermit, Semaphore,
+    AcquireError, Mutex as Gate, MutexGuard, Notify, OwnedSemaphorePermit, Semaphore, oneshot,
 };
 
 // No queues are stored in the lock table. The fixed number of stripes
@@ -84,16 +84,18 @@ impl Detached {
     }
 }
 
-/// What a worker has to know about its document.
-struct Asked {
-    /// Somebody asked for the document again.
+/// The newest time for each queue of a job.
+type Newest = BTreeMap<String, i64>;
+
+/// The work on a document, which one task has at a time.
+struct Pending {
+    /// Its queue got more jobs, so the task has to look again.
     again: bool,
     /// Whoever gave it its last job. Its turns are for all jobs of the document.
     caller: Caller,
+    /// Those who get the work after that task, in their order.
+    line: VecDeque<(Caller, oneshot::Sender<Flight>)>,
 }
-
-/// The newest time for each queue of a job.
-type Newest = BTreeMap<String, i64>;
 
 pub(crate) struct Scheduler {
     limit: usize,
@@ -110,7 +112,7 @@ pub(crate) struct Scheduler {
     projection: Arc<Semaphore>,
     /// For the commits of new jobs whose callers can go away.
     pub detached: Detached,
-    pending: Mutex<BTreeMap<DocumentKey, Asked>>,
+    pending: Mutex<BTreeMap<DocumentKey, Pending>>,
     /// The numbers of the executors that work now.
     busy: Mutex<BTreeSet<usize>>,
     /// The jobs that run now. The store has them as pending, because a job
@@ -453,22 +455,66 @@ impl Scheduler {
     /// The work on this document, if nobody has it.
     pub fn only(self: &Arc<Self>, key: &DocumentKey, caller: &Caller) -> Option<Flight> {
         let mut requests = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(asked) = requests.get_mut(key) {
+        if let Some(pending) = requests.get_mut(key) {
             // The worker may have just observed an empty queue. It must
             // check again, even if no further jobs are submitted.
-            asked.again = true;
+            pending.again = true;
             return None;
         }
-        let asked = Asked {
+        Some(self.flight(&mut requests, key, caller))
+    }
+    fn flight(
+        self: &Arc<Self>,
+        requests: &mut BTreeMap<DocumentKey, Pending>,
+        key: &DocumentKey,
+        caller: &Caller,
+    ) -> Flight {
+        let pending = Pending {
             again: false,
             caller: caller.clone(),
+            line: VecDeque::new(),
         };
-        requests.insert(key.clone(), asked);
-        Some(Flight {
+        requests.insert(key.clone(), pending);
+        Flight {
             pool: self.clone(),
             key: key.clone(),
             retired: false,
-        })
+        }
+    }
+    /// The work on this document as soon as nobody else has it, after those who
+    /// waited before. None after `limit`, or if too many edits of this size wait
+    /// already. Never wait for it with an executor, or in a future that can go
+    /// away: the work would then be lost.
+    pub async fn after_others(
+        self: &Arc<Self>,
+        key: &DocumentKey,
+        caller: &Caller,
+        size: usize,
+        limit: Duration,
+    ) -> Option<Flight> {
+        let start = Instant::now();
+        let _memory = self.executors.memory(caller, size)?;
+        loop {
+            let (tell, mut told) = oneshot::channel();
+            {
+                let mut requests = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                match requests.get_mut(key) {
+                    None => return Some(self.flight(&mut requests, key, caller)),
+                    Some(pending) => pending.line.push_back((caller.clone(), tell)),
+                }
+            }
+            let left = limit.saturating_sub(start.elapsed());
+            match ph_rt::time::timeout(left, &mut told).await {
+                Ok(Ok(flight)) => return Some(flight),
+                // The task that had it failed.
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    // It can come at the last moment.
+                    told.close();
+                    return told.try_recv().ok();
+                }
+            }
+        }
     }
 }
 
@@ -527,12 +573,30 @@ pub(crate) struct Flight {
 impl Flight {
     pub fn again(&mut self) -> bool {
         let mut requests = self.pool.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let asked = requests.get_mut(&self.key);
-        if asked.is_some_and(|asked| std::mem::take(&mut asked.again)) {
+        self.retired = true;
+        let Some(pending) = requests.get_mut(&self.key) else {
+            return false;
+        };
+        if std::mem::take(&mut pending.again) {
+            self.retired = false;
             return true;
         }
+        while let Some((caller, next)) = pending.line.pop_front() {
+            let flight = Self {
+                pool: self.pool.clone(),
+                key: self.key.clone(),
+                retired: false,
+            };
+            match next.send(flight) {
+                Ok(()) => {
+                    pending.caller = caller;
+                    return false;
+                }
+                // Nobody waits there any more. Its end takes the lock too.
+                Err(mut flight) => flight.retired = true,
+            }
+        }
         requests.remove(&self.key);
-        self.retired = true;
         false
     }
 }
@@ -746,6 +810,44 @@ mod tests {
         // Nobody waits for ever.
         drop(small);
         assert!(place(&large.repeat(2)).now_or_never().is_some());
+    }
+
+    /// The work also goes on if a task fails, or if somebody stopped waiting.
+    #[tokio::test]
+    async fn the_work_on_a_document_goes_to_the_one_that_waited_longest() {
+        let pool = Scheduler::new(1, 1 << 20);
+        let key = DocumentKey::main("one");
+        let long = Duration::from_secs(60);
+        let callers = ["b", "c", "d"].map(Caller::named);
+        let first = pool.only(&key, &Caller::default()).unwrap();
+        let now = pool.after_others(&key, &callers[0], 0, Duration::ZERO);
+        assert!(now.await.is_none());
+        // More than the memory of one caller.
+        let large = pool.after_others(&key, &callers[0], 1 << 17, long);
+        assert!(large.now_or_never().unwrap().is_none());
+        let waiting = callers.each_ref();
+        let mut waiting = waiting.map(|who| Box::pin(pool.after_others(&key, who, 0, long)));
+        for one in &mut waiting {
+            assert!(futures::poll!(one).is_pending());
+        }
+        let [second, third, fourth] = waiting;
+        drop(first);
+        // After a failure, the first one to look gets it.
+        let mut now = third.await.unwrap();
+        assert_eq!(pool.caller(&key).as_ref(), Some(&callers[1]));
+        let mut second = second;
+        assert!(futures::poll!(&mut second).is_pending());
+        // The queue got more jobs, and they come first.
+        assert!(pool.only(&key, &callers[1]).is_none());
+        assert!(now.again());
+        drop(second);
+        let mut fourth = fourth;
+        assert!(futures::poll!(&mut fourth).is_pending());
+        assert!(!now.again());
+        assert_eq!(pool.caller(&key).as_ref(), Some(&callers[2]));
+        let mut last = fourth.await.unwrap();
+        assert!(!last.again());
+        assert!(!pool.follows(&key));
     }
 
     #[tokio::test]
