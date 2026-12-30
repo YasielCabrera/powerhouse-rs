@@ -54,18 +54,17 @@ pub(crate) struct Made {
     pub head: Head,
     /// The place of its last operation in `batch.appends`.
     pub last: usize,
-    /// Whether its children can get other rights from it, apart from the links
-    /// that the job adds and removes.
-    pub passes_on: bool,
+    /// Whether it got another place among the parents, see [`parents::same_place`].
+    pub moved: bool,
 }
 
 pub(crate) fn reference_key(group: &str, source: &str) -> String {
     format!("{}:{group}:{source}", group.len())
 }
 impl Made {
-    /// The names of the heads that pass on the same rights as before.
+    /// The names of the heads that have the same place among the parents as before.
     pub fn quiet(made: &[Self]) -> Vec<String> {
-        let quiet = made.iter().filter(|made| !made.passes_on);
+        let quiet = made.iter().filter(|made| !made.moved);
         quiet
             .map(|made| made.head.document.key().storage_key())
             .collect()
@@ -1310,7 +1309,7 @@ impl Reactor {
             let old = previous.as_deref();
             made.push(Made {
                 last: batch.appends.len() - 1,
-                passes_on: old.is_none_or(|old| !parents::passes_the_same(old, &head)),
+                moved: old.is_none_or(|old| !parents::same_place(old, &head)),
                 head,
             });
         }

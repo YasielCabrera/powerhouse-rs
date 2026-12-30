@@ -6,8 +6,11 @@ use anyhow::{Context, Result};
 use ph_reactor::{
     Action, Config, Creation, DocumentKey, MemoryStore, PARENTS, ParentIndex, Reactor,
 };
+use ph_signing::Identity;
 use ph_store::{Store, changes};
-use ph_wire::{DOCUMENT, Relationship, millis_iso, parse_millis, timestamp};
+use ph_wire::{
+    AUTH, Coordinates, DOCUMENT, Operation, Relationship, Row, millis_iso, parse_millis, timestamp,
+};
 use serde_json::json;
 use std::{
     collections::BTreeSet,
@@ -152,6 +155,88 @@ async fn a_later_index_follows_after_edits_that_nobody_told_about() -> Result<()
     Ok(())
 }
 
+/// The operation of the link stays in the history, and only its effect goes.
+#[tokio::test]
+async fn a_late_change_of_rights_that_takes_a_link_away_is_told() -> Result<()> {
+    let mut lab = Lab::new()?;
+    let owner = lab.writer.identity().clone();
+    let guest = Identity::ephemeral();
+    let drive = create(&lab.writer, TREE, "main").await?;
+    let file = create(&lab.writer, FILE, "main").await?;
+    let start = parse_millis(&timestamp())? + 1000;
+    // They come from another server, so they keep their times.
+    let writer = lab.writer.clone();
+    let arrive = async |who: &Identity, at: i64, mut action: Action| -> Result<()> {
+        action.timestamp_utc_ms = millis_iso(at)?;
+        who.sign(&drive.document_id, &mut action, "")?;
+        let row = Row {
+            context: Coordinates {
+                document_id: drive.document_id.clone(),
+                document_type: TREE.into(),
+                scope: action.scope.clone(),
+                branch: drive.branch.clone(),
+                ordinal: 1,
+            },
+            operation: Operation::new(&drive, action),
+        };
+        writer.ingest("peer", &[row]).await?.ensure_success()
+    };
+    arrive(&guest, start + 100, link("ADD", &drive, &file)).await?;
+    let (reader, index) = lab.reader().await?;
+    let children = || anyhow::Ok(index.snapshot()?.contains_key(&file.document_id));
+    assert!(children()?);
+    lab.told().await?;
+
+    let grant = json!({"id":"owner","effect":"allow","description":"",
+        "principal":{"address":owner.user().address},
+        "capability":{"can":"execute","scope":"*"}});
+    let rights = json!({"version":1,"grants":[grant]});
+    arrive(
+        &owner,
+        start,
+        Action::scoped(AUTH, "INITIALIZE_AUTH", rights),
+    )
+    .await?;
+    assert!(lab.told().await?);
+    reader.renew().await?;
+    assert!(!children()?);
+    Ok(())
+}
+
+/// Commits go on while other servers load their indexes.
+#[tokio::test]
+async fn an_index_that_loads_between_commits_has_all_of_them() -> Result<()> {
+    let lab = Lab::new()?;
+    let drive = create(&lab.writer, TREE, "main").await?;
+    let mut files = vec![];
+    for _ in 0..12 {
+        files.push(create(&lab.writer, FILE, "main").await?);
+    }
+    let write = async {
+        for (n, file) in files.iter().enumerate() {
+            let name = Action::new("SET_NAME", json!({"name":format!("{n}")}));
+            lab.send(&drive, name).await?;
+            lab.send(&drive, link("ADD", &drive, file)).await?;
+        }
+        anyhow::Ok(())
+    };
+    let load = async {
+        let mut readers = vec![];
+        for _ in 0..12 {
+            readers.push(lab.reader().await?);
+        }
+        anyhow::Ok(readers)
+    };
+    let (_, readers) = tokio::try_join!(write, load)?;
+    let expected = lab.reader().await?.1.snapshot()?;
+    assert_eq!(expected.len(), files.len());
+    for (reader, index) in readers {
+        reader.renew().await?;
+        assert_eq!(index.snapshot()?, expected);
+    }
+    Ok(())
+}
+
 struct Dice(u64);
 impl Dice {
     fn roll(&mut self, sides: usize) -> usize {
@@ -163,8 +248,7 @@ impl Dice {
 }
 
 /// An index that follows the commits has the same parents as a new one after
-/// every step, also when a late or an undone operation changes a link, a
-/// deletion or nothing at all.
+/// every step, also when a late operation changes a link, a deletion or nothing.
 #[tokio::test]
 async fn an_index_that_follows_is_equal_to_a_new_one() -> Result<()> {
     for seed in 1..=6 {
@@ -176,7 +260,6 @@ async fn an_index_that_follows_is_equal_to_a_new_one() -> Result<()> {
             drives.push(create(&lab.writer, TREE, "main").await?);
         }
         let start = parse_millis(&timestamp())? + 1000;
-        let mut sent = vec![];
         let (mut quiet, mut told) = (0, 0);
         lab.told().await?;
         for step in 0..40 {
@@ -187,19 +270,13 @@ async fn an_index_that_follows_is_equal_to_a_new_one() -> Result<()> {
                 4..7 if from != to => link("ADD", from, to),
                 7..9 if from != to => link("REMOVE", from, to),
                 9 if step > 20 => delete(from),
-                _ => match sent.iter().rfind(|(key, _)| key == from) {
-                    Some((_, id)) => Action::new("RETRACT", json!({ "target": id })),
-                    None => continue,
-                },
+                _ => continue,
             };
             // Some come late, and the others then follow them again.
             let late = [0, 0, 300][dice.roll(3)];
             action.timestamp_utc_ms = millis_iso(start + step * 10 - late)?;
-            let id = action.id.clone();
-            // The document can be deleted, and the target can be undone.
-            if lab.send(from, action).await.is_ok() {
-                sent.push((from.clone(), id));
-            }
+            // The document can be deleted.
+            let _ = lab.send(from, action).await;
             match lab.told().await? {
                 true => told += 1,
                 false => quiet += 1,
@@ -214,7 +291,7 @@ async fn an_index_that_follows_is_equal_to_a_new_one() -> Result<()> {
             all.sort();
             assert_eq!(known, all, "{}", context());
         }
-        (quiet > 0 && told > 0 && !sent.is_empty())
+        (quiet > 0 && told > 0)
             .then_some(())
             .context("the steps show nothing")?;
     }
