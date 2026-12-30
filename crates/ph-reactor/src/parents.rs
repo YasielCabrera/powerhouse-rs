@@ -3,7 +3,7 @@
 //! Registration is optional. A local-only Reactor pays no indexing cost.
 mod limited;
 use crate::{
-    Changed, DocumentKey, HEAD, MAX_TRIES, PARENTS, Reactor,
+    Changed, Document, DocumentKey, HEAD, MAX_TRIES, PARENTS, Reactor,
     damage::{Reported, parse},
     execution::Head,
     links,
@@ -33,10 +33,22 @@ const BELOW: usize = 1024;
 
 /// Only a live document on the main branch passes grants on.
 fn is_live(document: &Value) -> bool {
-    let state = &document["state"]["document"];
-    document["header"]["branch"] == "main"
-        && state["isDeleted"] != true
-        && state["version"].as_u64().unwrap_or(0) > 0
+    let branch = document["header"]["branch"].as_str();
+    passes_on(branch.unwrap_or_default(), &document["state"])
+}
+fn passes_on(branch: &str, state: &Value) -> bool {
+    let state = &state["document"];
+    branch == "main" && state["isDeleted"] != true && state["version"].as_u64().unwrap_or(0) > 0
+}
+/// Whether a document has the same place among the parents after a commit as
+/// before it, apart from the links that the commit adds and removes. The other
+/// processes then need no word about the commit, see [`State::follow`].
+pub(crate) fn passes_the_same(old: &Head, new: &Head) -> bool {
+    let place = |head: &Head| {
+        let Document { header, state, .. } = &head.document;
+        (head.links.generation, passes_on(&header.branch, state))
+    };
+    place(old) == place(new)
 }
 
 /// The head of a document that can have children, or `None` for another one.
@@ -721,6 +733,16 @@ impl Reactor {
         batch: Commit,
         told: &[Told],
     ) -> ph_store::Result<Receipt> {
+        self.commit_heads_with(batch, told, &[]).await
+    }
+    /// Like `commit_heads`. The heads with these names pass on the same rights
+    /// as the ones before them, see [`passes_the_same`].
+    pub(crate) async fn commit_heads_with(
+        &self,
+        batch: Commit,
+        told: &[Told],
+        quiet: &[String],
+    ) -> ph_store::Result<Receipt> {
         let index = self.0.parents.get().cloned();
         if index.is_none() && !self.shares() {
             return self.store().commit(batch).await;
@@ -750,7 +772,11 @@ impl Reactor {
             return self.commit_told(batch, told, None).await;
         }
         let Some(index) = index else {
-            return self.commit_told(batch, told, Some(json!(steps))).await;
+            // Every edit of every document would write the same record.
+            let is_quiet = |step: &Step| step.changes.is_empty() && quiet.contains(&step.key);
+            let passed: Vec<_> = steps.iter().filter(|step| !is_quiet(step)).collect();
+            let passed = (!passed.is_empty()).then(|| json!(passed));
+            return self.commit_told(batch, told, passed).await;
         };
         let reactor = self.clone();
         let told = told.to_vec();

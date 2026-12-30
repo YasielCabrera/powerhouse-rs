@@ -3,7 +3,7 @@ use crate::damage::parse;
 use crate::{
     ACCOUNTS, Boxed, ConsistencyToken, Document, DocumentKey, Edge, HEAD, History, Job, JobStatus,
     Projection, Reactor, ResultSet, Targets, admission::Input, links::Linked,
-    members::OTHER_REFERENCES,
+    members::OTHER_REFERENCES, parents,
 };
 use anyhow::{Context, Result, bail, ensure};
 use ph_history::{Contents, DOCUMENT_DELETED, Evidence, Replay, SubjectBindings};
@@ -49,8 +49,27 @@ pub(crate) struct Head {
     pub checkpoint: Option<ph_history::Checkpoint>,
 }
 
+/// What a job does to one document.
+pub(crate) struct Made {
+    pub head: Head,
+    /// The place of its last operation in `batch.appends`.
+    pub last: usize,
+    /// Whether its children can get other rights from it, apart from the links
+    /// that the job adds and removes.
+    pub passes_on: bool,
+}
+
 pub(crate) fn reference_key(group: &str, source: &str) -> String {
     format!("{}:{group}:{source}", group.len())
+}
+impl Made {
+    /// The names of the heads that pass on the same rights as before.
+    pub fn quiet(made: &[Self]) -> Vec<String> {
+        let quiet = made.iter().filter(|made| !made.passes_on);
+        quiet
+            .map(|made| made.head.document.key().storage_key())
+            .collect()
+    }
 }
 impl Head {
     /// The times of the newest operation, as far as the head knows it, and of
@@ -848,14 +867,13 @@ impl Reactor {
         })
     }
 
-    /// Decide about a job. `made` gets the new head of each document, and the
-    /// place of its last operation in `batch.appends`.
+    /// Decide about a job. `made` gets what it does to each document.
     pub(crate) fn execute_input<'a>(
         &'a self,
         input: &'a Input,
         job: &'a mut Job,
         batch: &'a mut Commit,
-        made: &'a mut Vec<(usize, Head)>,
+        made: &'a mut Vec<Made>,
     ) -> Boxed<'a, ()> {
         Box::pin(self.decide_input(input, job, batch, made))
     }
@@ -864,7 +882,7 @@ impl Reactor {
         input: &Input,
         job: &mut Job,
         batch: &mut Commit,
-        made: &mut Vec<(usize, Head)>,
+        made: &mut Vec<Made>,
     ) -> Result<()> {
         self.execute_streams(input, job, batch, made).await?;
         self.sign_log(job, batch);
@@ -890,7 +908,7 @@ impl Reactor {
         input: &Input,
         job: &mut Job,
         batch: &mut Commit,
-        made: &mut Vec<(usize, Head)>,
+        made: &mut Vec<Made>,
     ) -> Result<()> {
         if input
             .actions
@@ -1068,7 +1086,7 @@ impl Reactor {
         input: &Input,
         job: &mut Job,
         batch: &mut Commit,
-        made: &mut Vec<(usize, Head)>,
+        made: &mut Vec<Made>,
     ) -> Result<()> {
         let key = &input.key;
         ensure!(
@@ -1289,7 +1307,12 @@ impl Reactor {
             if let Some(contents) = projection.document.contents() {
                 head.document.set_contents(contents.clone());
             }
-            made.push((batch.appends.len() - 1, head));
+            let old = previous.as_deref();
+            made.push(Made {
+                last: batch.appends.len() - 1,
+                passes_on: old.is_none_or(|old| !parents::passes_the_same(old, &head)),
+                head,
+            });
         }
         let mut result = ResultSet {
             appended: delta.rows.len(),
