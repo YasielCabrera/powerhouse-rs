@@ -254,6 +254,8 @@ An installed site opens `.phd` and `.phdm` files. A site works offline unless `c
 
 The first visit stores the files of the site for offline use. This starts when the page had nothing to do for a second, at the latest after ten seconds. TypeScript starts it at once. The reason is a fault in WebKit, the engine of Safari. When a person leaves or reloads the page in the moment in which the service worker starts, the worker can stay unfinished until the browser quits. No site can repair this, because WebKit then also stops each later attempt. The site still works with a connection, and the first visit after a restart of the browser stores the files. The fault was seen in the WebKit builds for tests on macOS and Linux, and not in 73 attempts with released Safari 27.2.
 
+A browser can also give up the installation, for example when one file does not arrive. Safari did it once without a visible reason. The page then tries again after 5 seconds, 15 seconds, one minute, 5 minutes and 15 minutes, as long as the visit lasts, and loads only the files that are still missing, its start page and its settings. Without a connection it waits for one first. TypeScript tries once in each visit. If the browser or the security policy of the site forbids a service worker, there is no other attempt.
+
 ### Serve a site below a base path
 
 Set `connect.app.basePath`, for example to `/connect`, when the address of the site has a path. All files and pages are then below `/connect/`. The path is fixed when the site is built. In TypeScript, a container can also set it at the start with `PH_CONNECT_BASE_PATH`.
