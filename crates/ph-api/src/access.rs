@@ -1397,7 +1397,9 @@ impl RequestContext {
             ensure!(variables.is_object(), "invalid variables");
             req = req.variables(async_graphql::Variables::from_json(variables.clone()));
         }
-        let result = api.execute(route, self.identity.clone(), req).await?;
+        // The future of a whole query is too large for the frames of the callers.
+        let work = Box::pin(api.execute(route, self.identity.clone(), req));
+        let result = work.await?;
         self.valid()?;
         Ok(serde_json::to_value(result)?)
     }

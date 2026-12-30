@@ -105,12 +105,15 @@ impl Reactor {
         &'a self,
         work: impl Future<Output = T> + Send + 'a,
     ) -> impl Future<Output = T> + Send + 'a {
-        let mut work = Box::pin(work);
+        let work = Box::pin(work);
         async move {
             let Some(turn) = self.turn().await else {
                 return work.await;
             };
             let held = Arc::new(Held(Some(turn).into()));
+            // Dropped before the turn, so that a cancelled load frees its
+            // memory before the next one starts.
+            let mut work = work;
             std::future::poll_fn(|cx| {
                 let _outer = Outer(HELD.replace(Some(held.clone())));
                 work.as_mut().poll(cx)
