@@ -380,5 +380,9 @@ fn the_allocator_has_its_settings() -> Result<()> {
         errors.contains("Set conf value: background_thread:true"),
         "{errors}"
     );
+    ensure!(
+        errors.contains("Set conf value: tcache_max:4096"),
+        "{errors}"
+    );
     Ok(())
 }
