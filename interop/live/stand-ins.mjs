@@ -13,7 +13,10 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 const environment = Object.fromEntries(
   Object.entries(process.env).filter(([name]) => !name.startsWith("PH_LIVE_")),
 );
-/** Run one check. `person` acts on each address that the check prints. */
+// Two checks wait minutes for a person. They have to notice the stand-in soon.
+const NOTICED = 15000;
+/** Run one check. `person` acts on each address that the check prints, and
+ * the check then has to report a step. */
 async function run(script, env, passes, person) {
   const child = spawn(process.execPath, [`interop/live/${script}.mjs`], {
     env: { ...environment, ...env },
@@ -26,7 +29,17 @@ async function run(script, env, passes, person) {
     for (const [, page] of output.matchAll(/^ {2}(http:\S+)$/gm)) {
       if (!person || seen.has(page)) continue;
       seen.add(page);
-      person(page).catch((error) => {
+      const act = async () => {
+        const reports = () => output.match(/^(PASS|FAIL) /gm)?.length ?? 0;
+        const before = reports();
+        await person(page);
+        for (const end = Date.now() + NOTICED; reports() === before;) {
+          if (child.exitCode !== null) return;
+          assert(Date.now() < end, "The check did not notice the sign-in");
+          await delay(100);
+        }
+      };
+      act().catch((error) => {
         output += `\n${error.stack}`;
         child.kill();
       });
@@ -145,7 +158,14 @@ async function oauth() {
   };
   await run("oauth", env, 3, async (page) => {
     const { back } = await (await fetch(page)).json();
-    assert((await fetch(back)).ok);
+    // The page asks first, and only its button ends the sign-in.
+    assert.match(
+      await (await fetch(back)).text(),
+      /name="confirm" value="yes"/,
+    );
+    const body = new URLSearchParams({ confirm: "yes" });
+    const pressed = await fetch(back, { method: "POST", body });
+    assert.match(await pressed.text(), /<h1>Connected</);
   });
   assert(refreshed, "No refresh after the end of a token");
 }
