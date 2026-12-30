@@ -4,6 +4,7 @@ use crate::{
     Config, account,
     editor_bridge::EditorQuery,
     uploads::{Change, Stage},
+    watched::{Pause, Watched},
 };
 use anyhow::{Context, bail};
 use ph_api::{Api, Host, serve};
@@ -625,13 +626,16 @@ fn a_silent_server_does_not_delay_another_one() -> Result<()> {
 }
 
 fn editor_package(dir: &Path) -> Result<std::path::PathBuf> {
+    package_for(dir, ph_examples::files::ID)
+}
+fn package_for(dir: &Path, model: &str) -> Result<std::path::PathBuf> {
     let path = dir.join("powerhouse.json");
     std::fs::write(dir.join("editor.js"), "void 0")?;
     let manifest = json!({
         "formatVersion": 1, "hostApi": 1, "name": "example/editor",
         "artifacts": [{"path": "editor.js", "sha256": ph_packages::sha256(b"void 0")}],
         "extensions": [{"kind": "editor", "path": "editor.js", "export": "Test",
-            "options": {"documentTypes": ["lab/files"], "attachments": true}}],
+            "options": {"documentTypes": [model], "attachments": true}}],
     });
     std::fs::write(&path, manifest.to_string())?;
     Ok(path)
@@ -722,6 +726,88 @@ fn a_command_that_fails_in_its_task_reports_its_error() -> Result<()> {
     window.send(Command::Import(missing));
     let error = window.error()?;
     assert!(!error.is_empty());
+    window.close().map(drop)
+}
+
+fn page(offset: usize) -> EditorQuery {
+    EditorQuery::Operations {
+        filter: ph_sdk::OperationFilter {
+            effective: true,
+            ..Default::default()
+        },
+        offset,
+        limit: 5,
+    }
+}
+
+#[test]
+fn an_edit_does_not_wait_for_the_history_of_an_editor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut config = Config::in_memory();
+    config.packages.push(package_for(dir.path(), "lab/sprint")?);
+    let store = Watched::new(Arc::new(ph_store::MemoryStore::default()));
+    let builder = ph_runtime::Builder::new(config).store(store.clone());
+    let window = Window::with(builder, async |ws| {
+        ws.apply(sprint("Plan")).await?;
+        let key = ws.prefs.selected.clone().context("no document")?;
+        for i in 0..12 {
+            ws.apply(goal(&key, &format!("Goal {i}"))).await?;
+        }
+        Ok(())
+    })?;
+    let data = window.session.initial.clone();
+    let key = data.prefs.selected.clone().context("no document")?;
+    let read = |offset| {
+        let (sender, answer) = mpsc::channel();
+        let epoch = data.prefs.editor_epoch;
+        window.send(Command::EditorRead(
+            key.clone(),
+            epoch,
+            page(offset),
+            sender,
+        ));
+        answer
+    };
+    let pause = Pause {
+        namespace: "log",
+        read: Default::default(),
+        resume: Default::default(),
+    };
+    *store.pause.lock().unwrap() = Some(pause.clone());
+    let answer = read(0);
+    let paused = pause.read.notified();
+    window
+        .runtime
+        .block_on(async { tokio::time::timeout(SOON, paused).await })
+        .context("the history does not read the log")?;
+    window.send(goal(&key, "Ready"));
+    let shown = window.snapshot("the edit", |data| has_goal(data, "Ready"))?;
+    assert!(answer.try_recv().is_err(), "the history has its answer");
+    pause.resume.notify_one();
+    assert!(answer.recv_timeout(SOON)?["result"]["totalCount"].is_u64());
+
+    // All pages of one revision need the log only one time.
+    let first = read(0).recv_timeout(SOON)?;
+    let total = first["result"]["totalCount"].as_u64().context("no total")?;
+    assert_eq!(first["result"]["nextCursor"], "5");
+    store.take_logs();
+    let mut rows = vec![];
+    for offset in (0..total as usize).step_by(5) {
+        let page = read(offset).recv_timeout(SOON)?;
+        assert_eq!(page["result"]["totalCount"], total);
+        rows.extend(page["result"]["results"].as_array().unwrap().clone());
+    }
+    assert_eq!(store.take_logs(), Vec::<String>::new());
+    assert_eq!(rows.len() as u64, total);
+    assert!(
+        rows.iter()
+            .any(|row| row["action"]["input"]["goal"] == "Ready")
+    );
+    assert!(shown.editor_context.is_some());
+    window.send(goal(&key, "Last"));
+    window.snapshot("the edit", |data| has_goal(data, "Last"))?;
+    let next = read(0).recv_timeout(SOON)?;
+    assert_eq!(next["result"]["totalCount"], total + 1);
     window.close().map(drop)
 }
 

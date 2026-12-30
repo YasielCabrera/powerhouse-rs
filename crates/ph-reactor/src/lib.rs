@@ -32,11 +32,13 @@ pub use client::{
 pub use deletion::{DeleteTarget, Propagation};
 mod distant;
 mod drives;
+mod effective;
 mod execution;
 pub mod files;
 mod history_import;
 mod index;
 pub use drives::{DrivePages, Page, Place};
+pub use effective::{Effective, EffectivePage};
 pub use index::Summary;
 mod inspection;
 mod inventory;

@@ -4,7 +4,7 @@
 use crate::{
     Command, EditorQuery, Workspace,
     account::{Change, SignIn},
-    downloads, editor_files,
+    downloads, editor_bridge, editor_files,
     save::{self, Access},
     session::{Answer as Answered, Job},
     workspace::{ARCHIVES, is_drive},
@@ -33,8 +33,8 @@ pub(crate) enum Step {
     Later(Work),
 }
 pub(crate) struct Work {
-    /// What the window shows while this runs.
-    name: String,
+    /// What the window shows while this runs. None for the work of a moment.
+    name: Option<String>,
     /// Going offline ends it.
     network: bool,
     /// The result goes to a web editor and not to the window.
@@ -96,7 +96,7 @@ pub(crate) fn save_dialog() -> SaveDialog {
 }
 
 /// The answer to a web editor. It also comes when the task ends early.
-struct Answer(Option<Sender<Value>>);
+struct Answer(Option<Sender<Value>>, &'static str);
 impl Answer {
     fn send(mut self, result: Result<Value>) {
         let value = match result {
@@ -111,7 +111,7 @@ impl Answer {
 impl Drop for Answer {
     fn drop(&mut self) {
         if let Some(sender) = self.0.take() {
-            let _ = sender.send(json!({"error": "Save cancelled"}));
+            let _ = sender.send(json!({"error": self.1}));
         }
     }
 }
@@ -355,7 +355,7 @@ impl Workspace {
                 sender,
             ) if operation == "save" => {
                 quiet = true;
-                let answer = Answer(Some(sender));
+                let answer = Answer(Some(sender), "Save cancelled");
                 let checked = self.check_editor(&key, epoch, &input);
                 let ask = self.save_dialog.clone();
                 let packages = self.runtime.packages.clone();
@@ -392,10 +392,34 @@ impl Workspace {
                 };
                 ("Saving a file".into(), Box::pin(task))
             }
+            Command::EditorRead(
+                key,
+                epoch,
+                EditorQuery::Operations {
+                    filter,
+                    offset,
+                    limit,
+                },
+                sender,
+            ) => {
+                quiet = true;
+                let answer = Answer(Some(sender), "The editor closed");
+                let open = self.check_open(&key, epoch);
+                let kept = self.history.clone();
+                let task = async move {
+                    let read = async {
+                        open?;
+                        editor_bridge::history(&client, &key, &kept, &filter, offset, limit).await
+                    };
+                    answer.send(read.await);
+                    Ok(Finished::Nothing)
+                };
+                (String::new(), Box::pin(task))
+            }
             command => return Ok(Step::Now(Box::new(command))),
         };
         Ok(Step::Later(Work {
-            name,
+            name: (!name.is_empty()).then_some(name),
             network,
             quiet,
             account,
@@ -471,7 +495,7 @@ pub(crate) struct Jobs {
 }
 struct Running {
     id: u64,
-    name: String,
+    name: Option<String>,
     network: bool,
     quiet: bool,
     account: bool,
@@ -510,9 +534,9 @@ impl Jobs {
     pub fn list(&self) -> Vec<Job> {
         let running = self.running.values();
         let mut jobs: Vec<_> = running
-            .map(|job| Job {
-                id: job.id,
-                name: job.name.clone(),
+            .filter_map(|job| {
+                let name = job.name.clone()?;
+                Some(Job { id: job.id, name })
             })
             .collect();
         jobs.sort_by_key(|job| job.id);

@@ -47,12 +47,17 @@ pub(crate) async fn reference(
     Ok((hash, header))
 }
 impl Workspace {
-    /// Whether the editor of this document may use files now.
-    pub(crate) fn check_editor(&self, key: &DocumentKey, epoch: u64, input: &Value) -> Result<()> {
+    /// Whether the person still has this editor open.
+    pub(crate) fn check_open(&self, key: &DocumentKey, epoch: u64) -> Result<()> {
         ensure!(
             self.prefs.selected.as_ref() == Some(key) && self.prefs.editor_epoch == epoch,
             "Editor selection changed"
         );
+        Ok(())
+    }
+    /// Whether the editor of this document may use files now.
+    pub(crate) fn check_editor(&self, key: &DocumentKey, epoch: u64, input: &Value) -> Result<()> {
+        self.check_open(key, epoch)?;
         ensure!(
             input.is_object()
                 && (input["documentId"].is_null() || input["documentId"] == key.document_id),
@@ -60,7 +65,9 @@ impl Workspace {
         );
         Ok(())
     }
+    /// Nothing of the last editor stays for the next one.
     pub(crate) async fn clear_transfers(&mut self) {
+        self.history = Default::default();
         let Transfers { streams, pending } = std::mem::take(&mut self.transfers);
         drop(streams);
         let owner = self.runtime.reactor().subject();

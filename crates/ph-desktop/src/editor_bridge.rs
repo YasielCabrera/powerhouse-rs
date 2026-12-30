@@ -5,13 +5,16 @@ use crate::{
     packet::{Packet, Reading},
     workspace::Preferences,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use ph_drive::{Kind, Node};
 use ph_runtime::Runtime;
 use ph_sdk::{Action, ActionCandidate, Client, Document, DocumentKey, OperationFilter};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub(crate) fn id(package: &str, editor: &ph_packages::Extension) -> String {
     let name = editor.options["editorId"]
@@ -151,28 +154,35 @@ impl EditorQuery {
             }
             Self::Describe => Ok(json!(view.describe(key).await?)),
             Self::UndoRedo { scope } => Ok(json!(view.undo_redo_availability(key, &scope).await?)),
-            Self::Operations {
-                filter,
-                offset,
-                limit,
-            } => {
-                ensure!((1..=1000).contains(&limit), "invalid history page");
-                let rows = view.operations(key, &filter).await?;
-                let total = rows.len();
-                let page = rows
-                    .into_iter()
-                    .skip(offset)
-                    .take(limit)
-                    .map(|row| row.operation)
-                    .collect::<Vec<_>>();
-                let mut result = json!({"results":page,"totalCount":total});
-                if offset.saturating_add(limit) < total {
-                    result["nextCursor"] = json!((offset + limit).to_string());
-                }
-                Ok(result)
-            }
+            Self::Operations { .. } => anyhow::bail!("`begin` gives the history a task"),
         }
     }
+}
+/// The rows of the last request for the history. They stay while its editor is
+/// open, and the requests of one editor wait for each other.
+pub(crate) type History = Arc<tokio::sync::Mutex<Option<ph_sdk::reactor::Effective>>>;
+/// One page of the history. A long one takes a while, so this runs beside the
+/// edits.
+pub(crate) async fn history(
+    client: &Client,
+    key: &DocumentKey,
+    kept: &History,
+    filter: &OperationFilter,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    ensure!((1..=1000).contains(&limit), "invalid history page");
+    let view = client.read();
+    let found = view.outline(key, false).await?;
+    found.with_context(|| ph_wire::Fault::not_found(&key.document_id))?;
+    let mut kept = kept.lock().await;
+    let read = view.effective_page(key, filter, offset, limit, &mut kept);
+    let page = read.await?;
+    let mut result = json!({"results": page.items, "totalCount": page.total});
+    if offset.saturating_add(limit) < page.total {
+        result["nextCursor"] = json!((offset + limit).to_string());
+    }
+    Ok(result)
 }
 pub(crate) fn reserved(scope: &str) -> bool {
     matches!(scope, ph_sdk::AUTH | ph_sdk::DOCUMENT | ph_sdk::HEADER)

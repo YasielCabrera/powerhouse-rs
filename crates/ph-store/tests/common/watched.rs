@@ -95,7 +95,8 @@ pub struct Watched {
 /// The next scan of this namespace tells `read` that it has its rows, and gives
 /// them back after `resume`. A commit tells it before it begins. With `head`,
 /// the next question for the end of the log waits before it looks. With `feed`,
-/// the next read of the log waits after it.
+/// the next read of the log waits after it. With `log`, the next read of the log
+/// of a document waits.
 #[derive(Clone)]
 pub struct Pause {
     pub namespace: &'static str,
@@ -384,6 +385,12 @@ impl Store for Watched {
     async fn document(&self, id: &str, branch: &str, after: u64, limit: u32) -> Result<Vec<Event>> {
         self.ask();
         self.logs.lock().unwrap().push(id.into());
+        let paused = |pause: &mut Pause| pause.namespace == "log";
+        let pause = self.pause.lock().unwrap().take_if(paused);
+        if let Some(pause) = pause {
+            pause.read.notify_one();
+            pause.resume.notified().await;
+        }
         self.events(self.inner().document(id, branch, after, limit).await?)
     }
     async fn has_operations(&self, id: &str, branch: &str, ids: &[String]) -> Result<bool> {
