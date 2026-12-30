@@ -32,7 +32,9 @@ const PATIENCE: Duration = Duration::from_secs(4);
 
 /// The commits of this process that wait for its database, in their order.
 ///
-/// The one that gets the turn writes all that wait by then, and flushes once.
+/// One task writes them, a group with one flush after the other, until none
+/// waits. With a task for each commit, those of a busy store would stand in the
+/// line for the turn long after their commits.
 #[derive(Debug, Default)]
 pub struct Writers {
     /// SQLite has one writer at a time, and those that find it busy only ask
@@ -47,6 +49,8 @@ struct Waiting {
     line: VecDeque<Queued>,
     /// How many ever came.
     count: u64,
+    /// Whether a task writes them, or begins to.
+    is_written: bool,
 }
 #[derive(Debug)]
 struct Queued {
@@ -59,8 +63,9 @@ impl Writers {
     pub(super) async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.turn.lock().await
     }
-    /// Add a commit, whose result comes later.
-    pub(super) fn queue(&self, batch: Commit) -> oneshot::Receiver<Result<Receipt>> {
+    /// Add a commit, whose result comes later. If the second value is true, the
+    /// caller has to start the task that writes.
+    pub(super) fn queue(&self, batch: Commit) -> (oneshot::Receiver<Result<Receipt>>, bool) {
         let changes = batch
             .changes
             .iter()
@@ -77,7 +82,23 @@ impl Writers {
             bytes,
             answer,
         });
-        result
+        let starts = !std::mem::replace(&mut waiting.is_written, true);
+        (result, starts)
+    }
+    /// Whether the task that writes has more to do. If not, the next commit
+    /// starts another one.
+    fn goes_on(&self) -> bool {
+        let mut waiting = self.waiting();
+        waiting.is_written = !waiting.line.is_empty();
+        waiting.is_written
+    }
+    /// Nobody can write them any more.
+    fn give_up(&self) {
+        let mut waiting = self.waiting();
+        waiting.is_written = false;
+        for one in waiting.line.drain(..) {
+            let _ = one.answer.send(Err(StoreError::Unwritten(STOPPED.into())));
+        }
     }
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
@@ -123,8 +144,13 @@ fn bytes(value: &Value) -> usize {
     }
 }
 
-/// Work as the only writer of this process.
-pub(super) async fn in_turn<B: Backend, T>(backend: &B, work: impl Future<Output = T>) -> T {
+/// Work as the only writer of this process. If it takes too long, `late` is
+/// called, and others can write beside it.
+pub(super) async fn in_turn<B: Backend, T>(
+    backend: &B,
+    work: impl Future<Output = T>,
+    late: impl FnOnce(),
+) -> T {
     let turn = backend.writers().turn().await;
     let mut work = pin!(work);
     if matches!(B::DIALECT, Dialect::Postgres) {
@@ -133,8 +159,66 @@ pub(super) async fn in_turn<B: Backend, T>(backend: &B, work: impl Future<Output
             return done;
         }
         drop(turn);
+        late();
     }
     work.await
+}
+
+/// The task that writes the commits of a store. However it ends, another one
+/// goes on with those that still wait.
+struct Writing<B: Backend> {
+    /// None if it has nothing to do any more.
+    backend: Option<B>,
+    begun: bool,
+    again: fn(B),
+}
+impl<B: Backend> Writing<B> {
+    fn end(mut self) {
+        self.backend = None;
+    }
+}
+impl<B: Backend> Drop for Writing<B> {
+    fn drop(&mut self) {
+        let Some(backend) = self.backend.take() else {
+            return;
+        };
+        // A runtime that ends takes no new task, and drops it at once.
+        if self.begun && tokio::runtime::Handle::try_current().is_ok() {
+            (self.again)(backend);
+        } else {
+            backend.writers().give_up();
+        }
+    }
+}
+/// Start the task that writes until no commit waits.
+pub(super) fn write_all<B: Backend<Db = DB> + Clone + 'static, DB: Database>(backend: B)
+where
+    DB::Arguments: IntoArguments<DB>,
+    usize: ColumnIndex<DB::Row>,
+    for<'a> i64: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> String: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> Option<String>: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> &'a str: Decode<'a, DB> + Encode<'a, DB> + Type<DB>,
+    for<'a> &'a mut DB::Connection: Executor<'a, Database = DB>,
+{
+    let mut writing = Writing {
+        backend: Some(backend.clone()),
+        begun: false,
+        again: write_all::<B, DB>,
+    };
+    tokio::spawn(async move {
+        writing.begun = true;
+        while writing.backend.is_some() && backend.writers().goes_on() {
+            // Others who wait for the turn get it between two groups.
+            let late = || {
+                if let Some(backend) = writing.backend.take() {
+                    write_all(backend);
+                }
+            };
+            in_turn(&backend, write_waiting(&backend), late).await;
+        }
+        writing.end();
+    });
 }
 
 /// The commits of a group and their results. Each caller gets an answer,
@@ -335,12 +419,18 @@ mod tests {
         let writers = Writers::default();
         assert_eq!(writers.last(), None);
         let seen = [Commit::default(), Commit::default()].map(|one| writers.queue(one));
+        // Only the first one starts the task.
+        assert_eq!([seen[0].1, seen[1].1], [true, false]);
         let last = writers.last().unwrap();
         // Another writer took the first one meanwhile, and more came.
         assert!(writers.next().is_some());
         let _late = writers.queue(Commit::default());
         assert_eq!(from_fn(|| writers.next_until(last)).count(), 1);
         assert_eq!(writers.group(), 1);
+        assert!(writers.goes_on());
+        writers.give_up();
+        assert!(!writers.goes_on());
+        assert!(writers.queue(Commit::default()).1);
         drop(seen);
     }
 }
