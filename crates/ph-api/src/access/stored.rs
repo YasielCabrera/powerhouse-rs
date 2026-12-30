@@ -22,6 +22,15 @@ pub(super) fn is_policy(place: &str) -> bool {
     namespace.is_some_and(|name| name == POLICY || name == DOCUMENTS)
 }
 
+/// The records that a change of this document reads.
+pub(super) fn names(id: &str) -> [(&str, &str); 2] {
+    [(POLICY, CURRENT), (DOCUMENTS, id)]
+}
+/// Whether this commit changes the settings for all documents.
+pub(super) fn has_settings(batch: &Commit) -> bool {
+    batch.changes.iter().any(|change| change.0 == POLICY)
+}
+
 /// Whether the store can have permissions for this ID.
 pub(super) fn is_key(id: &str) -> bool {
     !id.is_empty() && id.len() <= 2048 && !id.contains('\0')

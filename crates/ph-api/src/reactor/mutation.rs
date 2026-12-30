@@ -228,6 +228,8 @@ async fn placement(
     let doc = ctx.outline(parent).await?;
     let key = doc.key();
     let child = id(header, &["id"])?;
+    let new = DocumentKey::new(child, &key.branch);
+    ctx.host.expect_new(&new, Some(&key)).await;
     let changes = match doc.header.document_type.as_str() {
         DRIVE | document_drive::ID => {
             let pages = ctx.drive_pages(&key).await?;

@@ -57,6 +57,9 @@ pub struct Watched {
     pub unanswered: Mutex<Option<&'static str>>,
     /// The next commit that changes a record of this namespace writes nothing.
     pub refused: Mutex<Option<&'static str>>,
+    /// Before the next commit to this namespace that is not refused, another one
+    /// with the same content arrives.
+    pub doubled: Mutex<Option<&'static str>>,
     /// The next commit that adds events breaks the read of a head after it.
     pub cut: AtomicBool,
     broken: AtomicBool,
@@ -136,6 +139,7 @@ impl Watched {
             silent: AtomicBool::new(false),
             unanswered: Mutex::new(None),
             refused: Mutex::new(None),
+            doubled: Mutex::new(None),
             cut: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             page: AtomicU32::new(u32::MAX),
@@ -496,6 +500,9 @@ impl Store for Watched {
         };
         if self.refused.lock().unwrap().take_if(changes).is_some() {
             return Err(StoreError::Unwritten("the connection ended".into()));
+        }
+        if self.doubled.lock().unwrap().take_if(changes).is_some() {
+            self.inner().commit(batch.clone()).await?;
         }
         let unanswered = self.unanswered.lock().unwrap().take_if(changes);
         let receipt = self.inner().commit(batch).await?;

@@ -7,7 +7,7 @@ use crate::{
     damage::{explained, parse, unless_damaged},
     execution::{Added, Head, Log, Made, append_rows},
     index::{CARD, Card, DRIVE, Index, NODE, RECENT, part_of},
-    links::{Arrival, ChangedEdges, Published, difference},
+    links::{Arrival, ChangedEdges, Linked, Published, difference, edges_of},
     news::Told,
     over_limit,
     protocol::SETTINGS,
@@ -238,13 +238,13 @@ impl Reactor {
         Ok(())
     }
     /// The publication for the commit of a job, if the job changes one document
-    /// and none of its links. Every other job needs a second commit.
+    /// and only adds to its links. Every other job needs a second commit.
     pub(crate) async fn publication(
         &self,
         made: &[Made],
         arrived: Option<Arrival>,
     ) -> Result<Option<(Publication, Commit)>> {
-        let [Made { head, .. }] = made else {
+        let [Made { head, added, .. }] = made else {
             return Ok(None);
         };
         let document = &head.document;
@@ -257,7 +257,12 @@ impl Reactor {
         let slot = document.key().storage_key();
         let (revision, previous) = self.published(&slot).await?;
         let before = previous.as_ref().map(|view| view.links);
-        if before.unwrap_or_default() != head.links {
+        let known = head.links.count.checked_sub(added.len() as u32);
+        let known = known.map(|count| Linked {
+            count,
+            ..head.links
+        });
+        if known != Some(before.unwrap_or_default()) {
             return Ok(None);
         }
         let view = Published::after(
@@ -271,7 +276,7 @@ impl Reactor {
         batch
             .guard(VIEW, &slot, revision)
             .put(VIEW, &slot, view.value()?);
-        let mut index = Index::new(self);
+        let mut index = Index::with_links(self, &slot, added);
         index
             .publish(previous.as_ref(), &view, None, &mut batch)
             .await?;
@@ -279,7 +284,7 @@ impl Reactor {
         let change = Publication {
             previous: previous.map(|view| view.document),
             document: view.document,
-            edges: ChangedEdges::new(),
+            edges: edges_of(added),
         };
         Ok(Some((change, batch)))
     }

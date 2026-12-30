@@ -448,6 +448,8 @@ pub(crate) struct Index<'a> {
     repaired: BTreeSet<String>,
     /// Start again where an entry is damaged.
     repair: bool,
+    /// The last links of this document. The store gets them with the entries.
+    added: Option<(&'a str, &'a [Link])>,
 }
 
 impl<'a> Index<'a> {
@@ -461,7 +463,35 @@ impl<'a> Index<'a> {
             turns: BTreeMap::new(),
             repaired: BTreeSet::new(),
             repair: false,
+            added: None,
         }
+    }
+    /// For the commit that adds these links to the document with this name.
+    pub fn with_links(reactor: &'a Reactor, name: &'a str, added: &'a [Link]) -> Self {
+        Self {
+            added: Some((name, added)),
+            ..Self::new(reactor)
+        }
+    }
+    /// The links of a drive from this position on.
+    async fn links(&self, name: &str, at: Linked, first: usize) -> Result<Vec<Link>> {
+        let added = self.added.filter(|(own, _)| *own == name);
+        let added = added.map_or(&[][..], |(_, added)| added);
+        let count = at.count as usize;
+        let stored = count.saturating_sub(added.len());
+        let known = Linked {
+            count: u32::try_from(stored)?,
+            ..at
+        };
+        let slots = self.reactor.slots_from(name, known, first).await?;
+        let slots = slots.ok_or_else(|| StoreError::Conflict("the links changed".into()))?;
+        let skipped = first.saturating_sub(stored).min(added.len());
+        let added = added[skipped..].iter().cloned();
+        Ok(slots
+            .into_iter()
+            .map(|slot| slot.link)
+            .chain(added)
+            .collect())
     }
     /// For a rebuild, which writes all entries of a document. Another change
     /// would lose what a damaged entry had, so it gets an error.
@@ -685,12 +715,7 @@ impl<'a> Index<'a> {
         }
         let mut slots: Vec<Link> = match all {
             Some(all) => all.to_vec(),
-            None => {
-                let changed = || StoreError::Conflict("the links changed".into());
-                let slots = self.reactor.slots_from(&name, drive.links, first as usize);
-                let slots = slots.await?.ok_or_else(changed)?;
-                slots.into_iter().map(|slot| slot.link).collect()
-            }
+            None => self.links(&name, drive.links, first as usize).await?,
         };
 
         // An entry with many nodes is more work than one relationship.
@@ -716,10 +741,7 @@ impl<'a> Index<'a> {
                 ..empty.clone()
             };
             first = 0;
-            let changed = || StoreError::Conflict("the links changed".into());
-            let all = self.reactor.slots_from(&name, links, 0).await?;
-            let all = all.ok_or_else(changed)?.into_iter();
-            slots = all.map(|slot| slot.link).collect();
+            slots = self.links(&name, links, 0).await?;
         }
 
         let mut ids = BTreeSet::new();

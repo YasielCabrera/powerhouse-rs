@@ -80,12 +80,7 @@ impl Reactor {
         };
         let batch = BatchMeta::of(vec![Uuid::now_v7().to_string()]);
         let id = batch.batch_job_ids[0].clone();
-        let handle = WriteHandle {
-            reactor: reactor.clone(),
-            id: id.clone(),
-            key: key.clone(),
-            batch: batch.clone(),
-        };
+        let handle = WriteHandle::new(reactor.clone(), id.clone(), key.clone(), batch.clone());
         let (tell, told) = tokio::sync::oneshot::channel();
         // A caller that goes away does not stop it in the middle.
         ph_rt::spawn(async move {

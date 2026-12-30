@@ -1,3 +1,4 @@
+use crate::attached::Waiting;
 use crate::execution::{Head, Made};
 use crate::{
     Action, BATCH, Boxed, ConsistencyToken, Document, DocumentKey, Event, HEAD, INPUT, JOB,
@@ -27,7 +28,7 @@ use ph_wire::{parse_millis, timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -364,6 +365,8 @@ pub(crate) struct Begun<'a> {
     pub queues: BTreeMap<String, DocumentKey>,
     /// What gave a job without a queue its place. See [`Followed`].
     pub seen: Vec<Guard>,
+    /// Where a job without a queue leaves its end, if readers can see it.
+    pub ended: Option<&'a OnceLock<Job>>,
 }
 
 /// A job that ended and is still the first of its queues.
@@ -406,8 +409,27 @@ pub struct WriteHandle {
     pub id: String,
     pub key: DocumentKey,
     pub(crate) batch: BatchMeta,
+    /// The end of a job that ran here before its caller had this handle. Only
+    /// the creation of a document uses it.
+    pub(crate) ended: Arc<OnceLock<Job>>,
+    pub(crate) attached: Option<Arc<Waiting>>,
 }
 impl WriteHandle {
+    pub(crate) fn new(reactor: Reactor, id: String, key: DocumentKey, batch: BatchMeta) -> Self {
+        Self {
+            reactor,
+            id,
+            key,
+            batch,
+            ended: Arc::default(),
+            attached: None,
+        }
+    }
+    /// Read the result from the store when somebody asks for it. The handle can
+    /// have all operations of a new document, and the caller can have many.
+    pub fn forget_result(&mut self) {
+        self.ended = Arc::default();
+    }
     pub async fn info(&self) -> Result<Job> {
         self.reactor
             .receipt(&self.id, Some(&self.batch))
@@ -444,6 +466,9 @@ impl WriteHandle {
         outage.or_else(|| self.reactor.0.scheduler.is_full())
     }
     pub async fn wait_status(&self, readable: bool) -> Result<Job> {
+        if let Some(job) = self.ended.get() {
+            return Ok(job.clone());
+        }
         let start = Instant::now();
         let mut events = self.reactor.0.events.subscribe();
         let mut patience = crate::Patience::default();
@@ -712,22 +737,14 @@ impl Reactor {
     }
     pub async fn handle(&self, id: &str) -> Result<WriteHandle> {
         let job = self.job(id).await?.with_context(|| unknown(id))?;
-        Ok(WriteHandle {
-            reactor: self.clone(),
-            id: id.to_owned(),
-            key: job.key(),
-            batch: job.meta,
-        })
+        let key = job.key();
+        Ok(WriteHandle::new(self.clone(), id.to_owned(), key, job.meta))
     }
     /// The job of an [`Unanswered`] commit. The store can have it or not.
     pub fn unanswered(&self, key: &DocumentKey, error: &anyhow::Error) -> Option<WriteHandle> {
         let id = error.downcast_ref::<Unanswered>()?.job.clone();
-        Some(WriteHandle {
-            reactor: self.durable(),
-            id: id.clone(),
-            key: key.clone(),
-            batch: BatchMeta::of(vec![id]),
-        })
+        let batch = BatchMeta::of(vec![id.clone()]);
+        Some(WriteHandle::new(self.durable(), id, key.clone(), batch))
     }
     pub(crate) fn enqueue<'a>(
         &'a self,
@@ -928,12 +945,7 @@ impl Reactor {
         }
         let handles = jobs.iter().map(|j| {
             j.notify(self);
-            WriteHandle {
-                reactor: self.durable(),
-                id: j.id.clone(),
-                key: j.key(),
-                batch: meta.clone(),
-            }
+            WriteHandle::new(self.durable(), j.id.clone(), j.key(), meta.clone())
         });
         Ok(handles.collect())
     }
@@ -1326,6 +1338,7 @@ impl Reactor {
             input: &input,
             queues,
             seen: vec![],
+            ended: None,
         };
         self.carry_out(key, turn, join, begun).await
     }
@@ -1354,6 +1367,7 @@ impl Reactor {
             input,
             queues,
             seen,
+            ended,
         } = begun;
         let id = job.id.clone();
         let queued = job_revision > 0;
@@ -1477,6 +1491,7 @@ impl Reactor {
         if let Some(answers) = &self.3 {
             answers.leave_engine();
         }
+        let entered = self.add_attached(&id, key, &mut batch);
         let quiet = Made::quiet(&made);
         let finished = Finished {
             id: &id,
@@ -1513,6 +1528,7 @@ impl Reactor {
             }
             Ok(stored) => stored,
         };
+        drop(entered);
         if let Some(document) = &created {
             self.adopt_creation(document).await;
         }
@@ -1550,6 +1566,10 @@ impl Reactor {
                 status: JobStatus::WriteReady,
             });
             self.announce(&job, duration, vec![change]);
+            if let Some(ended) = ended {
+                job.told.clear();
+                let _ = ended.set(job);
+            }
             return Ok(Turn::Done);
         }
         job.notify(self);

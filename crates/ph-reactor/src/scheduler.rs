@@ -1,7 +1,7 @@
 //! Process-local scheduling. Durable queues and revision guards remain the
 //! authority when a second process takes over or a worker is cancelled.
 use crate::{
-    DocumentKey, Event, JobStatus, QUEUE, Reactor,
+    Attached, DocumentKey, Event, JobStatus, QUEUE, Reactor,
     executors::{Caller, Executor, Executors},
     jobs::{MAX_RETRY_DELAY, Queue},
     refusal::{has_no_room, is_short},
@@ -132,6 +132,8 @@ pub(crate) struct Scheduler {
     jobs: Mutex<BTreeMap<String, Arc<Notify>>>,
     merged: AtomicUsize,
     conflicts: AtomicUsize,
+    /// See [`Attached`], by job.
+    attached: Mutex<BTreeMap<String, Vec<Attached>>>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -212,6 +214,14 @@ impl Drop for HeldJob<'_> {
 }
 
 impl Scheduler {
+    pub fn attach(&self, job: &str, attached: Vec<Attached>) {
+        let mut all = self.attached.lock().unwrap_or_else(|e| e.into_inner());
+        all.insert(job.to_owned(), attached);
+    }
+    pub fn take_attached(&self, job: &str) -> Vec<Attached> {
+        let mut all = self.attached.lock().unwrap_or_else(|e| e.into_inner());
+        all.remove(job).unwrap_or_default()
+    }
     /// `memory` is for the jobs whose commits go on without their callers. A
     /// quarter as much again is for the edits that wait for an executor.
     pub fn new(limit: usize, memory: usize) -> Arc<Self> {
@@ -235,6 +245,7 @@ impl Scheduler {
             jobs: Mutex::default(),
             merged: AtomicUsize::new(0),
             conflicts: AtomicUsize::new(0),
+            attached: Mutex::default(),
         })
     }
     /// The lowest free number, which metrics use as the name of the executor.
