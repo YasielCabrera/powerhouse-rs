@@ -21,6 +21,7 @@ mod last_change;
 mod late;
 mod links;
 mod moves;
+mod one_look;
 #[path = "../../ph-runtime/tests/common/outage.rs"]
 mod outage;
 mod pages;

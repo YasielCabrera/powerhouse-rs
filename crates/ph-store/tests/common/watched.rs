@@ -93,8 +93,9 @@ pub struct Watched {
 }
 
 /// The next scan of this namespace tells `read` that it has its rows, and gives
-/// them back after `resume`. A commit tells it before it begins. With `head`, the next question for the end of the
-/// log waits before it looks.
+/// them back after `resume`. A commit tells it before it begins. With `head`,
+/// the next question for the end of the log waits before it looks, and with
+/// `feed` the next read of the log.
 #[derive(Clone)]
 pub struct Pause {
     pub namespace: &'static str,
@@ -391,6 +392,12 @@ impl Store for Watched {
     }
     async fn feed(&self, after: u64, limit: u32) -> Result<Vec<Event>> {
         self.ask();
+        let paused = |pause: &mut Pause| pause.namespace == "feed";
+        let pause = self.pause.lock().unwrap().take_if(paused);
+        if let Some(pause) = pause {
+            pause.read.notify_one();
+            pause.resume.notified().await;
+        }
         self.events(self.inner().feed(after, limit).await?)
     }
     async fn collection(

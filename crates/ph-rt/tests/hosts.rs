@@ -2,6 +2,7 @@
 //! WebAssembly in Node.
 use futures::FutureExt;
 use ph_rt::{
+    Joint,
     duty::Holder,
     finish, in_runtime, spawn, spawn_blocking,
     time::{
@@ -48,6 +49,103 @@ async fn a_task_goes_on_without_its_handle() {
     })
     .await
     .expect("the task ended");
+}
+
+/// A look that waits for a turn before each result, and counts how often it began.
+#[derive(Clone, Default)]
+struct Slow {
+    began: Arc<AtomicUsize>,
+    turn: Arc<Notify>,
+}
+impl Slow {
+    async fn look(
+        self,
+        ends: fn(usize) -> Result<Arc<usize>, String>,
+    ) -> Result<Arc<usize>, String> {
+        let n = self.began.fetch_add(1, SeqCst) + 1;
+        self.turn.notified().await;
+        ends(n)
+    }
+}
+
+#[test]
+async fn callers_share_a_look_and_can_leave_it() {
+    let (slow, joint) = (Slow::default(), Joint::default());
+    let ask = |least: usize| {
+        let look = || slow.clone().look(|n| Ok(Arc::new(n)));
+        send(joint.ask(move |n: &Arc<usize>| **n >= least, look))
+    };
+    // The one that started it leaves.
+    assert!(ask(1).now_or_never().is_none());
+    let mut old = Box::pin(futures::future::join(ask(1), ask(1)));
+    let mut new = Box::pin(futures::future::join(ask(2), ask(2)));
+    assert!((&mut old).now_or_never().is_none());
+    assert!((&mut new).now_or_never().is_none());
+    slow.turn.notify_one();
+    let (one, other) = old.await;
+    let one = one.unwrap().unwrap();
+    assert_eq!((*one, *other.unwrap().unwrap()), (1, 1));
+    // The first look began too early for these. They share the next one.
+    assert!((&mut new).now_or_never().is_none());
+    slow.turn.notify_one();
+    let (first, second) = new.await;
+    assert_eq!(
+        (*first.unwrap().unwrap(), *second.unwrap().unwrap()),
+        (2, 2)
+    );
+    assert_eq!(slow.began.load(SeqCst), 2);
+    // Nobody else has the result.
+    assert_eq!(Arc::strong_count(&one), 1);
+}
+
+#[test]
+async fn an_error_of_a_look_reaches_its_callers_and_does_not_stay() {
+    let (slow, joint) = (Slow::default(), Joint::default());
+    let ask = || {
+        let ends = |n| match n {
+            1 | 2 => Err(format!("error {n}")),
+            n => Ok(Arc::new(n)),
+        };
+        let slow = slow.clone();
+        joint.ask(|_: &Arc<usize>| true, move || slow.clone().look(ends))
+    };
+    let mut first = Box::pin(ask());
+    assert!((&mut first).now_or_never().is_none());
+    let mut later = Box::pin(futures::future::join(ask(), ask()));
+    assert!((&mut later).now_or_never().is_none());
+    slow.turn.notify_one();
+    assert_eq!(first.await.unwrap(), Err("error 1".into()));
+    // These asked after that one began, so they try it again, once for both.
+    assert!((&mut later).now_or_never().is_none());
+    slow.turn.notify_one();
+    let (one, other) = later.await;
+    assert_eq!(one.unwrap(), Err("error 2".into()));
+    assert_eq!(other.unwrap(), Err("error 2".into()));
+    slow.turn.notify_one();
+    assert_eq!(ask().await.unwrap(), Ok(Arc::new(3)));
+}
+
+/// On WebAssembly a panic ends the program.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+async fn a_look_that_panics_does_not_leave_its_callers_waiting() {
+    let (slow, joint) = (Slow::default(), Joint::default());
+    let ask = || {
+        let ends = |n| match n {
+            1 => panic!("the look fails"),
+            n => Ok(Arc::new(n)),
+        };
+        let slow = slow.clone();
+        joint.ask(|_: &Arc<usize>| true, move || slow.clone().look(ends))
+    };
+    let mut first = Box::pin(ask());
+    assert!((&mut first).now_or_never().is_none());
+    let mut later = Box::pin(ask());
+    assert!((&mut later).now_or_never().is_none());
+    slow.turn.notify_one();
+    assert!(first.await.is_err());
+    slow.turn.notify_one();
+    assert_eq!(later.await.unwrap(), Ok(Arc::new(2)));
 }
 
 #[test]

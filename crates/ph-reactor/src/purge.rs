@@ -170,8 +170,8 @@ const KEPT: usize = 20_000;
 
 #[derive(Default)]
 pub(crate) struct Listed {
-    /// Only one caller reads the store. The others wait for its result.
-    reading: tokio::sync::Mutex<()>,
+    /// One task reads the store for all callers.
+    reading: ph_rt::Joint<Arc<Erasures>, StoreError>,
     list: std::sync::Mutex<Option<Arc<Erasures>>>,
 }
 impl Listed {
@@ -256,14 +256,16 @@ impl Reactor {
         if let Some(list) = self.0.erasures.get(looked) {
             return Ok(list);
         }
-        let reactor = self.clone();
-        let read = async move { reactor.read_erasures(looked).await };
-        // As in `structure`, a caller that stops must not keep the lock.
-        ph_rt::spawn(Share::needed().hold(read)).await?
+        let read = || {
+            let reactor = self.clone();
+            Share::needed().hold(async move { reactor.read_erasures(looked).await })
+        };
+        let covers = |list: &Arc<Erasures>| list.has(looked);
+        Ok(self.0.erasures.reading.ask(covers, read).await??)
     }
-    async fn read_erasures(&self, looked: Looked) -> Result<Arc<Erasures>> {
+    async fn read_erasures(&self, looked: Looked) -> Result<Arc<Erasures>, StoreError> {
         let known = &self.0.erasures;
-        let _turn = known.reading.lock().await;
+        // The task before can have read it since this caller looked.
         if let Some(list) = known.get(looked) {
             return Ok(list);
         }

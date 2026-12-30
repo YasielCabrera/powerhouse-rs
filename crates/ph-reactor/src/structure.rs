@@ -17,8 +17,8 @@ const MAX_BEHIND: u64 = 2048;
 
 #[derive(Default)]
 pub(crate) struct Structure {
-    /// Only one caller looks at new events. The others wait for its result.
-    looking: tokio::sync::Mutex<()>,
+    /// One task looks at new events for all callers.
+    looking: ph_rt::Joint<Looked, StoreError>,
     seen: Mutex<Seen>,
 }
 #[derive(Default)]
@@ -105,27 +105,32 @@ impl Reactor {
     /// read still holds. Doubt counts as a change of all documents. A rebuilt
     /// document has no event, see `rebuilds`.
     pub async fn structure(&self) -> Result<Looked> {
-        // Read this before the lock. Otherwise all callers wait in one row
-        // while each of them asks a busy store. This way one caller looks at
-        // the new events, and those that waited for it have their answer.
-        let (mut epoch, known) = self.position();
-        let head = self.store().head().await?;
-        if known.is_some_and(|known| head < known) {
-            let mut seen = self.seen();
-            // Another caller can have found it out first.
-            if seen.epoch == epoch {
-                seen.restart();
-                epoch = seen.epoch;
+        loop {
+            let (mut epoch, known) = self.position();
+            let head = self.store().head().await?;
+            if known.is_some_and(|known| head < known) {
+                let mut seen = self.seen();
+                // Another caller can have found it out first.
+                if seen.epoch == epoch {
+                    seen.restart();
+                    epoch = seen.epoch;
+                }
             }
+            if let Some(place) = self.seen().looked(head) {
+                return Ok(place);
+            }
+            // A look that another caller began can end before this head.
+            let covers = |place: &Looked| place.epoch != epoch || place.through >= head;
+            let look = || {
+                let reactor = self.clone();
+                Share::needed().hold(async move { reactor.look(epoch, head).await })
+            };
+            let place = self.0.structure.looking.ask(covers, look).await??;
+            if place.epoch == epoch {
+                return Ok(place);
+            }
+            // The head can belong to a log that is gone.
         }
-        if let Some(place) = self.seen().looked(head) {
-            return Ok(place);
-        }
-        let reactor = self.clone();
-        let look = async move { reactor.look(epoch, head).await };
-        // A caller can stop in the middle, such as a poll over a slow
-        // connection. It must not stop with the lock.
-        ph_rt::spawn(Share::needed().hold(look)).await?
     }
     /// Whether an event after this look can change who reads one of these
     /// documents or what belongs to it. It knows the events up to the last look.
@@ -164,9 +169,8 @@ impl Reactor {
         seen.unwrap_or_else(PoisonError::into_inner)
     }
     /// `epoch` is the one in which the caller asked for the head.
-    async fn look(&self, mut epoch: u64, mut head: u64) -> Result<Looked> {
+    async fn look(&self, mut epoch: u64, mut head: u64) -> Result<Looked, StoreError> {
         let store = self.store();
-        let _turn = self.0.structure.looking.lock().await;
         loop {
             let from = {
                 let mut seen = self.seen();
@@ -245,7 +249,10 @@ impl Reactor {
         }
     }
     /// The edits of documents with a grant that depends on their content.
-    async fn conditional(&self, edited: &BTreeMap<String, &Event>) -> Result<BTreeSet<u64>> {
+    async fn conditional(
+        &self,
+        edited: &BTreeMap<String, &Event>,
+    ) -> Result<BTreeSet<u64>, StoreError> {
         let rules = self.config().replay;
         let mut found = BTreeSet::new();
         if !rules.auth_enforcement || !rules.auth_conditions {

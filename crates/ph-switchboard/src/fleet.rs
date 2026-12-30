@@ -41,6 +41,9 @@ pub(crate) struct Others {
     seen: Mutex<BTreeMap<String, u64>>,
     /// Held by the one that looks.
     turn: tokio::sync::Mutex<()>,
+    /// The look of all requests that wait for one.
+    #[cfg(feature = "native")]
+    asked: ph_rt::Joint<(), Arc<anyhow::Error>>,
     last: Mutex<Option<Look>>,
 }
 impl Others {
@@ -57,6 +60,8 @@ impl Others {
             remotes: remotes.cloned(),
             seen: Mutex::default(),
             turn: Default::default(),
+            #[cfg(feature = "native")]
+            asked: Default::default(),
             last: Mutex::default(),
         })
     }
@@ -76,14 +81,17 @@ impl Others {
         if self.turn.try_lock().is_err() && !within(self, limit, limit) {
             return;
         }
-        let others = self.clone();
-        let look = ph_rt::spawn(async move {
-            let _turn = others.turn.lock().await;
-            match within(&others, FRESH, FAILED) {
-                true => Ok(()),
-                false => others.look().await,
+        let look = || {
+            let others = self.clone();
+            async move {
+                let _turn = others.turn.lock().await;
+                match within(&others, FRESH, FAILED) {
+                    true => Ok(()),
+                    false => others.look().await.map_err(Arc::new),
+                }
             }
-        });
+        };
+        let look = self.asked.ask(|()| within(self, FRESH, FAILED), look);
         if let Ok(Ok(Err(error))) = ph_rt::time::timeout(limit, look).await {
             tracing::warn!(target: crate::LOG, "a change of another server is not here yet: {error:#}");
         }
