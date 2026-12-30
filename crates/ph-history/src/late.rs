@@ -71,6 +71,17 @@ fn same_hashes(tail: &[Operation], rows: &[Operation], delta: &Delta) -> bool {
     true
 }
 
+/// Whether the log has the decisions of today about these rows. After a change
+/// of a group it can have others, and then a complete replay writes them again.
+fn same_decisions(tail: &[Operation], rows: &[Operation]) -> bool {
+    let place = |row: &Operation| (row.action.scope.clone(), row.index);
+    let stored: HashMap<_, _> = tail.iter().map(|row| (place(row), row)).collect();
+    rows.iter().all(|row| {
+        let saved = stored.get(&place(row));
+        saved.is_none_or(|saved| saved.denied_reason == row.denied_reason)
+    })
+}
+
 /// Whether no retraction among the first rows names one of the others.
 fn independent(rows: &[&Operation], others: &[&Operation]) -> bool {
     let named = rows.iter().filter_map(|row| {
@@ -104,7 +115,7 @@ impl Replay<'_> {
 
     /// The same result as a complete replay with these edits. `None` if only
     /// that replay can tell, for example after a change of the permissions or
-    /// of the reducer.
+    /// of the reducer, or if a group changed a decision that the log has.
     ///
     /// The caller has the same duties as for `append_new`. It also verifies
     /// that the prefix has no target of a retraction in the tail or in the
@@ -240,6 +251,9 @@ impl Replay<'_> {
                 }
             }
         };
+        if !same_decisions(tail, &projection.rows) {
+            return Ok(None);
+        }
         next.seal_for(&projection.document, &projection.targets)?;
         Ok(Some(Late {
             suffix: Suffix {

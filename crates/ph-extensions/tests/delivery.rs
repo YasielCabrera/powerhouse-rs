@@ -12,8 +12,9 @@ use ph_extensions::{
 use ph_identity::{Authorization, AuthorizationPolicy, Credentials};
 use ph_processors::{CancellationToken, Priority, stored_processors};
 use ph_rt::duty::{self, Budget, Duty, Next};
-use ph_sdk::{Action, Client, Document, Propagation, Reactor, system_models};
+use ph_sdk::{Action, Client, Document, Propagation, Reactor, reactor::Config, system_models};
 use ph_store::{MemoryStore, Store};
+use ph_wire::{millis_iso, parse_millis};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::SeqCst},
@@ -30,6 +31,7 @@ on_each_host! {
     a_failed_deletion_stays_listed_until_a_retry_delivers_it,
     deletions_and_purges_survive_a_restart_before_their_delivery,
     a_document_closed_to_readers_still_reaches_the_processors,
+    a_changed_group_delivers_the_edits_that_it_decides_again,
     a_dispatch_returns_before_its_write_is_projected,
     a_refused_member_names_what_to_use_instead,
     a_stopped_host_can_be_told_to_retry_or_replay,
@@ -51,10 +53,14 @@ impl Bench {
         Self::on(place, Arc::new(MemoryStore::default()))
     }
     fn on(place: Place, store: Arc<dyn Store>) -> Result<Self> {
+        Self::with(place, store, Config::default())
+    }
+    fn with(place: Place, store: Arc<dyn Store>, config: Config) -> Result<Self> {
         let mut registry = ph_examples::registry()?;
         system_models::register(&mut registry)?;
         registry.register(system_models::document_drive::model()?)?;
-        let reactor = Reactor::builder(registry).store(store).build()?;
+        let builder = Reactor::builder(registry).config(config);
+        let reactor = builder.store(store).build()?;
         Ok(Self {
             place,
             tmp: tempfile::tempdir()?,
@@ -512,6 +518,67 @@ async fn a_document_closed_to_readers_still_reaches_the_processors(place: Place)
     let info = b.events().into_iter().rfind(|r| r["event"] == "host");
     assert_eq!(info.unwrap()["requiresPerson"], false);
     node.close().await
+}
+
+/// A peer sends late that a member left. The table of a package then shows the
+/// document as it is, with every setting of the server.
+async fn a_changed_group_delivers_the_edits_that_it_decides_again(place: Place) -> Result<()> {
+    let settings = [
+        (true, AuthorizationPolicy::DocumentPermissions),
+        (false, AuthorizationPolicy::Open),
+    ];
+    for (conditions, policy) in settings {
+        let mut config = Config::default();
+        config.replay.auth_conditions = conditions;
+        let b = Bench::with(place, Arc::new(MemoryStore::default()), config)?;
+        let me = b.reactor.identity().user().address.clone();
+        let mut now = parse_millis(&ph_wire::timestamp())? + 1000;
+        let mut stamp = |mut action: Action| -> Result<Action> {
+            now += 10;
+            action.timestamp_utc_ms = millis_iso(now)?;
+            action.keep_time();
+            Ok(action)
+        };
+        let member = |kind: &str| Action::new(kind, json!({"address":me}));
+        let goal = |goal: &str| Action::new("SET_GOAL", json!({"goal":goal}));
+        let (one, file) = b.drive("One").await?;
+        let group = b.client.create_named(system_models::GROUP, "G").await?;
+        let grants = ["global", "document", "auth"].map(|scope| {
+            json!({"id":scope,"effect":"allow","description":"",
+                "principal":{"group":group.header.id},"capability":{"can":"execute","scope":scope}})
+        });
+        let close = json!({"version":1,"grants":grants});
+        let close = Action::scoped("auth", "INITIALIZE_AUTH", close);
+        let write = async |document: &Document, action: Action| {
+            let job = b.reactor.execute(&document.key(), vec![action]).await?;
+            job.ensure_applied()
+        };
+        write(&group, stamp(member("ADD_MEMBER"))?).await?;
+        write(&file, stamp(close)?).await?;
+        write(&file, stamp(goal("counts"))?).await?;
+        let leave = stamp(member("REMOVE_MEMBER"))?;
+        for later in ["late one", "late two"] {
+            write(&file, stamp(goal(later))?).await?;
+        }
+        let access = Authorization::new(policy, [me.clone()], true);
+        let host = Host::new(b.reactor.clone(), access, Credentials::default());
+        let (runner, node) = b.open_with(host, json!({"single":true})).await?;
+        // What a package writes to its row of the document with each delivery.
+        let rows = || -> Vec<_> {
+            let events = b.events().into_iter();
+            let events = events.filter(|r| r["event"] == "SET_GOAL" && r["id"] == "all");
+            let events = events.filter(|r| r["drive"] == one.header.id);
+            events.map(|r| r["now"].clone()).collect()
+        };
+        runner.catch_up().await?;
+        assert_eq!(rows(), ["counts", "late one", "late two"]);
+        write(&group, leave).await?;
+        b.reactor.refresh_groups().await?;
+        runner.catch_up().await?;
+        assert_eq!(rows()[3..], ["counts", "counts"], "{conditions}");
+        node.close().await?;
+    }
+    Ok(())
 }
 
 async fn a_dispatch_returns_before_its_write_is_projected(place: Place) -> Result<()> {

@@ -4,8 +4,7 @@
 //! each, and only a replay reads them. All of this changes in the commit that
 //! also changes the head of the group, whose revision guards it.
 use crate::{
-    Action, Boxed, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, State,
-    SubjectBindings, conflict,
+    Action, Boxed, DocumentKey, GROUP, GROUP_DIRTY, HEAD, MAX_TRIES, Reactor, State, conflict,
     execution::{Head, reference_key},
     is_outage, over_limit,
     protocol::SETTINGS,
@@ -14,7 +13,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use ph_history::{Checkpoint, GroupMark, MemberChange, Membership};
 use ph_policy::{GROUP_DOCUMENT_TYPE, Groups, referenced_group_ids};
-use ph_store::{Commit, Keys, StoreError, lookup_around};
+use ph_store::{Commit, Entry, Keys, StoreError, lookup_around};
 use ph_wire::{AUTH, Fault, GLOBAL, Operation, parse_millis};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -38,6 +37,23 @@ const CONVERTING: &str = "groups";
 const CHUNK: usize = 256;
 /// The longest pause before the documents of a group are tried again.
 const MAX_PAUSE: Duration = Duration::from_secs(60);
+
+/// How often the check of a document lets the edits that run now go first. It
+/// looks every 10 ms.
+const LOOKS: u32 = 25;
+/// How many operations the check appends again for each millisecond of rest.
+const PER_REST: usize = 10;
+
+/// What a changed group appended again.
+#[derive(Default)]
+struct Again {
+    documents: usize,
+    operations: usize,
+}
+/// Leave the store and the processors time for others.
+async fn rest(operations: usize) {
+    wait(u32::try_from(operations.div_ceil(PER_REST)).unwrap_or(u32::MAX)).await;
+}
 
 type Task = futures::future::BoxFuture<'static, ()>;
 
@@ -464,7 +480,7 @@ impl Reactor {
                     let _turn = this.0.refreshing.lock().await;
                     this.0.refresh_waits.store(false, SeqCst);
                     // Boxed, because a replay needs much space.
-                    Box::pin(this.refresh(&stopped)).await
+                    Box::pin(this.refresh(&stopped, true)).await
                 };
                 match done {
                     Ok(true) => return,
@@ -498,7 +514,9 @@ impl Reactor {
     /// that cannot be replayed goes on waiting.
     pub async fn refresh_groups(&self) -> Result<()> {
         let _turn = self.0.refreshing.lock().await;
-        Box::pin(self.durable().refresh(&|| false)).await.map(drop)
+        Box::pin(self.durable().refresh(&|| false, false))
+            .await
+            .map(drop)
     }
     /// The same for the background work of a host, until it is `stopped`. The
     /// answer is whether nothing waits any more.
@@ -507,10 +525,15 @@ impl Reactor {
         stopped: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<bool> {
         let _turn = self.0.refreshing.lock().await;
-        Box::pin(self.durable().refresh(stopped)).await
+        Box::pin(self.durable().refresh(stopped, true)).await
     }
-    /// True if nothing waits any more.
-    async fn refresh(&self, stopped: &(dyn Fn() -> bool + Send + Sync)) -> Result<bool> {
+    /// True if nothing waits any more. In the background, `calm`, other work
+    /// goes first.
+    async fn refresh(
+        &self,
+        stopped: &(dyn Fn() -> bool + Send + Sync),
+        calm: bool,
+    ) -> Result<bool> {
         let mut all = true;
         // The change can still wait for its write.
         self.ahead().settle().await?;
@@ -522,50 +545,18 @@ impl Reactor {
                 all = false;
                 continue;
             }
-            let since = since(&group.value);
-            let mut complete = true;
-            for namespace in [crate::REFERENCES, OTHER_REFERENCES] {
-                let prefix = prefix(&group.key);
-                let mut after: Option<String> = None;
-                loop {
-                    let page = self
-                        .store()
-                        .scan(namespace, &prefix, after.as_deref(), 64)
-                        .await?;
-                    let Some(last) = page.last() else { break };
-                    after = Some(last.key.clone());
-                    let names = page.iter().filter_map(|row| row.value.as_str());
-                    let names: Vec<_> = names
-                        .map(|name| match namespace {
-                            crate::REFERENCES => DocumentKey::main(name).storage_key(),
-                            _ => name.to_owned(),
-                        })
-                        .collect();
-                    let names: Vec<_> = names.iter().map(String::as_str).collect();
-                    let store = self.store().as_ref();
-                    let (rows, damaged) = lookup_around(store, HEAD, &names).await?;
-                    // Its repair calculates it again.
-                    damaged.iter().for_each(|head| self.leave_out(head));
-                    for row in rows {
-                        if stopped() {
-                            return Ok(false);
-                        }
-                        match self.refresh_document(row.value, since).await {
-                            Ok(()) => {}
-                            // Only the documents of a model wait for its computer.
-                            Err(e) if is_outage(&e) && !crate::distant::is_away(&e) => {
-                                return Err(e);
-                            }
-                            // Read access follows the current members without
-                            // this. Repeat it when the document can be replayed.
-                            Err(e) => {
-                                tracing::warn!(document = %row.key, "a changed group is not applied to the stored result: {e:#}");
-                                complete = false;
-                            }
-                        }
-                    }
-                }
+            let mut again = Again::default();
+            let done = self.refresh_group(&group, stopped, calm, &mut again).await;
+            if again.documents > 0 {
+                let Again {
+                    documents,
+                    operations,
+                } = again;
+                tracing::info!(group = %group.key, documents, operations, "a changed group decided again about operations, so the documents have them again");
             }
+            let Some(complete) = done? else {
+                return Ok(false);
+            };
             if !complete {
                 all = false;
                 continue;
@@ -582,13 +573,82 @@ impl Reactor {
         }
         Ok(all)
     }
-    async fn refresh_document(&self, head: Value, since: Option<i64>) -> Result<()> {
-        let head: Head = serde_json::from_value(head)?;
-        if self.outdated(&head, since).await? {
-            // The signatures were checked before the operations were stored.
-            Box::pin(self.rederive(&head.document.key(), false, &SubjectBindings::new())).await?;
+    /// Whether every document of this group is done, or `None` if the work
+    /// stopped before the end.
+    async fn refresh_group(
+        &self,
+        group: &Entry,
+        stopped: &(dyn Fn() -> bool + Send + Sync),
+        calm: bool,
+        again: &mut Again,
+    ) -> Result<Option<bool>> {
+        let since = since(&group.value);
+        let mut complete = true;
+        for namespace in [crate::REFERENCES, OTHER_REFERENCES] {
+            let prefix = prefix(&group.key);
+            let mut after: Option<String> = None;
+            loop {
+                let page = self
+                    .store()
+                    .scan(namespace, &prefix, after.as_deref(), 64)
+                    .await?;
+                let Some(last) = page.last() else { break };
+                after = Some(last.key.clone());
+                let names = page.iter().filter_map(|row| row.value.as_str());
+                let names: Vec<_> = names
+                    .map(|name| match namespace {
+                        crate::REFERENCES => DocumentKey::main(name).storage_key(),
+                        _ => name.to_owned(),
+                    })
+                    .collect();
+                let names: Vec<_> = names.iter().map(String::as_str).collect();
+                let store = self.store().as_ref();
+                let (rows, damaged) = lookup_around(store, HEAD, &names).await?;
+                // Its repair calculates it again.
+                damaged.iter().for_each(|head| self.leave_out(head));
+                for row in rows {
+                    if stopped() {
+                        return Ok(None);
+                    }
+                    match self.refresh_document(row.value, since, calm).await {
+                        Ok(0) => {}
+                        Ok(operations) => {
+                            again.documents += 1;
+                            again.operations += operations;
+                            if calm {
+                                rest(operations).await;
+                            }
+                        }
+                        // Only the documents of a model wait for its computer.
+                        Err(e) if is_outage(&e) && !crate::distant::is_away(&e) => {
+                            return Err(e);
+                        }
+                        // Read access follows the current members without
+                        // this. Repeat it when the document can be replayed.
+                        Err(e) => {
+                            tracing::warn!(document = %row.key, "a changed group is not applied to the stored result: {e:#}");
+                            complete = false;
+                        }
+                    }
+                }
+            }
         }
-        Ok(())
+        Ok(Some(complete))
+    }
+    /// How many operations the log of the document got again.
+    async fn refresh_document(&self, head: Value, since: Option<i64>, calm: bool) -> Result<usize> {
+        let head: Head = serde_json::from_value(head)?;
+        if !self.outdated(&head, since).await? {
+            return Ok(0);
+        }
+        // Edits go first, but a busy server has to check its documents too.
+        let mut looks = if calm { LOOKS } else { 0 };
+        while looks > 0 && !self.0.scheduler.is_idle() {
+            wait(10).await;
+            looks -= 1;
+        }
+        // The signatures were checked before the operations were stored.
+        Box::pin(self.decide_again(&head.document.key())).await
     }
 
     /// Mark the store for the conversion of its groups. The version that goes

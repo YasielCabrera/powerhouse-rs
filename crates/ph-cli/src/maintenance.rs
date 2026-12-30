@@ -140,6 +140,14 @@ fn report(command: &Command, found: Value) -> Result<Value> {
     for time in &check.times {
         eprintln!("Warning: {time}.");
     }
+    if !check.undecided.is_empty() {
+        let first = check.undecided.iter().take(5);
+        let first: String = first.map(|one| format!("\n  {one}")).collect();
+        eprintln!(
+            "Note: {} documents are right, but their histories lack a decision of today. `ph-rs rebuild` appends it, if not too many operations follow. The first ones:{first}",
+            check.undecided.len()
+        );
+    }
     if check.more > 0 {
         eprintln!(
             "Note: the check found {} more entries like these.",

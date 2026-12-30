@@ -252,6 +252,9 @@ pub struct Check {
     pub waiting: Vec<Problem>,
     /// Documents with a time that this server reads, and TypeScript refuses.
     pub times: Vec<Problem>,
+    /// Documents whose history lacks a decision of today. The document itself is
+    /// right, but whoever follows the history does not know it.
+    pub undecided: Vec<Problem>,
     /// How many more there are, if the report is a short one.
     pub more: usize,
 }
@@ -270,6 +273,7 @@ impl Check {
             &mut self.uncertain,
             &mut self.waiting,
             &mut self.times,
+            &mut self.undecided,
         ] {
             self.more += list.len().saturating_sub(most);
             list.truncate(most);
@@ -289,6 +293,7 @@ impl Check {
         self.hashes.extend(other.hashes);
         self.uncertain.extend(other.uncertain);
         self.times.extend(other.times);
+        self.undecided.extend(other.undecided);
         self.waiting.extend(other.waiting);
     }
     fn add(&mut self, document: &DocumentKey, reason: impl Into<String>) {
@@ -396,6 +401,9 @@ pub(crate) struct Saved {
     hash: String,
     denied: Option<String>,
     upgrade: bool,
+    /// Where the log told another decision about the operation than before. The
+    /// rows from before that can have the state of the earlier one.
+    decided: u64,
 }
 pub(crate) struct SavedRows(BTreeMap<String, Vec<Saved>>);
 
@@ -403,11 +411,21 @@ impl SavedRows {
     pub fn read(log: &Log) -> Self {
         let scopes = log.history.streams.iter().map(|(scope, rows)| {
             let ordinals = log.ordinals.get(scope).into_iter().flatten();
-            let rows = rows.iter().zip(ordinals).map(|(op, ordinal)| Saved {
-                ordinal: *ordinal,
-                hash: op.hash.clone(),
-                denied: op.denied_reason.clone(),
-                upgrade: op.action.kind == "UPGRADE_DOCUMENT",
+            let mut before: HashMap<&str, (&Option<String>, u64)> = HashMap::new();
+            let rows = rows.iter().zip(ordinals).map(|(op, ordinal)| {
+                let decided = match before.get(op.id.as_str()) {
+                    Some((denied, _)) if **denied != op.denied_reason => *ordinal,
+                    Some((_, decided)) => *decided,
+                    None => 0,
+                };
+                before.insert(&op.id, (&op.denied_reason, decided));
+                Saved {
+                    ordinal: *ordinal,
+                    hash: op.hash.clone(),
+                    denied: op.denied_reason.clone(),
+                    upgrade: op.action.kind == "UPGRADE_DOCUMENT",
+                    decided,
+                }
             });
             (scope.clone(), rows.collect())
         });
@@ -431,6 +449,19 @@ impl SavedRows {
         };
         differs && !replayed.rows.iter().any(denied)
     }
+    /// The first operation of each scope about which the log has another
+    /// decision than this replay.
+    pub fn decided_again(&self, rows: &[Operation]) -> BTreeMap<String, u32> {
+        let mut first = BTreeMap::new();
+        for op in rows {
+            let saved = self.get(op);
+            if saved.is_some_and(|saved| saved.denied != op.denied_reason) {
+                let index = first.entry(op.action.scope.clone()).or_insert(op.index);
+                *index = op.index.min(*index);
+            }
+        }
+        first
+    }
     /// The rows whose hash is not the one of this replay, in its order.
     fn differing(&self, rows: &[Operation]) -> Vec<Differing> {
         let mut latest = 0;
@@ -441,6 +472,9 @@ impl SavedRows {
                     .get(op)
                     .is_some_and(|saved| saved.denied != op.denied_reason)
         });
+        let upgrades = rows.iter().filter_map(|op| self.get(op));
+        let upgrades = upgrades.filter(|saved| saved.upgrade);
+        let mut decided = upgrades.map(|saved| saved.decided).max().unwrap_or(0);
         let mut found = vec![];
         for op in rows {
             let Some(saved) = self.get(op) else {
@@ -450,6 +484,7 @@ impl SavedRows {
             let settled = latest <= saved.ordinal;
             latest = latest.max(saved.ordinal);
             other_decision |= saved.denied != op.denied_reason;
+            decided = decided.max(saved.decided);
             // An earlier version stored no hash for any row of this scope.
             let unhashed = op.action.scope == DOCUMENT && saved.hash.is_empty();
             if saved.hash != op.hash && !unhashed {
@@ -458,7 +493,7 @@ impl SavedRows {
                     index: op.index.into(),
                     ordinal: saved.ordinal,
                     settled,
-                    other_decision,
+                    other_decision: other_decision || saved.ordinal < decided,
                     reason: format!(
                         "the saved hash of {} is {:?}, and the replay gives {:?}",
                         op.action.kind, saved.hash, op.hash
@@ -908,6 +943,13 @@ impl Reactor {
                 return Ok(None);
             }
             check.add(key, "the head differs from the replay");
+        }
+        if let Some((scope, index)) = saved.decided_again(&replayed.rows).into_iter().next() {
+            check.undecided.push(Problem {
+                document: key.clone(),
+                position: Some((scope, index.into())),
+                reason: "the history has an earlier decision of the permissions about it".into(),
+            });
         }
         if is_group && key.branch == "main" {
             let members = self.member_changes(&key.document_id).await;

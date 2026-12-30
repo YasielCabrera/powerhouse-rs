@@ -372,6 +372,8 @@ struct Inner {
     waiting: distant::Waiting,
     states: states::States,
     checked: checked::Checked,
+    /// See [`Reactor::too_long`].
+    too_long: std::sync::Mutex<std::collections::HashSet<String>>,
     parents: std::sync::OnceLock<ParentIndex>,
     recovery: tokio::sync::Mutex<recovery::Waiting>,
     guardians: std::sync::Mutex<Vec<Arc<dyn Guardian>>>,
@@ -458,6 +460,7 @@ impl Builder {
                 waiting: Default::default(),
                 states: states::States::new(self.config.state_cache, shared),
                 checked: checked::Checked::default(),
+                too_long: Default::default(),
                 store: self.store,
                 registry: std::sync::RwLock::new(Arc::new(self.registry)),
                 model_gate: Default::default(),

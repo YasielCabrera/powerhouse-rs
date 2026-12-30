@@ -5,6 +5,7 @@
 use crate::{
     Action, Document, DocumentKey, HEAD, Operation, Reactor, Targets,
     admission::Input,
+    check::SavedRows,
     conflict,
     damage::{parse, unless_damaged},
     event_row,
@@ -279,6 +280,7 @@ impl Reactor {
         if head.checkpoint.is_none()
             || kind == ph_policy::GROUP_DOCUMENT_TYPE
             || !actions.iter().all(content)
+            || self.too_long().contains(&key.storage_key())
         {
             return Ok(None);
         }
@@ -339,6 +341,7 @@ impl Reactor {
             head,
             moved,
             appended: true,
+            again: false,
         }))
     }
 
@@ -603,7 +606,12 @@ impl Reactor {
             return Ok(None);
         };
         let log = self.log_through(key, Some(head), at).await?;
-        let (_, before) = Box::pin(self.derive(key, log, &mut Commit::default())).await?;
+        let saved = SavedRows::read(&log);
+        let (replayed, before) = Box::pin(self.derive(key, log, &mut Commit::default())).await?;
+        // The complete replay writes these operations to the log again.
+        if !saved.decided_again(&replayed.rows).is_empty() {
+            return Ok(None);
+        }
         let before = Kept::new(before);
         if !self.precedes(&before, actions) {
             return Ok(None);

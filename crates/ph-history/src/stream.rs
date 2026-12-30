@@ -87,6 +87,57 @@ fn first_moves(rows: &[Operation], from: i64) -> Result<Vec<&str>> {
     Ok(moved.map(|op| op.id.as_str()).collect())
 }
 
+/// The most operations, and the most bytes of them as JSON, that one commit
+/// appends again because of new decisions. A host with 128 MB of memory can
+/// take them, and so can a server whose lease is only a few seconds long.
+const MAX_AGAIN: (usize, usize) = (10_000, 4 * 1024 * 1024);
+
+/// Take the scopes out of `changed` that one commit has no room for, and return
+/// them. `rows` are the operations that count, and `changed` has the index of
+/// the first one of each scope that the commit appends again.
+pub fn leave_too_long(rows: &[Operation], changed: &mut BTreeMap<String, u32>) -> Vec<String> {
+    let mut sizes: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for row in rows {
+        let scope = row.action.scope.as_str();
+        if changed.get(scope).is_none_or(|first| row.index < *first) {
+            continue;
+        }
+        let (count, bytes) = sizes.entry(scope).or_default();
+        *count += 1;
+        // More bytes change nothing.
+        if *count <= MAX_AGAIN.0 && *bytes <= MAX_AGAIN.1 {
+            *bytes += json_size(row);
+        }
+    }
+    let (mut count, mut bytes, mut left) = (0, 0, vec![]);
+    for (scope, size) in sizes {
+        if count + size.0 > MAX_AGAIN.0 || bytes + size.1 > MAX_AGAIN.1 {
+            left.push(scope.to_owned());
+        } else {
+            (count, bytes) = (count + size.0, bytes + size.1);
+        }
+    }
+    changed.retain(|scope, _| !left.contains(scope));
+    left
+}
+fn json_size(row: &Operation) -> usize {
+    struct Size(usize);
+    impl std::io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(0);
+    match serde_json::to_writer(&mut size, row) {
+        Ok(()) => size.0,
+        Err(_) => usize::MAX / 2,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct History {
     pub streams: BTreeMap<String, Vec<Operation>>,
@@ -118,7 +169,13 @@ impl Delta {
         let start = original[..pivot].last().map_or(first, |op| op.index + 1);
         incoming.extend(original[pivot..].iter().map(|op| (*op).clone()));
         incoming.sort_by(order);
-        for (offset, mut op) in incoming.into_iter().enumerate() {
+        self.place(incoming, start, next)?;
+        Ok(original.len() - pivot)
+    }
+    /// Put operations of one scope at the end of the stream. They replace what
+    /// counts from the index `start` on.
+    fn place(&mut self, rows: Vec<Operation>, start: u32, next: u32) -> Result<()> {
+        for (offset, mut op) in rows.into_iter().enumerate() {
             op.index = next
                 .checked_add(u32::try_from(offset)?)
                 .context("stream overflow")?;
@@ -130,7 +187,7 @@ impl Delta {
             op.denied_reason = None;
             self.rows.push(op);
         }
-        Ok(original.len() - pivot)
+        Ok(())
     }
 }
 impl History {
@@ -180,6 +237,32 @@ impl History {
             .iter()
             .map(|(k, v)| (k.clone(), v.len() as u32))
             .collect()
+    }
+
+    /// Append the operations of these scopes again, each from the index of the
+    /// first one with another decision on. As in TypeScript, the log then tells
+    /// everyone who follows it what counts now. `delta` has the newest rows of
+    /// this log, which nobody stored yet. See [`leave_too_long`] for the limit.
+    pub fn write_again(
+        &mut self,
+        delta: &mut Delta,
+        changed: &BTreeMap<String, u32>,
+    ) -> Result<()> {
+        for (scope, first) in changed {
+            let stream = self.streams.get_mut(scope).context("missing stream")?;
+            let effective = positional(stream);
+            let at = effective.partition_point(|op| op.index < *first);
+            let start = effective[..at].last().map_or(0, |op| op.index + 1);
+            let tail = effective[at..].iter().map(|op| (*op).clone()).collect();
+            let before = delta.rows.len();
+            delta.rows.retain(|op| op.action.scope != *scope);
+            stream.truncate(stream.len() - (before - delta.rows.len()));
+            let (kept, next) = (delta.rows.len(), u32::try_from(stream.len())?);
+            delta.place(tail, start, next)?;
+            stream.extend_from_slice(&delta.rows[kept..]);
+        }
+        delta.rows.sort_by(merged_order);
+        Ok(())
     }
 
     /// Leave out the actions that repeat an id with other content or other

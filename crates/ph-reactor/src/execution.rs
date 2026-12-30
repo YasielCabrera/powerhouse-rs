@@ -86,6 +86,9 @@ pub struct Dispatch {
     pub body: Value,
 }
 
+/// How many documents to remember whose log lacks a decision.
+const MAX_TOO_LONG: usize = 1_024;
+
 const REPLAYED: &str = "replayed";
 /// The account that the signer was verified for at admission. The log keeps it
 /// beside the operation because nothing can derive it again later. A replayed
@@ -110,6 +113,8 @@ pub(crate) struct Evaluated {
     /// The result only extends the head, and `links` and `membership` of the
     /// projection have just their entries.
     pub appended: bool,
+    /// The log also gets operations with a new decision again.
+    pub again: bool,
 }
 /// Where a row is in its document.
 pub(crate) struct Place {
@@ -128,9 +133,20 @@ impl Place {
 }
 /// The new rows of a [`ph_history::Delta`]. The projection has their content,
 /// which can need much memory.
+#[derive(Default)]
 pub(crate) struct Added {
     pub rows: Vec<Place>,
     pub incoming: BTreeSet<String>,
+}
+impl Added {
+    /// The scopes that get rows, and the next index of each one until now.
+    pub fn touched(&self) -> BTreeMap<String, u32> {
+        let mut touched = BTreeMap::new();
+        for row in &self.rows {
+            touched.entry(row.scope.clone()).or_insert(row.index);
+        }
+        touched
+    }
 }
 impl From<ph_history::Delta> for Added {
     fn from(delta: ph_history::Delta) -> Self {
@@ -139,6 +155,49 @@ impl From<ph_history::Delta> for Added {
             incoming: delta.incoming,
         }
     }
+}
+/// Append these rows to the log. The batch fails if somebody else did it first.
+pub(crate) fn append_rows(
+    batch: &mut Commit,
+    document: &Document,
+    delta: &Added,
+    by_id: &HashMap<&str, &Operation>,
+    accounts: [&SubjectBindings; 2],
+    source_peer: Option<&str>,
+) -> Result<()> {
+    let key = document.key();
+    let stream = |scope: &str| Stream::new(&key.document_id, &key.branch, scope);
+    for (scope, next) in delta.touched() {
+        batch.expect_stream(stream(&scope), next.into());
+    }
+    let [incoming, moved] = accounts;
+    for row in &delta.rows {
+        let op = by_id
+            .get(row.id.as_str())
+            .context("missing effective operation")?;
+        let mut payload = json!({"documentType":document.header.document_type,"operation":op});
+        if !delta.incoming.contains(&op.id) {
+            payload[REPLAYED] = json!(true);
+            payload[ACCOUNT] = json!(moved.get(&op.id));
+        } else if let Some(address) = incoming.get(&op.id) {
+            payload[ACCOUNT] = json!(address);
+        }
+        batch.append(Append {
+            stream: stream(&op.action.scope),
+            index: op.index.into(),
+            operation_id: op.id.clone(),
+            payload,
+            source_peer: source_peer.map(str::to_owned),
+        });
+    }
+    Ok(())
+}
+/// A replay whose log also has the operations with another decision again.
+pub(crate) struct Again {
+    pub delta: Added,
+    pub projection: Projection,
+    pub head: Head,
+    pub moved: SubjectBindings,
 }
 pub(crate) fn moved_accounts(
     delta: &ph_history::Delta,
@@ -161,7 +220,8 @@ pub(crate) struct Log {
 }
 
 /// Whether this event only repositions an operation the log already holds.
-/// A late operation re-appends every operation that sorts after it.
+/// A late operation re-appends every operation that sorts after it. A changed
+/// decision does the same with its operation and the later ones.
 pub fn is_replay(event: &Stored) -> bool {
     event.payload[REPLAYED] == true
 }
@@ -371,6 +431,71 @@ impl Reactor {
                 return Ok(log);
             }
         }
+    }
+    /// As in TypeScript, operations with another decision than the one in the
+    /// log are appended again, with all later ones of their scope. So everyone
+    /// who follows the log corrects what they made of them. `added` has the rows
+    /// that go into the same commit, and `seen` the revisions of the log from
+    /// which the decisions come. The first replay is over by then, so that only
+    /// one is in memory.
+    pub(crate) async fn write_again(
+        &self,
+        key: &DocumentKey,
+        head: Option<&Head>,
+        accounts: &SubjectBindings,
+        mut added: ph_history::Delta,
+        seen: &BTreeMap<String, u32>,
+        changed: &BTreeMap<String, u32>,
+    ) -> Result<Again> {
+        let mut log = self.log(key, head).await?;
+        if log.history.revisions() != *seen {
+            return Err(ph_store::StoreError::Conflict("history advanced".into()).into());
+        }
+        log.accounts.extend(accounts.clone());
+        for row in &added.rows {
+            log.history.push(row.clone())?;
+        }
+        log.history.write_again(&mut added, changed)?;
+        let moved = moved_accounts(&added, &log.accounts);
+        // The caller has the guards of the groups already.
+        let mut guards = Commit::default();
+        let (projection, head) = Box::pin(self.derive(key, log, &mut guards)).await?;
+        Ok(Again {
+            delta: added.into(),
+            projection,
+            head,
+            moved,
+        })
+    }
+    /// From which operation of each scope on the log needs the present decisions
+    /// of these rows. A scope that is too long for one commit stays as it is.
+    pub(crate) fn to_write_again(
+        &self,
+        key: &DocumentKey,
+        saved: &SavedRows,
+        rows: &[Operation],
+    ) -> BTreeMap<String, u32> {
+        let mut changed = saved.decided_again(rows);
+        let left = ph_history::leave_too_long(rows, &mut changed);
+        let mut too_long = self.too_long();
+        let name = key.storage_key();
+        if left.is_empty() {
+            too_long.remove(&name);
+        } else {
+            if too_long.len() >= MAX_TOO_LONG {
+                too_long.clear();
+            }
+            if too_long.insert(name) {
+                tracing::warn!(document = %key.storage_key(), scopes = ?left, "a changed decision is not in the log, because too many operations follow. Replay the processors that show this document");
+            }
+        }
+        changed
+    }
+    /// The documents whose log lacks a decision for that reason, as far as this
+    /// process knows. Only a complete replay gives the result of a late edit.
+    pub(crate) fn too_long(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        let documents = self.0.too_long.lock();
+        documents.unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) async fn derive(
         &self,
@@ -600,6 +725,7 @@ impl Reactor {
                         head,
                         moved: SubjectBindings::new(),
                         appended: true,
+                        again: false,
                     });
                 }
             }
@@ -670,21 +796,44 @@ impl Reactor {
                 }
             }
         }
-        for (id, address) in &input.bindings {
-            if delta.incoming.contains(id) {
-                log.accounts.insert(id.clone(), address.clone());
-            }
-        }
-        let moved = moved_accounts(&delta, &log.accounts);
+        let accounts = input.bindings.iter();
+        let accounts = accounts.filter(|(id, _)| delta.incoming.contains(*id));
+        let accounts: SubjectBindings = accounts.map(|(id, at)| (id.clone(), at.clone())).collect();
+        log.accounts.extend(accounts.clone());
+        let mut moved = moved_accounts(&delta, &log.accounts);
+        let seen = log.history.revisions();
         let rows = std::mem::take(&mut delta.rows);
-        let delta = Added {
+        let mut delta = Added {
             rows: rows.iter().map(Place::of).collect(),
             incoming: delta.incoming,
         };
         for row in rows {
             log.history.push(row)?;
         }
-        let (projection, head) = Box::pin(self.derive(key, log, batch)).await?;
+        let (mut projection, mut head) = Box::pin(self.derive(key, log, batch)).await?;
+        // Without a new row nothing is stored, and the document goes on waiting
+        // for its group.
+        let changed = match delta.rows.is_empty() {
+            true => BTreeMap::new(),
+            false => self.to_write_again(key, &saved, &projection.rows),
+        };
+        let again = !changed.is_empty();
+        if again {
+            let new: HashSet<_> = delta.rows.iter().map(|row| row.id.as_str()).collect();
+            projection.rows.retain(|row| new.contains(row.id.as_str()));
+            let added = ph_history::Delta {
+                rows: projection.rows,
+                incoming: delta.incoming,
+            };
+            drop((projection.document, head));
+            let all = self.write_again(key, previous, &accounts, added, &seen, &changed);
+            Again {
+                delta,
+                projection,
+                head,
+                moved,
+            } = Box::pin(all).await?;
+        }
         if let Some(previous) = previous {
             self.note_reducer(key, previous, &saved, &projection, batch)
                 .await?;
@@ -695,6 +844,7 @@ impl Reactor {
             head,
             moved,
             appended: false,
+            again,
         })
     }
 
@@ -1002,16 +1152,13 @@ impl Reactor {
             mut head,
             moved,
             appended,
+            again,
         } = Box::pin(result).await?;
         self.check_state(previous.as_deref(), &head.document)?;
         let new = |op: &&Operation| delta.incoming.contains(&op.id);
         let mut added = projection.rows.iter().filter(new);
         self.note_unnamed(input, previous.as_deref(), &head, &mut added, batch)
             .await?;
-        let mut touched = BTreeMap::new();
-        for row in &delta.rows {
-            touched.entry(row.scope.clone()).or_insert(row.index);
-        }
         if input.source_peer.is_none() {
             // Only history that a peer accepted keeps a denied operation.
             for op in projection.rows.iter().filter(new) {
@@ -1080,31 +1227,9 @@ impl Reactor {
             "document type mismatch"
         );
         let by_id: HashMap<_, _> = projection.rows.iter().map(|r| (r.id.as_str(), r)).collect();
-        for (scope, next) in &touched {
-            batch.expect_stream(
-                Stream::new(&key.document_id, &key.branch, scope),
-                (*next).into(),
-            );
-        }
-        for row in &delta.rows {
-            let op = by_id
-                .get(row.id.as_str())
-                .context("missing effective operation")?;
-            let mut payload = json!({"documentType":document_type,"operation":op});
-            if !delta.incoming.contains(&op.id) {
-                payload[REPLAYED] = json!(true);
-                payload[ACCOUNT] = json!(moved.get(&op.id));
-            } else if let Some(address) = input.bindings.get(&op.id) {
-                payload[ACCOUNT] = json!(address);
-            }
-            batch.append(Append {
-                stream: Stream::new(&key.document_id, &key.branch, &op.action.scope),
-                index: op.index.into(),
-                operation_id: op.id.clone(),
-                payload,
-                source_peer: input.source_peer.clone(),
-            });
-        }
+        let accounts = [&input.bindings, &moved];
+        let peer = input.source_peer.as_deref();
+        append_rows(batch, &head.document, &delta, &by_id, accounts, peer)?;
         if let Some(anchor) = delta.rows.last() {
             let links = std::mem::take(&mut projection.links);
             if appended {
@@ -1114,8 +1239,14 @@ impl Reactor {
                     .await?;
             }
             self.0.contents.keep(&projection.document, head.links);
-            self.write_keyframes(previous.as_deref(), &head, touched.keys(), anchor, batch)
-                .await?;
+            self.write_keyframes(
+                previous.as_deref(),
+                &head,
+                delta.touched().keys(),
+                anchor,
+                batch,
+            )
+            .await?;
             let new = by_id.values().copied();
             let new = new.filter(|op| delta.incoming.contains(&op.id));
             let client = input.source_peer.is_none();
@@ -1173,14 +1304,16 @@ impl Reactor {
             result.add(id, op, input.import);
         }
         // A job describes each physical append, including any replayed
-        // suffix. Only combining separate jobs reduces to per-stream maxima.
+        // suffix. Only combining separate jobs reduces to per-stream maxima. An
+        // import, and the operations with a new decision, can be too many.
         let mut token = ConsistencyToken::default();
         let mut last = BTreeMap::new();
         for (n, row) in delta.rows.iter().enumerate() {
             last.insert(&row.scope, n);
         }
         for (n, row) in delta.rows.iter().enumerate() {
-            if input.import && last.get(&row.scope) != Some(&n) {
+            let many = input.import || again && !delta.incoming.contains(&row.id);
+            if many && last.get(&row.scope) != Some(&n) {
                 continue;
             }
             token.coordinates.push(Coordinate {
