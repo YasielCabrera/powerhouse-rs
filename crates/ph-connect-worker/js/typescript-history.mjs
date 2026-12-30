@@ -42,7 +42,8 @@ export async function branchesOf(store, id) {
   for (const row of rows) {
     const scopes = branches.get(row.branch) ?? new Map();
     branches.set(row.branch, scopes);
-    scopes.set(row.scope, [...(scopes.get(row.scope) ?? []), row]);
+    if (!scopes.has(row.scope)) scopes.set(row.scope, []);
+    scopes.get(row.scope).push(row);
   }
   return branches;
 }
