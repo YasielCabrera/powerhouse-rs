@@ -98,7 +98,8 @@ async fn prepare(ws: &mut Workspace, opts: &Options) -> Result<()> {
         parent_id: ws.prefs.drive.as_ref().map(|k| k.document_id.clone()),
         ..Default::default()
     };
-    let boards = ws.runtime.client.read().find(&filter).await?;
+    let all = ws.runtime.client.read().complete();
+    let boards = all.find(&filter).await?;
     if boards.is_empty() {
         if ws.prefs.drive.is_none() {
             ws.apply(Command::New {

@@ -79,7 +79,10 @@ impl Service {
             return Ok(Some(ids));
         }
         Ok(match slugs {
-            Some(slugs) => Some(view.ids_of_slugs(branch, &slugs).await?),
+            Some(slugs) => {
+                let view = view.clone().complete();
+                Some(view.ids_of_slugs(branch, &slugs).await?)
+            }
             None => None,
         })
     }
@@ -102,6 +105,8 @@ impl Service {
         let end = range.end.min(ids.len());
         let part = &ids[range.start.min(end)..end];
         let branch = filter.branch.as_deref().unwrap_or("main");
+        // A damaged document is not a missing one.
+        let view = view.clone().complete();
         let docs = view.documents(part, branch, filter.scopes.as_deref());
         let (mut docs, _) = docs.await?;
         docs.retain(|doc| {

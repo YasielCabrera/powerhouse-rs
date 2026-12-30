@@ -329,10 +329,10 @@ impl Reactor {
     }
     /// The IDs of all groups in the store, also of deleted ones.
     pub async fn stored_groups(&self) -> Result<Vec<String>> {
-        let (mut found, mut after) = (vec![], None);
+        let (view, mut found, mut after) = (self.local(), vec![], None);
         loop {
             let kind = Some(GROUP_DOCUMENT_TYPE);
-            for key in self.documents("main", kind, &mut after).await? {
+            for key in view.typed_names("main", kind, &mut after).await? {
                 found.push(DocumentKey::from_storage_key(&key)?.document_id);
             }
             if after.is_none() {

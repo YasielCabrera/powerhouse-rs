@@ -479,7 +479,7 @@ fn at_once<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
 pub trait AtOnce: Send + Sync {
     /// Like [`Store::lookup`].
     fn lookup_now(&self, namespace: &str, keys: &[&str]) -> Result<Vec<Entry>>;
-    /// Like [`Store::scan`].
+    /// Like [`Store::scan`], but only the last page can be shorter than `limit`.
     fn scan_now(
         &self,
         namespace: &str,

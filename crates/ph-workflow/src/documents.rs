@@ -642,7 +642,8 @@ impl Engine {
                     document_type: Some(workflow::ID.into()),
                     ..Default::default()
                 };
-                let found = docs.trusted().find(&filter).await?;
+                // A missing one counts as deleted, which ends its runs.
+                let found = docs.trusted().complete().find(&filter).await?;
                 changed.extend(found.into_iter().map(|doc| doc.header.id));
                 recheck = true;
                 head

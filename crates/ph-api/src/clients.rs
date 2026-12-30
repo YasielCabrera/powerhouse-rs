@@ -174,7 +174,9 @@ impl RequestContext {
         scopes: Option<&[String]>,
     ) -> Result<Option<ph_sdk::Document>> {
         let ids = std::slice::from_ref(&key.document_id);
-        let work = self.view.documents(ids, &key.branch, scopes);
+        // A damaged document is not a missing one.
+        let view = self.view.clone().complete();
+        let work = view.documents(ids, &key.branch, scopes);
         Ok(self.host.reactor.in_turn(work).await?.0.pop())
     }
     /// A document as a client sees it. A deleted one is missing, also when the

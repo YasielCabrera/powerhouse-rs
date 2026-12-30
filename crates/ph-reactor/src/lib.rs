@@ -581,6 +581,7 @@ impl Reactor {
             subject,
             permissions: None,
             unrestricted: false,
+            complete: false,
         }
     }
     pub fn local(&self) -> View {

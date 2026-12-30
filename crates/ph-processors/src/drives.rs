@@ -902,8 +902,8 @@ impl<'a> Pass<'a> {
     async fn find_drives(&mut self, items: &[Item], through: u64) -> Result<()> {
         let types = &self.host.factory().types;
         // The processors of a server belong to the server itself, so no
-        // permission hides a drive from them.
-        let view = self.runner.reactor.local().unrestricted();
+        // permission hides a drive from them. None may be missing.
+        let view = self.runner.reactor.local().unrestricted().complete();
         let mut found = Vec::new();
         if !self.listed {
             for kind in types {

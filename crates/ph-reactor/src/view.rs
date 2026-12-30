@@ -1,5 +1,5 @@
-use crate::damage::parse;
 use crate::execution::Head;
+mod around;
 mod thin;
 
 use crate::index::{ACCESS, Access};
@@ -85,6 +85,8 @@ pub struct View {
     pub(crate) permissions: Option<Permissions>,
     /// Set only for the host's own trusted code, see `unrestricted`.
     pub(crate) unrestricted: bool,
+    /// A damaged document is an error, see `complete`.
+    pub(crate) complete: bool,
 }
 
 /// Minimal, subject-scoped routing data from the authoritative write head.
@@ -534,7 +536,7 @@ impl View {
         let keys: BTreeMap<_, _> = keys.map(|key| (key.storage_key(), key)).collect();
         let names: Vec<_> = keys.keys().map(String::as_str).collect();
         self.reactor.verify_profile().await?;
-        let mut found = self.reactor.found::<Access>(ACCESS, &names).await?;
+        let mut found = self.found::<Access>(ACCESS, &names).await?;
         let mut decided = BTreeMap::new();
         let mut result = vec![];
         for (name, key) in keys {
@@ -542,7 +544,7 @@ impl View {
                 continue;
             };
             let scopes = if self.looks_at_state(&access) {
-                match unless_closed(self.access_now(key).await)? {
+                match self.unless_unread(self.access_now(key).await)? {
                     Some((scopes, _)) => Arc::new(scopes),
                     None => continue,
                 }
@@ -555,7 +557,7 @@ impl View {
                     Some(scopes) => Arc::clone(scopes),
                     None => {
                         let scopes = self.scopes(key, &access.document_type, &state).await;
-                        let scopes = Arc::new(unless_closed(scopes)?.unwrap_or_default());
+                        let scopes = Arc::new(self.unless_unread(scopes)?.unwrap_or_default());
                         decided.insert(rules, scopes.clone());
                         scopes
                     }
@@ -590,19 +592,6 @@ impl View {
     fn permitted_keys(&self, keys: &[DocumentKey]) -> Vec<String> {
         let keys = keys.iter().filter(|key| self.permitted(&key.document_id));
         keys.map(DocumentKey::storage_key).collect()
-    }
-    async fn heads(&self, keys: &[DocumentKey]) -> Result<Vec<Head>> {
-        let keys = self.permitted_keys(keys);
-        let refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
-        self.reactor.verify_profile().await?;
-        let result = self.reactor.store().lookup(crate::HEAD, &refs).await?;
-        result
-            .into_iter()
-            .map(|entry| {
-                let head = parse(crate::HEAD, &entry.key, entry.revision, entry.value)?;
-                Ok(checked(head, &entry.key, entry.revision)?)
-            })
-            .collect()
     }
 
     /// Exact IDs only. A link to a missing document cannot follow a
@@ -771,7 +760,7 @@ impl View {
         Err(over_limit())
     }
     /// Give a document of a list its nodes. It is read again if they changed.
-    pub(crate) async fn complete(
+    pub(crate) async fn with_nodes(
         &self,
         mut document: Document,
         links: Linked,
@@ -991,17 +980,15 @@ impl View {
             let ids = children.map(|edge| edge.target_id.as_str());
             self.each_of(ids, filter, each).await?;
         } else {
-            let (mut result, store) = (Vec::new(), self.reactor.store());
+            let mut result = Vec::new();
             let mut after = None;
             let kind = filter.document_type.as_deref();
             loop {
-                let keys = self.reactor.documents(branch, kind, &mut after).await?;
-                let done = keys.len() < 64;
+                let keys = self.typed_names(branch, kind, &mut after).await?;
                 let refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
-                self.project_page(store.lookup(VIEW, &refs).await?, filter, &mut result)
-                    .await?;
+                self.project_page(&refs, filter, &mut result).await?;
                 result.drain(..).for_each(&mut each);
-                if done {
+                if after.is_none() {
                     break;
                 }
                 pause().await;
@@ -1028,22 +1015,26 @@ impl View {
                 pause().await;
             }
             let refs = chunk.iter().map(String::as_str).collect::<Vec<_>>();
-            let page = self.reactor.store().lookup(VIEW, &refs).await?;
-            self.project_page(page, filter, &mut result).await?;
+            self.project_page(&refs, filter, &mut result).await?;
             result.drain(..).for_each(&mut each);
         }
         Ok(())
     }
     async fn project_page(
         &self,
-        page: Vec<ph_store::Entry>,
+        names: &[&str],
         filter: &Filter,
         result: &mut Vec<Document>,
     ) -> Result<()> {
         let branch = filter.branch.as_deref().unwrap_or("main");
         let mut docs = BTreeMap::new();
-        for entry in page {
-            let header = &entry.value["header"];
+        let views = self.found::<Value>(VIEW, names).await?;
+        for (name, (revision, value)) in views {
+            let header = &value["header"];
+            if !header.is_object() {
+                self.leave_out(Damage::new(VIEW, &name, revision))?;
+                continue;
+            }
             if header["branch"] != branch
                 || filter
                     .document_type
@@ -1052,13 +1043,14 @@ impl View {
             {
                 continue;
             }
-            let view = Published::read(&entry.key, entry.revision, entry.value)?;
+            let view = self.sound(Published::read(&name, revision, value))?;
+            let Some(view) = view else { continue };
             let doc = &view.document;
             if !doc.ready() || (!filter.include_deleted && doc.deleted()) {
                 continue;
             }
             let key = doc.key();
-            ensure!(key.storage_key() == entry.key, "projection key mismatch");
+            ensure!(key.storage_key() == name, "projection key mismatch");
             docs.insert(key, view);
         }
         let keys = docs.keys().cloned().collect::<Vec<_>>();
@@ -1067,7 +1059,7 @@ impl View {
             if !self.permitted(&key.document_id) {
                 continue;
             }
-            let Some(scopes) = unless_closed(self.access_head(&key, &head).await)? else {
+            let Some(scopes) = self.unless_unread(self.access_head(&key, &head).await)? else {
                 continue;
             };
             let view = docs.remove(&key).context("unexpected projection key")?;
@@ -1075,11 +1067,13 @@ impl View {
             let Some((mut doc, links)) = Self::filtered(view, &scopes, selected) else {
                 continue;
             };
-            if self.reactor.link(&mut doc, links).await? {
-                result.push(doc.joined()?);
-            } else {
-                let doc = self.get_scopes(&key, selected, filter.include_deleted);
-                result.extend(unless_closed(doc.await)?.flatten());
+            match self.unless_unread(self.reactor.link(&mut doc, links).await)? {
+                Some(true) => result.push(doc.joined()?),
+                Some(false) => {
+                    let doc = self.get_scopes(&key, selected, filter.include_deleted);
+                    result.extend(self.unless_unread(doc.await)?.flatten());
+                }
+                None => {}
             }
         }
         Ok(())
@@ -1107,7 +1101,9 @@ impl View {
         let sources = sources
             .into_iter()
             .map(|id| DocumentKey::new(id, &key.branch));
-        let readable = self.may_read(&sources.collect::<Vec<_>>()).await?;
+        // Its callers also take a document out of all of its places.
+        let all = self.clone().complete();
+        let readable = all.may_read(&sources.collect::<Vec<_>>()).await?;
         let readable: BTreeSet<_> = readable.into_iter().map(|key| key.document_id).collect();
         edges.retain(|edge| readable.contains(&edge.source_id));
         Ok(edges)
@@ -1127,10 +1123,9 @@ impl View {
             } else {
                 edge.target_id
             };
-            if seen.insert(id.clone())
-                && let Some(doc) = self.get(&DocumentKey::new(&id, &key.branch)).await?
-            {
-                docs.push(doc);
+            if seen.insert(id.clone()) {
+                let doc = self.get(&DocumentKey::new(&id, &key.branch)).await;
+                docs.extend(self.unless_unread(doc)?.flatten());
             }
         }
         Ok(docs)

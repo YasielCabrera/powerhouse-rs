@@ -400,7 +400,8 @@ impl Workspace {
     /// Only used by explicit demo mode. Every item is a real signed document.
     pub async fn demo(&mut self) -> Result<()> {
         let client = &self.runtime.client;
-        if !client.read().find(&Filter::default()).await?.is_empty() {
+        let all = client.read().complete();
+        if !all.find(&Filter::default()).await?.is_empty() {
             return Ok(());
         }
         let drive = client
