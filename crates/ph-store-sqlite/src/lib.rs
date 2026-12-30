@@ -4,7 +4,7 @@ use ph_store::{
     sql::{self, Backend, Dialect, Migration, Schema},
 };
 use sqlx::{
-    ConnectOptions, Connection, Sqlite, SqlitePool,
+    ConnectOptions, Connection, Sqlite, SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::{path::Path, time::Duration};
@@ -15,6 +15,11 @@ pub mod explore;
 pub struct SqliteStore {
     monitor: std::sync::Arc<sql::PoolMonitor>,
     pool: SqlitePool,
+    /// One connection that does no work. When the last connection to a file
+    /// closes, SQLite moves its changes into it and deletes the other two files.
+    /// An idle app would then write three times as much for its next edit. The
+    /// pool cannot keep one: it closes all unused ones before it opens another.
+    kept: std::sync::Arc<tokio::sync::Mutex<Option<SqliteConnection>>>,
     writers: std::sync::Arc<sql::Writers>,
 }
 
@@ -53,11 +58,16 @@ FROM main.ph_store_events AS event;
 /// Reads run side by side, so a computer with more processors uses more
 /// connections. Two more are for the commits and the edits, which do not wait
 /// for the reads. The pool opens one only while all others are busy, and closes
-/// it later.
+/// it after [`UNUSED`].
 fn connections() -> u32 {
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
     processors.clamp(4, 10) as u32 + 2
 }
+
+/// A connection has a thread and up to 2 MB of pages, so it does not stay open
+/// long after a busy moment. The pool looks for unused ones once in this time.
+/// Opening one again takes less than a millisecond.
+const UNUSED: Duration = Duration::from_secs(30);
 
 impl SqliteStore {
     /// Open or create an app-owned database. SQLx handles paths directly, so
@@ -93,6 +103,7 @@ impl SqliteStore {
         let pool = loop {
             match SqlitePoolOptions::new()
                 .max_connections(connections())
+                .idle_timeout(UNUSED)
                 // A connection to a file does not break while it waits.
                 .test_before_acquire(false)
                 .connect_with(first.clone())
@@ -120,8 +131,10 @@ impl SqliteStore {
         if mode != "wal" {
             return Err(StoreError::Backend("SQLite WAL mode unavailable".into()));
         }
-        pool.set_connect_options(options);
-        Self::initialize(pool).await
+        pool.set_connect_options(options.clone());
+        let store = Self::initialize(pool).await?;
+        *store.kept.lock().await = Some(options.connect().await?);
+        Ok(store)
     }
 
     /// The schema of a database file. This opens it only to read.
@@ -200,6 +213,7 @@ impl SqliteStore {
         Ok(Self {
             pool,
             monitor: Default::default(),
+            kept: Default::default(),
             writers: Default::default(),
         })
     }
@@ -216,6 +230,7 @@ impl SqliteStore {
         let store = Self {
             pool,
             monitor: Default::default(),
+            kept: Default::default(),
             writers: Default::default(),
         };
         sql::migrate(&store).await?;
@@ -225,6 +240,10 @@ impl SqliteStore {
     /// Drain all connections, including those shared with cloned handles.
     pub async fn close(&self) {
         self.pool.close().await;
+        if let Some(kept) = self.kept.lock().await.take() {
+            // Nothing waits for its result, like for those of the pool.
+            let _ = kept.close().await;
+        }
     }
 
     /// Close the database with everything in its one file, so that the file can

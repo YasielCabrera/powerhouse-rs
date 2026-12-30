@@ -553,6 +553,44 @@ async fn a_damaged_record_has_a_name_and_hides_no_other() -> Result<()> {
     Ok(())
 }
 
+/// The load test looks at the memory of the unused connections, because they
+/// need up to a minute to close.
+#[tokio::test]
+async fn the_idle_timeout_of_the_pool_is_half_a_minute() -> Result<()> {
+    let dir = scratch();
+    let store = SqliteStore::open(dir.path().join("a.sqlite")).await?;
+    let options = store.pool().options();
+    assert_eq!(options.get_idle_timeout(), Some(Duration::from_secs(30)));
+    assert_eq!(options.get_min_connections(), 0);
+    store.close().await;
+    Ok(())
+}
+
+/// What the pool does with all of its connections after a rest.
+async fn close_unused(store: &SqliteStore) -> sqlx::Result<()> {
+    while store.pool().size() > 0 {
+        store.pool().acquire().await?.close().await?;
+    }
+    Ok(())
+}
+
+/// Without its last connection, SQLite moves all changes into the database file
+/// and deletes the others. The next edit then writes much more.
+#[tokio::test]
+async fn an_idle_store_keeps_its_files_open() -> anyhow::Result<()> {
+    let dir = scratch();
+    let wal = dir.path().join("a.sqlite-wal");
+    let store = SqliteStore::open(dir.path().join("a.sqlite")).await?;
+    let before = std::fs::metadata(&wal)?.len();
+    assert!(before > 0);
+    close_unused(&store).await?;
+    assert_eq!(std::fs::metadata(&wal)?.len(), before);
+    assert_eq!(store.head().await?, 0);
+    store.close().await;
+    assert!(!wal.exists());
+    Ok(())
+}
+
 /// So a read that needs one more connection also works on a full disk.
 #[tokio::test]
 async fn a_new_connection_writes_nothing() -> anyhow::Result<()> {
