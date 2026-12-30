@@ -754,7 +754,7 @@ impl Host {
         if owners.is_empty() {
             owners.extend(erased.into_iter().next());
         }
-        if owners.len() > 1 || owners.keys().any(|object| there(*object).is_err()) {
+        if silent || owners.len() > 1 || owners.keys().any(|object| there(*object).is_err()) {
             let shown = owners.into_iter().map(async |(object, names)| {
                 let shown = if object == objects.own {
                     self.shows(&self.request(identity.clone()), &names).await
@@ -775,12 +775,18 @@ impl Host {
             let shown = shown?.into_iter();
             owners = shown.filter(|(_, names)| !names.is_empty()).collect();
         }
+        // An object that is away can have what no other one shows, and nothing
+        // may be there twice.
+        let mut unknown = asked.names.clone();
+        for names in owners.values().filter(|_| silent) {
+            unknown = unknown.without(names);
+        }
+        let unknown = silent && !unknown.is_empty();
         let mut owners = owners.into_keys();
         Ok(match (owners.next(), owners.next()) {
             (Some(_), Some(_)) => Err(APART),
+            _ if unknown => Err(SILENT),
             (Some(object), None) => there(object),
-            // An object that is away can have it, and nothing may be there twice.
-            (None, _) if silent => Err(SILENT),
             (None, _) => match &asked.new_drive {
                 Some(Some(id)) => there(ph_wire::bucket(id, objects.count)?),
                 // Its ID comes from the object that makes it.
@@ -937,6 +943,9 @@ impl crate::RequestContext {
                 Work::Processor
             } else if self.acting {
                 Work::Person(self.subject.clone())
+            } else if let Some(claims) = self.identity.claims() {
+                // A connection that slept has no credential any more.
+                Work::Person(claims.subject())
             } else {
                 Work::Anyone
             }
@@ -1227,12 +1236,16 @@ impl Home {
         let (mut place, mut named) = (GroupPlace::default(), Some(BTreeSet::new()));
         match group {
             Some(Group::Present { page, public }) => {
-                place = page.place.clone();
                 // Hidden before it is there.
                 if self.permissions.5.set(id, public) {
                     self.permissions.moved();
                 }
-                reactor.copy_group(id, page).await?;
+                let Some(copied) = reactor.copy_group(id, page).await? else {
+                    let mut confirmed = self.objects.confirmed();
+                    confirmed.groups.remove(id);
+                    return Err(unavailable());
+                };
+                place = copied;
                 named = match place.revision {
                     0 => None,
                     _ => Some(reactor.named_groups(id).await?),

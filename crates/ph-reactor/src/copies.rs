@@ -53,6 +53,11 @@ pub struct GroupPlace {
     /// and then the copy needs everything again. An earlier version has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    /// How many operations the home sent since it began with the first one, or
+    /// nothing if the copy was complete since then. A copy with others comes
+    /// from another log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<usize>,
 }
 /// Operations of a group, in the order of the log of the home.
 #[derive(Debug, Serialize, Deserialize)]
@@ -132,27 +137,39 @@ impl Reactor {
             rows: vec![],
             accounts: Default::default(),
         };
-        if same {
-            return Ok(Some(page));
-        }
+        // An earlier version of the home had no operation at the place. It sent
+        // each operation where a replay put it last, so the ones that are
+        // missing can be there only as replays.
+        let moved = through > 0 && page.place.operation.is_none();
+        let first = || GroupPlace {
+            revision,
+            sent: Some(0),
+            ..Default::default()
+        };
         // The page begins with the operation that the copy has already.
         let mut last = page.place.operation.clone();
         let mut after = through - u64::from(last.is_some() && through > 0);
-        let mut bytes = 0;
+        if through == 0 {
+            page.place = first();
+        } else if same && moved {
+            return Ok(Some(page));
+        }
+        let (mut bytes, mut ids) = (0, BTreeSet::new());
         'log: loop {
             let store = self.store();
-            let events = store.document(id, &key.branch, after, PAGE as u32 + 1);
+            let most = if same && last.is_some() { 1 } else { PAGE + 1 };
+            let events = store.document(id, &key.branch, after, most as u32);
             let events = events.await?;
             let done = events.len() <= PAGE;
             if let Some(last) = last.take() {
                 let mut known = events.iter().take(1);
                 if !known.any(|event| event.ordinal == through && event.operation_id == last) {
                     after = 0;
-                    page.place = GroupPlace {
-                        revision,
-                        ..Default::default()
-                    };
+                    page.place = first();
                     continue;
+                }
+                if same {
+                    return Ok(Some(page));
                 }
             }
             for event in events {
@@ -161,12 +178,19 @@ impl Reactor {
                     continue;
                 }
                 // The copy finds the new places of old operations itself.
-                if !is_replay(&event) {
+                let new = match moved {
+                    true => !ids.contains(&event.operation_id),
+                    false => !is_replay(&event),
+                };
+                if new {
                     let row = event_row(&event)?;
                     bytes += Weight::measure(&row)?.bytes();
                     let full = page.rows.len() == PAGE || bytes > PAGE_BYTES;
                     if full && !page.rows.is_empty() {
                         page.place.revision = 0;
+                        if moved {
+                            page.place.operation = None;
+                        }
                         break 'log;
                     }
                     if let Some(account) = account(&event) {
@@ -174,6 +198,8 @@ impl Reactor {
                         page.accounts.insert(id, account.to_owned());
                     }
                     page.rows.push(row);
+                    ids.insert(event.operation_id.clone());
+                    page.place.sent = page.place.sent.map(|sent| sent + 1);
                 }
                 page.place.through = after;
                 page.place.operation = Some(event.operation_id);
@@ -182,7 +208,6 @@ impl Reactor {
                 break;
             }
         }
-        let ids: BTreeSet<_> = page.rows.iter().map(|row| &row.operation.id).collect();
         let mut accounts = self.earlier_accounts(&key, Some(&head)).await?;
         accounts.retain(|id, _| ids.contains(id));
         page.accounts.extend(accounts);
@@ -209,27 +234,77 @@ impl Reactor {
         })
     }
 
-    /// Add a page of [`Reactor::group_page`] to the copy. The home checked who
-    /// signed it, also with credentials that ended since then, so nobody is
-    /// asked again. The place comes after the operations, because the copy can
-    /// get the same ones twice.
-    pub async fn copy_group(&self, id: &str, page: GroupPage) -> Result<()> {
-        if page.rows.is_empty() {
-            return Ok(());
+    /// Add a page of [`Reactor::group_page`] to the copy, and return the place
+    /// for the next one. The home checked who signed it, also with credentials
+    /// that ended since then, so nobody is asked again. The place comes after
+    /// the operations, because the copy can get the same ones twice.
+    ///
+    /// A home from an earlier backup can lack operations of the copy. Then this
+    /// removes the copy and returns `None`, and the next one begins with
+    /// nothing.
+    pub async fn copy_group(&self, id: &str, page: GroupPage) -> Result<Option<GroupPlace>> {
+        let mut place = page.place;
+        if !page.rows.is_empty() {
+            self.add_to_copy(id, page.rows, page.accounts).await?;
+        } else if place.sent.is_none() {
+            return Ok(Some(place));
         }
+        if place.revision != 0
+            && let Some(sent) = place.sent.take()
+            && self.count_operations(id).await? != sent
+        {
+            self.forget_copy(id).await?;
+            return Ok(None);
+        }
+        if place.operation.is_some() {
+            let mut batch = Commit::default();
+            batch.put(PLACES, id, json!(place));
+            self.store().commit(batch).await?;
+        }
+        Ok(Some(place))
+    }
+    async fn count_operations(&self, id: &str) -> Result<usize> {
+        let (mut count, mut after) = (0, 0);
+        loop {
+            let events = self.store().document(id, "main", after, PAGE as u32);
+            let events = events.await?;
+            count += events.iter().filter(|event| !is_replay(event)).count();
+            match events.last() {
+                Some(event) if events.len() == PAGE => after = event.ordinal,
+                _ => return Ok(count),
+            }
+        }
+    }
+    async fn forget_copy(&self, id: &str) -> Result<()> {
+        tracing::warn!(
+            "the copy of group {id} has other operations than its home, and starts again"
+        );
+        // Without the copy, its place would be wrong.
+        let mut batch = Commit::default();
+        batch.delete(PLACES, id);
+        self.store().commit(batch).await?;
+        self.forget_document(id, &[DocumentKey::main(id)]).await
+    }
+    async fn add_to_copy(&self, id: &str, rows: Vec<Row>, accounts: SubjectBindings) -> Result<()> {
         let key = DocumentKey::main(id);
-        for row in &page.rows {
+        if self.head(&key).await?.1.is_none() {
+            // The operations of a copy that `forget_copy` removed.
+            while !self.store().is_purge_done(id).await? {
+                ensure!(self.store().purge_rest().await?, over_limit());
+            }
+        }
+        for row in &rows {
             row.check()?;
             ensure!(
                 row.context.key() == key && row.context.document_type == GROUP_DOCUMENT_TYPE,
                 "the home sent another document"
             );
         }
-        let actions = page.rows.into_iter().map(|row| row.operation.action);
+        let actions = rows.into_iter().map(|row| row.operation.action);
         let input = Input {
             key: key.clone(),
             actions: actions.collect(),
-            bindings: page.accounts,
+            bindings: accounts,
             source_peer: Some(HOME.to_owned()),
             document_type: Some(GROUP_DOCUMENT_TYPE.to_owned()),
             parents: vec![],
@@ -244,13 +319,7 @@ impl Reactor {
         let handle = self.enqueue(vec![input], None).await?.pop();
         self.start(key);
         let handle = handle.ok_or_else(over_limit)?;
-        handle.written().await?.ensure_success()?;
-        if page.place.operation.is_some() {
-            let mut batch = Commit::default();
-            batch.put(PLACES, id, json!(page.place));
-            self.store().commit(batch).await?;
-        }
-        Ok(())
+        handle.written().await?.ensure_success()
     }
     /// Whether this server has this document as the copy of a group.
     pub async fn is_group_copy(&self, id: &str) -> Result<bool> {

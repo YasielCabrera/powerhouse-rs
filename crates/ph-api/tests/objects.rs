@@ -11,7 +11,7 @@ use axum::{
 };
 use futures::StreamExt;
 use ph_api::{
-    Api, ApiBuilder, HOME, Host, ModelGraph, Peers, async_trait,
+    Api, ApiBuilder, HOME, Host, Identity, ModelGraph, Peers, async_trait,
     socket::{ByHost, Connection},
 };
 use ph_identity::{AppKey, Authorization, AuthorizationPolicy, Claims, Credentials};
@@ -228,6 +228,22 @@ impl Pair {
         let code = answer["errors"][0]["extensions"]["code"].as_str();
         Ok(code.with_context(|| answer.to_string())?.to_owned())
     }
+    /// A WebSocket of the member or of nobody.
+    async fn connect(&self, signed: bool) -> Result<(Connection, Identity)> {
+        let mut upgrade = Request::get("/subscriptions")
+            .header(header::SEC_WEBSOCKET_PROTOCOL, "graphql-ws")
+            .extension(ByHost);
+        if signed {
+            upgrade = upgrade.header(header::AUTHORIZATION, self.bearer()?);
+        }
+        let router = self.routers[HOME].clone();
+        let mut answer = router.oneshot(upgrade.body(Body::empty())?).await?;
+        let connection = answer.extensions_mut().remove::<Connection>();
+        let connection = connection.context("no connection")?;
+        let identity = connection.verify(Value::Null).await;
+        let identity = identity.map_err(|close| anyhow::anyhow!("{close:?}"))?;
+        Ok((connection, identity))
+    }
     /// Whether the member can read this document.
     async fn reads(&self, object: usize, id: &str) -> Result<bool> {
         let (_, answer) = self
@@ -320,6 +336,10 @@ async fn each_document_lives_in_the_object_of_its_drive() -> Result<()> {
         "OBJECT_UNAVAILABLE"
     );
     pair.data(HOME, READ, json!({"id":near})).await?;
+    let names = json!({"id":near,"other":"absent"});
+    let (_, answer) = pair.call(HOME, None, false, BOTH, names).await?;
+    let code = &answer["errors"][0]["extensions"]["code"];
+    assert_eq!(code, "OBJECT_UNAVAILABLE", "{answer}");
     Ok(())
 }
 
@@ -388,16 +408,7 @@ async fn a_connection_that_slept_still_finds_out_where_its_document_is() -> Resu
     pair.login().await?;
     let group = pair.group().await?;
     let id = pair.guarded(1, &group).await?.document_id;
-    let upgrade = Request::get("/subscriptions")
-        .header(header::SEC_WEBSOCKET_PROTOCOL, "graphql-ws")
-        .header(header::AUTHORIZATION, pair.bearer()?)
-        .extension(ByHost);
-    let router = pair.routers[HOME].clone();
-    let mut answer = router.oneshot(upgrade.body(Body::empty())?).await?;
-    let connection = answer.extensions_mut().remove::<Connection>();
-    let connection = connection.context("no connection")?;
-    let identity = connection.verify(Value::Null).await;
-    let identity = identity.map_err(|close| anyhow::anyhow!("{close:?}"))?;
+    let (connection, identity) = pair.connect(true).await?;
     let saved = serde_json::to_string(&connection.save(&identity))?;
     let api = pair.wire.api(HOME)?;
     let after = Connection::restore(api, serde_json::from_str(&saved)?)?;
@@ -406,6 +417,16 @@ async fn a_connection_that_slept_still_finds_out_where_its_document_is() -> Resu
         let answer = connection.run(&identity, query.into()).next().await;
         let answer = serde_json::to_value(answer.context("no answer")?)?;
         assert_eq!(answer["errors"][0]["extensions"]["code"], "WRONG_OBJECT");
+        // The code of a package finds it there too.
+        let filter = Filter {
+            document_type: Some(ph_examples::SPRINT.into()),
+            ..Default::default()
+        };
+        let ctx = pair.host(HOME).request(identity);
+        let names = std::slice::from_ref(&id);
+        let (found, _) = ctx.find_named(&filter, names, false, 0..1).await?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(ctx.find_in_objects(&filter, "", 1).await?.0.len(), 1);
     }
     Ok(())
 }
@@ -461,20 +482,42 @@ async fn a_request_that_asks_for_too_much_reaches_no_other_object() -> Result<()
 async fn a_caller_waits_for_its_turn_before_a_search_in_all_objects() -> Result<()> {
     let pair = Pair::open().await?;
     let host = pair.host(HOME);
+    // The schemas are ready before the turns are taken.
+    pair.data(HOME, "{__typename}", Value::Null).await?;
+    let (connection, identity) = pair.connect(false).await?;
+    connection
+        .run(&identity, "{__typename}".into())
+        .next()
+        .await;
     let (parts, ()) = axum::http::Request::new(()).into_parts();
     let mut turns = vec![];
     for _ in 0..host.limits.max_running_queries {
         turns.push(host.turn(&parts, &Default::default()).await);
     }
+    let query = r#"subscription{jobChanges(jobId:"absent"){status}}"#;
+    let mut events = connection.run(&identity, query.into());
+    let mut event = std::pin::pin!(events.next());
     let mut read = std::pin::pin!(pair.call(HOME, None, false, READ, json!({"id":"absent"})));
     for _ in 0..1000 {
         assert!(futures::poll!(&mut read).is_pending());
+        assert!(futures::poll!(&mut event).is_pending());
         tokio::task::yield_now().await;
     }
     assert_eq!(pair.questions(), 0);
+    // Only the search of the subscription needs the place.
     turns.pop();
-    assert_eq!(read.await?.0, 200);
-    assert_eq!(pair.questions(), 1);
+    let mut status = None;
+    while status.is_none() || pair.questions() < 2 {
+        if status.is_none()
+            && let std::task::Poll::Ready(answer) = futures::poll!(&mut read)
+        {
+            status = Some(answer?.0);
+        }
+        let _ = futures::poll!(&mut event);
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(status, Some(StatusCode::OK));
+    assert_eq!(pair.questions(), 2);
     Ok(())
 }
 

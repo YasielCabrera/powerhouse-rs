@@ -223,27 +223,28 @@ fn run(
         };
         if let Err(error)=admitted{yield ended(&error);return;}
         // A subscription holds its connection's place. Only other operations
-        // count as running queries.
+        // count as running queries, and the search for its documents.
         let once=!subscribes(&mut request);
+        // One that ran before the host slept had this check at its begin.
+        let searches=addressed.filter(|_|again.is_none()&&ctx.host.objects.is_some());
         let limit=ctx.host.request_timeout.filter(|_|once);
         let mut deadline=std::pin::pin!(ph_rt::time::sleep(limit.unwrap_or_default()));
-        let _running=match &client{
-            Some(client) if once=>tokio::select!{
+        let running=match &client{
+            Some(client) if once||searches.is_some()=>tokio::select!{
                 place=client.enter(&ctx.host,&ctx.identity)=>place,
                 _=&mut deadline,if limit.is_some()=>{yield late(limit);return;}
             },
             _=>None,
         };
         let mut visit=None;
-        // One that ran before the host slept had this check at its begin.
-        if let (Some(addressed),None)=(addressed,&again){
+        if let Some(addressed)=searches{
             match ctx.host.stays(&mut request,addressed,&ctx.identity).await{
                 Ok(Ok(given))=>visit=given,
                 Ok(Err(lost))=>{yield lost.payload();return;}
                 Err(_)=>{yield problem(crate::objects::OBJECT_UNAVAILABLE);return;}
             }
         }
-        let _visit=visit.filter(|_|once);
+        let (_visit,_running)=(visit.filter(|_|once),running.filter(|_|once));
         let watched=match once{
             true=>None,
             false=>ctx.host.watched(&mut request,drive).await,

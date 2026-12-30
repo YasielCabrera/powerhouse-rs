@@ -545,6 +545,8 @@ async function events(object, ticket) {
   socket.addEventListener("message", ({ data }) => void write(data));
   socket.addEventListener("close", ({ code }) => {
     clearInterval(alive);
+    // The answer began before its operation ran.
+    isMade("POST", 200);
     // Without a good end, the client has to know that it missed something.
     const end = code === 1000 ? writer.close() : writer.abort("restarted");
     end.catch(() => {});
@@ -694,7 +696,7 @@ export async function forward(request, env, name, ctx) {
     const answer = await object.fetch(new Request(request, { headers }));
     const moved = await isMoved(place, answer.status, objects, ids);
     if (moved) return moved;
-    isMade(place, request.method, answer.status);
+    isMade(request.method, answer.status);
     const ticket = answer.headers.get(STREAM);
     if (!ticket) return answer;
     if (!known(answer.headers)) return updates();
