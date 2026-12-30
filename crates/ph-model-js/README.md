@@ -2,7 +2,7 @@
 
 A single persistent Node process hosts each trusted package. `ph_model_js::load(specifier, export)` returns the executable models in document type and version order. An empty export discovers structured, code-first modules, families, version tokens and conventional arrays. A named export can also be a factory. `NodeOptions::load_with` passes explicit positional JSON arguments and supports factories returning promises. `inspect` lists entrypoint exports without mounting them.
 
-Use Node 24.2 or later with the project's `document-model` dependency installed. An npm root can publish a `./document-models` entrypoint. Local paths, ESM, CommonJS and TypeScript sources are supported. The source loader resolves relative `.js` imports to `.ts` siblings when needed. JSX and TSX transformation also requires `esbuild`. Package imports still follow Node resolution. Browser DOM plugins and services requiring a private application object need a compatible host.
+Use Node 24.2 or later with the project's `document-model` dependency installed. An npm root can publish a `./document-models` entrypoint. Local paths, ESM, CommonJS and TypeScript sources are supported. The source loader resolves relative `.js` imports to `.ts` siblings when needed. JSX and TSX transformation also requires `esbuild`. Node 26 only removes types, so a TypeScript source with syntax such as `enum` or parameter properties needs Node 24 there, or a build to JavaScript. Package imports still follow Node resolution. Browser DOM plugins and services requiring a private application object need a compatible host.
 
 ```rust,ignore
 let host = ph_model_js::NodeOptions {
