@@ -408,7 +408,7 @@ The store, the identity and the models. `ph-rs --config` and the desktop app rea
 | `node.keyframes.types` | object by name |  | Works | Other rules by document type. |
 | `node.keyframes.types.NAME.interval` | number |  | Works | Operations between two keyframes. 10 when nothing sets it. |
 | `node.keyframes.types.NAME.keep` | number |  | Works | The number of newest keyframes to keep. `null` keeps all. |
-| `node.workers` | number |  | No meaning: an object has one thread | The most reducers at the same time, from 0 to 256. The default follows the number of processors, from 1 to 8. |
+| `node.workers` | number |  | No meaning: an object has one thread | The most reducers at the same time, from 0 to 256. The default follows the number of processors, from 2 to 8. |
 | `node.projectionWorker` | `true` or `false` | `false` | No meaning: an object has one thread | Update the read models in a separate task. |
 | `node.postgresConnections` | number |  | No meaning: the documents are in the database of the object | Most PostgreSQL connections this process may hold. |
 | `node.postgresAcquireTimeoutMs` | number |  | No meaning: the documents are in the database of the object | Longest wait for a free PostgreSQL connection. |

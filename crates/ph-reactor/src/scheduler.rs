@@ -155,16 +155,19 @@ pub struct WorkerStats {
 pub(crate) fn default_limit() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(2)
-            .saturating_sub(2)
-            .clamp(1, 8)
+        limit_for(std::thread::available_parallelism().map_or(1, usize::from))
     }
     #[cfg(target_arch = "wasm32")]
     {
         1
     }
+}
+
+/// A long job, such as an import, has one executor until its end. So there are at
+/// least two, or every other edit waits for that job on a small computer.
+#[cfg(not(target_arch = "wasm32"))]
+fn limit_for(processors: usize) -> usize {
+    processors.saturating_sub(2).clamp(2, 8)
 }
 
 /// Some of the places for reductions.
@@ -792,6 +795,14 @@ impl Reactor {
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    #[test]
+    fn a_long_job_leaves_an_executor_on_a_small_computer() {
+        for (processors, executors) in [(1, 2), (3, 2), (4, 2), (6, 4), (64, 8)] {
+            assert_eq!(limit_for(processors), executors);
+        }
+        assert_eq!(large_places(limit_for(1)), 1);
+    }
 
     #[tokio::test]
     async fn work_without_a_caller_has_a_limit() {
