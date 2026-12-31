@@ -25,10 +25,8 @@ async fn failure(url: &str) -> String {
 
 #[tokio::test]
 async fn a_refused_connection_names_the_address() {
-    // A port that nothing uses now.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    // The system gives a port below 1024 to no other test.
+    let address = "127.0.0.1:1";
     let url = format!("postgres://stranger:hunter2@{address}/app");
     let error = failure(&url).await;
     assert!(

@@ -351,11 +351,8 @@ async fn a_question_to_a_silent_backend_ends_before_a_list_does() -> Result<()> 
 
 #[tokio::test]
 async fn a_list_from_a_server_that_is_away_counts() -> Result<()> {
-    // Nothing listens there any more.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let url = format!("http://{}/graphql", listener.local_addr()?);
-    drop(listener);
-    let away = Backend::new("a", Graphql::new(&url)?);
+    // The system gives a port below 1024 to no other test.
+    let away = Backend::new("a", Graphql::new("http://127.0.0.1:1/graphql")?);
     let r = Router::new(vec![away.clone()], Options::default())?;
     for _ in 0..3 {
         assert!(away.available());
