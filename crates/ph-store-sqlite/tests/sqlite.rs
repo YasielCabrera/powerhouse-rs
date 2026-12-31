@@ -78,8 +78,9 @@ async fn a_file_moves_after_another_checkpoint() -> Result<()> {
     while !is_busy(store.pool(), "PASSIVE").await? {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    // On a slow disk a checkpoint takes this long.
     let (moved, ended) = tokio::join!(store.close_for_move(), async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         reader.rollback().await
     });
     ended?;

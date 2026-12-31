@@ -251,13 +251,15 @@ impl SqliteStore {
     /// there: two connections that close at the same moment stop each other,
     /// and SQLite reports that to nobody.
     pub async fn close_for_move(&self) -> Result<()> {
-        let mut backoff = BACKOFF.into_iter();
+        let last = std::iter::repeat(BACKOFF[BACKOFF.len() - 1]);
+        let mut backoff = BACKOFF.into_iter().chain(last);
         let began = std::time::Instant::now();
         let busy = loop {
             let moved = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)");
             let busy: sqlx::Result<i64> = moved.fetch_one(&self.pool).await;
-            // SQLite waits for a reader, but not for another checkpoint.
-            let has_waited = began.elapsed() > Duration::from_secs(10);
+            // SQLite waits for a reader, but not for another checkpoint. That
+            // one can take seconds on a slow disk.
+            let has_waited = began.elapsed() > Duration::from_secs(5);
             match (&busy, backoff.next()) {
                 (Ok(1..), Some(delay)) if !has_waited => tokio::time::sleep(delay).await,
                 _ => break busy,
