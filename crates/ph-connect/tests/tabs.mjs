@@ -12,7 +12,7 @@ import { launch } from "../../ph-connect-worker/tests/launch.mjs";
 
 const element = "element-6066-11e4-a52e-4f735466cecf";
 // A runner in the cloud can stop for many seconds.
-const limit = process.env.CI ? 90000 : 25000;
+const limit = process.env.CI ? 180000 : 25000;
 const kinds = {
   button: "button,[role=button]",
   link: "a[href]",
