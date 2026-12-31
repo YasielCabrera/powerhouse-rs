@@ -30,6 +30,9 @@ use std::{
 /// Ask a silent client for an answer after this time, as in TypeScript. A
 /// client that disconnects without closing would keep its subscriptions.
 const KEEP_ALIVE: Duration = Duration::from_secs(12);
+/// A server that comes this late to its question did too much or stood still.
+/// The silence says nothing about the client then.
+const LATE: Duration = Duration::from_secs(1);
 /// How long a client may take for one message.
 const SEND: Duration = Duration::from_secs(10);
 /// How long queries and mutations can go on after the time of the connection.
@@ -105,11 +108,13 @@ async fn serve(socket: WebSocket, connection: Connection) {
     let mut finish = pin!(OptionFuture::default());
     let mut ends = false;
 
-    let started = ph_rt::time::Instant::now();
+    let opened = ph_rt::time::Instant::now();
     let mut init = pin!(ph_rt::time::sleep(INIT_TIME));
     let mut sweep = ph_rt::time::interval(Duration::from_secs(1));
     sweep.set_missed_tick_behavior(ph_rt::time::MissedTickBehavior::Skip);
-    let mut keep_alive = ph_rt::time::interval_at(started + KEEP_ALIVE, KEEP_ALIVE);
+    let mut keep_alive = ph_rt::time::interval_at(opened + KEEP_ALIVE, KEEP_ALIVE);
+    // Two questions directly after each other leave no time for an answer.
+    keep_alive.set_missed_tick_behavior(ph_rt::time::MissedTickBehavior::Delay);
     let close = loop {
         if ends && awaited.once.is_empty() {
             break Close::new(TRY_AGAIN, "connection-limit");
@@ -132,11 +137,12 @@ async fn serve(socket: WebSocket, connection: Connection) {
                 vec![]
             }
             _ = sweep.tick() => vec![],
-            _ = keep_alive.tick() => {
+            due = keep_alive.tick() => {
                 // Nobody reads the answers of the client after the end, or while
-                // a message waits.
-                if !std::mem::take(&mut heard) && !ends && !enters {
-                    return;
+                // a message or its credential waits.
+                let reads = !ends && !enters && !session.is_checking();
+                if !std::mem::take(&mut heard) && reads && due.elapsed() < LATE {
+                    return lost(opened, "the client did not answer a ping");
                 }
                 frames.push(Message::Ping(Default::default()));
                 vec![]
@@ -246,8 +252,10 @@ async fn serve(socket: WebSocket, connection: Connection) {
         }
         for frame in frames {
             let sent = ph_rt::time::timeout(SEND, output.send(frame));
-            if !matches!(running.during(answered, sent).await, Ok(Ok(()))) {
-                return;
+            match running.during(answered, sent).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return,
+                Err(_) => return lost(opened, "the client did not take a message"),
             }
         }
         match close {
@@ -268,4 +276,11 @@ async fn serve(socket: WebSocket, connection: Connection) {
         }
     };
     let _ = ph_rt::time::timeout(Duration::from_secs(2), end).await;
+}
+
+/// The client gets no close message, so the log is the only place that names
+/// the reason.
+fn lost(opened: ph_rt::time::Instant, reason: &str) {
+    let seconds = opened.elapsed().as_secs();
+    tracing::info!(target: "ph_api::http", seconds, reason, "ended a WebSocket");
 }
