@@ -270,6 +270,35 @@ async fn a_query_can_run_for_a_while_after_the_end() -> Result<()> {
     server.stop().await
 }
 
+/// Lets the time of a connection go on without its client.
+async fn pass(steps: u32, step: Duration) {
+    tokio::time::pause();
+    for _ in 0..steps {
+        tokio::time::advance(step).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+    tokio::time::resume();
+}
+
+/// A computer that stood still, or did too much, says nothing about a client.
+#[tokio::test]
+async fn a_late_server_keeps_its_clients() -> Result<()> {
+    let (server, _) = slow(Default::default()).await?;
+    let (mut socket, _) = open(server.address, &["graphql-transport-ws"]).await?;
+    say(&mut socket, &[INIT]).await?;
+    ensure!(hear(&mut socket).await?.contains("connection_ack"));
+    pass(3, Duration::from_secs(30)).await;
+    say(&mut socket, &[PING]).await?;
+    assert_eq!(hear(&mut socket).await?, PONG);
+    // A server in time ends the connection of a client without an answer.
+    pass(80, Duration::from_millis(500)).await;
+    let end = timeout(Duration::from_secs(20), hear(&mut socket)).await?;
+    ensure!(end.is_err());
+    server.stop().await
+}
+
 #[tokio::test]
 async fn a_pong_tells_that_the_subscriptions_listen() -> Result<()> {
     let (server, gate) = slow(Default::default()).await?;
