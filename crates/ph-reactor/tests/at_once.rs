@@ -984,7 +984,13 @@ async fn edits_keep_their_order_on_a_shared_store() -> Result<()> {
 /// The caller that began the queue of a document has many other edits.
 #[tokio::test]
 async fn a_document_takes_the_turns_of_its_last_caller() -> Result<()> {
-    let (reactor, gate) = gated(Config::default())?;
+    // With another executor, the other documents could all go on while the first
+    // job of this one runs.
+    let config = Config {
+        executors: 1,
+        ..Config::default()
+    };
+    let (reactor, gate) = gated_by(Arc::new(MemoryStore::default()), config)?;
     let both = create(&reactor).await?;
     let mut keys = vec![];
     for _ in 0..12 {
