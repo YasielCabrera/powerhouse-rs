@@ -3,7 +3,7 @@ use anyhow::Result;
 use ph_runtime::{Config, Runtime};
 use ph_store::Commit;
 use serde_json::json;
-use std::path::Path;
+use std::{io::ErrorKind, path::Path};
 
 /// The names of the files in a folder, with their content.
 fn files(folder: &Path) -> Result<Vec<(String, Vec<u8>)>> {
@@ -12,7 +12,13 @@ fn files(folder: &Path) -> Result<Vec<(String, Vec<u8>)>> {
         let entry = entry?;
         if entry.file_type()?.is_file() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            files.push((name, std::fs::read(entry.path())?));
+            match std::fs::read(entry.path()) {
+                Ok(bytes) => files.push((name, bytes)),
+                // The connections of a store close after it, and SQLite then
+                // deletes the files beside the database.
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     }
     files.sort();
