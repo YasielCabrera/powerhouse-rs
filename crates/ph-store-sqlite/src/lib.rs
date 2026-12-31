@@ -255,23 +255,37 @@ impl SqliteStore {
         let mut backoff = BACKOFF.into_iter().chain(last);
         let began = std::time::Instant::now();
         let busy = loop {
-            let moved = sqlx::query_scalar("PRAGMA wal_checkpoint(TRUNCATE)");
-            let busy: sqlx::Result<i64> = moved.fetch_one(&self.pool).await;
+            let busy = match self.pool.acquire().await {
+                Ok(mut connection) => empty_wal(&mut connection).await,
+                Err(error) => Err(error),
+            };
             // SQLite waits for a reader, but not for another checkpoint. That
             // one can take seconds on a slow disk.
             let has_waited = began.elapsed() > Duration::from_secs(5);
             match (&busy, backoff.next()) {
-                (Ok(1..), Some(delay)) if !has_waited => tokio::time::sleep(delay).await,
+                (Ok(true), Some(delay)) if !has_waited => tokio::time::sleep(delay).await,
                 _ => break busy,
             }
         };
         self.close().await;
-        if busy? != 0 {
+        if busy? {
             let error = "another connection keeps changes out of the database file";
             return Err(StoreError::Backend(error.into()));
         }
         Ok(())
     }
+}
+
+/// Move all changes from the `-wal` into the database file. True if another
+/// connection prevents it.
+async fn empty_wal(db: &mut SqliteConnection) -> sqlx::Result<bool> {
+    // A connection that made the file, while another one wrote everything in
+    // it, has read nothing yet. SQLite then reads the file inside of the
+    // checkpoint, which waits for the end of this read until the busy timeout.
+    let read = sqlx::query("SELECT COUNT(*) FROM sqlite_master");
+    read.fetch_one(&mut *db).await?;
+    let busy = sqlx::query_scalar::<_, i64>("PRAGMA wal_checkpoint(TRUNCATE)");
+    Ok(busy.fetch_one(db).await? != 0)
 }
 
 impl Backend for SqliteStore {
@@ -340,5 +354,28 @@ impl Backend for SqliteStore {
                 "SQLite reclaimed a bounded set of free pages. Retry when quiet to release remaining space."
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_checkpoint_does_not_wait_for_its_own_connection() -> sqlx::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = SqliteConnectOptions::new()
+            .filename(dir.path().join("a.sqlite"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_millis(500));
+        let mut first = options.connect().await?;
+        let mut other = options.connect().await?;
+        sqlx::query("CREATE TABLE a (b)")
+            .execute(&mut other)
+            .await?;
+        assert!(!empty_wal(&mut first).await?);
+        first.close().await?;
+        other.close().await
     }
 }
