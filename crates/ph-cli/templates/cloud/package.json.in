@@ -12,6 +12,9 @@
   "devDependencies": {
     "wrangler": "4.177.0"
   },
+  "overrides": {
+    "ws": "8.23.4"
+  },
   "cloudflare": {
     "bindings": {
       "PH_SWITCHBOARD_PUBLIC_URL": {
