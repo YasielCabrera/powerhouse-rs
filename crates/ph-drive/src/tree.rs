@@ -300,14 +300,14 @@ impl Tree {
     ) -> Live {
         let mut live = Live::empty(drive, edges);
         let mut events = vec![];
-        for (id, child) in children {
-            events.extend(
-                child
-                    .events(0, false)
-                    .map(|(at, event)| (at, id.clone(), event)),
-            );
-            live.children.insert(id.as_str().into(), Known::new(child));
-        }
+        // A map that grows in the order of its keys leaves its nodes half
+        // empty. One that is collected does not.
+        let children = children.into_iter().map(|(id, child)| {
+            let new = child.events(0, false);
+            events.extend(new.map(|(at, event)| (at, id.clone(), event)));
+            (id.into(), Known::new(child))
+        });
+        live.children = children.collect();
         live.advance(events, self.0.iter().map(|row| (row.at, None, row)));
         live.touched.clear();
         live
@@ -603,7 +603,8 @@ impl Live {
         let requested: Arc<str> = requested.into();
         let name = self.names.take(&parent, &requested);
         self.log(&parent, &requested, true);
-        let id: Arc<str> = id.into();
+        let known = self.children.get_key_value(id);
+        let id: Arc<str> = known.map_or_else(|| id.into(), |(id, _)| id.clone());
         self.inside.insert((parent.clone(), id.clone()));
         self.touched.insert(id.clone());
         let edges = previous.as_ref().map_or(0, |entry| entry.edges);
