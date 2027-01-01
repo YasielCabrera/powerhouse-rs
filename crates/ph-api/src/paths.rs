@@ -161,7 +161,7 @@ impl Extension for Operation {
         }
         let required = info.return_type.ends_with('!');
         let spot = match root && info.parent_type == "Subscription" {
-            true => Spot::Event(info.field.name.pos),
+            true => Spot::Event(std::ptr::from_ref(info.field).addr()),
             false => Spot::Field(std::ptr::from_ref(info.path_node).addr()),
         };
         // The whole answer of an event is complete before this, and that of another
