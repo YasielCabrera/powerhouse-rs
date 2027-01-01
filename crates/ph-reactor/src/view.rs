@@ -542,7 +542,7 @@ impl View {
         let keys: BTreeMap<_, _> = keys.map(|key| (key.storage_key(), key)).collect();
         let names: Vec<_> = keys.keys().map(String::as_str).collect();
         self.reactor.verify_profile().await?;
-        let mut found = self.found::<Access>(ACCESS, &names).await?;
+        let mut found = self.found_small::<Access>(ACCESS, &names).await?;
         let mut decided = BTreeMap::new();
         let mut result = vec![];
         for (name, key) in keys {
@@ -557,11 +557,12 @@ impl View {
             } else {
                 // The members of a group can also read it through a document.
                 let group = access.document_type == ph_policy::GROUP_DOCUMENT_TYPE;
-                let state = access.state();
-                let rules = (state.to_string(), group.then_some(&name).cloned());
+                let rules = serde_json::to_string(&(&access.scopes, &access.auth))?;
+                let rules = (rules, group.then_some(&name).cloned());
                 match decided.get(&rules) {
                     Some(scopes) => Arc::clone(scopes),
                     None => {
+                        let state = access.state();
                         let scopes = self.scopes(key, &access.document_type, &state).await;
                         let scopes = Arc::new(self.unless_unread(scopes)?.unwrap_or_default());
                         decided.insert(rules, scopes.clone());

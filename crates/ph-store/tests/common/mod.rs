@@ -1,6 +1,6 @@
 use ph_store::{
     Append, Commit, Deleted, Keys, Lease, MAX_JSON_DEPTH, MAX_PAGE, MemoryStore, Moved, Record,
-    Result, Snapshot, Store, StoreError, Stream,
+    Result, Scan, Snapshot, Store, StoreError, Stream,
     transfer::{Line, Page, copy},
 };
 use serde_json::{Value, json};
@@ -422,6 +422,7 @@ pub async fn contract(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
             .await
             .is_err()
     );
+    several_scans_equal_each_of_them(b.as_ref()).await?;
     visit_shows_one_commit(a.clone(), b.clone()).await?;
     forgotten_records_leave_nothing(a.clone(), b.clone()).await?;
     assert!(b.feed(0, MAX_PAGE + 1).await.is_err());
@@ -888,6 +889,49 @@ async fn a_long_history_is_gone_at_once(a: Arc<dyn Store>, b: Arc<dyn Store>) ->
 
 /// A value moves between two ranges, and a third one is longer than a page.
 /// No visit may see the value twice, or not at all.
+async fn several_scans_equal_each_of_them(store: &dyn Store) -> Result<()> {
+    let scan = |namespace, prefix, after| Scan {
+        namespace,
+        prefix,
+        after,
+    };
+    let scans = [
+        scan("order", "a/", None),
+        scan("order", "a/", Some("a/É")),
+        // A key before the prefix, one behind it, and one that nobody has.
+        scan("order", "a%_", Some("A")),
+        scan("order", "a%_", Some("b")),
+        scan("order", "a/", Some("a/3")),
+        scan("missing", "a/", None),
+        scan("jobs", "a", None),
+        scan("order", "a' OR TRUE", None),
+        scan("order", "\u{d7ff}", None),
+        // These have no first key behind them.
+        scan("order", "\u{10FFFF}", None),
+        scan("order", "", Some("a/")),
+    ];
+    for limit in [1, 2, 100] {
+        let mut expected = vec![];
+        for scan in &scans {
+            let page = store.scan(scan.namespace, scan.prefix, scan.after, limit);
+            expected.push(page.await?);
+        }
+        for count in [0, 1, 2, 9, scans.len()] {
+            let found = store.scans(&scans[..count], limit).await?;
+            assert_eq!(found, expected[..count], "{count} scans for {limit}");
+        }
+    }
+    assert_eq!(store.scans(&scans[..1], 100).await?[0].len(), 8);
+    assert!(store.scans(&scans, 0).await.is_err());
+    assert!(
+        store
+            .scans(&[scans[0], scan("a\0", "a", None)], 1)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
 async fn visit_shows_one_commit(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<()> {
     let mut many = Commit::default();
     for n in 0..1500 {
@@ -920,6 +964,11 @@ async fn visit_shows_one_commit(a: Arc<dyn Store>, b: Arc<dyn Store>) -> Result<
         let mut counts = [0; 3];
         b.visit(&ranges, &mut |range, _| counts[range] += 1).await?;
         assert_eq!((counts[0] + counts[2], counts[1]), (1, 1500));
+        // A store can answer a few records in another way.
+        let mut found = vec![];
+        b.visit(&[range("a"), range("c")], &mut |_, entry| found.push(entry))
+            .await?;
+        assert_eq!(found.len(), 1, "{found:?}");
     }
     done.store(true, std::sync::atomic::Ordering::SeqCst);
     writer.await.expect("the writer")

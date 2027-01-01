@@ -40,6 +40,8 @@ fn most(limit: usize) -> usize {
 /// The largest text that a reader of a part of it leaves here. The copy of a
 /// larger one would cost more than such a read.
 const COPIED: usize = 16 * 1024;
+/// The records whose readers need the whole text, of any size.
+const WHOLE: [&str; 3] = ["reactor.access", "reactor.card", "reactor.drive-node"];
 
 /// The JSON text needs a third of the memory of a parsed value or less, and its
 /// size is known.
@@ -153,12 +155,12 @@ impl Shelf {
     fn oldest(&self) -> Option<Name> {
         self.order.first_key_value().map(|(_, name)| name.clone())
     }
-    fn get(&mut self, name: &Name) -> Option<Packed> {
+    fn get(&mut self, name: &Name, now: Instant) -> Option<Packed> {
         let kept = self.entries.get_mut(name)?;
         self.clock += 1;
         self.order.remove(&kept.order);
         kept.order = self.clock;
-        kept.used = Instant::now();
+        kept.used = now;
         self.order.insert(kept.order, name.clone());
         Some(kept.record.clone())
     }
@@ -205,13 +207,17 @@ impl Records {
         (self.limit / 4096).max(64)
     }
     /// The records that are here, and a ticket to bring the others. The names
-    /// are in their order.
-    fn ask(&self, namespace: &str, names: Vec<Name>) -> (Vec<Option<Packed>>, Reading<'_>) {
+    /// are in their order. Nobody has to know of a read that brings nothing.
+    fn ask(&self, namespace: &str, mut names: Vec<Name>) -> (Vec<Option<Packed>>, Reading<'_>) {
         let mut shelf = self.shelf();
         if !shelf.namespaces.contains(namespace) {
             shelf.namespaces.insert(namespace.to_owned());
         }
-        let found = names.iter().map(|name| shelf.get(name)).collect();
+        let now = Instant::now();
+        let found: Vec<_> = names.iter().map(|name| shelf.get(name, now)).collect();
+        if found.iter().all(Option::is_some) {
+            names.clear();
+        }
         for name in &names {
             let changed = shelf.writing.contains_key(name);
             let asked = shelf.reading.entry(name.clone()).or_default();
@@ -458,10 +464,15 @@ struct Reading<'a> {
     records: &'a Records,
     /// The length of the namespace in each name.
     prefix: usize,
+    /// None if all of them were here at the start.
     names: Vec<Name>,
 }
 impl Reading<'_> {
+    /// Whether the records from here can be older than what the store tells now.
     fn changed(&self) -> bool {
+        if self.names.is_empty() {
+            return true;
+        }
         let shelf = self.records.shelf();
         let changed = |name| shelf.reading.get(name).is_none_or(|asked| asked.changed);
         self.names.iter().any(changed)
@@ -473,12 +484,17 @@ impl Reading<'_> {
     }
     /// The same as `keep` for the text of one record.
     fn copy(&self, key: &str, revision: u64, text: &str) {
-        if text.len() > COPIED {
-            return;
-        }
         let Some(name) = self.name(key) else {
             return;
         };
+        let whole = WHOLE.contains(&&name[..self.prefix - 1]);
+        let largest = match whole {
+            true => most(self.records.limit),
+            false => COPIED,
+        };
+        if text.len() > largest {
+            return;
+        }
         let mut shelf = self.records.shelf();
         let unchanged = shelf.reading.get(name).is_some_and(|asked| !asked.changed);
         if unchanged && shelf.seen.again(self.records.names(), name) {
@@ -529,6 +545,9 @@ impl Reading<'_> {
 }
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
         let mut shelf = self.records.shelf();
         for name in &self.names {
             if let Some(asked) = shelf.reading.get_mut(name) {

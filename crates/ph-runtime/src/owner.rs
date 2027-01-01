@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use ph_sdk::CancellationToken;
 use ph_store::{
     AtOnce, Commit, Deleted, Entry, Event, Export, Import, Keys, Lease, Moved, Receipt, Record,
-    Result, Share, Store, StoreError, Stream, TextVisitor, Visitor,
+    Result, Scan, Share, Store, StoreError, Stream, TextVisitor, Visitor,
 };
 use std::{
     io::ErrorKind,
@@ -967,6 +967,9 @@ impl Store for GuardedStore {
         limit: u32,
     ) -> Result<Vec<Entry>> {
         self.backend.scan(ns, prefix, after, limit).await
+    }
+    async fn scans(&self, scans: &[Scan<'_>], limit: u32) -> Result<Vec<Vec<Entry>>> {
+        self.backend.scans(scans, limit).await
     }
     async fn deleted(&self, ns: &str, after: Option<&str>, limit: u32) -> Result<Deleted> {
         self.backend.deleted(ns, after, limit).await

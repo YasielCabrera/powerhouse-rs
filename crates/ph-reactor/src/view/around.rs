@@ -41,6 +41,38 @@ impl View {
         let read = |key: &str, revision, value| parse(namespace, key, revision, value);
         self.found_as(namespace, keys, read).await
     }
+    /// The same for records that are mostly small, without the step over a
+    /// value. Each answer needs many of them.
+    pub(crate) async fn found_small<T: DeserializeOwned + Send>(
+        &self,
+        namespace: &str,
+        keys: &[&str],
+    ) -> Read<BTreeMap<String, (u64, T)>> {
+        let (found, damaged) = self.found_around(namespace, keys).await?;
+        for damage in damaged {
+            self.leave_out(damage)?;
+        }
+        Ok(found)
+    }
+    /// The same for a caller that decides about the damaged ones.
+    pub(crate) async fn found_around<T: DeserializeOwned + Send>(
+        &self,
+        namespace: &str,
+        keys: &[&str],
+    ) -> Read<(BTreeMap<String, (u64, T)>, Vec<Damage>)> {
+        let (mut found, mut damaged) = (BTreeMap::new(), vec![]);
+        for keys in keys.chunks(512) {
+            let store = self.reactor.store().as_ref();
+            let mut each = |key: &str, revision: u64, text: &str| {
+                match serde_json::from_str(text) {
+                    Ok(value) => drop(found.insert(key.to_owned(), (revision, value))),
+                    Err(_) => damaged.push(Damage::new(namespace, key, revision)),
+                };
+            };
+            store.lookup_text(namespace, keys, &mut each).await?;
+        }
+        Ok((found, damaged))
+    }
     /// The same for records that `read` checks.
     pub(crate) async fn found_as<T>(
         &self,

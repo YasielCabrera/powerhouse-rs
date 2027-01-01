@@ -10,7 +10,7 @@ use crate::{
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ph_drive::{Child, Kind, Listing, Node, document_drive, numbered};
-use ph_store::Keys;
+use ph_store::{Damage, Keys, Scan};
 use ph_wire::{DOCUMENT, Fault, GLOBAL};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -175,7 +175,7 @@ impl View {
         let keys = ids.iter().map(|id| DocumentKey::new(id, branch));
         let keys: Vec<_> = keys.map(|key| key.storage_key()).collect();
         let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        let mut cards = self.found::<Card>(CARD, &keys).await?;
+        let mut cards = self.found_small::<Card>(CARD, &keys).await?;
         let children = ids.into_iter().zip(keys).filter_map(|(id, key)| {
             let child = cards.remove(key)?.1.child?;
             Some((id, child))
@@ -257,15 +257,8 @@ impl DrivePages<'_> {
                     .into_iter()
                     .filter(|id| ph_wire::validate_name(id).is_ok());
                 let mut parts = self.parts(view, part, ids).await?;
-                let files = parts.iter().filter(|(id, _)| {
-                    let node = self.shown(&parts, id);
-                    node.is_some_and(|node| node.kind == Kind::File)
-                });
-                let files: BTreeSet<_> = files.map(|(id, _)| id.clone()).collect();
-                let branch = &self.document.header.branch;
-                let readable = view.readable(files.clone(), branch, &self.visible);
-                let readable = readable.await?;
-                parts.retain(|id, _| !files.contains(id) || readable.contains(id));
+                let files = BTreeSet::new();
+                let readable = self.retain_readable(view, &mut parts, files).await?;
                 self.named(part, &parts, readable).await
             }
         }
@@ -288,14 +281,44 @@ impl DrivePages<'_> {
         part: &str,
         ids: impl Iterator<Item = String>,
     ) -> Result<BTreeMap<String, Part>> {
+        let (parts, damaged) = self.parts_around(part, ids).await?;
+        for damage in damaged {
+            view.leave_out(damage)?;
+        }
+        Ok(parts)
+    }
+    /// The same for a caller that decides about the damaged ones.
+    async fn parts_around(
+        &self,
+        part: &str,
+        ids: impl Iterator<Item = String>,
+    ) -> Result<(BTreeMap<String, Part>, Vec<Damage>)> {
         let keys: Vec<_> = ids.map(|id| format!("{part}:{id}")).collect();
         let keys: Vec<_> = keys.iter().map(String::as_str).collect();
-        let found = view.found::<Part>(NODE, &keys).await?;
+        let (found, damaged) = self.view.found_around::<Part>(NODE, &keys).await?;
         let start = part.len() + 1;
         let found = found.into_iter();
-        Ok(found
-            .map(|(key, (_, part))| (key[start..].to_owned(), part))
-            .collect())
+        let parts = found.map(|(key, (_, part))| (key[start..].to_owned(), part));
+        Ok((parts.collect(), damaged))
+    }
+    /// Those that the reader may see: each folder, and the files among `files`
+    /// and `parts` whose document they may read. Files that they may not see
+    /// leave `parts`. Nobody gets what came after this decision.
+    async fn retain_readable(
+        &self,
+        view: &View,
+        parts: &mut BTreeMap<String, Part>,
+        mut files: BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let is_file = |id: &str| {
+            let node = self.shown(parts, id);
+            node.is_some_and(|node| node.kind == Kind::File)
+        };
+        files.extend(parts.keys().filter(|id| is_file(id)).cloned());
+        let branch = &self.document.header.branch;
+        let readable = view.readable(files.clone(), branch, &self.visible).await?;
+        parts.retain(|id, _| !files.contains(id) || readable.contains(id));
+        Ok(readable)
     }
 
     /// The nodes of these entries, with the numbers of equal names.
@@ -326,14 +349,15 @@ impl DrivePages<'_> {
         let ranges: Vec<_> = ranges.collect();
         let members = self.view.ranges(&ranges).await?;
         let members = members.into_iter().zip(&ranges).map(|(rows, range)| {
+            // A node that never met another one has no number.
+            let met = rows.len() > 1;
             // A damaged one has no number, like a hidden one.
-            let rows = rows.into_iter().filter_map(|(key, value)| {
+            let rows = rows.into_iter().filter(|_| met).filter_map(|(key, value)| {
                 let id = key[range.start.len()..].to_owned();
                 Some((id, serde_json::from_value::<Turns>(value?).ok()?))
             });
             rows.collect::<BTreeMap<_, _>>()
         });
-        // A node that never met another one has no number.
         let shared = asked.into_values().zip(members);
         let shared = shared.filter(|(_, members)| members.len() > 1);
         let mut shared: Vec<_> = shared.collect();
@@ -388,7 +412,10 @@ impl DrivePages<'_> {
                 return Ok((found, next));
             }
         };
-        let mut found = vec![];
+        // The entries come before the question who may see them, so one question
+        // is enough and no answer has something newer than it.
+        let (mut found, mut damaged) = (vec![], vec![]);
+        let (mut parts, mut readable) = (BTreeMap::new(), BTreeSet::new());
         let mut after = page.after.clone();
         while found.len() <= page.limit {
             // Few files are hidden, so mostly one round is enough.
@@ -397,17 +424,23 @@ impl DrivePages<'_> {
                 None => vec![Kind::File, Kind::Folder],
                 Some(kind) => vec![kind],
             };
-            let mut next = vec![];
-            for kind in kinds {
-                let prefix = order_prefix(part, page.folder, kind);
-                let start = after
+            let prefixes = kinds.iter().map(|kind| {
+                let prefix = order_prefix(part, page.folder, *kind);
+                let place = after
                     .as_ref()
                     .map(|after| format!("{prefix}{}", place(after.created, &after.id)));
-                let rows =
-                    self.view
-                        .reactor
-                        .scan_sound(ORDER, &prefix, start.as_deref(), count as u32);
-                let rows = rows.await?;
+                (prefix, place)
+            });
+            let prefixes: Vec<_> = prefixes.collect();
+            let scans = prefixes.iter().map(|(prefix, after)| Scan {
+                namespace: ORDER,
+                prefix,
+                after: after.as_deref(),
+            });
+            let scans: Vec<_> = scans.collect();
+            let pages = self.view.reactor.scans_sound(&scans, count as u32).await?;
+            let mut next = vec![];
+            for ((rows, (prefix, _)), kind) in pages.into_iter().zip(&prefixes).zip(kinds) {
                 // The key alone gives the place.
                 let damaged = rows.damaged.iter().map(|row| &row.key);
                 for key in damaged.chain(rows.entries.iter().map(|row| &row.key)) {
@@ -418,7 +451,18 @@ impl DrivePages<'_> {
             let last = next.len() < count;
             next.truncate(count);
             after = next.last().map(|(place, _)| place.clone()).or(after);
-            found.extend(self.shown_places(self.view, next).await?);
+            let ids = next.iter().map(|(place, _)| place.id.clone());
+            let (mut new, unread) = self.parts_around(part, ids).await?;
+            let files = next.iter().filter(|(_, kind)| *kind == Kind::File);
+            let files = files.map(|(place, _)| place.id.clone()).collect();
+            let shown = self.retain_readable(self.view, &mut new, files).await?;
+            let places = next.into_iter();
+            let places =
+                places.filter(|(place, kind)| *kind == Kind::Folder || shown.contains(&place.id));
+            found.extend(places.map(|(place, _)| place));
+            damaged.extend(unread);
+            parts.extend(new);
+            readable.extend(shown);
             if last {
                 break;
             }
@@ -426,8 +470,17 @@ impl DrivePages<'_> {
         let more = found.len() > page.limit;
         found.truncate(page.limit);
         let next = found.last().filter(|_| more).cloned();
-        let mut nodes = self.in_order(self.view, &found).await?;
+        let ids: BTreeSet<_> = found.iter().map(|place| &*place.id).collect();
+        // Nobody hears of the damage of a file that they may not see.
+        for damage in damaged {
+            if ids.contains(&damage.key[part.len() + 1..]) {
+                self.view.leave_out(damage)?;
+            }
+        }
+        parts.retain(|id, _| ids.contains(&**id));
+        let mut nodes = self.named(part, &parts, readable).await?;
         nodes.retain(|node| found.binary_search(&Place::of(node)).is_ok());
+        nodes.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));
         Ok((nodes, next))
     }
     /// Leave out the files that the reader may not see.
