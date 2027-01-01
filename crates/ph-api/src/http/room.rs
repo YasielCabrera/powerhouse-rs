@@ -693,6 +693,25 @@ impl Answer {
         let all = state.weight.saturating_add(weight);
         state.set(all)
     }
+    /// The same for values that stay, or that [`Self::give`] gives back. A refusal
+    /// changes nothing here, because the library then runs the same fields and
+    /// gets it again.
+    pub(crate) fn take(&self, weight: usize) -> Option<()> {
+        let mut state = self.state();
+        let all = state.weight.saturating_add(weight);
+        state.over.is_none().then(|| state.set(all).ok()).flatten()
+    }
+    pub(crate) fn give(&self, weight: usize) {
+        let mut state = self.state();
+        let left = state.weight.saturating_sub(weight);
+        // Less always fits.
+        let _ = state.set(left);
+    }
+    /// [`Self::runs`], with such a refusal.
+    pub(crate) fn try_runs(&self, fields: usize) -> Option<Held> {
+        let over = self.state().over.is_some();
+        self.always_runs(fields).filter(|_| !over)
+    }
     /// Only this text of the answer is left. It needs no memory for values and
     /// no copies, and a small room has more for each byte of its size.
     pub(crate) fn sends(&self, bytes: usize) -> Result<(), NoAnswer> {
@@ -702,6 +721,10 @@ impl Answer {
             Within::Own(_) => bytes,
         };
         state.set(weight)
+    }
+    #[cfg(test)]
+    pub(crate) fn weight(&self) -> usize {
+        self.state().weight
     }
     /// The client has all of it, and the next event can come.
     pub(crate) fn clear(&self) {
@@ -714,8 +737,7 @@ impl Answer {
     }
 }
 pub(crate) fn weigh(value: &serde_json::Value) -> usize {
-    // Writing a value into a counter cannot fail.
-    let weight = Weight::measure(value).unwrap_or_default();
+    let weight = Weight::of_value(value);
     #[cfg(test)]
     WEIGHED.set(WEIGHED.get() + weight.bytes());
     weight.total()

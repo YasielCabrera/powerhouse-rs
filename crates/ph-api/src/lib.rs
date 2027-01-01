@@ -31,6 +31,7 @@ mod arguments;
 mod behind;
 mod clients;
 mod codes;
+mod direct;
 mod discovery;
 mod drives;
 mod engine;

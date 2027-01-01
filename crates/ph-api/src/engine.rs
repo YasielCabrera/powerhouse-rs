@@ -6,6 +6,7 @@ use crate::{
     Host, Identity, OperationKind, ReactorGraph, RequestContext, Scalars, Unconfirmed,
     arguments::Inputs,
     codes::SERVER_CODES,
+    direct::{self, Finished, Spot},
     info::{self, Types},
     paths::{Copies, changes},
     scalars::{Checks, Owners},
@@ -38,7 +39,10 @@ use std::{
     any::TypeId,
     collections::{BTreeMap, BTreeSet, HashMap},
     pin::Pin,
-    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
+    sync::{
+        Arc, Mutex, OnceLock, RwLock, Weak,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 use tokio::sync::OnceCell;
 
@@ -1294,34 +1298,45 @@ pub(crate) fn label(graph: &dyn Subgraph) -> String {
         None => format!("subgraph {}", graph.name()),
     }
 }
-fn same(a: &Arc<dyn Subgraph>, b: &Arc<dyn Subgraph>) -> bool {
+pub(crate) fn same(a: &Arc<dyn Subgraph>, b: &Arc<dyn Subgraph>) -> bool {
     std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
 /// What a resolver returned, and the subgraph that it belongs to. Several
 /// packages can define the same type, and each one resolves its own values.
-struct Source {
+pub(crate) struct Source {
     value: Value,
-    graph: Arc<dyn Subgraph>,
+    pub graph: Arc<dyn Subgraph>,
     /// Its place in the answer.
     held: Option<Held>,
     /// What the large values in it weigh, by their address. A query can ask for
     /// the same one many times.
     weights: Mutex<HashMap<usize, usize>>,
+    /// See [`Self::is_ordinary`].
+    ordinary: AtomicBool,
 }
 impl Source {
     /// One that is so small is weighed again each time.
-    const SMALL: usize = 4 * 1024;
+    pub const SMALL: usize = 4 * 1024;
     fn new(value: Value, graph: Arc<dyn Subgraph>, held: Option<Held>) -> Self {
         Self {
             value,
             graph,
             held,
             weights: Mutex::default(),
+            ordinary: AtomicBool::new(false),
         }
     }
+    /// Whether the library has to run all fields, because something is wrong with
+    /// this value. Then nobody tries [`direct::answer`] for its parts again.
+    pub fn is_ordinary(&self) -> bool {
+        self.ordinary.load(Relaxed)
+    }
+    pub fn runs_all(&self) {
+        self.ordinary.store(true, Relaxed);
+    }
     /// What this part of the value weighs. It stays at its address.
-    fn weigh(&self, part: &Value) -> usize {
+    pub fn weigh(&self, part: &Value) -> usize {
         let weights = || self.weights.lock().unwrap_or_else(|e| e.into_inner());
         let at = std::ptr::from_ref(part).addr();
         if let Some(known) = weights().get(&at) {
@@ -1337,8 +1352,8 @@ impl Source {
 /// An object inside of such a value. The fields of a large document need no
 /// copy of it.
 #[derive(Clone)]
-struct Item {
-    source: Arc<Source>,
+pub(crate) struct Item {
+    pub source: Arc<Source>,
     path: Vec<Step>,
 }
 #[derive(Clone)]
@@ -1350,7 +1365,7 @@ impl Item {
     fn weigh(&self) -> usize {
         self.source.weigh(self.value())
     }
-    fn value(&self) -> &Value {
+    pub fn value(&self) -> &Value {
         let steps = self.path.iter();
         steps.fold(&self.source.value, |value, step| match step {
             Step::Field(name) => &value[&**name],
@@ -1394,13 +1409,10 @@ struct Below<'a> {
 }
 impl<'a> Below<'a> {
     fn new(answer: Option<&'a Answer>, ctx: &ResolverContext<'_>) -> Self {
-        let name =
-            |field: async_graphql::SelectionField<'_>| field.alias().unwrap_or(field.name()).len();
         let mut weight = Weight::OBJECT;
         if answer.is_some() {
-            let fields = ctx.field();
-            let fields = fields.selection_set();
-            weight += fields.map(|f| Weight::VALUE + name(f)).sum::<usize>();
+            let set = &ctx.item.node.selection_set.node;
+            weight += direct::names(&ctx.query_env.fragments, set);
         }
         Self { answer, weight }
     }
@@ -1429,15 +1441,41 @@ impl<'a> Below<'a> {
 }
 
 #[derive(Default)]
-struct Catalog {
+pub(crate) struct Catalog {
     objects: BTreeSet<String>,
     enums: BTreeSet<String>,
     abstracts: BTreeMap<String, Vec<Arc<dyn Subgraph>>>,
     inputs: Inputs,
     /// Only for subgraphs that need them.
     types: Option<Types>,
+    /// The fields of each object, by both names.
+    members: OnceLock<HashMap<String, HashMap<String, Arc<Member>>>>,
+}
+/// A field of an object, and the subgraphs that define it.
+pub(crate) struct Member {
+    pub name: String,
+    pub ty: TypeRef,
+    owners: Vec<Owner>,
+}
+impl Member {
+    /// The subgraph that a value belongs to, or else the first one.
+    pub fn owner(&self, graph: Option<&Arc<dyn Subgraph>>) -> &Owner {
+        let own = graph.and_then(|graph| self.owners.iter().find(|own| same(&own.graph, graph)));
+        own.unwrap_or(&self.owners[0])
+    }
 }
 impl Catalog {
+    /// Whether this type is an object, an interface or a union.
+    pub fn has_fields(&self, ty: &str) -> bool {
+        self.objects.contains(ty) || self.abstracts.contains_key(ty)
+    }
+    pub fn member(&self, object: &str, field: &str) -> Option<&Member> {
+        Some(&**self.members.get()?.get(object)?.get(field)?)
+    }
+    /// The subgraphs that know the objects of this interface or union.
+    pub fn owners_of(&self, ty: &str) -> Option<&[Arc<dyn Subgraph>]> {
+        self.abstracts.get(ty).map(Vec::as_slice)
+    }
     fn field(
         &self,
         ty: &TypeRef,
@@ -1497,10 +1535,10 @@ fn is_alone(ctx: &ResolverContext<'_>) -> bool {
 }
 
 /// A subgraph that defines a field.
-struct Owner {
+pub(crate) struct Owner {
     graph: Arc<dyn Subgraph>,
     /// Whether it has a resolver for the field.
-    custom: bool,
+    pub custom: bool,
     /// See [`Inputs::conversions`].
     inputs: Value,
 }
@@ -1524,12 +1562,12 @@ fn field(
     def: &FieldDefinition,
     owners: Vec<Arc<dyn Subgraph>>,
     catalog: Arc<Catalog>,
-) -> Field {
+) -> (Arc<Member>, Field) {
     let name = def.name.node.to_string();
     let ty = type_ref(&def.ty.node);
     let root = matches!(parent.as_str(), "Query" | "Mutation");
     let resolved = Arc::new(Resolved::new(parent, def));
-    let owners: Arc<[Owner]> = owners
+    let owners = owners
         .into_iter()
         .map(|graph| {
             let custom = root || graph.custom_field(&resolved.parent, &name);
@@ -1537,21 +1575,21 @@ fn field(
         })
         .collect();
     let step: Arc<str> = name.as_str().into();
-    let mut field = Field::new(name, ty.clone(), move |ctx| {
+    let member = Arc::new(Member {
+        name: name.clone(),
+        ty: ty.clone(),
+        owners,
+    });
+    let known = member.clone();
+    let mut field = Field::new(name, ty, move |ctx| {
         let step = step.clone();
-        let owners = owners.clone();
+        let member = member.clone();
         let resolved = resolved.clone();
-        let ty = ty.clone();
         let catalog = catalog.clone();
         FieldFuture::new(async move {
             let item = ctx.parent_value.downcast_ref::<Item>();
-            let own = item.and_then(|item| {
-                owners
-                    .iter()
-                    .find(|own| same(&own.graph, &item.source.graph))
-            });
-            let owner = own.unwrap_or(&owners[0]);
-            let graph = &owner.graph;
+            let owner = member.owner(item.map(|item| &item.source.graph));
+            let (graph, ty) = (&owner.graph, &member.ty);
             let answer = ctx.data_opt::<Answer>();
             let item = if owner.custom {
                 // An answer has many fields without this part, and it is large.
@@ -1663,10 +1701,20 @@ fn field(
                 }
             };
             if item.value().is_null() {
-                Ok(None)
-            } else {
-                Ok(Some(catalog.field(&ty, item, &Below::new(answer, &ctx))?))
+                return Ok(None);
             }
+            if let Some(finished) = ctx.data_opt::<Finished>()
+                && let Some(path) = &ctx.ctx.path_node
+                && catalog.has_fields(ty.type_name())
+                && let Some(answer) =
+                    Box::pin(direct::answer(ctx.ctx, &catalog, ty, &item, None)).await
+            {
+                finished.put(Spot::Field(std::ptr::from_ref(path).addr()), answer);
+                // The extension has the answer. An empty list is no error.
+                let list = ty.to_string().trim_end_matches('!').ends_with(']');
+                return Ok(list.then(|| FieldValue::list(Vec::<FieldValue<'_>>::new())));
+            }
+            Ok(Some(catalog.field(ty, item, &Below::new(answer, &ctx))?))
         })
     });
     if let Some(description) = &def.description {
@@ -1678,7 +1726,7 @@ fn field(
     if let Some(reason) = deprecated(&def.directives) {
         field = field.deprecation(reason);
     }
-    field
+    (known, field)
 }
 
 /// Tells when all fields of a subscription listen. Put it into the request.
@@ -1754,19 +1802,29 @@ fn subscription(
                 .take_until(lifetime.child_token().cancelled_owned())
                 .take_until(session.host.shutdown.child_token().cancelled_owned());
             drop(listening);
-            Ok(stream.map(move |result| {
-                session.valid().map_err(graphql_error)?;
-                let value = result.map_err(&failed)?;
-                let held = returned(answer.as_ref(), &value).map_err(no_place)?;
-                let graph = graph.clone();
-                let source = Arc::new(Source::new(value, graph, held));
-                let item = Item {
-                    source,
-                    path: vec![],
-                };
-                let answer = answer.as_ref();
-                catalog.field(&ty, item, &Below { answer, weight })
-            }))
+            let ctx = ctx.ctx;
+            Ok(async_stream::try_stream! {
+                let mut stream = std::pin::pin!(stream);
+                let finished = ctx.data_opt::<Finished>();
+                let mut plan = None;
+                while let Some(result) = stream.next().await {
+                    session.valid().map_err(graphql_error)?;
+                    let value = result.map_err(&failed)?;
+                    let held = returned(answer.as_ref(), &value).map_err(no_place)?;
+                    let source = Arc::new(Source::new(value, graph.clone(), held));
+                    let item = Item { source, path: vec![] };
+                    if let Some(finished) = finished
+                        && !item.value().is_null()
+                        && let Some(answer) = direct::answer(ctx, &catalog, &ty, &item, Some(&mut plan)).await
+                    {
+                        finished.put(Spot::Event(ctx.item.node.name.pos), answer);
+                        yield FieldValue::value(ConstValue::Null);
+                        continue;
+                    }
+                    let answer = answer.as_ref();
+                    yield catalog.field(&ty, item, &Below { answer, weight })?;
+                }
+            })
         })
     });
     for arg in &def.arguments {
@@ -2003,6 +2061,7 @@ fn compile(
             |_| FieldFuture::from_value(Some(true.into())),
         )));
     }
+    let mut members: HashMap<String, HashMap<_, _>> = HashMap::new();
     for (name, entries) in definitions {
         let def = &entries[0].0;
         match &def.kind {
@@ -2100,7 +2159,10 @@ fn compile(
                         let graph = owners[0].clone();
                         sub = sub.field(subscription(def, graph, catalog.clone(), lifetime));
                     } else {
-                        obj = obj.field(field(name.clone(), def, owners, catalog.clone()));
+                        let (member, field) = field(name.clone(), def, owners, catalog.clone());
+                        let all = members.entry(name.clone()).or_default();
+                        all.insert(member.name.clone(), member);
+                        obj = obj.field(field);
                     }
                 }
                 if name == "Subscription" {
@@ -2111,5 +2173,6 @@ fn compile(
             }
         }
     }
+    let _ = catalog.members.set(members);
     Ok(schema.finish()?)
 }
