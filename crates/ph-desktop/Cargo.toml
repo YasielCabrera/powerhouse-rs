@@ -68,7 +68,7 @@ winit = {version="0.30.13",default-features=false,features=["x11"],optional=true
 [target.'cfg(unix)'.dependencies]
 libc="0.2"
 [target.'cfg(windows)'.dependencies]
-windows-sys={version="0.61",features=["Win32_Foundation","Win32_System_Console","Win32_System_ProcessStatus","Win32_System_Threading"]}
+windows-sys={version="0.61",features=["Win32_Foundation","Win32_System_Console","Win32_System_Memory","Win32_System_SystemServices","Win32_System_ProcessStatus","Win32_System_Threading"]}
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = {version="0.30.13",default-features=false,optional=true}
 getrandom={version="0.3",optional=true}
@@ -85,6 +85,7 @@ embedded=["dep:ph-switchboard"]
 webview = ["dep:wry","dep:gtk","dep:winit","dep:objc2-web-kit","dep:objc2-app-kit","dep:block2","dep:ph-host","dep:getrandom"]
 [dev-dependencies]
 async-trait.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 ph-api = { path = "../ph-api" }
 
 [[test]]

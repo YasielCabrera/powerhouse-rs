@@ -760,6 +760,7 @@ The app stays small for these reasons. Keep them in mind when you write an edito
 - **It draws only when something changed.** An exchange with a server that brings nothing new does not wake the window. Do not call `request_repaint` in each frame. Linux has an exception: the web view of an editor of a package gets its turns from the window. While it is open, the window also draws without a change: up to 60 times a second while the page works, and less often while it is quiet. The first key, click or scroll after a pause can wait up to 100 ms. The same is true for `ph-window` there.
 - **It draws only what a person sees,** and an edit reads only the changed document again. An editor of a package also gets only what changed: the page keeps the other documents and the models. The tree of the open drive stays in memory, so a new folder or a move in a drive of 10,000 documents reads as much as in a small one. A drive of the type `powerhouse/document-drive` keeps its tree in its state, so each change of such a drive reads all of it again.
 - **A start reads only the open document and the drives,** for their pictures and the tree of the open one. For all other documents the lists need only three small records of each document: its times, its names and who may read it. Only a document with a rule that looks at its state also needs its latest state. The length of a history makes no difference. The system makes the window at the same time, except on Linux in an app with the web view. [A test](../crates/ph-desktop/src/catalog.rs) counts these reads.
+- **It gives unused memory back.** An allocator keeps much of the memory that a start or a long scroll no longer needs. On Windows and on Linux with glibc, the app returns it two seconds after the last scroll, click or change. This needs a few milliseconds at most, on a thread that does not draw, and never comes while a person scrolls or types. [The numbers](#memory-that-the-app-gives-back) are below. A window of your own from `run_window` does not do this.
 - **The Node process of a JavaScript package** starts only when a profile has such a package. It ends after a minute without a call, and the next call starts it again, which takes a part of a second. The new process accepts only the files that the app started with, so restart the app after an update of a package. To keep the process, set `idle` to `None` in the `runtime.loader.node` of your `Desktop`.
 - **The web view of a React editor** exists only while its document is open. An app without such an editor never starts a web engine.
 - **The fonts of the computer** are read only for a writing system that Inter does not have.
@@ -794,6 +795,26 @@ The start with the large drive and the three values of its memory are from 2026-
 Windows counts the time of a processor in steps of 15.6 ms, so its value without input is rough. A count of the processor cycles gave 0.2 %. About half of it is a thread of the graphics driver, which wakes about 70 times a second. The other half is the app, which looks four times a second whether another start of the same profile wants its window.
 
 The nightly checks fail when the memory, the size or the number of frames is above its limit on Linux arm64. A limit is the measured value in [the file of the limits](../scripts/load/desktop.mjs) and 10 % more for the memory, or 5 % more for the size. Ten frames in the minute without input are permitted, because the system can ask for some. The times are printed and never fail, because hosted computers are slow in different ways. It also has values for macOS arm64. Change a limit only together with the reason for the growth.
+
+### Memory that the app gives back
+
+These are middle values with a drive of 10,000 documents, from GitHub's hosted computers on 2027-01-01. Each one ran all versions in turns. They have no graphics card, so Mesa draws the window, and on Windows and Linux its memory is part of the numbers. Compare the columns, and not these values with the tables above.
+
+| Number | System | Before 2026-12-29 | Without this | Now |
+| --- | --- | --- | --- | --- |
+| Memory after the start | Windows | 76.6 MB | 81.6 MB | 75.9 MB |
+| | Linux | 101.8 MB | 110.8 MB | 82.6 MB |
+| | macOS | 79.7 MB | 98.4 MB | 95.6 MB |
+| Memory 10 seconds after a scroll | Windows | 74.8 MB | 80.0 MB | 72.9 MB |
+| | Linux | 101.8 MB | 110.8 MB | 82.9 MB |
+| | macOS | 80.1 MB | 92.2 MB | 90.1 MB |
+| Start | Windows | 2.1 s | 0.56 s | 0.56 s |
+| | Linux | 1.6 s | 0.64 s | 0.63 s |
+| | macOS | 1.2 s | 0.49 s | 0.45 s |
+
+- **Before 2026-12-29** a start read all documents, which took longer and left less free space between the blocks that stay.
+- **On macOS** the gain comes only from smaller lists. Its function for this, `malloc_zone_pressure_relief`, gave nothing back.
+- **The segment heap of Windows** needs as little memory as this, but a frame of the scroll took 8 to 18% longer with it on each of eight computers. So the program does not ask for it.
 
 ## Package an application
 
