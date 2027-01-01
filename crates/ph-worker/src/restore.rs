@@ -165,7 +165,7 @@ async fn open(
     parts.variables = Variables::new(move |name| read(name).map(Into::into));
     let services = Services::build(parts).await?;
     Ok(Restore {
-        router: filling(services.api.host.clone(), archive.clone()),
+        router: filling((*services.api.host).clone(), archive.clone()),
         archive,
         _server: (runtime, services),
     })

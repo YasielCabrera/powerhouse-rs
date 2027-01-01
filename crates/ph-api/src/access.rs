@@ -491,7 +491,8 @@ pub struct Host {
     /// The first verified caller becomes the administrator of a host that has
     /// none. Only for a host that nobody else can reach before its owner.
     pub owner_claim: Option<OwnerClaim>,
-    pub shutdown: ph_sdk::CancellationToken,
+    /// Shared, because each copy of a token takes the one lock that all copies have.
+    pub shutdown: Arc<ph_sdk::CancellationToken>,
     pub prefix: String,
     /// Another address for the sync of the same documents, without a slash at
     /// its end. Drive links name it.
@@ -589,7 +590,7 @@ impl Host {
             access_gate: None,
             confirm_open: false,
             owner_claim: None,
-            shutdown: ph_sdk::CancellationToken::new(),
+            shutdown: Arc::default(),
             prefix: String::new(),
             sync_url: None,
             trust: Default::default(),
@@ -887,7 +888,7 @@ impl Host {
             .view(subject.clone())
             .with_permissions(move |subject, id| permissions.shows(subject, id));
         RequestContext {
-            host: self.clone(),
+            host: Arc::new(self.clone()),
             origin: None,
             headers: Default::default(),
             drive: None,
@@ -1325,7 +1326,7 @@ pub struct RequestContext {
     pub(crate) accepted: crate::unconfirmed::Accepted,
     indexes: Option<(crate::WeakApi, std::collections::BTreeSet<String>)>,
     models: Arc<ph_sdk::Registry>,
-    pub(crate) host: Host,
+    pub(crate) host: Arc<Host>,
     pub(crate) identity: Identity,
     pub subject: Subject,
     pub(crate) view: View,

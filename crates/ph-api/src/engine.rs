@@ -153,7 +153,8 @@ type Subgraphs = Vec<Arc<dyn Subgraph>>;
 type Graphs = BTreeMap<String, Arc<dyn Subgraph>>;
 #[derive(Clone)]
 pub struct Api {
-    pub host: Host,
+    /// Each request copies the `Api` several times, so it only refers to this.
+    pub host: Arc<Host>,
     compiled: Arc<RwLock<Compiled>>,
     updates: Arc<tokio::sync::Mutex<()>>,
 }
@@ -162,7 +163,7 @@ pub struct Api {
 /// so dropping the server also drops all approved package workers.
 #[derive(Clone)]
 pub struct WeakApi {
-    host: Host,
+    host: Arc<Host>,
     compiled: Weak<RwLock<Compiled>>,
     updates: Arc<tokio::sync::Mutex<()>>,
 }
@@ -324,7 +325,7 @@ impl ApiBuilder {
     }
     fn finish(self, compiled: Compiled) -> Api {
         Api {
-            host: self.host,
+            host: Arc::new(self.host),
             compiled: Arc::new(RwLock::new(compiled)),
             updates: Default::default(),
         }
@@ -1751,7 +1752,7 @@ fn subscription(
             };
             let stream = stream
                 .take_until(lifetime.cancelled_owned())
-                .take_until(session.host.shutdown.clone().cancelled_owned());
+                .take_until((*session.host.shutdown).clone().cancelled_owned());
             drop(listening);
             Ok(stream.map(move |result| {
                 session.valid().map_err(graphql_error)?;
