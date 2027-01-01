@@ -15,7 +15,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - { side: new, commit: abef7840 }
+          - { side: new, commit: 146c7a70 }
           - { side: old, commit: 72b1a7ba }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
