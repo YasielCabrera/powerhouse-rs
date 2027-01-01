@@ -1751,8 +1751,8 @@ fn subscription(
                 result=graph.subscribe(session.clone(),request)=>result.map_err(&failed)?,
             };
             let stream = stream
-                .take_until(lifetime.cancelled_owned())
-                .take_until((*session.host.shutdown).clone().cancelled_owned());
+                .take_until(lifetime.child_token().cancelled_owned())
+                .take_until(session.host.shutdown.child_token().cancelled_owned());
             drop(listening);
             Ok(stream.map(move |result| {
                 session.valid().map_err(graphql_error)?;

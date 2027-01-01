@@ -373,6 +373,8 @@ struct Inner {
     structure: structure::Structure,
     erasures: purge::Listed,
     reads: reads::Reads,
+    /// The reads of `VIEW`. Who reads the same document at once parses it once.
+    views: reads::Reads<(u64, Option<links::Published>)>,
     loads: loads::Loads,
     waiting: distant::Waiting,
     states: states::States,
@@ -461,6 +463,7 @@ impl Builder {
                 structure: Default::default(),
                 erasures: Default::default(),
                 reads: Default::default(),
+                views: Default::default(),
                 loads: Default::default(),
                 waiting: Default::default(),
                 states: states::States::new(self.config.state_cache, shared),
@@ -696,7 +699,7 @@ impl Reactor {
         let live = document.filter(|doc| doc.ready() && !doc.deleted());
         Ok(live.map(|doc| doc.header.document_type))
     }
-    /// A document as it is now, for `HEAD`, `VIEW` and `SLUG`. Many callers can
+    /// A record as it is now, for `HEAD`, `ACCESS` and `SLUG`. Many callers can
     /// ask for the same one at once.
     async fn latest(&self, ns: &'static str, key: &str) -> Result<ph_store::Record> {
         if self.2 == State::Ahead {

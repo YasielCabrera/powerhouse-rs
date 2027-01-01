@@ -214,7 +214,8 @@ fn run(
     let mut check = Check::new(&api.host, by_host);
     let mut ctx = api.host.request(identity).one_request();
     ctx.caller = caller;
-    let shutdown = api.host.shutdown.clone();
+    // All that wait for one token share its lock, and every event wakes each of them.
+    let shutdown = api.host.shutdown.child_token();
     async_stream::stream!{
         let admitted=match (&again,signed){
             (Some(_),_)=>Ok(()),
