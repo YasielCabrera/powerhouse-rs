@@ -58,14 +58,16 @@ export function format({ name, show }, { value, low, high }) {
 // In MB, with the look, the dialogs and the settings of Connect. Linux: Ubuntu
 // 24.04 on arm64 with the software renderer of Mesa, one run. macOS: arm64 with a
 // display of two pixels per point, middle values of three runs. The sizes are
-// from 2026-12-30. docs/desktop.md says why they grew.
+// from 2026-12-30. docs/desktop.md says why they grew. The memory of Linux with
+// a large drive or a long history is from 2027-01-01.
 const measured = {
   linux: {
     size: 40.0,
     memory: 54.8,
-    largeMemory: 118.1,
-    scrolledMemory: 118.1,
-    historyMemory: 67.1,
+    largeMemory: 87.8,
+    scrolledMemory: 89.8,
+    restedMemory: 88.2,
+    historyMemory: 61.6,
   },
   darwin: {
     size: 35.1,
