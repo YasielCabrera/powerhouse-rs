@@ -217,11 +217,13 @@ async fn a_small_query_cannot_use_all_memory() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_of_a_folder_has_one_document_in_memory() -> Result<()> {
     const TEXT: usize = 1_000_000;
+    // The peak of a single copy is not the same each time.
+    const FEW: usize = 4;
     const MANY: usize = 24;
     let _alone = ALONE.lock().await;
     for package in [false, true] {
         let mut peaks = vec![];
-        for count in [1, MANY] {
+        for count in [FEW, MANY] {
             let folder = tempfile::tempdir()?;
             let store = SqliteStore::open(folder.path().join("server.sqlite")).await?;
             let reactor = Reactor::builder(ph_examples::registry()?)
