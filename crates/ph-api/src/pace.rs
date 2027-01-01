@@ -5,10 +5,10 @@
 //! The clock of a serverless Worker stands still while code runs. So a query
 //! also pauses after an amount of work, whatever the clock says.
 use async_graphql::{
-    Response, ServerResult, Value,
+    Request, Response, ServerResult, Value,
     extensions::{
-        Extension, ExtensionContext, ExtensionFactory, NextExecute, NextResolve, NextSubscribe,
-        ResolveInfo,
+        Extension, ExtensionContext, ExtensionFactory, NextExecute, NextPrepareRequest,
+        NextResolve, NextSubscribe, ResolveInfo,
     },
 };
 use async_trait::async_trait;
@@ -34,9 +34,9 @@ const SLICE: Duration = Duration::from_millis(10);
 /// about as long as [`SLICE`] for it.
 const WORK: usize = 4 * 1024 * 1024;
 /// A field takes as much time as this many bytes.
-const FIELD: usize = 512;
+pub(crate) const FIELD: usize = 512;
 /// A row of a list, without its fields.
-const ROW: usize = 512;
+pub(crate) const ROW: usize = 512;
 
 /// The work behind the answer of one field, without that of the fields in it.
 fn work(answer: &ServerResult<Option<Value>>, leaf: bool) -> usize {
@@ -47,7 +47,7 @@ fn work(answer: &ServerResult<Option<Value>>, leaf: bool) -> usize {
     }
 }
 /// About the size of a value as JSON.
-fn bytes(value: &Value) -> usize {
+pub(crate) fn bytes(value: &Value) -> usize {
     match value {
         Value::String(text) => text.len(),
         Value::Binary(bytes) => bytes.len(),
@@ -68,7 +68,7 @@ impl ExtensionFactory for Pace {
 }
 /// What the fields of one operation share, because they all run inside one task.
 #[derive(Clone, Default)]
-struct Turn(Arc<Mutex<Slice>>);
+pub(crate) struct Turn(Arc<Mutex<Slice>>);
 #[derive(Default)]
 struct Slice {
     /// When the runtime last resumed the operation.
@@ -159,23 +159,36 @@ impl Turn {
         }
         progress
     }
-    /// Wait for the next pause if one is due, and count the field that starts
+    /// Wait for the next pause if one is due, and count the work that starts
     /// then. All rows of a list can start before the first one ends.
-    async fn start(&self) {
+    pub(crate) async fn start(&self, work: usize) {
         poll_fn(|cx| {
             let mut slice = self.slice();
             if slice.is_over() {
                 slice.waiting.push(cx.waker().clone());
                 return Poll::Pending;
             }
-            slice.work += FIELD;
+            slice.work += work;
             Poll::Ready(())
         })
         .await
     }
+    /// Count work that is done.
+    pub(crate) fn add(&self, work: usize) {
+        self.slice().work += work;
+    }
 }
 #[async_trait]
 impl Extension for Turn {
+    /// A resolver can do the work of many fields.
+    async fn prepare_request(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        request: Request,
+        next: NextPrepareRequest<'_>,
+    ) -> ServerResult<Request> {
+        Ok(next.run(ctx, request).await?.data(self.clone()))
+    }
     async fn execute(
         &self,
         ctx: &ExtensionContext<'_>,
@@ -202,10 +215,10 @@ impl Extension for Turn {
         info: ResolveInfo<'_>,
         next: NextResolve<'_>,
     ) -> ServerResult<Option<Value>> {
-        self.start().await;
+        self.start(FIELD).await;
         let leaf = info.field.selection_set.node.items.is_empty();
         let answer = next.run(ctx, info).await;
-        self.slice().work += work(&answer, leaf);
+        self.add(work(&answer, leaf));
         answer
     }
 }

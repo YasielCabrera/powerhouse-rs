@@ -649,7 +649,7 @@ fn answered(response: async_graphql::Response) -> Response {
 /// JSON that needs only its own size, and not up to three times as much while
 /// it grows.
 fn text_of(value: &impl serde::Serialize) -> serde_json::Result<String> {
-    let size = ph_wire::Weight::measure(value)?.bytes();
+    let size = ph_wire::Weight::bytes_of(value)?;
     let mut text = Vec::with_capacity(size);
     serde_json::to_writer(&mut text, value)?;
     String::from_utf8(text).map_err(serde::ser::Error::custom)

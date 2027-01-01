@@ -1,11 +1,16 @@
 //! Dynamic async-graphql resolvers can return an error without a path.
 //! Keep the public field alias and list indices on errors. A failed
 //! non-null root also invalidates the entire response data object.
-use crate::http::room::{Answer, Held, NoAnswer};
+use crate::{
+    direct::{Finished, Spot},
+    http::room::{Answer, Held, NoAnswer},
+};
 use async_graphql::{
-    PathSegment, Pos, QueryPathNode, QueryPathSegment, Response, ServerError, ServerResult, Value,
+    PathSegment, Pos, QueryPathNode, QueryPathSegment, Request, Response, ServerError,
+    ServerResult, Value,
     extensions::{
-        Extension, ExtensionContext, ExtensionFactory, NextExecute, NextResolve, ResolveInfo,
+        Extension, ExtensionContext, ExtensionFactory, NextExecute, NextPrepareRequest,
+        NextResolve, ResolveInfo,
     },
 };
 use async_graphql_parser::types::Field;
@@ -93,6 +98,7 @@ impl ExtensionFactory for Paths {
 }
 #[derive(Default)]
 struct Operation {
+    finished: Finished,
     failed_root: AtomicBool,
     /// The changes after a failed one do not run. One that is done, and has only
     /// no place for its answer, did not fail.
@@ -111,6 +117,19 @@ struct Operation {
 }
 #[async_trait]
 impl Extension for Operation {
+    async fn prepare_request(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        request: Request,
+        next: NextPrepareRequest<'_>,
+    ) -> ServerResult<Request> {
+        let request = next.run(ctx, request).await?;
+        #[cfg(test)]
+        if (request.data).contains_key(&std::any::TypeId::of::<crate::direct::Library>()) {
+            return Ok(request);
+        }
+        Ok(request.data(self.finished.clone()))
+    }
     async fn execute(
         &self,
         ctx: &ExtensionContext<'_>,
@@ -141,10 +160,26 @@ impl Extension for Operation {
             self.subscribes.store(true, Ordering::Release);
         }
         let required = info.return_type.ends_with('!');
-        let result = match (begin(ctx, &info), info.is_for_introspection) {
+        let spot = match root && info.parent_type == "Subscription" {
+            true => Spot::Event(info.field.name.pos),
+            false => Spot::Field(std::ptr::from_ref(info.path_node).addr()),
+        };
+        // The whole answer of an event is complete before this, and that of another
+        // field after its resolver.
+        let event = match spot {
+            Spot::Event(_) => self.finished.take(spot),
+            Spot::Field(_) => None,
+        };
+        let result = match (begin(ctx, &info), event) {
             (Err(full), _) => Err(full.error()),
-            (Ok(_running), true) => inspect(ctx, info, next).await,
-            (Ok(_running), false) => next.run(ctx, info).await,
+            (Ok(_running), Some(answer)) => Ok(Some(answer)),
+            (Ok(_running), None) if info.is_for_introspection => inspect(ctx, info, next).await,
+            (Ok(_running), None) => {
+                let result = next.run(ctx, info).await;
+                self.finished
+                    .take(spot)
+                    .map_or(result, |answer| Ok(Some(answer)))
+            }
         };
         let mut many = false;
         let result = result.map_err(|mut e| {
