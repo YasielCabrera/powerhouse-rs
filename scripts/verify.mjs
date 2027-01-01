@@ -564,6 +564,7 @@ if (profiles.has("peers")) {
     "upgrade-order.mjs",
     "refused-edits.mjs",
     "start-time.mjs",
+    "first-sync.mjs",
     "drive-order.mjs",
     "earlier-protocol.mjs",
   ]) {

@@ -1,3 +1,4 @@
+use crate::filling::Filling;
 use crate::quarantine::{Cause, MARKER_REFUSED, UNSUPPORTED, received};
 use crate::{
     Channel, DeadLetter, Envelope, Filter, Manifest, Page, Poll, Role, SyncManager, Touch, Touched,
@@ -143,6 +144,8 @@ pub(crate) struct Session {
     still: Duration,
     /// The last position that the peer confirmed.
     confirmed: u64,
+    /// The peer can still add operations to the channel.
+    filling: Option<Filling>,
 }
 
 /// What the store has of a channel. Another save moves its revision.
@@ -157,6 +160,8 @@ impl Stored {
     }
 }
 
+/// For a server that cannot say whether it has more.
+const NOTHING: &str = "the server sent nothing. Either it does not have this drive, or it needs more time. Synchronize again";
 const TOO_LARGE: &str = "GraphQL HTTP 413";
 
 /// The peer will refuse these operations each time. Other errors, such as an
@@ -574,7 +579,11 @@ impl SyncManager {
         let mut result = Exchange::default();
         let mut awaiting = session.as_ref().map_or(0, |session| session.awaiting);
         let mut confirmed = session.as_ref().map_or(0, |session| session.confirmed);
-        let (mut idle, mut rounds) = (0, 0);
+        let (mut idle, mut rounds, mut sent) = (0, 0, 0);
+        let mut filling = match &session {
+            Some(session) => session.filling.clone(),
+            None => ch.filling()?,
+        };
         // A part ends only after an answer that this side could use. A new
         // agreement alone is no progress, and the next part would repeat it.
         let mut heard = false;
@@ -624,6 +633,7 @@ impl SyncManager {
                 // The server removed the channel while nobody used it.
                 Err(error) if session.take().is_some() && is_unknown_channel(&error) => {
                     announced = self.handshake(&mut ch, remote, transport, false).await?;
+                    filling = ch.filling()?;
                     held = None;
                     awaiting = 0;
                     continue;
@@ -640,6 +650,7 @@ impl SyncManager {
             if page.ack_ordinal < std::mem::replace(&mut confirmed, page.ack_ordinal) {
                 // The next touch tells whether this is an older copy.
                 announced = self.handshake(&mut ch, remote, transport, false).await?;
+                filling = ch.filling()?;
                 held = None;
                 awaiting = 0;
                 continue;
@@ -657,6 +668,7 @@ impl SyncManager {
                     "peer manifest did not stabilize"
                 );
                 announced = self.handshake(&mut ch, remote, transport, false).await?;
+                filling = ch.filling()?;
                 awaiting = 0;
                 continue;
             }
@@ -717,6 +729,12 @@ impl SyncManager {
             }
             let count: usize = page.envelopes.iter().map(|e| e.rows().len()).sum();
             budget.rows(count);
+            let mut fills = false;
+            if let Some(filling) = &mut filling {
+                filling.hear(count);
+                // People do not make more than a page of edits between two polls.
+                fills = count == 0 || between || filling.is_older(&page.envelopes);
+            }
             if count > 0 {
                 let known = ch.progress.processed;
                 let rows = page.envelopes.iter().flat_map(|e| e.rows());
@@ -762,6 +780,9 @@ impl SyncManager {
                 result.applied += receipt.applied;
                 result.rejected += receipt.rejected;
                 result.duplicates += receipt.duplicates;
+                if let Some(filling) = &mut filling {
+                    filling.stored();
+                }
             }
             // A side that is far behind sends its own edits between the pages. As
             // always, it sends the next ones when the peer has the last ones.
@@ -805,7 +826,7 @@ impl SyncManager {
             }
             let began = Instant::now();
             // Somebody can edit here all the time too.
-            let (envelopes, more) = match !between && rounds >= ROUNDS {
+            let (envelopes, more) = match !between && rounds.max(sent) >= ROUNDS {
                 true => (vec![], false),
                 false => self.outgoing(&mut ch, 0).await?,
             };
@@ -813,7 +834,14 @@ impl SyncManager {
             if envelopes.is_empty() {
                 look = Instant::now() + (began.elapsed() * LOOK.0).clamp(LOOK.1, LOOK.2);
             }
-            rounds += usize::from(!between && !more);
+            let ends = usize::from(!between && !more);
+            // Own edits must not go on for ever, and they do not end the wait for
+            // the operations of the peer.
+            match fills {
+                true if envelopes.is_empty() => {}
+                true => sent += ends,
+                false => rounds += ends,
+            }
             if !envelopes.is_empty() {
                 let supported = ch.peer.as_ref().is_some_and(|m| {
                     envelopes.iter().flat_map(|e| e.rows()).all(|r| {
@@ -886,6 +914,7 @@ impl SyncManager {
                     {
                         result.renegotiations += 1;
                         announced = self.handshake(&mut ch, remote, transport, false).await?;
+                        filling = ch.filling()?;
                         awaiting = 0;
                         heard = false;
                         continue;
@@ -909,16 +938,27 @@ impl SyncManager {
             if more || (count > 0 || early) && rounds < ROUNDS {
                 continue;
             }
+            // Without own operations, this side has no copy of the drive either.
+            let new = ch.progress.seen == 0 && ch.progress.emitted == 0;
+            let wait = filling.as_ref().and_then(|f| f.wait(new, timeout));
+            if let Some(wait) = wait.filter(|_| rounds < ROUNDS) {
+                ph_rt::time::sleep(wait).await;
+                continue;
+            }
             ch.settle_offers();
             result.note_change(&mut ch)?;
             self.keep(&mut ch, &mut stored).await?;
             result.describe(&ch);
+            if new && filling.is_some() && result.notice.is_none() {
+                result.notice = Some(NOTHING.into());
+            }
             let session = Session {
                 announced,
                 held,
                 awaiting: 0,
                 still: Duration::ZERO,
                 confirmed,
+                filling: None,
             };
             self.keep_session(&remote.id, session);
             return Ok(result);
@@ -933,6 +973,7 @@ impl SyncManager {
             awaiting,
             still: moved.elapsed(),
             confirmed,
+            filling,
         };
         self.keep_session(&remote.id, session);
         Ok(result)
