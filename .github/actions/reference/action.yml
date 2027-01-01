@@ -14,6 +14,19 @@ runs:
         git -C "$source" checkout --quiet FETCH_HEAD
         echo "PH_TS_SOURCE=$source" >> "$GITHUB_ENV"
 
+    # JSR packed these two packages again, so their addresses and hashes differ
+    # from the lockfile of the pinned commit. The code in them is the same. A
+    # lockfile that has the new ones already stays as it is.
+    - name: Use the packages that JSR serves now
+      shell: bash
+      run: |
+        cd "$PH_TS_SOURCE"
+        sed -i.old \
+          -e 's#sha512-pz/BisWZWH16JvLJBwrNwUwfIsRnf9qniMrmI6Z3vIAcVRVFcA5+i4o6z6QqsMKqFzjlB66WZE+jSyujT/RvRg==, tarball: https://npm.jsr.io/~/11/@jsr/std__yaml/1.0.12.tgz#sha512-T6C7CzosyBqMWfFCNl1aAqAf9imnPw/LKUie8JRwMzap6DHurp/PFdC79qyTG93C9emLd6mZrs8G3F5NWWbNIQ==, tarball: https://npm.jsr.io/@jsr/std__yaml/-/std__yaml-1.0.12.tgz#' \
+          -e 's#sha512-ZiHhf/jMrgOa9rgSPN6JMS+4M0pMPVHXLqVi7epx82IJnffI78x2aHMTeiIbBFDcTgfsw4oxgrZqBINDttylHA==, tarball: https://npm.jsr.io/~/11/@jsr/tmpl__core/0.6.3.tgz#sha512-3br1U7qZ2dpeFYIm9NFLddIF+zI1LoEh7VilwsRR/Cm1ROqL3EVwk8BuczRtumZA5aRYPvRfZi2veKLy44DYKg==, tarball: https://npm.jsr.io/@jsr/tmpl__core/-/tmpl__core-0.6.3.tgz#' \
+          pnpm-lock.yaml
+        rm pnpm-lock.yaml.old
+
     # The versions that the reference uses in its own workflows. Its package
     # builds call Bun.
     - name: Build
