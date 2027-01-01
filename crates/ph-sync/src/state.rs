@@ -2,6 +2,7 @@ use crate::{
     Filter, INBOX, Manifest, STATE, Subject, SyncManager, Touch, VISIBLE,
     drives::DRIVES,
     erasures::Erasing,
+    filling::Filling,
     inbox::Stored,
     older_copy::OlderCopy,
     quarantine::{Quarantine, Rejection},
@@ -12,7 +13,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ph_store::{Commit, Damage, Entry, StoreError, scan_around};
-use ph_wire::{HoldReason, Refusal, validate_name};
+use ph_wire::{HoldReason, Refusal, parse_millis, validate_name};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::{
@@ -424,6 +425,12 @@ impl Channel {
     /// confirmed.
     pub(crate) fn reads_ahead(&self) -> bool {
         self.peer.as_ref().is_some_and(|peer| peer.reads_ahead)
+    }
+    /// Whether the peer can still add operations to the channel after its answer
+    /// to a touch.
+    pub(crate) fn filling(&self) -> Result<Option<Filling>> {
+        let now = parse_millis(&ph_wire::timestamp())?;
+        Ok((!self.reads_ahead()).then(|| Filling::new(now)))
     }
     /// Hear what the peer supports. An older announcement than the held one is
     /// ignored, as in TypeScript. It can come from a server with a slow clock.

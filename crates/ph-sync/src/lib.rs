@@ -3,6 +3,7 @@
 //! Acknowledgements are advanced only after durable job completion.
 mod drives;
 mod erasures;
+mod filling;
 mod follow;
 mod health;
 pub use health::{Health, connection};
