@@ -55,11 +55,12 @@ export function format({ name, show }, { value, low, high }) {
   return `${name.padEnd(28)} ${show(value)}${spread}`;
 }
 
-// In MB, with the look, the dialogs and the settings of Connect. Linux: Ubuntu
-// 24.04 on arm64 with the software renderer of Mesa, one run. macOS: arm64 with a
-// display of two pixels per point, middle values of three runs. The sizes are
-// from 2026-12-30. docs/desktop.md says why they grew. The memory of Linux with
-// a large drive or a long history is from 2027-01-01.
+// In MB, with the look, the dialogs and the settings of Connect, from GitHub's
+// hosted computers. Linux: Ubuntu 24.04 on arm64 with the software renderer of
+// Mesa, one run. The sizes are from 2026-12-30. docs/desktop.md says why they
+// grew. The memory with a large drive or a long history is from 2027-01-01.
+// macOS: macOS 26 on arm64 on 2027-01-01, one run, and for a large drive middle
+// values of 15 runs. A display with two pixels per point needs more memory.
 const measured = {
   linux: {
     size: 40.0,
@@ -70,20 +71,21 @@ const measured = {
     historyMemory: 61.6,
   },
   darwin: {
-    size: 35.1,
-    memory: 122.4,
-    largeMemory: 183.1,
-    scrolledMemory: 396.5,
-    restedMemory: 195.6,
-    historyMemory: 140.3,
+    size: 35.5,
+    memory: 32.3,
+    largeMemory: 61.3,
+    scrolledMemory: 56.2,
+    restedMemory: 51.3,
+    historyMemory: 28.9,
   },
 };
 
-/** The numbers of the nightly check hardly change between two runs. Those of a
- * computer with other programs do. */
+/** The numbers of Linux hardly change between two runs. Those of macOS do: the
+ * same drive needed 49 to 62 MB. Without the setting of its allocator it needs
+ * 95 MB, which is above the limit. */
 const room = {
   linux: { size: 1.05, memory: 1.1 },
-  darwin: { size: 1.1, memory: 1.25 },
+  darwin: { size: 1.1, memory: 1.3 },
 };
 /** A few frames without input can come from the system. */
 export const limits = Object.fromEntries(
