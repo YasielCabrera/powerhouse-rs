@@ -637,20 +637,27 @@ where
     }
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
         validation::ranges(ranges)?;
-        if ranges.is_empty() {
-            return Ok(());
-        }
-        // One statement shows one commit.
-        if let Some(found) = engine::visit_few(&mut Pooled::new(self), ranges).await? {
-            found
-                .into_iter()
-                .for_each(|(index, entry)| each(index, entry));
-            return Ok(());
-        }
         let mut tx = snapshot(self, Share::now()).await?;
         engine::visit(&mut Connected::<B>(&mut tx), ranges, each).await?;
         tx.commit().await?;
         Ok(())
+    }
+    async fn visit_short(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
+        validation::ranges(ranges)?;
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        // One statement shows one commit. Its connection goes back before
+        // another question, because the pool can have only one.
+        let found = engine::visit_short(&mut Pooled::new(self), ranges).await?;
+        match found {
+            Some(found) => {
+                let found = found.into_iter();
+                found.for_each(|(index, entry)| each(index, entry));
+                Ok(())
+            }
+            None => self.visit(ranges, each).await,
+        }
     }
     async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>> {
         engine::stream(&mut Pooled::new(self), stream, from_index, limit).await

@@ -648,6 +648,44 @@ async fn a_damaged_node_keeps_its_place_in_a_page() -> Result<()> {
     Ok(())
 }
 
+/// Many hidden files make a page read twice. The reader loses a file of the
+/// first read before the second one ends.
+#[tokio::test]
+async fn a_page_leaves_out_a_file_that_was_lost_while_it_read() -> Result<()> {
+    let r = open(Arc::new(MemoryStore::default()))?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    for _ in 0..20 {
+        let file = create(&r, FILE, "Same").await?;
+        let link = Relationship::new(&drive, &file.document_id, CHILD);
+        let link = link.metadata(ph_drive::metadata(FILE, None));
+        send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+    }
+    let files = all(compare(&r, &drive, "").await?.list(None, None));
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let visible = |id: &str| {
+        let at = files.iter().position(|file| file.id == id);
+        match at.expect("a file of the drive") {
+            0 => asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0,
+            at => at > 14,
+        }
+    };
+    let view = r.local();
+    let pages = view.drive_pages(&drive, visible).await?;
+    let page = Page {
+        limit: 4,
+        ..Page::default()
+    };
+    let (nodes, next) = pages.context("no drive")?.page(&page).await?;
+    // Its place still counts, but not in the numbers of the other names.
+    let without = |id: &str| files[15..].iter().any(|file| file.id == id);
+    let without = view.drive_pages(&drive, without).await?;
+    let (expected, _) = without.context("no drive")?.page(&page).await?;
+    assert_eq!(nodes, expected[..3]);
+    assert_eq!(Place::of(&nodes[0]), Place::of(&files[15]));
+    assert_eq!(next, Some(Place::of(&files[17])));
+    Ok(())
+}
+
 /// The number of records that each of these reads.
 async fn reads(files: usize) -> Result<BTreeMap<&'static str, usize>> {
     let store = Watched::new(Arc::new(MemoryStore::default()));

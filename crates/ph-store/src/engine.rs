@@ -845,108 +845,118 @@ pub(crate) async fn deleted<S: Session>(
     Ok(found)
 }
 
-/// The same scans with one question for PostgreSQL.
+/// The same scans with one question for each [`TOGETHER`] of them, if a network
+/// makes a question expensive.
 #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
 pub(crate) async fn scans<S: Session>(
     s: &mut S,
     scans: &[crate::Scan<'_>],
     limit: u32,
 ) -> Result<Vec<Vec<Entry>>> {
-    let mut parts = vec![];
+    /// The text of the statement depends on the number of scans, and a
+    /// connection remembers only some texts.
+    const TOGETHER: usize = 4;
+    let mut ends = vec![];
     for scan in scans {
         validation::scan(scan.namespace, scan.prefix, scan.after, limit)?;
-        parts.extend(prefix_end(scan.prefix).map(|end| Part {
-            namespace: scan.namespace,
-            start: scan.prefix,
-            after: scan.after.unwrap_or_default(),
-            end: end.into(),
-        }));
+        ends.push(prefix_end(scan.prefix));
     }
     let mut found = vec![];
-    // A network is the only reason for the longer statement.
-    if S::DIALECT != Dialect::Postgres || parts.len() < 2 || parts.len() < scans.len() {
-        for x in scans {
-            found.push(scan(s, x.namespace, x.prefix, x.after, limit).await?);
+    for (scans, ends) in scans.chunks(TOGETHER).zip(ends.chunks(TOGETHER)) {
+        if S::DIALECT != Dialect::Postgres || scans.len() < 2 || ends.contains(&None) {
+            for x in scans {
+                found.push(scan(s, x.namespace, x.prefix, x.after, limit).await?);
+            }
+            continue;
         }
-        return Ok(found);
-    }
-    found.resize_with(scans.len(), Vec::new);
-    for (index, entry) in joined(s, &parts, limit.into()).await? {
-        found[index].push(entry);
+        // Each scan has parameters of its own. PostgreSQL then sees how short
+        // its range is, and reads only the rows up to the limit.
+        let mut statement = Statement::new("").payload(2);
+        for (n, (scan, end)) in scans.iter().zip(ends).enumerate() {
+            let after = scan.after.filter(|after| *after >= scan.prefix);
+            let end = end.as_deref().unwrap_or_default();
+            statement
+                .push(if n == 0 { "(" } else { " UNION ALL (" })
+                .push("SELECT entry_key,revision,payload,")
+                .push(["0", "1", "2", "3"][n])
+                .push("::BIGINT FROM ph_store_kv WHERE namespace=")
+                .bind(scan.namespace)
+                .push(" AND payload IS NOT NULL AND entry_key")
+                .push(if after.is_some() { ">" } else { ">=" })
+                .bind(after.unwrap_or(scan.prefix))
+                .push(" AND entry_key<")
+                .bind(end)
+                .push(" ORDER BY entry_key LIMIT ")
+                .bind(i64::from(limit))
+                .push(")");
+        }
+        let places = scans.iter().map(|scan| scan.namespace);
+        let first = found.len();
+        found.resize_with(first + scans.len(), Vec::new);
+        for (n, entry) in several(s, statement, &places.collect::<Vec<_>>()).await? {
+            found[first + n].push(entry);
+        }
     }
     Ok(found)
 }
-/// The keys from `start` up to `end` that follow `after`. Only PostgreSQL gets
-/// them, which takes all from one statement.
+/// The entries of a statement that reads several places, with the number of the
+/// place. They come in the order of the places and of their keys.
 #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
-struct Part<'a> {
-    namespace: &'a str,
-    start: &'a str,
-    after: &'a str,
-    end: Cow<'a, str>,
-}
-/// At most `limit` entries of each part. The text of the statement does not
-/// depend on the number of parts.
-#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
-async fn joined<S: Session>(
+async fn several<S: Session>(
     s: &mut S,
-    parts: &[Part<'_>],
-    limit: i64,
+    statement: Statement<'_>,
+    places: &[&str],
 ) -> Result<Vec<(usize, Entry)>> {
-    let mut statement =
-        Statement::new("SELECT k.entry_key,k.revision,k.payload,p.n FROM (").payload(2);
-    let types = ["BIGINT", "TEXT", "TEXT", "TEXT", "TEXT"];
-    statement.table(S::DIALECT, types, parts.iter().enumerate(), |(n, part)| {
-        [
-            (n as i64).into(),
-            part.namespace.into(),
-            part.start.into(),
-            part.after.into(),
-            part.end.as_ref().into(),
-        ]
-    });
-    statement
-        .push(
-            ") AS p(n,namespace,low,past,high) CROSS JOIN LATERAL (
-             SELECT entry_key,revision,payload FROM ph_store_kv
-             WHERE namespace=p.namespace COLLATE \"C\" AND payload IS NOT NULL
-             AND entry_key>=p.low COLLATE \"C\" AND entry_key>p.past COLLATE \"C\"
-             AND entry_key<p.high COLLATE \"C\" ORDER BY entry_key LIMIT ",
-        )
-        .bind(limit)
-        .push(") k ORDER BY p.n,k.entry_key");
-    let rows = s.rows(statement).await?.into_iter();
-    let read = |mut row: S::Row| {
-        let index = row.counter(3)? as usize;
-        let part = parts.get(index);
-        let part = part.ok_or_else(|| StoreError::Backend("an unknown range".into()))?;
-        Ok((index, entry(part.namespace, row)?))
-    };
-    rows.map(read).collect()
+    let mut found = vec![];
+    for mut row in s.rows(statement).await? {
+        let n = row.counter(3)? as usize;
+        let namespace = places.get(n).copied();
+        let namespace = namespace.ok_or_else(|| StoreError::Backend("an unknown place".into()))?;
+        found.push((n, entry(namespace, row)?));
+    }
+    found.sort_by(|(m, a), (n, b)| (m, &a.key).cmp(&(n, &b.key)));
+    Ok(found)
 }
 /// What [`visit`] gives, with one question and without a transaction. `None` if
-/// it is too much for one answer, or if this store needs no such question.
+/// it is too much for one answer, or if this store needs no such question. The
+/// text of the statement does not depend on the number of ranges. So PostgreSQL
+/// does not know how long they are, and can read all of a long one for nothing.
 #[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
-pub(crate) async fn visit_few<S: Session>(
+pub(crate) async fn visit_short<S: Session>(
     s: &mut S,
     ranges: &[Keys<'_>],
 ) -> Result<Option<Vec<(usize, Entry)>>> {
     if S::DIALECT != Dialect::Postgres {
         return Ok(None);
     }
-    let parts = ranges.iter().map(|range| Part {
-        namespace: range.namespace,
-        start: &range.start,
-        after: "",
-        end: range.end.as_str().into(),
-    });
-    let parts: Vec<_> = parts.collect();
-    // Every range can be long, and PostgreSQL reads all of them for the answer.
-    let most = (VISIT / parts.len().max(1)).max(16);
-    let found = joined(s, &parts, most as i64).await?;
-    let mut counts = vec![0; parts.len()];
-    found.iter().for_each(|(index, _)| counts[*index] += 1);
-    Ok(counts.iter().all(|count| *count < most).then_some(found))
+    let mut statement =
+        Statement::new("SELECT k.entry_key,k.revision,k.payload,p.n FROM (").payload(2);
+    let types = ["BIGINT", "TEXT", "TEXT", "TEXT"];
+    statement.table(
+        S::DIALECT,
+        types,
+        ranges.iter().enumerate(),
+        |(n, range)| {
+            [
+                (n as i64).into(),
+                range.namespace.into(),
+                range.start.as_str().into(),
+                range.end.as_str().into(),
+            ]
+        },
+    );
+    statement
+        .push(
+            ") AS p(n,namespace,low,high) CROSS JOIN LATERAL (
+             SELECT entry_key,revision,payload FROM ph_store_kv
+             WHERE namespace=p.namespace COLLATE \"C\" AND payload IS NOT NULL
+             AND entry_key>=p.low COLLATE \"C\" AND entry_key<p.high COLLATE \"C\" OFFSET 0
+             ) k LIMIT ",
+        )
+        .bind(VISIT as i64);
+    let places: Vec<_> = ranges.iter().map(|range| range.namespace).collect();
+    let found = several(s, statement, &places).await?;
+    Ok((found.len() < VISIT).then_some(found))
 }
 
 /// The caller holds a transaction, so that all pages show the same commit.

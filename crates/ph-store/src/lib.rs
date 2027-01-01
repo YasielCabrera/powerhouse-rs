@@ -614,6 +614,12 @@ pub trait Store: Send + Sync {
     /// show the same commit, also while somebody else writes. `each` must not
     /// wait for this store, because a store can have only one connection.
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()>;
+    /// The same for ranges that mostly have few entries. A store behind a
+    /// network answers them with one question. Longer ones cost more than with
+    /// `visit`.
+    async fn visit_short(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
+        self.visit(ranges, each).await
+    }
     /// Inclusive stream index.
     async fn stream(&self, stream: &Stream, from_index: u64, limit: u32) -> Result<Vec<Event>>;
     /// The ordinal of the operation with this index, if it has this ID. A store
