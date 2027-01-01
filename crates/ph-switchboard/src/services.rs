@@ -628,7 +628,7 @@ impl Installation {
                     public_url: host.trust.public().map(str::to_owned),
                     prefix: config.server.prefix.clone(),
                     wait_limit: Some(config.server.answer_time()),
-                    shutdown: host.shutdown.clone(),
+                    shutdown: (*host.shutdown).clone(),
                 },
             );
             let tools = workflows::Tools(graph.clone());

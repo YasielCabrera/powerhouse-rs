@@ -133,7 +133,7 @@ impl Requests {
             token,
             // The answer has to come before the time of a request ends.
             time: RUN.min(time / 2),
-            stop: api.host.shutdown.clone(),
+            stop: (*api.host.shutdown).clone(),
         };
         Router::new()
             .route(RUN_DUE, get(run_due).post(run_due))
