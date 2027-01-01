@@ -284,6 +284,8 @@ The start logs a warning for each one that is set.
 
 A window made with `ph-desktop` reads its options. On Linux it needs `DISPLAY` for an embedded web page. An app with [the Powerhouse shell](desktop.md#keep-the-powerhouse-shell) reads the variables of the server, except those that would change its address, its data, its keys or its sign-in. It logs a warning for each of those.
 
+On macOS, `MallocSpaceEfficient=0` runs the app without [the setting that saves memory](desktop.md#memory-that-the-app-gives-back).
+
 | Variable | Purpose |
 | --- | --- |
 | `DISPLAY` | The X11 display |
