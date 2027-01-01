@@ -2,7 +2,7 @@
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use ph_sdk::{
-    Action, CancellationToken, Change, ChangeFeed, ChangeSearch, Client, DocumentChange,
+    Action, Admission, CancellationToken, Change, ChangeFeed, ChangeSearch, Client, DocumentChange,
     DocumentKey, GLOBAL, Reactor, Relationship, Update,
     system_models::{self, document_drive},
 };
@@ -121,6 +121,35 @@ async fn a_change_has_the_same_document_as_a_read() -> Result<()> {
         assert_eq!(added.len(), 1);
         assert_eq!(added[0].child_id, file.header.id);
     }
+    Ok(())
+}
+
+/// A peer can send a document whose ID is the slug of another one here. Nobody
+/// can look for this ID, but it must not end the feed of everybody.
+#[tokio::test]
+async fn an_id_that_is_also_a_slug_ends_no_feed() -> Result<()> {
+    let peer = Client::new(Reactor::memory(ph_examples::registry()?)?);
+    let client = Client::new(Reactor::memory(ph_examples::registry()?)?);
+    let key = peer.create_named("lab/sprint", "Plan").await?.key();
+    let other = client.create_named("lab/sprint", "Other").await?.key();
+    let slug = Action::scoped("header", "SET_SLUG", json!({"slug":key.document_id}));
+    client.apply(&other, slug).await?;
+    let mut feed = client.changes(ChangeSearch::default());
+
+    let history = peer.reactor().history(&key).await?;
+    let mut operations: Vec<_> = history.streams.into_values().flatten().collect();
+    operations.sort_by_key(|row| (row.action.kind != "CREATE_DOCUMENT", row.index));
+    let actions = operations.into_iter().map(|row| row.action).collect();
+    let from = Admission::Peer {
+        channel: "peer".into(),
+        document_type: "lab/sprint".into(),
+    };
+    let job = client.reactor().submit_as(&key, actions, from).await?;
+    job.readable().await?.ensure_applied()?;
+    assert!(client.reactor().resolve(&key).await.is_err());
+    assert!(until(&mut feed, &key).await?.is_empty());
+    client.rename(&other, "Renamed").await?;
+    until(&mut feed, &other).await?;
     Ok(())
 }
 

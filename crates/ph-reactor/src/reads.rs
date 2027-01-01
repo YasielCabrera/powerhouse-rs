@@ -1,4 +1,5 @@
-//! One read of a record for all who ask for it at the same time.
+//! One read of a record for all who ask for it at the same time, with the work
+//! that makes a value of it.
 //!
 //! A write wakes every subscriber, and each of them needs the same document
 //! as it is now. A caller joins only a read that starts after its question, so
@@ -28,24 +29,24 @@ const PATIENCE: Duration = Duration::from_millis(100);
 type Key = (&'static str, String, bool);
 
 /// Shared, because the state of a document can be large.
-type Reading = BoxFuture<'static, Result<Arc<Record>>>;
-type Answer = Shared<Reading>;
+type Reading<T> = BoxFuture<'static, Result<Arc<T>>>;
+type Answer<T> = Shared<Reading<T>>;
 
-struct Read {
+struct Read<T: 'static> {
     share: Share,
     /// Whether it comes after a read of another caller.
     mixed: bool,
     started: Arc<AtomicBool>,
     /// Only the callers that wait for it keep it. A read without them has to
     /// give its connection back, or its place in the line for one.
-    answer: WeakShared<Reading>,
+    answer: WeakShared<Reading<T>>,
 }
-impl Read {
+impl<T: Send + Sync + 'static> Read<T> {
     /// A read that starts when the one before it has ended.
     fn after(
-        before: Option<(Answer, Read)>,
-        read: impl Future<Output = Result<Record>> + Send + 'static,
-    ) -> (Answer, Self) {
+        before: Option<(Answer<T>, Self)>,
+        read: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> (Answer<T>, Self) {
         let share = Share::now();
         let mixed = before.as_ref();
         let mixed = mixed.is_some_and(|(_, b)| b.mixed || b.share != share);
@@ -69,17 +70,20 @@ impl Read {
     }
 }
 /// The callers that wait for a record, and the last read of it.
-#[derive(Default)]
-struct Slot {
+struct Slot<T: 'static> {
     callers: usize,
-    last: Option<Read>,
+    last: Option<Read<T>>,
 }
 /// The slot of a record goes away with its last caller.
-#[derive(Default)]
-pub(crate) struct Reads(Mutex<HashMap<Key, Slot>>);
+pub(crate) struct Reads<T: 'static = Record>(Mutex<HashMap<Key, Slot<T>>>);
+impl<T> Default for Reads<T> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
 
-struct Seat<'a>(&'a Reads, Key);
-impl Drop for Seat<'_> {
+struct Seat<'a, T: 'static>(&'a Reads<T>, Key);
+impl<T> Drop for Seat<'_, T> {
     fn drop(&mut self) {
         let mut slots = self.0.slots();
         if let Some(slot) = slots.get_mut(&self.1) {
@@ -91,22 +95,27 @@ impl Drop for Seat<'_> {
     }
 }
 
-impl Reads {
-    fn slots(&self) -> MutexGuard<'_, HashMap<Key, Slot>> {
+impl<T> Reads<T> {
+    fn slots(&self) -> MutexGuard<'_, HashMap<Key, Slot<T>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
+}
+impl<T: Clone + Send + Sync + 'static> Reads<T> {
     /// `read` reads the record. It does not run if the caller joins another.
-    pub async fn get<F: Future<Output = Result<Record>> + Send + 'static>(
+    pub async fn get<F: Future<Output = Result<T>> + Send + 'static>(
         &self,
         ns: &'static str,
         key: &str,
         read: impl Fn() -> F,
-    ) -> Result<Record> {
+    ) -> Result<T> {
         let share = Share::now();
         let key = (ns, key.to_owned(), share.is_before_reads());
         let (seat, mut answer, of_others) = {
             let mut slots = self.slots();
-            let slot = slots.entry(key.clone()).or_default();
+            let slot = slots.entry(key.clone()).or_insert(Slot {
+                callers: 0,
+                last: None,
+            });
             slot.callers += 1;
             let last = slot.last.take();
             let last = last.and_then(|last| Some((last.answer.upgrade()?, last)));
@@ -132,7 +141,7 @@ impl Reads {
         };
         // The last caller gets the record itself, and the others a copy.
         drop(seat);
-        Ok(Arc::try_unwrap(record).unwrap_or_else(|record| Record::clone(&record)))
+        Ok(Arc::try_unwrap(record).unwrap_or_else(|record| T::clone(&record)))
     }
 }
 

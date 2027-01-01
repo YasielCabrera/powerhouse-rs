@@ -55,7 +55,7 @@ const WITH_LINKS: u32 = 1;
 
 /// Which entries belong to a stored document.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Linked {
+pub struct Linked {
     pub count: u32,
     /// A replay that changes an entry starts a new generation.
     pub generation: u32,
@@ -448,9 +448,20 @@ impl Reactor {
     }
     pub(crate) async fn published(&self, key: &str) -> Result<(u64, Option<Published>)> {
         self.verify_profile().await?;
-        let record = self.latest(VIEW, key).await?;
-        let read = |value| Published::read(key, record.revision, value);
-        Ok((record.revision, record.value.map(read).transpose()?))
+        let (store, key) = (self.store().clone(), key.to_owned());
+        let name = key.clone();
+        let read = move || {
+            let (store, key) = (store.clone(), name.clone());
+            async move {
+                let record = store.get(VIEW, &key).await?;
+                let read = |value| Published::read(&key, record.revision, value);
+                Ok((record.revision, record.value.map(read).transpose()?))
+            }
+        };
+        if self.2 == crate::State::Ahead {
+            return Ok(read().await?);
+        }
+        Ok(self.0.views.get(VIEW, &key, read).await?)
     }
     /// The read view with the links of the document.
     pub(crate) async fn linked_view(&self, key: &str) -> Result<(u64, Option<Document>)> {

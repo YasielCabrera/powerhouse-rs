@@ -175,8 +175,9 @@ pub async fn project_change(
         return Ok(None);
     }
     // A closed group hides the documents that name it, and never ends the feed.
-    let outline = async |key: &DocumentKey, scopes: Option<&[String]>, deleted: bool| {
-        let doc = view.outline_scopes(key, scopes, deleted).await;
+    // All subscribers read at the same time, so each one reads a document once.
+    let read = async |key: &DocumentKey, scopes: Option<&[String]>, deleted: bool| {
+        let doc = view.read(key, scopes, deleted).await;
         anyhow::Ok(unless_closed(doc)?.flatten())
     };
     if let Some(child_id) = related {
@@ -188,13 +189,13 @@ pub async fn project_change(
                 .as_ref()
                 .is_some_and(|id| id != &key.document_id)
             || !search.matches_id(&child_id)
-            || outline(&key, None, true).await?.is_none()
+            || read(&key, None, true).await?.is_none()
         {
             return Ok(None);
         }
         let child = DocumentKey::new(&child_id, &key.branch);
-        let child = outline(&child, None, true).await?;
-        if !child.is_some_and(|doc| search.matches(&doc)) {
+        let child = read(&child, None, true).await?;
+        if !child.is_some_and(|(doc, _)| search.matches(&doc)) {
             return Ok(None);
         }
         return Ok(Some(DocumentChange {
@@ -211,7 +212,7 @@ pub async fn project_change(
         return Ok(None);
     }
     let scopes = search.scopes.as_deref();
-    let Some(mut doc) = outline(&key, scopes, true).await? else {
+    let Some((doc, links)) = read(&key, scopes, true).await? else {
         return Ok(None);
     };
     if !search.matches(&doc) {
@@ -224,7 +225,7 @@ pub async fn project_change(
             .iter()
             .filter(|r| ph_reactor::is_child(&r.relationship_type));
         if !parents.any(|r| r.source_id == parent.document_id)
-            || outline(&parent, None, false).await?.is_none()
+            || read(&parent, None, false).await?.is_none()
         {
             return Ok(None);
         }
@@ -235,14 +236,11 @@ pub async fn project_change(
     if doc.deleted() {
         return Ok(None);
     }
-    if doc.is_apart() {
-        // The nodes of a document-drive are not in its outline.
-        let complete = view.bare_scopes(&key, scopes, false).await;
-        let Some(complete) = unless_closed(complete)?.flatten() else {
-            return Ok(None);
-        };
-        doc = complete;
-    }
+    // The nodes of a document-drive are not beside its state.
+    let complete = view.with_nodes(doc, links, scopes).await;
+    let Some(mut doc) = unless_closed(complete)?.flatten() else {
+        return Ok(None);
+    };
     if search.relationships {
         let edges = view.edges(&key, false, None).await;
         doc.relationships = unless_closed(edges)?.unwrap_or_default();

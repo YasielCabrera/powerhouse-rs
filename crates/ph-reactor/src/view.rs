@@ -765,8 +765,9 @@ impl View {
         }
         Err(over_limit())
     }
-    /// Give a document of a list its nodes. It is read again if they changed.
-    pub(crate) async fn with_nodes(
+    /// Give a document from [`View::read`] its nodes. It is read again if they
+    /// changed.
+    pub async fn with_nodes(
         &self,
         mut document: Document,
         links: Linked,
@@ -785,17 +786,8 @@ impl View {
     /// caller that needs the header, the permissions or whether the document
     /// is there. It does the same work for a small and a large drive.
     pub async fn outline(&self, key: &DocumentKey, deleted: bool) -> Result<Option<Document>> {
-        self.outline_scopes(key, None, deleted).await
-    }
-    /// Like `outline`, with these scopes of the state.
-    pub async fn outline_scopes(
-        &self,
-        key: &DocumentKey,
-        scopes: Option<&[String]>,
-        deleted: bool,
-    ) -> Result<Option<Document>> {
         let key = self.resolve(key).await?;
-        Ok(self.read(&key, scopes, deleted).await?.map(|(doc, _)| doc))
+        Ok(self.read(&key, None, deleted).await?.map(|(doc, _)| doc))
     }
     /// A document and the links that its caller has not read. Without a
     /// position these are all links. A caller that keeps what it learned from
@@ -816,8 +808,9 @@ impl View {
         }
         Err(over_limit())
     }
-    /// The visible part of a document, and which links its caller may add.
-    pub(crate) async fn read(
+    /// The visible part of a document, and which links its caller may add with
+    /// [`View::with_nodes`]. The key has an ID. A slug finds nothing.
+    pub async fn read(
         &self,
         key: &DocumentKey,
         scopes: Option<&[String]>,

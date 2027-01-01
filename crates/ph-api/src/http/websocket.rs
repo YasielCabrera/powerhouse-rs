@@ -95,6 +95,8 @@ pub(super) fn open(socket: WebSocketUpgrade, name: String, connection: Connectio
 async fn serve(socket: WebSocket, connection: Connection) {
     let (mut output, mut input) = socket.split();
     let mut session = connection.session();
+    // Its own token, because all that wait for one token share its lock.
+    let shutdown = connection.host().shutdown.child_token();
     let mut running = Running::default();
     let mut identity: Option<Identity> = None;
     let mut check = OptionFuture::default();
@@ -125,7 +127,7 @@ async fn serve(socket: WebSocket, connection: Connection) {
         let mut place = Place::default();
         let outputs = tokio::select! {
             biased;
-            _ = connection.host().shutdown.cancelled() => break Close::new(1001, "shutdown"),
+            _ = shutdown.cancelled() => break Close::new(1001, "shutdown"),
             _ = &mut init, if !session.is_ready() => Vec::from_iter(session.waited(INIT_TIME)),
             _ = &mut end, if !ends => {
                 ends = true;
