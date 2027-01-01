@@ -1707,7 +1707,7 @@ fn field(
                 && let Some(path) = &ctx.ctx.path_node
                 && catalog.has_fields(ty.type_name())
                 && let Some(answer) =
-                    Box::pin(direct::answer(ctx.ctx, &catalog, ty, &item, None)).await
+                    Box::pin(direct::answer(ctx.ctx, finished, &catalog, ty, &item, None)).await
             {
                 finished.put(Spot::Field(std::ptr::from_ref(path).addr()), answer);
                 // The extension has the answer. An empty list is no error.
@@ -1815,9 +1815,9 @@ fn subscription(
                     let item = Item { source, path: vec![] };
                     if let Some(finished) = finished
                         && !item.value().is_null()
-                        && let Some(answer) = direct::answer(ctx, &catalog, &ty, &item, Some(&mut plan)).await
+                        && let Some(answer) = direct::answer(ctx, finished, &catalog, &ty, &item, Some(&mut plan)).await
                     {
-                        finished.put(Spot::Event(ctx.item.node.name.pos), answer);
+                        finished.put(Spot::Event(std::ptr::from_ref(&ctx.item.node).addr()), answer);
                         yield FieldValue::value(ConstValue::Null);
                         continue;
                     }

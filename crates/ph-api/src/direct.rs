@@ -16,7 +16,7 @@ use crate::{
     pace::{self, Turn},
     paths::Copies,
 };
-use async_graphql::{Context, Pos, dynamic::TypeRef, indexmap::IndexMap, registry::MetaType};
+use async_graphql::{Context, dynamic::TypeRef, indexmap::IndexMap, registry::MetaType};
 use async_graphql_parser::{
     Positioned,
     types::{Field, FragmentDefinition, Selection, SelectionSet},
@@ -26,7 +26,7 @@ use futures::future::BoxFuture;
 use ph_wire::Weight;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -35,32 +35,49 @@ use std::{
 pub(crate) enum Spot {
     /// The address of the path of a field, as long as the field runs.
     Field(usize),
-    /// The field of a subscription. Its event has another path each time.
-    Event(Pos),
+    /// The address of the field of a subscription in the query. Its event has
+    /// another path each time.
+    Event(usize),
 }
-/// The answers that are complete. The library has no way for an object that is
-/// done, so its extension in [`crate::paths`] takes the answer from here.
+/// What the fields of one operation share.
 #[derive(Clone, Default)]
-pub(crate) struct Finished(Arc<Mutex<Vec<(Spot, ConstValue)>>>);
+pub(crate) struct Finished(Arc<Mutex<State>>);
+#[derive(Default)]
+struct State {
+    /// The answers that are complete. The library has no way for an object that is
+    /// done, so its extension in [`crate::paths`] takes the answer from here.
+    answers: Vec<(Spot, ConstValue)>,
+    /// The fields of the query, by their address, with a resolver somewhere below.
+    /// Nobody tries the next row again.
+    library: HashSet<usize>,
+}
 impl Finished {
-    fn all(&self) -> std::sync::MutexGuard<'_, Vec<(Spot, ConstValue)>> {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub fn put(&self, spot: Spot, value: ConstValue) {
         #[cfg(test)]
         MADE.set(MADE.get() + 1);
-        self.all().push((spot, value));
+        self.state().answers.push((spot, value));
     }
     pub fn take(&self, spot: Spot) -> Option<ConstValue> {
-        let mut all = self.all();
+        let all = &mut self.state().answers;
         let at = all.iter().position(|(other, _)| *other == spot)?;
         Some(all.remove(at).1)
+    }
+    fn runs(&self, field: &Field) -> bool {
+        let at = std::ptr::from_ref(field).addr();
+        self.state().library.contains(&at)
+    }
+    fn set_runs(&self, field: &Field) {
+        let at = std::ptr::from_ref(field).addr();
+        self.state().library.insert(at);
     }
 }
 
 /// Why the library has to run the fields.
 enum Ordinary {
-    /// One of them has a resolver or arguments.
+    /// One of them has a resolver or arguments, or is a part of the schema.
     Runs,
     /// Something is wrong with the value, or it has no place.
     Value,
@@ -92,9 +109,9 @@ enum Shape<'a> {
 pub(crate) struct Plan<'a> {
     ty: &'a TypeRef,
     shape: Shape<'a>,
-    selection: &'a SelectionSet,
-    /// What each object weighs without its values.
-    below: usize,
+    field: &'a Field,
+    /// What each object weighs without its values, after the first one.
+    below: Option<usize>,
     /// How many fields run in each object.
     fields: Option<usize>,
     /// The types of the objects that were here.
@@ -173,6 +190,7 @@ impl Drop for Taken<'_> {
 struct Writer<'a, 'v> {
     ctx: &'a Context<'a>,
     catalog: &'a Catalog,
+    finished: &'a Finished,
     source: &'v Source,
     turn: Option<&'a Turn>,
     taken: Taken<'a>,
@@ -199,23 +217,21 @@ impl<'a> Writer<'a, '_> {
             (false, Some(ty @ MetaType::Enum { .. })) => Shape::Enum(ty),
             (false, _) => Shape::Scalar,
         };
-        let selection = &field.selection_set.node;
-        let mut plan = Plan {
+        let leaf = matches!(shape, Shape::Scalar | Shape::Enum(_));
+        let copies = || Copies::of(self.ctx.data_opt(), field);
+        Ok(Plan {
             ty,
             shape,
-            selection,
-            below: 0,
-            fields: None,
+            field,
+            below: None,
+            fields: (!leaf).then(copies).flatten(),
             objects: vec![],
-        };
-        if !matches!(plan.shape, Shape::Scalar | Shape::Enum(_)) {
-            plan.below = Weight::OBJECT + names(&self.ctx.query_env.fragments, selection);
-            plan.fields = Copies::of(self.ctx.data_opt(), field);
-        }
-        if let Shape::Object(name) = plan.shape {
-            plan.objects.push((name, self.parts(name, selection)?));
-        }
-        Ok(plan)
+        })
+    }
+    fn below(&self, plan: &mut Plan<'a>) -> usize {
+        let set = &plan.field.selection_set.node;
+        let names = || Weight::OBJECT + names(&self.ctx.query_env.fragments, set);
+        *plan.below.get_or_insert_with(names)
     }
     fn parts(&self, object: &'a str, set: &'a SelectionSet) -> Direct<Parts<'a>> {
         let mut parts = Parts {
@@ -239,7 +255,7 @@ impl<'a> Writer<'a, '_> {
                         "__typename" => Kind::Typename,
                         _ => {
                             let member = self.catalog.member(object, name);
-                            let Some(member) = member else { continue };
+                            let member = member.ok_or(Ordinary::Runs)?;
                             let owner = member.owner(Some(&self.source.graph));
                             if owner.custom || !field.arguments.is_empty() {
                                 return Err(Ordinary::Runs);
@@ -254,6 +270,8 @@ impl<'a> Writer<'a, '_> {
                     };
                     let key = field.response_key().node.clone();
                     let (at, before) = all.empty.insert_full(key, ConstValue::Null);
+                    #[cfg(test)]
+                    PLANNED.set(PLANNED.get() + 1);
                     all.parts.push(Part {
                         at,
                         again: before.is_some(),
@@ -319,7 +337,13 @@ impl<'a> Writer<'a, '_> {
         self.work += pace::FIELD;
         match (value, plan.ty) {
             (Value::Null, TypeRef::NonNull(_)) => Err(Ordinary::Value),
-            (Value::Null, _) => Ok(ConstValue::Null),
+            (Value::Null, ty) => {
+                // The fields of an object need their place before its value is known.
+                if let TypeRef::Named(_) = ty {
+                    self.run(plan)?;
+                }
+                Ok(ConstValue::Null)
+            }
             (value, ty) => match (required(ty), &plan.shape) {
                 (TypeRef::Named(_), Shape::Scalar | Shape::Enum(_)) => {
                     self.leaf(&plan.shape, value)
@@ -338,87 +362,102 @@ impl<'a> Writer<'a, '_> {
         runs: bool,
     ) -> BoxFuture<'f, Direct<ConstValue>> {
         Box::pin(async move {
-            let TypeRef::List(inner) = required(ty) else {
-                self.taken.add(plan.below)?;
-                let running = runs.then(|| self.run(plan)).transpose()?;
-                let object = self.object(plan, value).await?;
-                // The place of the fields is a part of the sum.
-                self.taken.count()?;
-                drop(running);
-                return Ok(object);
-            };
-            let rows = value.as_array().ok_or(Ordinary::Value)?;
-            let mut list = Vec::with_capacity(rows.len());
-            match (required(inner), &plan.shape) {
-                (TypeRef::Named(_), Shape::Scalar | Shape::Enum(_)) => {
-                    self.work += rows.len();
-                    for row in rows {
-                        if row.is_null() {
-                            // An enum has no such value, also if it is not required.
-                            let Shape::Scalar = plan.shape else {
-                                return Err(Ordinary::Value);
-                            };
-                            list.push(ConstValue::Null);
-                            continue;
-                        }
-                        self.taken.add(Weight::VALUE)?;
-                        let before = self.work;
-                        list.push(self.leaf(&plan.shape, row)?);
-                        // The whole list is the value of a field too.
-                        self.work += self.work - before + pace::FIELD;
-                        self.pause().await;
-                    }
-                }
-                (TypeRef::Named(_), _) => {
-                    self.work += rows.len() * pace::ROW;
-                    if rows.iter().any(Value::is_null) {
-                        return Err(Ordinary::Value);
-                    }
-                    self.taken.add(rows.len().saturating_mul(plan.below))?;
-                    if !rows.is_empty() {
-                        let running = self.run(plan)?;
-                        for row in rows {
-                            self.work += pace::FIELD;
-                            list.push(self.object(plan, row).await?);
-                        }
-                        self.taken.count()?;
-                        drop(running);
-                    }
-                }
-                _ => {
-                    self.work += rows.len() * (pace::ROW + pace::FIELD);
-                    for row in rows {
-                        if row.is_null() {
-                            return Err(Ordinary::Value);
-                        }
-                        list.push(self.nested(inner, plan, row, true).await?);
-                    }
-                }
+            let answer = self.whole(ty, plan, value, runs).await;
+            if let Err(Ordinary::Runs) = answer {
+                self.finished.set_runs(plan.field);
             }
-            Ok(ConstValue::List(list))
+            answer
         })
     }
+    async fn whole(
+        &mut self,
+        ty: &TypeRef,
+        plan: &mut Plan<'a>,
+        value: &Value,
+        runs: bool,
+    ) -> Direct<ConstValue> {
+        let TypeRef::List(inner) = required(ty) else {
+            self.taken.add(self.below(plan))?;
+            let running = runs.then(|| self.run(plan)).transpose()?;
+            let object = self.object(plan, value).await?;
+            // The place of the fields is a part of the sum.
+            self.taken.count()?;
+            drop(running);
+            return Ok(object);
+        };
+        let rows = value.as_array().ok_or(Ordinary::Value)?;
+        let mut list = Vec::with_capacity(rows.len());
+        match (required(inner), &plan.shape) {
+            (TypeRef::Named(_), Shape::Scalar | Shape::Enum(_)) => {
+                self.work += rows.len();
+                for row in rows {
+                    if row.is_null() {
+                        // An enum has no such value, also if it is not required.
+                        let Shape::Scalar = plan.shape else {
+                            return Err(Ordinary::Value);
+                        };
+                        list.push(ConstValue::Null);
+                        continue;
+                    }
+                    self.taken.add(Weight::VALUE)?;
+                    let before = self.work;
+                    list.push(self.leaf(&plan.shape, row)?);
+                    // The whole list is the value of a field too.
+                    self.work += self.work - before + pace::FIELD;
+                    self.pause().await;
+                }
+            }
+            (TypeRef::Named(_), _) => {
+                if rows.iter().any(Value::is_null) {
+                    return Err(Ordinary::Value);
+                }
+                if !rows.is_empty() {
+                    let below = self.below(plan);
+                    self.taken.add(rows.len().saturating_mul(below))?;
+                    let running = self.run(plan)?;
+                    for row in rows {
+                        self.work += pace::ROW + pace::FIELD;
+                        list.push(self.object(plan, row).await?);
+                        self.pause().await;
+                    }
+                    self.taken.count()?;
+                    drop(running);
+                }
+            }
+            _ => {
+                for row in rows {
+                    if row.is_null() {
+                        return Err(Ordinary::Value);
+                    }
+                    self.work += pace::ROW + pace::FIELD;
+                    list.push(self.nested(inner, plan, row, true).await?);
+                    self.pause().await;
+                }
+            }
+        }
+        Ok(ConstValue::List(list))
+    }
     async fn object(&mut self, plan: &mut Plan<'a>, value: &Value) -> Direct<ConstValue> {
-        let at = match plan.shape {
-            Shape::Object(_) => 0,
+        let object = match plan.shape {
+            Shape::Object(name) => name,
             Shape::Abstract(name, ty) => {
                 let graphs = self.catalog.owners_of(name).ok_or(Ordinary::Value)?;
                 let graph = graphs.iter().find(|graph| same(graph, &self.source.graph));
                 let concrete = graph.unwrap_or(&graphs[0]).concrete_type(name, value);
                 let concrete = concrete.ok_or(Ordinary::Value)?;
-                let known = plan.objects.iter().position(|(name, _)| *name == concrete);
-                match known {
-                    Some(at) => at,
-                    None => {
-                        let possible = ty.possible_types().and_then(|all| all.get(&concrete));
-                        let object = possible.ok_or(Ordinary::Value)?.as_str();
-                        let parts = self.parts(object, plan.selection)?;
-                        plan.objects.push((object, parts));
-                        plan.objects.len() - 1
-                    }
-                }
+                let possible = ty.possible_types().and_then(|all| all.get(&concrete));
+                possible.ok_or(Ordinary::Value)?.as_str()
             }
             _ => return Err(Ordinary::Value),
+        };
+        let known = plan.objects.iter().position(|(name, _)| *name == object);
+        let at = match known {
+            Some(at) => at,
+            None => {
+                let parts = self.parts(object, &plan.field.selection_set.node)?;
+                plan.objects.push((object, parts));
+                plan.objects.len() - 1
+            }
         };
         let (name, Parts { parts, empty }) = &mut plan.objects[at];
         let mut object = empty.clone();
@@ -485,17 +524,20 @@ fn merge(place: &mut ConstValue, more: ConstValue) {
 /// to run its fields. An event keeps its plan for the next one.
 pub(crate) async fn answer<'a>(
     ctx: &'a Context<'a>,
+    finished: &'a Finished,
     catalog: &'a Catalog,
     ty: &'a TypeRef,
     item: &Item,
     event: Option<&mut Option<Plan<'a>>>,
 ) -> Option<ConstValue> {
-    if is_leaf(catalog, ty) || item.source.is_ordinary() {
+    let field = &ctx.item.node;
+    if is_leaf(catalog, ty) || item.source.is_ordinary() || finished.runs(field) {
         return None;
     }
     let mut writer = Writer {
         ctx,
         catalog,
+        finished,
         source: &item.source,
         turn: ctx.data_opt(),
         taken: Taken {
@@ -513,7 +555,7 @@ pub(crate) async fn answer<'a>(
     let answer = async {
         let plan = match plan {
             Some(plan) => plan,
-            none => none.insert(writer.plan(ty, &ctx.item.node)?),
+            none => none.insert(writer.plan(ty, field)?),
         };
         let answer = writer.nested(ty, plan, item.value(), runs).await?;
         writer.taken.count()?;
@@ -544,6 +586,8 @@ pub(crate) struct Library;
 thread_local! {
     /// How many answers this thread made without the library.
     static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many fields it planned.
+    static PLANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -567,7 +611,7 @@ mod tests {
         interface Thing { id: ID! name: String }
         type Box implements Thing {
             id: ID! name: String size: Size sizes: [Size] inside: [Thing!]! grid: [[Box!]!]
-            tags: [String!] data: JSON first: Thing any: Any owner: Person! late: Int
+            tags: [String!] data: JSON first: Thing any: Any owner: Person! late: Int root: Query
             with(n: Int): Int
         }
         type Person implements Thing { id: ID! name: String boxes: [Box] age: Int! }
@@ -599,6 +643,8 @@ mod tests {
             "no list" => made["inside"] = json!({"id": 1}),
             "no row" => made["inside"] = json!([person(1), null]),
             "no object" => made["owner"] = json!("text"),
+            "no first" => made["first"] = Value::Null,
+            "root" => made["root"] = json!({}),
             "large" => made["data"] = json!("y".repeat(20_000)),
             _ => {}
         }
@@ -619,6 +665,9 @@ mod tests {
             let kind = field.arguments["kind"].as_str().unwrap_or_default();
             Ok(match field.field.as_str() {
                 "box" | "change" => thing(1, kind),
+                "boxes" if kind == "many" => (0..30_000)
+                    .map(|_| json!({"id": "i", "grid": [], "first": null}))
+                    .collect(),
                 "boxes" => (0..5)
                     .map(|id| thing(id, if id == 3 { kind } else { "" }))
                     .collect(),
@@ -782,6 +831,89 @@ mod tests {
         // Its value needs no resolver, and the other fields of the row neither.
         let same = both(&api, "{boxes{late owner{id boxes{id}}}}", FULL).await?;
         assert_eq!(same.made, 5);
+        Ok(())
+    }
+
+    /// The library also answers questions about the schema below the root.
+    #[tokio::test]
+    async fn an_object_named_query_has_the_schema() -> Result<()> {
+        let api = api(Shop::default())?;
+        for query in [
+            "{box(kind:\"root\"){root{__schema{queryType{name}}}}}",
+            "{box(kind:\"root\"){id root{__typename __type(name:\"Box\"){name}}}}",
+        ] {
+            let answer = both(&api, query, FULL).await?.answer.to_string();
+            assert!(answer.contains(r#"{"name":"#), "{answer}");
+        }
+        Ok(())
+    }
+
+    /// The fields of an object need their place before anybody knows that it is null.
+    #[tokio::test]
+    async fn an_object_that_is_null_needs_the_same_place() -> Result<()> {
+        let api = api(Shop::default())?;
+        let fields: String = (0..40).map(|n| format!("a{n}:id ")).collect();
+        let query = format!("{{box(kind:\"no first\"){{id first{{{fields}}}}}}}");
+        let (mut refused, mut made) = (0, 0);
+        for room in (1_000..12_000).step_by(200) {
+            let same = both(&api, &query, room).await?;
+            let full = same.answer.to_string().contains("ANSWER_TOO_LARGE");
+            refused += usize::from(full);
+            made += usize::from(!full && same.made > 0);
+        }
+        assert!(refused > 5 && made > 5, "{refused} and {made}");
+        Ok(())
+    }
+
+    /// A long list lets other requests run, also if its rows have no values.
+    #[tokio::test]
+    async fn a_long_list_pauses() -> Result<()> {
+        let api = api(Shop::default())?;
+        let schema = api.schema("shop")?;
+        for fields in ["__typename", "...on Box{__typename}", "id", "grid{id}"] {
+            let request = Request::new(format!("{{boxes(kind:\"many\"){{{fields}}}}}"))
+                .data(api.host.request(Identity::default()))
+                .data(Answer::new(Room::new(64 * FULL)));
+            MADE.set(0);
+            let mut answer = std::pin::pin!(schema.execute(request));
+            let mut pauses = 0;
+            let answer = std::future::poll_fn(|cx| {
+                let poll = answer.as_mut().poll(cx);
+                pauses += usize::from(poll.is_pending());
+                poll
+            });
+            assert!(answer.await.is_ok());
+            assert_eq!(MADE.get(), 1);
+            // 30,000 rows with the work of at least 1 KiB each, and 4 MiB in a turn.
+            assert!(pauses >= 6, "{pauses} pauses for {fields}");
+        }
+        Ok(())
+    }
+
+    /// Rows that the library runs do not plan the same fields again and again.
+    #[tokio::test]
+    async fn the_fields_are_planned_once() -> Result<()> {
+        let api = api(Shop::default())?;
+        let schema = api.schema("shop")?;
+        let wide: String = (0..50).map(|n| format!("a{n}:id ")).collect();
+        for (query, planned) in [
+            // Nothing in the list needs a plan.
+            (
+                format!("{{boxes(kind:\"many\"){{late grid{{{wide}}}}}}}"),
+                0,
+            ),
+            // The first row finds the resolver, after `owner`, `id` and `boxes`.
+            ("{boxes{owner{id boxes{late}}}}".into(), 3),
+            ("{boxes{owner{id boxes{id}}}}".into(), 4),
+        ] {
+            let request = Request::new(&query)
+                .data(api.host.request(Identity::default()))
+                .data(Answer::new(Room::new(64 * FULL)));
+            PLANNED.set(0);
+            let answer = schema.execute(request).await;
+            assert!(answer.is_ok(), "{:?}", answer.errors);
+            assert_eq!(PLANNED.get(), planned, "{query}");
+        }
         Ok(())
     }
 }
