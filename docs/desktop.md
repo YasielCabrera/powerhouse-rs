@@ -794,7 +794,7 @@ The start with the large drive and the three values of its memory are from 2026-
 
 Windows counts the time of a processor in steps of 15.6 ms, so its value without input is rough. A count of the processor cycles gave 0.2 %. About half of it is a thread of the graphics driver, which wakes about 70 times a second. The other half is the app, which looks four times a second whether another start of the same profile wants its window.
 
-The nightly checks fail when the memory, the size or the number of frames is above its limit on Linux arm64. A limit is the measured value in [the file of the limits](../scripts/load/desktop.mjs) and 10 % more for the memory, or 5 % more for the size. Ten frames in the minute without input are permitted, because the system can ask for some. The times are printed and never fail, because hosted computers are slow in different ways. It also has values for macOS arm64. Change a limit only together with the reason for the growth.
+The nightly checks fail when the memory, the size or the number of frames is above its limit on Linux arm64 or macOS arm64. A limit is the measured value in [the file of the limits](../scripts/load/desktop.mjs) and 10 % more for the memory, or 5 % more for the size. Ten frames in the minute without input are permitted, because the system can ask for some. The times are printed and never fail, because hosted computers are slow in different ways. Change a limit only together with the reason for the growth.
 
 ### Memory that the app gives back
 
@@ -813,8 +813,22 @@ These are middle values with a drive of 10,000 documents, from GitHub's hosted c
 | | macOS | 1.2 s | 0.49 s | 0.45 s |
 
 - **Before 2026-12-29** a start read all documents, which took longer and left less free space between the blocks that stay.
-- **On macOS** the gain comes only from smaller lists. Its function for this, `malloc_zone_pressure_relief`, gave nothing back.
+- **On macOS** this table has only the gain from smaller lists. The function of macOS for this, `malloc_zone_pressure_relief`, gave nothing back. The next table has the setting that does.
 - **The segment heap of Windows** needs as little memory as this, but a frame of the scroll took 8 to 18% longer with it on each of eight computers. So the program does not ask for it.
+
+On macOS `start::run` starts the program again at once, as the same process, with `MallocSpaceEfficient=1` in its environment. The allocator of macOS reads this only when a process starts, and then it gives free pages back at once. The second start takes the setting out of the environment, so the programs that the app starts do not get it. Apple does not document the setting. A macOS that does not know it ignores it, and the app then needs the memory of the first column. To run without it, for example to compare, set `MallocSpaceEfficient=0`.
+
+These are middle values of 15 runs with the same drive on three of GitHub's hosted Macs (macOS 26), with the lowest and the highest value. All versions ran in turns:
+
+| Number | Without the setting | Now | mimalloc 3.7.3 |
+| --- | --- | --- | --- |
+| Memory after the start | 95.5 MB (89 to 98) | 61.3 MB (55 to 62) | 115.4 MB (113 to 117) |
+| Memory 10 seconds after a scroll | 89.8 MB (77 to 92) | 51.3 MB (50 to 53) | 83.4 MB (82 to 87) |
+| Frame of the scroll | 43.5 ms (35 to 60) | 43.6 ms (35 to 61) | 43.0 ms (35 to 48) |
+
+- **The start** takes 25 ms longer with this drive, 442 ms in place of 421 ms, and about 10 ms longer with a small profile. These are middle values of 40 starts of each version on one hosted Mac.
+- **Work that writes a lot** can need more processor time. To write a document of 20,000 operations took 2 to 11 % more on the three Macs, and a drive of 3,000 documents between 3 % less and 9 % more.
+- **mimalloc** in place of the allocator of macOS needs more memory after the start, so the app does not use it.
 
 ## Package an application
 

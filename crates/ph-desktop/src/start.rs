@@ -17,6 +17,8 @@ use std::{
     },
 };
 
+#[cfg(target_os = "macos")]
+mod heap;
 mod instance;
 mod log;
 pub(crate) mod open;
@@ -166,8 +168,11 @@ fn attach() {
 }
 
 /// Run the program and report an error. `title` names it until its installed
-/// name is known.
+/// name is known. Call this before the program starts a thread: on macOS it
+/// starts again once, as the same process.
 pub fn run(title: &str, report: Report, program: impl FnOnce() -> Result<()>) -> ExitCode {
+    #[cfg(target_os = "macos")]
+    heap::use_less_memory();
     console();
     log::install();
     let Err(error) = program() else {
