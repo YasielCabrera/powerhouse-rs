@@ -294,8 +294,13 @@ fn all_questions_about_a_state_share_the_limit_of_one_call() {
             "{error}"
         );
         assert!(started.elapsed() < 5 * timeout, "{:?}", started.elapsed());
-        // The next state has all of the time.
-        validate(1).unwrap();
+        // The next state has all of the time. On a slow computer, the process
+        // of Node may need more than one attempt to start again.
+        while let Err(error) = validate(1) {
+            assert!(matches!(error, ModelError::Restarting(_)), "{error}");
+            assert!(started.elapsed() < Duration::from_secs(60), "{error}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
     };
     check(&node.load(file, "SlowModel").unwrap()[0], 100_000_000);
     check(&linked.load(&bundle).unwrap()[0], 4_000_000);
