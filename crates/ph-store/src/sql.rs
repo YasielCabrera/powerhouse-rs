@@ -11,7 +11,7 @@ pub use crate::engine::{
     no_segments,
 };
 use crate::{
-    Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Store,
+    Commit, Deleted, Entry, Event, Export, Import, Keys, Receipt, Record, Result, Scan, Store,
     StoreError, Stream, TextVisitor, Visitor,
     engine::{self, Param, Reading, Session, Statement},
     share::Share,
@@ -629,11 +629,24 @@ where
     ) -> Result<Vec<Entry>> {
         engine::scan(&mut Pooled::new(self), ns, prefix, after, limit).await
     }
+    async fn scans(&self, scans: &[Scan<'_>], limit: u32) -> Result<Vec<Vec<Entry>>> {
+        engine::scans(&mut Pooled::new(self), scans, limit).await
+    }
     async fn deleted(&self, ns: &str, after: Option<&str>, limit: u32) -> Result<Deleted> {
         engine::deleted(&mut Pooled::new(self), ns, after, limit).await
     }
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
         validation::ranges(ranges)?;
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        // One statement shows one commit.
+        if let Some(found) = engine::visit_few(&mut Pooled::new(self), ranges).await? {
+            found
+                .into_iter()
+                .for_each(|(index, entry)| each(index, entry));
+            return Ok(());
+        }
         let mut tx = snapshot(self, Share::now()).await?;
         engine::visit(&mut Connected::<B>(&mut tx), ranges, each).await?;
         tx.commit().await?;

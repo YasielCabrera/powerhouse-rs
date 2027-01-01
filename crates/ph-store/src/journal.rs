@@ -7,7 +7,7 @@
 //! write. Only `Store::ahead` shows the state with the waiting commits.
 use crate::{
     Commit, Deleted, Entry, Event, Export, Import, Keys, MemoryStore, Receipt, Record, Result,
-    Snapshot, Store, StoreError, StoredRecord, Stream, TextVisitor, Visitor,
+    Scan, Snapshot, Store, StoreError, StoredRecord, Stream, TextVisitor, Visitor,
     memory::{self, Change},
     transfer::Line,
 };
@@ -396,6 +396,9 @@ impl Store for JournalStore {
         limit: u32,
     ) -> Result<Vec<Entry>> {
         self.state()?.scan(namespace, prefix, after, limit).await
+    }
+    async fn scans(&self, scans: &[Scan<'_>], limit: u32) -> Result<Vec<Vec<Entry>>> {
+        self.state()?.scans(scans, limit).await
     }
     async fn deleted(&self, ns: &str, after: Option<&str>, limit: u32) -> Result<Deleted> {
         self.state()?.deleted(ns, after, limit).await

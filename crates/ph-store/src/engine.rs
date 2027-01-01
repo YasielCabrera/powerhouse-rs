@@ -845,6 +845,110 @@ pub(crate) async fn deleted<S: Session>(
     Ok(found)
 }
 
+/// The same scans with one question for PostgreSQL.
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+pub(crate) async fn scans<S: Session>(
+    s: &mut S,
+    scans: &[crate::Scan<'_>],
+    limit: u32,
+) -> Result<Vec<Vec<Entry>>> {
+    let mut parts = vec![];
+    for scan in scans {
+        validation::scan(scan.namespace, scan.prefix, scan.after, limit)?;
+        parts.extend(prefix_end(scan.prefix).map(|end| Part {
+            namespace: scan.namespace,
+            start: scan.prefix,
+            after: scan.after.unwrap_or_default(),
+            end: end.into(),
+        }));
+    }
+    let mut found = vec![];
+    // A network is the only reason for the longer statement.
+    if S::DIALECT != Dialect::Postgres || parts.len() < 2 || parts.len() < scans.len() {
+        for x in scans {
+            found.push(scan(s, x.namespace, x.prefix, x.after, limit).await?);
+        }
+        return Ok(found);
+    }
+    found.resize_with(scans.len(), Vec::new);
+    for (index, entry) in joined(s, &parts, limit.into()).await? {
+        found[index].push(entry);
+    }
+    Ok(found)
+}
+/// The keys from `start` up to `end` that follow `after`. Only PostgreSQL gets
+/// them, which takes all from one statement.
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+struct Part<'a> {
+    namespace: &'a str,
+    start: &'a str,
+    after: &'a str,
+    end: Cow<'a, str>,
+}
+/// At most `limit` entries of each part. The text of the statement does not
+/// depend on the number of parts.
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+async fn joined<S: Session>(
+    s: &mut S,
+    parts: &[Part<'_>],
+    limit: i64,
+) -> Result<Vec<(usize, Entry)>> {
+    let mut statement =
+        Statement::new("SELECT k.entry_key,k.revision,k.payload,p.n FROM (").payload(2);
+    let types = ["BIGINT", "TEXT", "TEXT", "TEXT", "TEXT"];
+    statement.table(S::DIALECT, types, parts.iter().enumerate(), |(n, part)| {
+        [
+            (n as i64).into(),
+            part.namespace.into(),
+            part.start.into(),
+            part.after.into(),
+            part.end.as_ref().into(),
+        ]
+    });
+    statement
+        .push(
+            ") AS p(n,namespace,low,past,high) CROSS JOIN LATERAL (
+             SELECT entry_key,revision,payload FROM ph_store_kv
+             WHERE namespace=p.namespace COLLATE \"C\" AND payload IS NOT NULL
+             AND entry_key>=p.low COLLATE \"C\" AND entry_key>p.past COLLATE \"C\"
+             AND entry_key<p.high COLLATE \"C\" ORDER BY entry_key LIMIT ",
+        )
+        .bind(limit)
+        .push(") k ORDER BY p.n,k.entry_key");
+    let rows = s.rows(statement).await?.into_iter();
+    let read = |mut row: S::Row| {
+        let index = row.counter(3)? as usize;
+        let part = parts.get(index);
+        let part = part.ok_or_else(|| StoreError::Backend("an unknown range".into()))?;
+        Ok((index, entry(part.namespace, row)?))
+    };
+    rows.map(read).collect()
+}
+/// What [`visit`] gives, with one question and without a transaction. `None` if
+/// it is too much for one answer, or if this store needs no such question.
+#[cfg(all(feature = "sql", not(target_arch = "wasm32")))]
+pub(crate) async fn visit_few<S: Session>(
+    s: &mut S,
+    ranges: &[Keys<'_>],
+) -> Result<Option<Vec<(usize, Entry)>>> {
+    if S::DIALECT != Dialect::Postgres {
+        return Ok(None);
+    }
+    let parts = ranges.iter().map(|range| Part {
+        namespace: range.namespace,
+        start: &range.start,
+        after: "",
+        end: range.end.as_str().into(),
+    });
+    let parts: Vec<_> = parts.collect();
+    // Every range can be long, and PostgreSQL reads all of them for the answer.
+    let most = (VISIT / parts.len().max(1)).max(16);
+    let found = joined(s, &parts, most as i64).await?;
+    let mut counts = vec![0; parts.len()];
+    found.iter().for_each(|(index, _)| counts[*index] += 1);
+    Ok(counts.iter().all(|count| *count < most).then_some(found))
+}
+
 /// The caller holds a transaction, so that all pages show the same commit.
 pub(crate) async fn visit<S: Session>(
     s: &mut S,

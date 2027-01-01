@@ -450,6 +450,14 @@ pub struct Keys<'a> {
     pub start: String,
     pub end: String,
 }
+/// The keys of one namespace that begin with `prefix` and follow `after`, as in
+/// [`Store::scan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scan<'a> {
+    pub namespace: &'a str,
+    pub prefix: &'a str,
+    pub after: Option<&'a str>,
+}
 /// A part of the keys that deletes left behind, see [`Store::deleted`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Deleted {
@@ -580,6 +588,16 @@ pub trait Store: Send + Sync {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Vec<Entry>>;
+    /// Several scans, each with this limit. A store behind a network answers
+    /// them together. They can show different commits.
+    async fn scans(&self, scans: &[Scan<'_>], limit: u32) -> Result<Vec<Vec<Entry>>> {
+        let mut found = vec![];
+        for scan in scans {
+            let page = self.scan(scan.namespace, scan.prefix, scan.after, limit);
+            found.push(page.await?);
+        }
+        Ok(found)
+    }
     /// The deleted records among the next `limit` ones of this namespace after
     /// this key. The live ones count too, so that a call never reads more. A
     /// store that does not keep the keys of deleted records has none.

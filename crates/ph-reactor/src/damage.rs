@@ -1,7 +1,7 @@
 //! Documents with a record that nobody can read. They must look neither new nor
 //! deleted, and the others go on without them.
 use crate::Reactor;
-use ph_store::{Around, Damage, Record, StoreError, scan_around};
+use ph_store::{Around, Damage, Record, Scan, StoreError, scan_around};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Mutex};
@@ -142,5 +142,28 @@ impl Reactor {
             .iter()
             .for_each(|damage| self.leave_out(damage));
         Ok(found)
+    }
+    /// The same for several scans, mostly with one question.
+    pub(crate) async fn scans_sound(
+        &self,
+        scans: &[Scan<'_>],
+        limit: u32,
+    ) -> Result<Vec<Around>, StoreError> {
+        match self.store().scans(scans, limit).await {
+            Err(StoreError::Damaged(_)) => {}
+            pages => {
+                let page = |entries| Around {
+                    entries,
+                    ..Default::default()
+                };
+                return Ok(pages?.into_iter().map(page).collect());
+            }
+        }
+        let mut pages = vec![];
+        for scan in scans {
+            let page = self.scan_sound(scan.namespace, scan.prefix, scan.after, limit);
+            pages.push(page.await?);
+        }
+        Ok(pages)
     }
 }

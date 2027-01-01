@@ -588,6 +588,66 @@ async fn a_move_during_a_page_loses_no_other_node() -> Result<()> {
     Ok(())
 }
 
+/// A page leaves out a damaged node, but the node keeps its place. The damage of
+/// a file that the reader may not see changes nothing.
+#[tokio::test]
+async fn a_damaged_node_keeps_its_place_in_a_page() -> Result<()> {
+    let store = Watched::new(Arc::new(MemoryStore::default()));
+    let r = open(store.clone())?;
+    let drive = create(&r, DRIVE, "Drive").await?;
+    for n in 0..3 {
+        let folder = ph_drive::add_folder(&format!("folder-{n}"), "Same", None);
+        send(&r, &drive, vec![folder]).await?;
+        for _ in 0..3 {
+            let file = create(&r, FILE, "Same").await?;
+            let link = Relationship::new(&drive, &file.document_id, CHILD);
+            let link = link.metadata(ph_drive::metadata(FILE, None));
+            send(&r, &drive, vec![link.action("ADD_RELATIONSHIP")]).await?;
+        }
+    }
+    let records = store.scan("reactor.drive-node", "", None, 100).await?;
+    let view = r.local();
+    let hidden = compare(&r, &drive, "").await?.list(None, Some(Kind::File))[4]
+        .id
+        .clone();
+    let pages = view.drive_pages(&drive, |id| id != hidden).await?;
+    let pages = pages.context("no drive")?;
+    let strict = view.clone().complete();
+    let strict = strict.drive_pages(&drive, |id| id != hidden).await?;
+    let strict = strict.context("no drive")?;
+    for kind in [None, Some(Kind::File), Some(Kind::Folder)] {
+        let page = |after: Option<Place>| Page {
+            kind,
+            after,
+            limit: 4,
+            ..Page::default()
+        };
+        let mut after = None;
+        loop {
+            let (nodes, next) = pages.page(&page(after.clone())).await?;
+            assert!(nodes.iter().all(|node| node.id != hidden));
+            for record in &records {
+                let id = record.key.split_once(':').context("no id")?.1;
+                store.damage("reactor.drive-node", &record.key);
+                let (found, place) = pages.page(&page(after.clone())).await?;
+                let left = nodes.iter().filter(|node| node.id != id).cloned();
+                assert_eq!((found, &place), (left.collect(), &next));
+                let found = strict.page(&page(after.clone())).await;
+                match nodes.iter().any(|node| node.id == id) {
+                    true => assert!(ph_reactor::damage(&found.unwrap_err()).is_some()),
+                    false => assert_eq!(found?, (nodes.clone(), next.clone())),
+                }
+                store.damaged.lock().unwrap().clear();
+            }
+            after = next;
+            if after.is_none() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The number of records that each of these reads.
 async fn reads(files: usize) -> Result<BTreeMap<&'static str, usize>> {
     let store = Watched::new(Arc::new(MemoryStore::default()));
@@ -626,9 +686,12 @@ async fn reads(files: usize) -> Result<BTreeMap<&'static str, usize>> {
         ..Page::default()
     };
     for name in ["first page", "second page"] {
+        store.take_reads();
         let (nodes, next) = pages.page(&page).await?;
         assert!(nodes.len() == 20 && next.is_some());
         page.after = next;
+        // The files, the folders, the nodes, who reads them, and the names.
+        assert_eq!(store.take_reads(), 5);
         note(name, store.take().read);
     }
     let folder = Page {
