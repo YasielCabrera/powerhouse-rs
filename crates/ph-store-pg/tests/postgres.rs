@@ -401,6 +401,132 @@ async fn a_commit_of_a_connection_that_saw_a_tiny_store_reads_only_its_rows() ->
     Ok(())
 }
 
+/// Each question costs the way over the network, and PostgreSQL may not read
+/// the rest of a large folder for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
+async fn several_places_are_one_question_that_reads_only_their_rows() -> anyhow::Result<()> {
+    let cluster = Cluster::start();
+    let pooler = pooler::Pooler::start(&cluster).await;
+    let limits = ph_store_pg::PoolLimits {
+        max_connections: 1,
+        ..Default::default()
+    };
+    let direct = ph_store_pg::Source::parse(&cluster.url())?;
+    let direct = direct.open(limits).await?;
+    let pooled = ph_store_pg::Source::parse(pooler.url())?;
+    let pooled = pooled.open(limits).await?;
+    let sql = async |text: &'static str| sqlx::raw_sql(text).execute(direct.pool()).await;
+    sql("ALTER TABLE ph_store_kv SET (autovacuum_enabled=off);
+         INSERT INTO ph_store_kv(namespace,entry_key,revision,payload)
+         SELECT 'order', kind || lpad(n::text, 6, '0'), 1, '1'
+         FROM generate_series(1,2000) n, unnest(ARRAY['file:','folder:']) kind;
+         INSERT INTO ph_store_kv(namespace,entry_key,revision,payload)
+         SELECT 'name', 'n' || lpad(n::text, 6, '0') || ':1', 1, '1'
+         FROM generate_series(1,300) n;
+         INSERT INTO ph_store_kv(namespace,entry_key,revision,payload)
+         SELECT 'name', name || lpad(n::text, 6, '0'), 1, '1'
+         FROM (VALUES ('popular:',900),('too-popular:',1500)) names(name,many),
+         generate_series(1,many) n")
+    .await?;
+    let scan = |prefix, after| ph_store::Scan {
+        namespace: "order",
+        prefix,
+        after,
+    };
+    let first = [scan("file:", None), scan("folder:", None)];
+    let late = [
+        scan("file:", Some("file:001000")),
+        scan("folder:", Some("folder:001000")),
+    ];
+    let name = |name: &str| ph_store::Keys {
+        namespace: "name",
+        start: format!("{name}:"),
+        end: format!("{name};"),
+    };
+    let names: Vec<_> = (0..50).map(|n| name(&format!("n{:06}", n * 6))).collect();
+    let popular: Vec<_> = names.iter().cloned().chain([name("popular")]).collect();
+    let too_popular: Vec<_> = names.iter().cloned().chain([name("too-popular")]).collect();
+
+    // With a pooler, each question also has a begin and an end. The end goes out
+    // when the connection returns.
+    let requests = async || {
+        while pooled.pool().num_idle() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        pooler.requests()
+    };
+    let asked = async |ranges: &[ph_store::Keys<'_>]| -> anyhow::Result<(usize, usize)> {
+        let (before, mut rows) = (requests().await, 0);
+        pooled.visit_short(ranges, &mut |_, _| rows += 1).await?;
+        Ok((requests().await - before, rows))
+    };
+    let before = requests().await;
+    pooled.get("name", "missing").await?;
+    let one = requests().await - before;
+    // No range has an entry 0, and 49 of the names are here.
+    assert_eq!(asked(&names).await?, (one, 49));
+    assert_eq!(asked(&popular).await?, (one, 949));
+    // Too much for one answer. It is complete all the same.
+    let (questions, rows) = asked(&too_popular).await?;
+    assert!(questions > one && rows == 1549, "{questions}, {rows}");
+    for scans in [&first, &late] {
+        let before = requests().await;
+        let found = pooled.scans(scans, 51).await?;
+        assert_eq!(requests().await - before, one);
+        assert!(found.iter().all(|page| page.len() == 51));
+    }
+
+    let read = async |store: &PgStore| -> anyhow::Result<i64> {
+        // The numbers of a connection arrive at its end or after a while.
+        let mut own = store.pool().acquire().await?;
+        let mut tx = sqlx::Connection::begin(&mut *own).await?;
+        sqlx::raw_sql("SELECT pg_stat_force_next_flush()")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        drop(own);
+        let rows = "SELECT (seq_tup_read + (SELECT SUM(idx_tup_read)
+             FROM pg_stat_user_indexes WHERE relname='ph_store_kv'))::bigint
+             FROM pg_stat_user_tables WHERE relname='ph_store_kv'";
+        Ok(sqlx::query_scalar(rows).fetch_one(direct.pool()).await?)
+    };
+    // PostgreSQL uses one plan for all values after some calls.
+    const CALLS: i64 = 12;
+    // A small estimate makes PostgreSQL read all of a folder and sort it.
+    let many = "INSERT INTO ph_store_kv(namespace,entry_key,revision,payload)
+         SELECT 'order', kind || lpad(n::text, 6, '0'), 1, '1'
+         FROM generate_series(2001,20000) n, unnest(ARRAY['file:','folder:']) kind";
+    for statistics in [
+        "SELECT 1",
+        "ANALYZE ph_store_kv",
+        many,
+        "ANALYZE ph_store_kv",
+    ] {
+        sql(statistics).await?;
+        for (way, store) in [("direct", &direct), ("pooled", &pooled)] {
+            for scans in [&first, &late] {
+                let before = read(store).await?;
+                for _ in 0..CALLS {
+                    store.scans(scans, 51).await?;
+                }
+                let rows = (read(store).await? - before) / CALLS;
+                assert!(
+                    rows <= 110,
+                    "{way}, {statistics}: {rows} rows of two places"
+                );
+            }
+            let before = read(store).await?;
+            for _ in 0..CALLS {
+                store.visit_short(&names, &mut |_, _| {}).await?;
+            }
+            let rows = (read(store).await? - before) / CALLS;
+            assert!(rows <= 110, "{way}, {statistics}: {rows} rows of 50 names");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs initdb and pg_ctl on PATH, creates a private cluster"]
 async fn a_request_goes_on_when_every_connection_of_the_pool_ended() -> anyhow::Result<()> {

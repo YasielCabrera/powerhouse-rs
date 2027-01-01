@@ -977,6 +977,9 @@ impl Store for GuardedStore {
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
         self.backend.visit(ranges, each).await
     }
+    async fn visit_short(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
+        self.backend.visit_short(ranges, each).await
+    }
     async fn stream(&self, stream: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
         self.backend.stream(stream, from, limit).await
     }

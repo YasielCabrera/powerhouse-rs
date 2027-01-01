@@ -303,7 +303,8 @@ impl DrivePages<'_> {
     }
     /// Those that the reader may see: each folder, and the files among `files`
     /// and `parts` whose document they may read. Files that they may not see
-    /// leave `parts`. Nobody gets what came after this decision.
+    /// leave `parts`. Read `parts` before this decision, so that nobody gets the
+    /// entry of a file from after they lost the permission.
     async fn retain_readable(
         &self,
         view: &View,
@@ -412,12 +413,14 @@ impl DrivePages<'_> {
                 return Ok((found, next));
             }
         };
-        // The entries come before the question who may see them, so one question
-        // is enough and no answer has something newer than it.
+        // The entries come before the decision who may see them. So one decision
+        // is enough for a page of one round.
         let (mut found, mut damaged) = (vec![], vec![]);
         let (mut parts, mut readable) = (BTreeMap::new(), BTreeSet::new());
         let mut after = page.after.clone();
+        let mut rounds = 0;
         while found.len() <= page.limit {
+            rounds += 1;
             // Few files are hidden, so mostly one round is enough.
             let count = (page.limit + 1 - found.len()).clamp(16, 1024);
             let kinds = match page.kind {
@@ -478,6 +481,11 @@ impl DrivePages<'_> {
             }
         }
         parts.retain(|id, _| ids.contains(&**id));
+        if rounds > 1 {
+            // A permission can end between two rounds. The place still counts.
+            let files = BTreeSet::new();
+            readable = self.retain_readable(self.view, &mut parts, files).await?;
+        }
         let mut nodes = self.named(part, &parts, readable).await?;
         nodes.retain(|node| found.binary_search(&Place::of(node)).is_ok());
         nodes.sort_by(|a, b| (a.created, &a.id).cmp(&(b.created, &b.id)));

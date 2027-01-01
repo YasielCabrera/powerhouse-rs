@@ -406,6 +406,9 @@ impl Store for JournalStore {
     async fn visit(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
         self.state()?.visit(ranges, each).await
     }
+    async fn visit_short(&self, ranges: &[Keys<'_>], each: Visitor<'_>) -> Result<()> {
+        self.state()?.visit_short(ranges, each).await
+    }
     async fn stream(&self, s: &Stream, from: u64, limit: u32) -> Result<Vec<Event>> {
         self.state()?.stream(s, from, limit).await
     }

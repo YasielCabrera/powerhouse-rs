@@ -128,7 +128,7 @@ impl View {
         }
         found
     }
-    /// The records in these ranges. A damaged one has no value, because some
+    /// The records in these short ranges. A damaged one has no value, because some
     /// callers need only the key.
     pub(crate) async fn ranges(
         &self,
@@ -140,7 +140,7 @@ impl View {
             let mut each = |index: usize, row: ph_store::Entry| {
                 found[index].push((row.key, Some(row.value)));
             };
-            match store.visit(ranges, &mut each).await {
+            match store.visit_short(ranges, &mut each).await {
                 Err(StoreError::Damaged(_)) => {}
                 done => {
                     done?;
