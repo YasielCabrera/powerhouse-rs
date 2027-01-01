@@ -172,7 +172,7 @@ fn patch<T>(
 impl Catalog {
     pub async fn read(view: &View) -> Result<Self> {
         let mut all = Self::default();
-        let mut drives = vec![];
+        let (mut entries, mut drives) = (vec![], vec![]);
         view.list_all("main", |one| {
             let Listed {
                 id,
@@ -190,9 +190,11 @@ impl Catalog {
             };
             all.name_groups(&id, groups);
             let entry = Entry::listed(id.clone(), child, shown);
-            all.entries.insert(id, entry);
+            entries.push((id, entry));
         })
         .await?;
+        // A map that grows in the order of its keys leaves its nodes half empty.
+        all.entries = entries.into_iter().collect();
         // Only the picture and the revisions of a drive are in its content.
         view.outlines(&drives, "main", |doc| {
             let Some(entry) = all.entries.get_mut(&doc.header.id) else {
