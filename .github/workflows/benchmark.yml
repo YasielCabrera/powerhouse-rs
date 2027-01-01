@@ -1,0 +1,91 @@
+name: Benchmark
+
+on:
+  push:
+    branches: [benchmark]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.side }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { side: new, commit: abef7840 }
+          - { side: old, commit: 72b1a7ba }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: git checkout --quiet ${{ matrix.commit }}
+      - uses: ./.github/actions/setup
+        with:
+          cache: benchmark-${{ matrix.side }}
+      - run: cargo build --release --locked --quiet -p ph-switchboard -p ph-cli
+      - run: |
+          mkdir -p out/${{ matrix.side }}
+          cp target/release/ph-switchboard target/release/ph-rs out/${{ matrix.side }}/
+          ls -l out/${{ matrix.side }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-${{ matrix.side }}
+          path: out
+
+  measure:
+    name: ${{ matrix.part }} ${{ matrix.round }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [own, pg, workers, large]
+        round: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.14.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: benchmark/bin
+          merge-multiple: true
+      - name: Install the TypeScript server
+        run: |
+          chmod +x benchmark/bin/*/*
+          mkdir benchmark/ts && cd benchmark/ts
+          echo '{"name":"bench-ts","private":true,"type":"module"}' > package.json
+          npm install --silent --no-audit --no-fund @powerhousedao/switchboard@6.3.21
+      - name: Start PostgreSQL
+        if: matrix.part == 'pg' || matrix.part == 'workers'
+        run: |
+          docker run -d --name reactor-postgres -p 5433:5432 -e POSTGRES_PASSWORD=postgres postgres:16 > /dev/null
+          until docker exec reactor-postgres pg_isready -q -h localhost -U postgres; do sleep 1; done
+      - name: The machine
+        run: |
+          mkdir -p benchmark/results
+          { lscpu | grep -E "^(Model name|CPU\(s\)|L3)"; free -m | head -2; uname -r; uptime; } | tee "benchmark/results/machine-${{ matrix.part }}-${{ matrix.round }}.txt"
+      - name: Measure
+        if: matrix.part != 'large'
+        run: benchmark/rounds.sh ${{ matrix.part }} ${{ matrix.round }}
+      - name: Measure 5,000 documents and sync
+        if: matrix.part == 'large'
+        env:
+          RUST_BIN: ${{ github.workspace }}/benchmark/bin/new/ph-switchboard
+        run: |
+          sides="ts rust"; [ $((${{ matrix.round }} % 2)) = 0 ] && sides="rust ts"
+          for side in $sides; do
+            timeout 600 node benchmark/sync.mjs $side 200 sync-$side-${{ matrix.round }} | tail -n 1 | cut -c 1-300
+            timeout 1200 node benchmark/scale.mjs $side 5000 scale-$side-${{ matrix.round }} | tail -n 1 | cut -c 1-300
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.part }}-${{ matrix.round }}
+          path: |
+            benchmark/results
+            benchmark/*.log
