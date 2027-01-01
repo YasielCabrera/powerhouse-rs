@@ -7,8 +7,8 @@ use std::fs;
 
 const NAME: &str = "@team/limited";
 
-/// Install one file with the smallest limits for its package only.
-fn install(file: &str, content: &[u8]) -> ModelError {
+/// Install one file with small limits for its package only.
+fn install(file: &str, content: &[u8], seconds: u64) -> ModelError {
     let folder = tempfile::tempdir().unwrap();
     fs::write(folder.path().join(file), content).unwrap();
     let provides = vec![ModelPin::new(&ph_sprint_example::model().unwrap()).unwrap()];
@@ -28,7 +28,7 @@ fn install(file: &str, content: &[u8]) -> ModelError {
     let approved = folder.path().join("powerhouse.json");
     fs::write(&approved, serde_json::to_vec(&manifest).unwrap()).unwrap();
     let limits = json!({"callSeconds": 600, "workerMemoryMb": 1024, "packages": {
-        NAME: {"callSeconds": 1, "workerMemoryMb": 128, "maxMessageBytes": 1 << 20}
+        NAME: {"callSeconds": seconds, "workerMemoryMb": 128, "maxMessageBytes": 1 << 20}
     }});
     let mut loader = PackageLoader::default();
     loader.limits = serde_json::from_value::<ModelLimits>(limits).unwrap();
@@ -55,7 +55,7 @@ fn webassembly_has_the_limits_of_its_package() {
         ("i32.const 2048 memory.grow", "workerMemoryMb is 128 MB"),
         ("i32.const 1048577", "maxMessageBytes is 1048576"),
     ] {
-        let error = install("guest.wasm", &wasm(run)).to_string();
+        let error = install("guest.wasm", &wasm(run), 1).to_string();
         assert!(
             error.contains(&format!("node.modelLimits.{limit}")),
             "{error}"
@@ -65,14 +65,16 @@ fn webassembly_has_the_limits_of_its_package() {
 
 #[test]
 fn quickjs_has_the_limits_of_its_package() {
-    for (script, limit) in [
-        ("for (;;) {}", "callSeconds is 1 second"),
+    // A slow computer needs more than a second to fill the memory.
+    for (seconds, script, limit) in [
+        (1, "for (;;) {}", "callSeconds is 1 second"),
         (
+            60,
             "const all = []; for (;;) all.push('x'.repeat(1 << 20) + all.length);",
             "workerMemoryMb is 128 MB",
         ),
     ] {
-        let error = install("model.js", script.as_bytes()).to_string();
+        let error = install("model.js", script.as_bytes(), seconds).to_string();
         assert!(
             error.contains(&format!("node.modelLimits.{limit}")),
             "{error}"
