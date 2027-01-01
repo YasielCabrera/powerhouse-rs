@@ -12,6 +12,7 @@ use crate::{
     smoke::{Smoke, Still},
     start::open,
     theme::*,
+    unused::{Unused, give_back},
     uploads::Upload,
     workspace::{
         ARCHIVES, Command, Item, Preferences, Snapshot, archive_name, is_archive, is_drive,
@@ -151,6 +152,7 @@ pub(crate) struct Shell {
     smoke: Option<Smoke>,
     measure: Option<Measure>,
     still: Option<Still>,
+    unused: Unused,
 }
 impl Shell {
     pub(crate) fn new(
@@ -163,6 +165,7 @@ impl Shell {
     ) -> Self {
         let data = session.initial.clone();
         session.commands.guard();
+        let unused = Unused::new(&session.executor, give_back);
         let mut shell = Self {
             session,
             data,
@@ -211,6 +214,7 @@ impl Shell {
             smoke,
             measure,
             still,
+            unused,
         };
         shell.find_missing();
         // A long history is measured with its page.
@@ -262,6 +266,7 @@ impl Shell {
                     self.errors = Some(error);
                 }
                 Update::Snapshot(data) => {
+                    self.unused.expect();
                     if data.prefs.selected != self.data.prefs.selected {
                         self.tab = Tab::Editor;
                         self.actions.error = None;
@@ -810,6 +815,18 @@ impl eframe::App for Shell {
         }
         if let Some(still) = &mut self.still {
             still.inject(raw);
+        }
+        // A person can also pull a list or its bar.
+        let scrolls = |event: &Event| {
+            matches!(
+                event,
+                Event::MouseWheel { .. } | Event::PointerButton { .. } | Event::Touch { .. }
+            )
+        };
+        if raw.events.iter().any(scrolls) {
+            self.unused.expect();
+        } else if !raw.events.is_empty() {
+            self.unused.postpone();
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
